@@ -723,6 +723,38 @@ add_task(async function test_resolve_error_id_nss_fallthrough() {
   _testOnlyClearRegistry();
 });
 
+add_task(async function test_dns_not_found_what_can_you_do_items() {
+  const { initializeRegistry, getErrorConfig, _testOnlyClearRegistry } =
+    ChromeUtils.importESModule(REGISTRY_URL);
+
+  _testOnlyClearRegistry();
+  initializeRegistry();
+
+  const config = getErrorConfig("dnsNotFound");
+  Assert.ok(config, "dnsNotFound should be registered");
+
+  const items = config.customNetError?.whatCanYouDoItems;
+  Assert.ok(
+    Array.isArray(items),
+    "dnsNotFound customNetError should have a whatCanYouDoItems array"
+  );
+  Assert.equal(items.length, 3, "whatCanYouDoItems should have 3 entries");
+  Assert.ok(
+    items.includes("neterror-http-empty-response"),
+    "whatCanYouDoItems should include neterror-http-empty-response"
+  );
+  Assert.ok(
+    items.includes("neterror-dns-not-found-hint-check-network-2"),
+    "whatCanYouDoItems should include neterror-dns-not-found-hint-check-network-2"
+  );
+  Assert.ok(
+    items.includes("neterror-dns-not-found-hint-firewall-2"),
+    "whatCanYouDoItems should include neterror-dns-not-found-hint-firewall-2"
+  );
+
+  _testOnlyClearRegistry();
+});
+
 add_task(async function test_sec_error_ca_cert_invalid_registered() {
   const { initializeRegistry, getErrorConfig, _testOnlyClearRegistry } =
     ChromeUtils.importESModule(REGISTRY_URL);
@@ -738,7 +770,7 @@ add_task(async function test_sec_error_ca_cert_invalid_registered() {
     "Should show the exception button"
   );
   Assert.ok(config.buttons.showAdvanced, "Should show the advanced section");
-  Assert.equal(config.hasNoUserFix, true, "Should have no user fix");
+  Assert.equal(config.hasNoUserFix, false, "Should have a user fix");
   Assert.equal(
     config.advanced.whyDangerous.dataL10nId,
     "fp-certerror-invalid-cert-why-dangerous",
@@ -751,4 +783,67 @@ add_task(async function test_sec_error_ca_cert_invalid_registered() {
   );
 
   _testOnlyClearRegistry();
+});
+
+add_task(async function test_connection_failure_loopback_hints() {
+  const { getResolvedErrorConfig } = ChromeUtils.importESModule(LOOKUP_URL);
+  const { initializeRegistry } = ChromeUtils.importESModule(
+    "chrome://global/content/errors/error-registry.mjs"
+  );
+  initializeRegistry();
+
+  const literal = getResolvedErrorConfig("connectionFailure", {
+    loopback: { port: "5000", isIPLiteral: true },
+  });
+  Assert.deepEqual(
+    literal.descriptionParts.map(p => p.dataL10nId),
+    [
+      "neterror-loopback-refused-not-running",
+      "neterror-loopback-refused-wrong-port",
+      "neterror-loopback-refused-address",
+    ],
+    "An IP literal should get all of the loopback hints"
+  );
+  Assert.equal(
+    literal.descriptionParts[0].dataL10nArgs.port,
+    "5000",
+    "Loopback hints should include the port"
+  );
+  Assert.equal(
+    literal.customNetError.whatCanYouDoItems[0].args.port,
+    "5000",
+    "Card items should include the port"
+  );
+  Assert.equal(
+    literal.customNetError.whatCanYouDoItems.length,
+    3,
+    "Card items for an IP literal should include the address hint"
+  );
+
+  const named = getResolvedErrorConfig("connectionFailure", {
+    loopback: { port: "3000", isIPLiteral: false },
+  });
+  Assert.deepEqual(
+    named.descriptionParts.map(p => p.dataL10nId),
+    [
+      "neterror-loopback-refused-not-running",
+      "neterror-loopback-refused-wrong-port",
+    ],
+    "A loopback name should not get the address hint"
+  );
+  Assert.equal(
+    named.customNetError.whatCanYouDoItems.length,
+    2,
+    "Card items for a loopback name should not include the address hint"
+  );
+
+  const regular = getResolvedErrorConfig("connectionFailure", {
+    loopback: null,
+  });
+  Assert.ok(
+    regular.descriptionParts.every(
+      p => !p.dataL10nId.startsWith("neterror-loopback-")
+    ),
+    "Non-loopback refusal should keep the generic hints"
+  );
 });

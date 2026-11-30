@@ -7,6 +7,8 @@
 #include "mozilla/SpinEventLoopUntil.h"
 #include "nsIFile.h"
 #include "nsIFileURL.h"
+#include "nsAppDirectoryServiceDefs.h"
+#include "nsDirectoryServiceUtils.h"
 #include "mozStorageService.h"
 #include "mozStorageConnection.h"
 #include "nsComponentManagerUtils.h"
@@ -22,9 +24,13 @@
 #include "mozilla/LateWriteChecks.h"
 #include "mozIStorageCompletionCallback.h"
 #include "mozIStoragePendingStatement.h"
+#include "mozilla/glean/GleanPings.h"
+#include "mozilla/glean/StorageMetrics.h"
+#include "mozilla/StaticPrefs_security.h"
 #include "mozilla/StaticPrefs_storage.h"
 #include "mozilla/intl/Collator.h"
 #include "mozilla/intl/LocaleService.h"
+#include "mozilla/storage/SQLiteEncryption.h"
 
 #include "sqlite3.h"
 #include "mozilla/AutoSQLiteLifetime.h"
@@ -180,11 +186,12 @@ already_AddRefed<Service> Service::getSingleton() {
   return nullptr;
 }
 
-int Service::AutoVFSRegistration::Init(UniquePtr<sqlite3_vfs> aVFS) {
+int Service::AutoVFSRegistration::Init(UniquePtr<sqlite3_vfs> aVFS,
+                                       bool aMakeDefault) {
   MOZ_ASSERT(!mVFS);
   if (aVFS) {
     mVFS = std::move(aVFS);
-    return sqlite3_vfs_register(mVFS.get(), 0);
+    return sqlite3_vfs_register(mVFS.get(), aMakeDefault ? 1 : 0);
   }
   NS_WARNING("Failed to register VFS");
   return SQLITE_OK;
@@ -199,7 +206,7 @@ Service::AutoVFSRegistration::~AutoVFSRegistration() {
   }
 }
 
-Service::Service() : mRegistrationMutex("Service::mRegistrationMutex") {}
+Service::Service() : mSlowStatements({}, "Service::mSlowStatements") {}
 
 Service::~Service() {
   mozilla::UnregisterWeakMemoryReporter(this);
@@ -310,6 +317,11 @@ static const char* sObserverTopics[] = {"memory-pressure",
 nsresult Service::initialize() {
   MOZ_ASSERT(NS_IsMainThread(), "Must be initialized on the main thread");
 
+#ifdef NIGHTLY_BUILD
+  // Submit last session's slow SQL, if any.
+  glean_pings::SlowSql.Submit("startup"_ns);
+#endif  // NIGHTLY_BUILD
+
   int rc = AutoSQLiteLifetime::getInitResult();
   if (rc != SQLITE_OK) {
     return convertResultCode(rc);
@@ -351,8 +363,21 @@ nsresult Service::initialize() {
     return convertResultCode(rc);
   }
 
-  rc =
-      mObfuscatingSqliteVFS.Init(obfsvfs::ConstructVFS(quotavfs::GetVFSName()));
+  // obfsvfs registers as the SQLite default VFS *only* when at-rest
+  // encryption is enabled, so that every keyless sqlite3_open_v2 (e.g.
+  // rusqlite callers like app-services, skv) flows through it and gets
+  // path-aware at-rest encryption applied by xOpen. When the pref is off
+  // we register it non-default (exactly as before this feature): keyless
+  // opens keep using the OS default VFS and never enter obfsOpen's policy
+  // path, so the pref-off build is a true no-op. mozStorage callers that
+  // explicitly name `obfsvfs::GetVFSName()` keep using it by name in
+  // either case; callers that name `basevfs` / `quotavfs` / the
+  // read-only-no-lock VFS keep their named choice (sqlite3_open_v2 with
+  // an explicit zVfs argument bypasses the default).
+  rc = mObfuscatingSqliteVFS.Init(
+      obfsvfs::ConstructVFS(quotavfs::GetVFSName()),
+      /* aMakeDefault = */
+      StaticPrefs::security_storage_encryption_sqlite_enabled());
   if (rc != SQLITE_OK) {
     return convertResultCode(rc);
   }
@@ -375,6 +400,19 @@ nsresult Service::initialize() {
   mozilla::RegisterWeakMemoryReporter(this);
   mozilla::RegisterStorageSQLiteDistinguishedAmount(
       StorageSQLiteDistinguishedAmount);
+
+  // Eagerly cache the profile path and register the keystore observers.
+  // Off-main-thread database opens (Cookie, IndexedDB/QuotaManager, etc.)
+  // that race ahead of this still get their key: GetEncryptionKey resolves
+  // and caches the profile path on first use from any thread.
+  // Registers the profile observer that, when SQLite encryption is on,
+  // initializes NSS on the main thread at profile-do-change -- before any
+  // in-profile database is opened on a worker. That makes the worker-thread
+  // EnsureNSSInitializedChromeOrContent() a no-op, so it never has to
+  // SyncRunnable-dispatch NSS init back to a main thread that may be blocked
+  // awaiting the storage operation (which would deadlock). See
+  // storage/SQLiteEncryption.cpp.
+  InitEncryptionKeystore();
 
   return NS_OK;
 }
@@ -677,5 +715,99 @@ Service::Observe(nsISupports*, const char* aTopic, const char16_t*) {
 
   return NS_OK;
 }
+
+#ifdef NIGHTLY_BUILD
+// The maximum length (not including '...' appended after truncation) of slow
+// sql statements recorded.
+// Chosen to match Legacy Telemetry recording, and to make singular statements
+// less likely to blow the ping size budget.
+const uint32_t kMaxSlowStatementLength = 1000;
+
+// The list of dbs for which we record per-statement slow executions.
+constexpr nsLiteralCString kSlowSqlDbAllowlist[] = {
+    "818200132aebmoouht.sqlite"_ns,  // IndexedDB for about:home, see
+                                     // aboutHome.js
+    "addons.sqlite"_ns,
+    "content-prefs.sqlite"_ns,
+    "cookies.sqlite"_ns,
+    "extensions.sqlite"_ns,
+    "favicons.sqlite"_ns,
+    "formhistory.sqlite"_ns,
+    "index.sqlite"_ns,
+    "netpredictions.sqlite"_ns,
+    "permissions.sqlite"_ns,
+    "places.sqlite"_ns,
+    "search.sqlite"_ns,
+    "urlclassifier3.sqlite"_ns,
+    "webappsstore.sqlite"_ns,
+};
+
+void Service::RecordSlowStatement(sqlite3_stmt* aStatement,
+                                  TimeDuration aDuration,
+                                  const nsCString& aFilename) {
+  bool reportStatement = StringBeginsWith(aFilename, "indexedDB-"_ns);
+  if (!reportStatement) {
+    for (const auto& allowed : kSlowSqlDbAllowlist) {
+      if (aFilename.Equals(allowed)) {
+        reportStatement = true;
+        break;
+      }
+    }
+  }
+
+  const char* norm =
+      reportStatement ? ::sqlite3_normalized_sql(aStatement) : "<untracked>";
+  if (!norm) {
+    glean::sqlite_store::failed_normalize.Add(1);
+    return;
+  }
+  nsCString normalizedSql(norm);
+  if (normalizedSql.Length() > kMaxSlowStatementLength) {
+    normalizedSql.SetLength(kMaxSlowStatementLength);
+    normalizedSql.AppendLiteral("...");
+  }
+
+  {
+    auto slowStatements = mSlowStatements.Lock();
+
+    bool found = false;
+    for (auto& statement : *slowStatements) {
+      if (statement.db.ref().Equals(aFilename) &&
+          statement.sql.ref().Equals(normalizedSql)) {
+        found = true;
+        if (NS_IsMainThread()) {
+          statement.main_thread_hits.ref() += 1;
+          statement.main_thread_ms.ref() += aDuration.ToMilliseconds();
+        } else {
+          statement.other_thread_hits.ref() += 1;
+          statement.other_thread_ms.ref() += aDuration.ToMilliseconds();
+        }
+        break;
+      }
+    }
+
+    if (!found) {
+      glean::sqlite_store::SlowStatementsObjectItem statement({
+          Some(aFilename),
+          Some(normalizedSql),
+          Some(0),
+          Some(0),
+          Some(0),
+          Some(0),
+      });
+      if (NS_IsMainThread()) {
+        statement.main_thread_hits.ref() += 1;
+        statement.main_thread_ms.ref() += aDuration.ToMilliseconds();
+      } else {
+        statement.other_thread_hits.ref() += 1;
+        statement.other_thread_ms.ref() += aDuration.ToMilliseconds();
+      }
+      slowStatements->AppendElement(statement);
+    }
+
+    glean::sqlite_store::slow_statements.Set(*slowStatements);
+  }
+}
+#endif  // NIGHTLY_BUILD
 
 }  // namespace mozilla::storage

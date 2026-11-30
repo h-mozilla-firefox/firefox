@@ -25,6 +25,7 @@ class JS_PUBLIC_API ContextOptions {
         wasmBaseline_(true),
         wasmIon_(true),
         testWasmAwaitTier2_(false),
+        wasmDisablesDenormals_(false),
         disableIon_(false),
         disableEvalSecurityChecks_(false),
         disableFilenameSecurityChecks_(false),
@@ -35,19 +36,6 @@ class JS_PUBLIC_API ContextOptions {
         fuzzing_(false) {
   }
   // clang-format on
-
-  bool asmJS() const {
-    return compileOptions_.asmJSOption() == AsmJSOption::Enabled;
-  }
-  AsmJSOption asmJSOption() const { return compileOptions_.asmJSOption(); }
-  ContextOptions& setAsmJS(bool flag) {
-    compileOptions_.setAsmJS(flag);
-    return *this;
-  }
-  ContextOptions& setAsmJSOption(AsmJSOption option) {
-    compileOptions_.setAsmJSOption(option);
-    return *this;
-  }
 
   bool wasm() const { return wasm_; }
   ContextOptions& setWasm(bool flag) {
@@ -83,17 +71,11 @@ class JS_PUBLIC_API ContextOptions {
     return *this;
   }
 
-  bool throwOnAsmJSValidationFailure() const {
-    return compileOptions_.throwOnAsmJSValidationFailure();
-  }
-  ContextOptions& setThrowOnAsmJSValidationFailure(bool flag) {
-    compileOptions_.setThrowOnAsmJSValidationFailure(flag);
-    return *this;
-  }
-  ContextOptions& toggleThrowOnAsmJSValidationFailure() {
-    compileOptions_.toggleThrowOnAsmJSValidationFailure();
-    return *this;
-  }
+  // Whether wasm will disable denormal floating point support inside wasm
+  // function bodies. This must be set right after creating the context. This
+  // currently only applies on x86/x64.
+  bool wasmDisablesDenormals() const { return wasmDisablesDenormals_; }
+  ContextOptions& setWasmDisablesDenormals();
 
   // Override to allow disabling Ion for this context irrespective of the
   // process-wide Ion-enabled setting. This must be set right after creating
@@ -167,10 +149,7 @@ class JS_PUBLIC_API ContextOptions {
   // Defined out-of-line because it depends on a compile-time option
   ContextOptions& setFuzzing(bool flag);
 
-  void disableOptionsForSafeMode() {
-    setAsmJSOption(AsmJSOption::DisabledByAsmJSPref);
-    setWasmBaseline(false);
-  }
+  void disableOptionsForSafeMode() { setWasmBaseline(false); }
 
   PrefableCompileOptions& compileOptions() { return compileOptions_; }
   const PrefableCompileOptions& compileOptions() const {
@@ -184,6 +163,7 @@ class JS_PUBLIC_API ContextOptions {
   bool wasmBaseline_ : 1;
   bool wasmIon_ : 1;
   bool testWasmAwaitTier2_ : 1;
+  bool wasmDisablesDenormals_ : 1;
 
   // JIT options.
   bool disableIon_ : 1;

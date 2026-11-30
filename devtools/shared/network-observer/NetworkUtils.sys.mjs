@@ -94,17 +94,35 @@ const REDIRECT_CODES = [
   308, // HTTP Moved Permanently
 ];
 
-function causeTypeToString(causeType, loadFlags, internalContentPolicyType) {
+function getChannelCauseType(channel) {
+  if (channel.loadInfo.isInDevToolsContext) {
+    return "devtools";
+  }
+
+  const { externalContentPolicyType, internalContentPolicyType } =
+    channel.loadInfo;
+
   let prefix = "";
   if (
-    (causeType == Ci.nsIContentPolicy.TYPE_IMAGESET ||
+    (externalContentPolicyType == Ci.nsIContentPolicy.TYPE_IMAGESET ||
       internalContentPolicyType == Ci.nsIContentPolicy.TYPE_INTERNAL_IMAGE) &&
-    loadFlags & Ci.nsIRequest.LOAD_BACKGROUND
+    channel.loadFlags & Ci.nsIRequest.LOAD_BACKGROUND
   ) {
     prefix = "lazy-";
   }
 
-  return prefix + LOAD_CAUSE_STRINGS[causeType] || "unknown";
+  if (externalContentPolicyType == Ci.nsIContentPolicy.TYPE_OTHER) {
+    // For prefetch requests we want to leverage the "Sec-Purpose" header
+    // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Purpose
+    try {
+      const value = channel.getRequestHeader("Sec-Purpose");
+      if (value === "prefetch") {
+        return value;
+      }
+    } catch (e) {}
+  }
+
+  return prefix + LOAD_CAUSE_STRINGS[externalContentPolicyType] || "unknown";
 }
 
 function stringToCauseType(value) {
@@ -144,11 +162,7 @@ function isChromeFileChannel(channel) {
 }
 
 function isPrivilegedChannel(channel) {
-  return (
-    isChannelFromSystemPrincipal(channel) ||
-    isChromeFileChannel(channel) ||
-    channel.loadInfo.isInDevToolsContext
-  );
+  return isChannelFromSystemPrincipal(channel) || isChromeFileChannel(channel);
 }
 
 /**
@@ -234,25 +248,11 @@ function isPreloadRequest(channel) {
  *          - type {string} cause type as string
  */
 function getCauseDetails(channel) {
-  // Determine the cause and if this is an XHR request.
-  let causeType = Ci.nsIContentPolicy.TYPE_OTHER;
-  let causeUri = null;
-
-  if (channel.loadInfo) {
-    causeType = channel.loadInfo.externalContentPolicyType;
-    const { loadingPrincipal } = channel.loadInfo;
-    if (loadingPrincipal) {
-      causeUri = loadingPrincipal.spec;
-    }
-  }
-
   return {
-    loadingDocumentUri: causeUri,
-    type: causeTypeToString(
-      causeType,
-      channel.loadFlags,
-      channel.loadInfo.internalContentPolicyType
-    ),
+    loadingDocumentUri: channel.loadInfo.loadingPrincipal
+      ? channel.loadInfo.loadingPrincipal.spec
+      : null,
+    type: getChannelCauseType(channel),
   };
 }
 
@@ -938,7 +938,6 @@ function removeChromeFrames(stacktrace) {
 
 export const NetworkUtils = {
   ACCEPTED_COMPRESSION_ENCODINGS,
-  causeTypeToString,
   decodeResponseChunks,
   fetchRequestHeadersAndCookies,
   fetchResponseHeadersAndCookies,

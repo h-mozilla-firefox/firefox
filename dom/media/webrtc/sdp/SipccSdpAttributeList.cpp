@@ -4,8 +4,8 @@
 
 #include "sdp/SipccSdpAttributeList.h"
 
-#include <ostream>
-
+#include "Sdp.h"
+#include "SdpAttribute.h"
 #include "mozilla/Assertions.h"
 
 extern "C" {
@@ -16,79 +16,14 @@ namespace mozilla {
 
 using InternalResults = SdpParser::InternalResults;
 
-/* static */
-MOZ_GLIBCXX_CONSTINIT const std::string SipccSdpAttributeList::kEmptyString;
-
 SipccSdpAttributeList::SipccSdpAttributeList(
     const SipccSdpAttributeList* sessionLevel)
-    : mSessionLevel(sessionLevel) {
-  memset(&mAttributes, 0, sizeof(mAttributes));
-}
+    : SdpAttributeListImpl(sessionLevel) {}
 
 SipccSdpAttributeList::SipccSdpAttributeList(
     const SipccSdpAttributeList& aOrig,
     const SipccSdpAttributeList* sessionLevel)
-    : SipccSdpAttributeList(sessionLevel) {
-  for (size_t i = 0; i < kNumAttributeTypes; ++i) {
-    if (aOrig.mAttributes[i]) {
-      mAttributes[i] = aOrig.mAttributes[i]->Clone();
-    }
-  }
-}
-
-SipccSdpAttributeList::~SipccSdpAttributeList() {
-  for (auto& mAttribute : mAttributes) {
-    delete mAttribute;
-  }
-}
-
-bool SipccSdpAttributeList::HasAttribute(const AttributeType type,
-                                         const bool sessionFallback) const {
-  return !!GetAttribute(type, sessionFallback);
-}
-
-const SdpAttribute* SipccSdpAttributeList::GetAttribute(
-    const AttributeType type, const bool sessionFallback) const {
-  const SdpAttribute* value = mAttributes[static_cast<size_t>(type)];
-  // Only do fallback when the attribute can appear at both the media and
-  // session level
-  if (!value && !AtSessionLevel() && sessionFallback &&
-      SdpAttribute::IsAllowedAtSessionLevel(type) &&
-      SdpAttribute::IsAllowedAtMediaLevel(type)) {
-    return mSessionLevel->GetAttribute(type, false);
-  }
-  return value;
-}
-
-void SipccSdpAttributeList::RemoveAttribute(const AttributeType type) {
-  delete mAttributes[static_cast<size_t>(type)];
-  mAttributes[static_cast<size_t>(type)] = nullptr;
-}
-
-void SipccSdpAttributeList::Clear() {
-  for (size_t i = 0; i < kNumAttributeTypes; ++i) {
-    RemoveAttribute(static_cast<AttributeType>(i));
-  }
-}
-
-uint32_t SipccSdpAttributeList::Count() const {
-  uint32_t count = 0;
-  for (auto mAttribute : mAttributes) {
-    if (mAttribute) {
-      count++;
-    }
-  }
-  return count;
-}
-
-void SipccSdpAttributeList::SetAttribute(SdpAttribute* attr) {
-  if (!IsAllowedHere(attr->GetType())) {
-    MOZ_ASSERT(false, "This type of attribute is not allowed here");
-    return;
-  }
-  RemoveAttribute(attr->GetType());
-  mAttributes[attr->GetType()] = attr;
-}
+    : SdpAttributeListImpl(aOrig, sessionLevel) {}
 
 void SipccSdpAttributeList::LoadSimpleString(sdp_t* sdp, const uint16_t level,
                                              const sdp_attr_e attr,
@@ -100,7 +35,8 @@ void SipccSdpAttributeList::LoadSimpleString(sdp_t* sdp, const uint16_t level,
       uint32_t lineNumber = sdp_attr_line_number(sdp, attr, level, 0, 1);
       WarnAboutMisplacedAttribute(targetType, lineNumber, results);
     } else {
-      SetAttribute(new SdpStringAttribute(targetType, std::string(value)));
+      SetAttribute(
+          std::make_unique<SdpStringAttribute>(targetType, std::string(value)));
     }
   }
 }
@@ -123,7 +59,7 @@ void SipccSdpAttributeList::LoadSimpleNumber(sdp_t* sdp, const uint16_t level,
       WarnAboutMisplacedAttribute(targetType, lineNumber, results);
     } else {
       uint32_t value = sdp_attr_get_simple_u32(sdp, attr, level, 0, 1);
-      SetAttribute(new SdpNumberAttribute(targetType, value));
+      SetAttribute(std::make_unique<SdpNumberAttribute>(targetType, value));
     }
   }
 }
@@ -143,26 +79,30 @@ void SipccSdpAttributeList::LoadSimpleNumbers(sdp_t* sdp, const uint16_t level,
 void SipccSdpAttributeList::LoadFlags(sdp_t* sdp, const uint16_t level) {
   // any-level
   if (sdp_attr_valid(sdp, SDP_ATTR_EXTMAP_ALLOW_MIXED, level, 0, 1)) {
-    SetAttribute(
-        new SdpFlagAttribute(SdpAttribute::kExtmapAllowMixedAttribute));
+    SetAttribute(std::make_unique<SdpFlagAttribute>(
+        SdpAttribute::kExtmapAllowMixedAttribute));
   }
   if (AtSessionLevel()) {  // session-level only
     if (sdp_attr_valid(sdp, SDP_ATTR_ICE_LITE, level, 0, 1)) {
-      SetAttribute(new SdpFlagAttribute(SdpAttribute::kIceLiteAttribute));
+      SetAttribute(
+          std::make_unique<SdpFlagAttribute>(SdpAttribute::kIceLiteAttribute));
     }
   } else {  // media-level
     if (sdp_attr_valid(sdp, SDP_ATTR_RTCP_MUX, level, 0, 1)) {
-      SetAttribute(new SdpFlagAttribute(SdpAttribute::kRtcpMuxAttribute));
+      SetAttribute(
+          std::make_unique<SdpFlagAttribute>(SdpAttribute::kRtcpMuxAttribute));
     }
     if (sdp_attr_valid(sdp, SDP_ATTR_END_OF_CANDIDATES, level, 0, 1)) {
-      SetAttribute(
-          new SdpFlagAttribute(SdpAttribute::kEndOfCandidatesAttribute));
+      SetAttribute(std::make_unique<SdpFlagAttribute>(
+          SdpAttribute::kEndOfCandidatesAttribute));
     }
     if (sdp_attr_valid(sdp, SDP_ATTR_BUNDLE_ONLY, level, 0, 1)) {
-      SetAttribute(new SdpFlagAttribute(SdpAttribute::kBundleOnlyAttribute));
+      SetAttribute(std::make_unique<SdpFlagAttribute>(
+          SdpAttribute::kBundleOnlyAttribute));
     }
     if (sdp_attr_valid(sdp, SDP_ATTR_RTCP_RSIZE, level, 0, 1)) {
-      SetAttribute(new SdpFlagAttribute(SdpAttribute::kRtcpRsizeAttribute));
+      SetAttribute(std::make_unique<SdpFlagAttribute>(
+          SdpAttribute::kRtcpRsizeAttribute));
     }
   }
 }
@@ -196,7 +136,7 @@ void SipccSdpAttributeList::LoadDirection(sdp_t* sdp, const uint16_t level,
                                           InternalResults& results) {
   SdpDirectionAttribute::Direction dir;
   ConvertDirection(sdp_get_media_direction(sdp, level, 0), &dir);
-  SetAttribute(new SdpDirectionAttribute(dir));
+  SetAttribute(std::make_unique<SdpDirectionAttribute>(dir));
 }
 
 void SipccSdpAttributeList::LoadIceAttributes(sdp_t* sdp,
@@ -205,23 +145,23 @@ void SipccSdpAttributeList::LoadIceAttributes(sdp_t* sdp,
   sdp_result_e sdpres =
       sdp_attr_get_ice_attribute(sdp, level, 0, SDP_ATTR_ICE_UFRAG, 1, &value);
   if (sdpres == SDP_SUCCESS) {
-    SetAttribute(new SdpStringAttribute(SdpAttribute::kIceUfragAttribute,
-                                        std::string(value)));
+    SetAttribute(std::make_unique<SdpStringAttribute>(
+        SdpAttribute::kIceUfragAttribute, std::string(value)));
   }
   sdpres =
       sdp_attr_get_ice_attribute(sdp, level, 0, SDP_ATTR_ICE_PWD, 1, &value);
   if (sdpres == SDP_SUCCESS) {
-    SetAttribute(new SdpStringAttribute(SdpAttribute::kIcePwdAttribute,
-                                        std::string(value)));
+    SetAttribute(std::make_unique<SdpStringAttribute>(
+        SdpAttribute::kIcePwdAttribute, std::string(value)));
   }
 
   const char* iceOptVal =
       sdp_attr_get_simple_string(sdp, SDP_ATTR_ICE_OPTIONS, level, 0, 1);
   if (iceOptVal) {
-    auto* iceOptions =
-        new SdpOptionsAttribute(SdpAttribute::kIceOptionsAttribute);
+    auto iceOptions = std::make_unique<SdpOptionsAttribute>(
+        SdpAttribute::kIceOptionsAttribute);
     iceOptions->Load(iceOptVal);
-    SetAttribute(iceOptions);
+    SetAttribute(std::move(iceOptions));
   }
 }
 
@@ -277,7 +217,7 @@ bool SipccSdpAttributeList::LoadFingerprint(sdp_t* sdp, const uint16_t level,
     }
 
     if (!fingerprintAttrs) {
-      fingerprintAttrs.reset(new SdpFingerprintAttributeList);
+      fingerprintAttrs = std::make_unique<SdpFingerprintAttributeList>();
     }
 
     // Don't assert on unknown algorithm, just skip
@@ -285,7 +225,7 @@ bool SipccSdpAttributeList::LoadFingerprint(sdp_t* sdp, const uint16_t level,
   }
 
   if (fingerprintAttrs) {
-    SetAttribute(fingerprintAttrs.release());
+    SetAttribute(std::move(fingerprintAttrs));
   }
 
   return true;
@@ -293,8 +233,8 @@ bool SipccSdpAttributeList::LoadFingerprint(sdp_t* sdp, const uint16_t level,
 
 void SipccSdpAttributeList::LoadCandidate(sdp_t* sdp, const uint16_t level) {
   char* value;
-  auto candidates =
-      MakeUnique<SdpMultiStringAttribute>(SdpAttribute::kCandidateAttribute);
+  auto candidates = std::make_unique<SdpMultiStringAttribute>(
+      SdpAttribute::kCandidateAttribute);
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     sdp_result_e result = sdp_attr_get_ice_attribute(
@@ -308,13 +248,13 @@ void SipccSdpAttributeList::LoadCandidate(sdp_t* sdp, const uint16_t level) {
   }
 
   if (!candidates->mValues.empty()) {
-    SetAttribute(candidates.release());
+    SetAttribute(std::move(candidates));
   }
 }
 
 bool SipccSdpAttributeList::LoadSctpmap(sdp_t* sdp, const uint16_t level,
                                         InternalResults& results) {
-  auto sctpmap = MakeUnique<SdpSctpmapAttributeList>();
+  auto sctpmap = std::make_unique<SdpSctpmapAttributeList>();
   for (uint16_t i = 0; i < UINT16_MAX; ++i) {
     sdp_attr_t* attr = sdp_find_attr(sdp, level, 0, SDP_ATTR_SCTPMAP, i + 1);
 
@@ -334,7 +274,7 @@ bool SipccSdpAttributeList::LoadSctpmap(sdp_t* sdp, const uint16_t level,
   }
 
   if (!sctpmap->mSctpmaps.empty()) {
-    SetAttribute(sctpmap.release());
+    SetAttribute(std::move(sctpmap));
   }
 
   return true;
@@ -393,7 +333,7 @@ SdpRtpmapAttributeList::CodecType SipccSdpAttributeList::GetCodecType(
 
 bool SipccSdpAttributeList::LoadRtpmap(sdp_t* sdp, const uint16_t level,
                                        InternalResults& results) {
-  auto rtpmap = MakeUnique<SdpRtpmapAttributeList>();
+  auto rtpmap = std::make_unique<SdpRtpmapAttributeList>();
   uint16_t count;
   sdp_result_e result =
       sdp_attr_num_instances(sdp, level, 0, SDP_ATTR_RTPMAP, &count);
@@ -433,7 +373,7 @@ bool SipccSdpAttributeList::LoadRtpmap(sdp_t* sdp, const uint16_t level,
   }
 
   if (!rtpmap->mRtpmaps.empty()) {
-    SetAttribute(rtpmap.release());
+    SetAttribute(std::move(rtpmap));
   }
 
   return true;
@@ -449,16 +389,20 @@ void SipccSdpAttributeList::LoadSetup(sdp_t* sdp, const uint16_t level) {
 
   switch (setupType) {
     case SDP_SETUP_ACTIVE:
-      SetAttribute(new SdpSetupAttribute(SdpSetupAttribute::kActive));
+      SetAttribute(
+          std::make_unique<SdpSetupAttribute>(SdpSetupAttribute::kActive));
       return;
     case SDP_SETUP_PASSIVE:
-      SetAttribute(new SdpSetupAttribute(SdpSetupAttribute::kPassive));
+      SetAttribute(
+          std::make_unique<SdpSetupAttribute>(SdpSetupAttribute::kPassive));
       return;
     case SDP_SETUP_ACTPASS:
-      SetAttribute(new SdpSetupAttribute(SdpSetupAttribute::kActpass));
+      SetAttribute(
+          std::make_unique<SdpSetupAttribute>(SdpSetupAttribute::kActpass));
       return;
     case SDP_SETUP_HOLDCONN:
-      SetAttribute(new SdpSetupAttribute(SdpSetupAttribute::kHoldconn));
+      SetAttribute(
+          std::make_unique<SdpSetupAttribute>(SdpSetupAttribute::kHoldconn));
       return;
     case SDP_SETUP_UNKNOWN:
       return;
@@ -474,7 +418,7 @@ void SipccSdpAttributeList::LoadSetup(sdp_t* sdp, const uint16_t level) {
 }
 
 void SipccSdpAttributeList::LoadSsrc(sdp_t* sdp, const uint16_t level) {
-  auto ssrcs = MakeUnique<SdpSsrcAttributeList>();
+  auto ssrcs = std::make_unique<SdpSsrcAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     sdp_attr_t* attr = sdp_find_attr(sdp, level, 0, SDP_ATTR_SSRC, i);
@@ -488,12 +432,12 @@ void SipccSdpAttributeList::LoadSsrc(sdp_t* sdp, const uint16_t level) {
   }
 
   if (!ssrcs->mSsrcs.empty()) {
-    SetAttribute(ssrcs.release());
+    SetAttribute(std::move(ssrcs));
   }
 }
 
 void SipccSdpAttributeList::LoadSsrcGroup(sdp_t* sdp, const uint16_t level) {
-  auto ssrcGroups = MakeUnique<SdpSsrcGroupAttributeList>();
+  auto ssrcGroups = std::make_unique<SdpSsrcGroupAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     sdp_attr_t* attr = sdp_find_attr(sdp, level, 0, SDP_ATTR_SSRC_GROUP, i);
@@ -537,14 +481,13 @@ void SipccSdpAttributeList::LoadSsrcGroup(sdp_t* sdp, const uint16_t level) {
   }
 
   if (!ssrcGroups->mSsrcGroups.empty()) {
-    SetAttribute(ssrcGroups.release());
+    SetAttribute(std::move(ssrcGroups));
   }
 }
 
 bool SipccSdpAttributeList::LoadImageattr(sdp_t* sdp, const uint16_t level,
                                           InternalResults& results) {
-  UniquePtr<SdpImageattrAttributeList> imageattrs(
-      new SdpImageattrAttributeList);
+  auto imageattrs = std::make_unique<SdpImageattrAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     const char* imageattrRaw =
@@ -566,7 +509,7 @@ bool SipccSdpAttributeList::LoadImageattr(sdp_t* sdp, const uint16_t level,
   }
 
   if (!imageattrs->mImageattrs.empty()) {
-    SetAttribute(imageattrs.release());
+    SetAttribute(std::move(imageattrs));
   }
   return true;
 }
@@ -579,7 +522,7 @@ bool SipccSdpAttributeList::LoadSimulcast(sdp_t* sdp, const uint16_t level,
     return true;
   }
 
-  UniquePtr<SdpSimulcastAttribute> simulcast(new SdpSimulcastAttribute);
+  auto simulcast = std::make_unique<SdpSimulcastAttribute>();
 
   std::istringstream is(simulcastRaw);
   std::string error;
@@ -592,7 +535,7 @@ bool SipccSdpAttributeList::LoadSimulcast(sdp_t* sdp, const uint16_t level,
     return false;
   }
 
-  SetAttribute(simulcast.release());
+  SetAttribute(std::move(simulcast));
   return true;
 }
 
@@ -606,7 +549,7 @@ bool SipccSdpAttributeList::LoadGroups(sdp_t* sdp, const uint16_t level,
     return false;
   }
 
-  UniquePtr<SdpGroupAttributeList> groups = MakeUnique<SdpGroupAttributeList>();
+  auto groups = std::make_unique<SdpGroupAttributeList>();
   for (uint16_t attr = 1; attr <= attrCount; ++attr) {
     SdpGroupAttributeList::Semantics semantics;
     std::vector<std::string> tags;
@@ -643,7 +586,7 @@ bool SipccSdpAttributeList::LoadGroups(sdp_t* sdp, const uint16_t level,
   }
 
   if (!groups->mGroups.empty()) {
-    SetAttribute(groups.release());
+    SetAttribute(std::move(groups));
   }
 
   return true;
@@ -651,7 +594,7 @@ bool SipccSdpAttributeList::LoadGroups(sdp_t* sdp, const uint16_t level,
 
 bool SipccSdpAttributeList::LoadMsidSemantics(sdp_t* sdp, const uint16_t level,
                                               InternalResults& results) {
-  auto msidSemantics = MakeUnique<SdpMsidSemanticAttributeList>();
+  auto msidSemantics = std::make_unique<SdpMsidSemanticAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     sdp_attr_t* attr = sdp_find_attr(sdp, level, 0, SDP_ATTR_MSID_SEMANTIC, i);
@@ -674,7 +617,7 @@ bool SipccSdpAttributeList::LoadMsidSemantics(sdp_t* sdp, const uint16_t level,
   }
 
   if (!msidSemantics->mMsidSemantics.empty()) {
-    SetAttribute(msidSemantics.release());
+    SetAttribute(std::move(msidSemantics));
   }
   return true;
 }
@@ -683,8 +626,8 @@ void SipccSdpAttributeList::LoadIdentity(sdp_t* sdp, const uint16_t level) {
   const char* val =
       sdp_attr_get_long_string(sdp, SDP_ATTR_IDENTITY, level, 0, 1);
   if (val) {
-    SetAttribute(new SdpStringAttribute(SdpAttribute::kIdentityAttribute,
-                                        std::string(val)));
+    SetAttribute(std::make_unique<SdpStringAttribute>(
+        SdpAttribute::kIdentityAttribute, std::string(val)));
   }
 }
 
@@ -695,12 +638,12 @@ void SipccSdpAttributeList::LoadDtlsMessage(sdp_t* sdp, const uint16_t level) {
     // sipcc does not expose parse code for this, so we use a SDParta-provided
     // parser
     std::string strval(val);
-    SetAttribute(new SdpDtlsMessageAttribute(strval));
+    SetAttribute(std::make_unique<SdpDtlsMessageAttribute>(strval));
   }
 }
 
 void SipccSdpAttributeList::LoadFmtp(sdp_t* sdp, const uint16_t level) {
-  auto fmtps = MakeUnique<SdpFmtpAttributeList>();
+  auto fmtps = std::make_unique<SdpFmtpAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     sdp_attr_t* attr = sdp_find_attr(sdp, level, 0, SDP_ATTR_FMTP, i);
@@ -724,8 +667,8 @@ void SipccSdpAttributeList::LoadFmtp(sdp_t* sdp, const uint16_t level) {
     switch (codec) {
       case RTP_H264_P0:
       case RTP_H264_P1: {
-        SdpFmtpAttributeList::H264Parameters* h264Parameters(
-            new SdpFmtpAttributeList::H264Parameters);
+        auto h264Parameters =
+            std::make_unique<SdpFmtpAttributeList::H264Parameters>();
 
         sstrncpy(h264Parameters->sprop_parameter_sets, fmtp->parameter_sets,
                  sizeof(h264Parameters->sprop_parameter_sets));
@@ -741,79 +684,88 @@ void SipccSdpAttributeList::LoadFmtp(sdp_t* sdp, const uint16_t level) {
         h264Parameters->max_dpb = fmtp->max_dpb;
         h264Parameters->max_br = fmtp->max_br;
 
-        parameters.reset(h264Parameters);
+        parameters = std::move(h264Parameters);
       } break;
       case RTP_AV1: {
-        SdpFmtpAttributeList::Av1Parameters* av1Parameters(
-            new SdpFmtpAttributeList::Av1Parameters());
-        if (fmtp->profile > 0 && fmtp->profile <= UINT8_MAX) {
-          av1Parameters->profile = Some(static_cast<uint8_t>(fmtp->profile));
+        // The valid ranges are from
+        // https://aomediacodec.github.io/av1-rtp-spec/#sdp-parameters. Like
+        // sipcc does for other out-of-range fmtp parameters, values outside
+        // them are ignored rather than made to fail the parse.
+        using Av1Parameters = SdpFmtpAttributeList::Av1Parameters;
+        auto av1Parameters = std::make_unique<Av1Parameters>();
+        if (fmtp->av1_has_profile &&
+            fmtp->av1_profile <= Av1Parameters::kMaxProfile) {
+          av1Parameters->profile = Some(fmtp->av1_profile);
         }
-        if (fmtp->av1_has_level_idx) {
-          av1Parameters->profile = Some(fmtp->av1_level_idx);
+        if (fmtp->av1_has_level_idx &&
+            fmtp->av1_level_idx <= Av1Parameters::kMaxLevelIdx) {
+          av1Parameters->levelIdx = Some(fmtp->av1_level_idx);
         }
-        if (fmtp->av1_has_tier) {
+        if (fmtp->av1_has_tier && fmtp->av1_tier <= Av1Parameters::kMaxTier) {
           av1Parameters->tier = Some(fmtp->av1_tier);
         }
-        parameters.reset(av1Parameters);
+        parameters = std::move(av1Parameters);
       } break;
       case RTP_VP9: {
-        SdpFmtpAttributeList::VP8Parameters* vp9Parameters(
-            new SdpFmtpAttributeList::VP8Parameters(
-                SdpRtpmapAttributeList::kVP9));
+        auto vp9Parameters =
+            std::make_unique<SdpFmtpAttributeList::VP8Parameters>(
+                SdpRtpmapAttributeList::kVP9);
 
         vp9Parameters->max_fs = fmtp->max_fs;
         vp9Parameters->max_fr = fmtp->max_fr;
 
-        parameters.reset(vp9Parameters);
+        parameters = std::move(vp9Parameters);
       } break;
       case RTP_VP8: {
-        SdpFmtpAttributeList::VP8Parameters* vp8Parameters(
-            new SdpFmtpAttributeList::VP8Parameters(
-                SdpRtpmapAttributeList::kVP8));
+        auto vp8Parameters =
+            std::make_unique<SdpFmtpAttributeList::VP8Parameters>(
+                SdpRtpmapAttributeList::kVP8);
 
         vp8Parameters->max_fs = fmtp->max_fs;
         vp8Parameters->max_fr = fmtp->max_fr;
 
-        parameters.reset(vp8Parameters);
+        parameters = std::move(vp8Parameters);
       } break;
       case RTP_RED: {
-        SdpFmtpAttributeList::RedParameters* redParameters(
-            new SdpFmtpAttributeList::RedParameters);
+        auto redParameters =
+            std::make_unique<SdpFmtpAttributeList::RedParameters>();
         for (int i = 0; i < SDP_FMTP_MAX_REDUNDANT_ENCODINGS &&
                         fmtp->redundant_encodings[i];
              ++i) {
           redParameters->encodings.push_back(fmtp->redundant_encodings[i]);
         }
 
-        parameters.reset(redParameters);
+        parameters = std::move(redParameters);
       } break;
       case RTP_OPUS: {
-        SdpFmtpAttributeList::OpusParameters* opusParameters(
-            new SdpFmtpAttributeList::OpusParameters);
+        auto opusParameters =
+            std::make_unique<SdpFmtpAttributeList::OpusParameters>();
         opusParameters->maxplaybackrate = fmtp->maxplaybackrate;
         opusParameters->stereo = fmtp->stereo;
         opusParameters->useInBandFec = fmtp->useinbandfec;
         opusParameters->maxAverageBitrate = fmtp->maxaveragebitrate;
         opusParameters->useDTX = fmtp->usedtx;
-        parameters.reset(opusParameters);
+        opusParameters->frameSizeMs = fmtp->opus_ptime;
+        opusParameters->minFrameSizeMs = fmtp->opus_minptime;
+        opusParameters->maxFrameSizeMs = fmtp->opus_maxptime;
+        parameters = std::move(opusParameters);
       } break;
       case RTP_TELEPHONE_EVENT: {
-        SdpFmtpAttributeList::TelephoneEventParameters* teParameters(
-            new SdpFmtpAttributeList::TelephoneEventParameters);
+        auto teParameters =
+            std::make_unique<SdpFmtpAttributeList::TelephoneEventParameters>();
         if (strlen(fmtp->dtmf_tones) > 0) {
           teParameters->dtmfTones = fmtp->dtmf_tones;
         }
-        parameters.reset(teParameters);
+        parameters = std::move(teParameters);
       } break;
       case RTP_RTX: {
-        SdpFmtpAttributeList::RtxParameters* rtxParameters(
-            new SdpFmtpAttributeList::RtxParameters);
+        auto rtxParameters =
+            std::make_unique<SdpFmtpAttributeList::RtxParameters>();
         rtxParameters->apt = fmtp->apt;
         if (fmtp->has_rtx_time == TRUE) {
           rtxParameters->rtx_time = Some(fmtp->rtx_time);
         }
-        parameters.reset(rtxParameters);
+        parameters = std::move(rtxParameters);
       } break;
       default: {
       }
@@ -825,7 +777,7 @@ void SipccSdpAttributeList::LoadFmtp(sdp_t* sdp, const uint16_t level) {
   }
 
   if (!fmtps->mFmtps.empty()) {
-    SetAttribute(fmtps.release());
+    SetAttribute(std::move(fmtps));
   }
 }
 
@@ -838,7 +790,7 @@ void SipccSdpAttributeList::LoadMsids(sdp_t* sdp, const uint16_t level,
     results.AddParseError(0, "Unable to get count of msid attributes");
     return;
   }
-  auto msids = MakeUnique<SdpMsidAttributeList>();
+  auto msids = std::make_unique<SdpMsidAttributeList>();
   for (uint16_t i = 1; i <= attrCount; ++i) {
     uint32_t lineNumber = sdp_attr_line_number(sdp, SDP_ATTR_MSID, level, 0, i);
 
@@ -858,13 +810,13 @@ void SipccSdpAttributeList::LoadMsids(sdp_t* sdp, const uint16_t level,
   }
 
   if (!msids->mMsids.empty()) {
-    SetAttribute(msids.release());
+    SetAttribute(std::move(msids));
   }
 }
 
 bool SipccSdpAttributeList::LoadRid(sdp_t* sdp, const uint16_t level,
                                     InternalResults& results) {
-  UniquePtr<SdpRidAttributeList> rids(new SdpRidAttributeList);
+  auto rids = std::make_unique<SdpRidAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     const char* ridRaw =
@@ -886,14 +838,14 @@ bool SipccSdpAttributeList::LoadRid(sdp_t* sdp, const uint16_t level,
   }
 
   if (!rids->mRids.empty()) {
-    SetAttribute(rids.release());
+    SetAttribute(std::move(rids));
   }
   return true;
 }
 
 void SipccSdpAttributeList::LoadExtmap(sdp_t* sdp, const uint16_t level,
                                        InternalResults& results) {
-  auto extmaps = MakeUnique<SdpExtmapAttributeList>();
+  auto extmaps = std::make_unique<SdpExtmapAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     sdp_attr_t* attr = sdp_find_attr(sdp, level, 0, SDP_ATTR_EXTMAP, i);
@@ -911,7 +863,8 @@ void SipccSdpAttributeList::LoadExtmap(sdp_t* sdp, const uint16_t level,
     }
 
     extmaps->PushEntry(extmap->id, dir, extmap->media_direction_specified,
-                       extmap->uri, extmap->extension_attributes);
+                       nsDependentCString(extmap->uri),
+                       nsDependentCString(extmap->extension_attributes));
   }
 
   if (!extmaps->mExtmaps.empty()) {
@@ -922,13 +875,13 @@ void SipccSdpAttributeList::LoadExtmap(sdp_t* sdp, const uint16_t level,
       results.AddParseError(
           lineNumber, "extmap attributes in both session and media level");
     }
-    SetAttribute(extmaps.release());
+    SetAttribute(std::move(extmaps));
   }
 }
 
 void SipccSdpAttributeList::LoadRtcpFb(sdp_t* sdp, const uint16_t level,
                                        InternalResults& results) {
-  auto rtcpfbs = MakeUnique<SdpRtcpFbAttributeList>();
+  auto rtcpfbs = std::make_unique<SdpRtcpFbAttributeList>();
 
   for (uint16_t i = 1; i < UINT16_MAX; ++i) {
     sdp_attr_t* attr = sdp_find_attr(sdp, level, 0, SDP_ATTR_RTCP_FB, i);
@@ -1033,7 +986,7 @@ void SipccSdpAttributeList::LoadRtcpFb(sdp_t* sdp, const uint16_t level,
   }
 
   if (!rtcpfbs->mFeedbacks.empty()) {
-    SetAttribute(rtcpfbs.release());
+    SetAttribute(std::move(rtcpfbs));
   }
 }
 
@@ -1056,9 +1009,9 @@ void SipccSdpAttributeList::LoadRtcp(sdp_t* sdp, const uint16_t level,
   }
 
   if (!strlen(rtcp->addr)) {
-    SetAttribute(new SdpRtcpAttribute(rtcp->port));
+    SetAttribute(std::make_unique<SdpRtcpAttribute>(rtcp->port));
   } else {
-    SetAttribute(new SdpRtcpAttribute(
+    SetAttribute(std::make_unique<SdpRtcpAttribute>(
         rtcp->port, sdp::kInternet,
         rtcp->addrtype == SDP_AT_IP4 ? sdp::kIPv4 : sdp::kIPv6, rtcp->addr));
   }
@@ -1119,19 +1072,6 @@ bool SipccSdpAttributeList::Load(sdp_t* sdp, const uint16_t level,
   return true;
 }
 
-bool SipccSdpAttributeList::IsAllowedHere(
-    const SdpAttribute::AttributeType type) const {
-  if (AtSessionLevel() && !SdpAttribute::IsAllowedAtSessionLevel(type)) {
-    return false;
-  }
-
-  if (!AtSessionLevel() && !SdpAttribute::IsAllowedAtMediaLevel(type)) {
-    return false;
-  }
-
-  return true;
-}
-
 void SipccSdpAttributeList::WarnAboutMisplacedAttribute(
     const SdpAttribute::AttributeType type, const uint32_t lineNumber,
     InternalResults& results) {
@@ -1139,272 +1079,6 @@ void SipccSdpAttributeList::WarnAboutMisplacedAttribute(
                         (AtSessionLevel() ? " at session level. Ignoring."
                                           : " at media level. Ignoring.");
   results.AddParseError(lineNumber, warning);
-}
-
-const std::vector<std::string>& SipccSdpAttributeList::GetCandidate() const {
-  if (!HasAttribute(SdpAttribute::kCandidateAttribute)) {
-    MOZ_CRASH();
-  }
-
-  return static_cast<const SdpMultiStringAttribute*>(
-             GetAttribute(SdpAttribute::kCandidateAttribute))
-      ->mValues;
-}
-
-const SdpConnectionAttribute& SipccSdpAttributeList::GetConnection() const {
-  if (!HasAttribute(SdpAttribute::kConnectionAttribute)) {
-    MOZ_CRASH();
-  }
-
-  return *static_cast<const SdpConnectionAttribute*>(
-      GetAttribute(SdpAttribute::kConnectionAttribute));
-}
-
-SdpDirectionAttribute::Direction SipccSdpAttributeList::GetDirection() const {
-  if (!HasAttribute(SdpAttribute::kDirectionAttribute)) {
-    MOZ_CRASH();
-  }
-
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kDirectionAttribute);
-  return static_cast<const SdpDirectionAttribute*>(attr)->mValue;
-}
-
-const SdpDtlsMessageAttribute& SipccSdpAttributeList::GetDtlsMessage() const {
-  if (!HasAttribute(SdpAttribute::kDtlsMessageAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kDtlsMessageAttribute);
-  return *static_cast<const SdpDtlsMessageAttribute*>(attr);
-}
-
-const SdpExtmapAttributeList& SipccSdpAttributeList::GetExtmap() const {
-  if (!HasAttribute(SdpAttribute::kExtmapAttribute)) {
-    MOZ_CRASH();
-  }
-
-  return *static_cast<const SdpExtmapAttributeList*>(
-      GetAttribute(SdpAttribute::kExtmapAttribute));
-}
-
-const SdpFingerprintAttributeList& SipccSdpAttributeList::GetFingerprint()
-    const {
-  if (!HasAttribute(SdpAttribute::kFingerprintAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kFingerprintAttribute);
-  return *static_cast<const SdpFingerprintAttributeList*>(attr);
-}
-
-const SdpFmtpAttributeList& SipccSdpAttributeList::GetFmtp() const {
-  if (!HasAttribute(SdpAttribute::kFmtpAttribute)) {
-    MOZ_CRASH();
-  }
-
-  return *static_cast<const SdpFmtpAttributeList*>(
-      GetAttribute(SdpAttribute::kFmtpAttribute));
-}
-
-const SdpGroupAttributeList& SipccSdpAttributeList::GetGroup() const {
-  if (!HasAttribute(SdpAttribute::kGroupAttribute)) {
-    MOZ_CRASH();
-  }
-
-  return *static_cast<const SdpGroupAttributeList*>(
-      GetAttribute(SdpAttribute::kGroupAttribute));
-}
-
-const SdpOptionsAttribute& SipccSdpAttributeList::GetIceOptions() const {
-  if (!HasAttribute(SdpAttribute::kIceOptionsAttribute)) {
-    MOZ_CRASH();
-  }
-
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kIceOptionsAttribute);
-  return *static_cast<const SdpOptionsAttribute*>(attr);
-}
-
-const std::string& SipccSdpAttributeList::GetIcePwd() const {
-  if (!HasAttribute(SdpAttribute::kIcePwdAttribute)) {
-    return kEmptyString;
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kIcePwdAttribute);
-  return static_cast<const SdpStringAttribute*>(attr)->mValue;
-}
-
-const std::string& SipccSdpAttributeList::GetIceUfrag() const {
-  if (!HasAttribute(SdpAttribute::kIceUfragAttribute)) {
-    return kEmptyString;
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kIceUfragAttribute);
-  return static_cast<const SdpStringAttribute*>(attr)->mValue;
-}
-
-const std::string& SipccSdpAttributeList::GetIdentity() const {
-  if (!HasAttribute(SdpAttribute::kIdentityAttribute)) {
-    return kEmptyString;
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kIdentityAttribute);
-  return static_cast<const SdpStringAttribute*>(attr)->mValue;
-}
-
-const SdpImageattrAttributeList& SipccSdpAttributeList::GetImageattr() const {
-  if (!HasAttribute(SdpAttribute::kImageattrAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kImageattrAttribute);
-  return *static_cast<const SdpImageattrAttributeList*>(attr);
-}
-
-const SdpSimulcastAttribute& SipccSdpAttributeList::GetSimulcast() const {
-  if (!HasAttribute(SdpAttribute::kSimulcastAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kSimulcastAttribute);
-  return *static_cast<const SdpSimulcastAttribute*>(attr);
-}
-
-const std::string& SipccSdpAttributeList::GetLabel() const {
-  if (!HasAttribute(SdpAttribute::kLabelAttribute)) {
-    return kEmptyString;
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kLabelAttribute);
-  return static_cast<const SdpStringAttribute*>(attr)->mValue;
-}
-
-uint32_t SipccSdpAttributeList::GetMaxptime() const {
-  if (!HasAttribute(SdpAttribute::kMaxptimeAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kMaxptimeAttribute);
-  return static_cast<const SdpNumberAttribute*>(attr)->mValue;
-}
-
-const std::string& SipccSdpAttributeList::GetMid() const {
-  if (!HasAttribute(SdpAttribute::kMidAttribute)) {
-    return kEmptyString;
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kMidAttribute);
-  return static_cast<const SdpStringAttribute*>(attr)->mValue;
-}
-
-const SdpMsidAttributeList& SipccSdpAttributeList::GetMsid() const {
-  if (!HasAttribute(SdpAttribute::kMsidAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kMsidAttribute);
-  return *static_cast<const SdpMsidAttributeList*>(attr);
-}
-
-const SdpMsidSemanticAttributeList& SipccSdpAttributeList::GetMsidSemantic()
-    const {
-  if (!HasAttribute(SdpAttribute::kMsidSemanticAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kMsidSemanticAttribute);
-  return *static_cast<const SdpMsidSemanticAttributeList*>(attr);
-}
-
-const SdpRidAttributeList& SipccSdpAttributeList::GetRid() const {
-  if (!HasAttribute(SdpAttribute::kRidAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kRidAttribute);
-  return *static_cast<const SdpRidAttributeList*>(attr);
-}
-
-uint32_t SipccSdpAttributeList::GetPtime() const {
-  if (!HasAttribute(SdpAttribute::kPtimeAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kPtimeAttribute);
-  return static_cast<const SdpNumberAttribute*>(attr)->mValue;
-}
-
-const SdpRtcpAttribute& SipccSdpAttributeList::GetRtcp() const {
-  if (!HasAttribute(SdpAttribute::kRtcpAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kRtcpAttribute);
-  return *static_cast<const SdpRtcpAttribute*>(attr);
-}
-
-const SdpRtcpFbAttributeList& SipccSdpAttributeList::GetRtcpFb() const {
-  if (!HasAttribute(SdpAttribute::kRtcpFbAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kRtcpFbAttribute);
-  return *static_cast<const SdpRtcpFbAttributeList*>(attr);
-}
-
-const SdpRemoteCandidatesAttribute& SipccSdpAttributeList::GetRemoteCandidates()
-    const {
-  MOZ_CRASH("Not yet implemented");
-}
-
-const SdpRtpmapAttributeList& SipccSdpAttributeList::GetRtpmap() const {
-  if (!HasAttribute(SdpAttribute::kRtpmapAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kRtpmapAttribute);
-  return *static_cast<const SdpRtpmapAttributeList*>(attr);
-}
-
-const SdpSctpmapAttributeList& SipccSdpAttributeList::GetSctpmap() const {
-  if (!HasAttribute(SdpAttribute::kSctpmapAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kSctpmapAttribute);
-  return *static_cast<const SdpSctpmapAttributeList*>(attr);
-}
-
-uint32_t SipccSdpAttributeList::GetSctpPort() const {
-  if (!HasAttribute(SdpAttribute::kSctpPortAttribute)) {
-    MOZ_CRASH();
-  }
-
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kSctpPortAttribute);
-  return static_cast<const SdpNumberAttribute*>(attr)->mValue;
-}
-
-uint32_t SipccSdpAttributeList::GetMaxMessageSize() const {
-  if (!HasAttribute(SdpAttribute::kMaxMessageSizeAttribute)) {
-    MOZ_CRASH();
-  }
-
-  const SdpAttribute* attr =
-      GetAttribute(SdpAttribute::kMaxMessageSizeAttribute);
-  return static_cast<const SdpNumberAttribute*>(attr)->mValue;
-}
-
-const SdpSetupAttribute& SipccSdpAttributeList::GetSetup() const {
-  if (!HasAttribute(SdpAttribute::kSetupAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kSetupAttribute);
-  return *static_cast<const SdpSetupAttribute*>(attr);
-}
-
-const SdpSsrcAttributeList& SipccSdpAttributeList::GetSsrc() const {
-  if (!HasAttribute(SdpAttribute::kSsrcAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kSsrcAttribute);
-  return *static_cast<const SdpSsrcAttributeList*>(attr);
-}
-
-const SdpSsrcGroupAttributeList& SipccSdpAttributeList::GetSsrcGroup() const {
-  if (!HasAttribute(SdpAttribute::kSsrcGroupAttribute)) {
-    MOZ_CRASH();
-  }
-  const SdpAttribute* attr = GetAttribute(SdpAttribute::kSsrcGroupAttribute);
-  return *static_cast<const SdpSsrcGroupAttributeList*>(attr);
-}
-
-void SipccSdpAttributeList::Serialize(std::ostream& os) const {
-  for (auto mAttribute : mAttributes) {
-    if (mAttribute) {
-      os << *mAttribute;
-    }
-  }
 }
 
 }  // namespace mozilla

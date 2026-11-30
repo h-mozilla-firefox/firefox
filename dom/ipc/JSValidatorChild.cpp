@@ -190,25 +190,24 @@ JSValidatorChild::ValidatorResult JSValidatorChild::ShouldAllowJS(
     return ValidatorResult::Failure;
   }
 
+  auto clearContext =
+      mozilla::MakeScopeExit([&] { JS::ClearFrontendErrors(fc); });
+
   JS::SourceText<Utf8Unit> srcBuf;
   if (!srcBuf.init(fc, aSpan.Elements(), aSpan.Length(),
                    JS::SourceOwnership::Borrowed)) {
-    JS::ClearFrontendErrors(fc);
     return ValidatorResult::Failure;
   }
 
   // Parse to JavaScript
   JS::PrefableCompileOptions prefableOptions;
   xpc::SetPrefableCompileOptions(prefableOptions);
-  // For the syntax validation purpose, asm.js doesn't need to be enabled.
-  prefableOptions.setAsmJSOption(JS::AsmJSOption::DisabledByAsmJSPref);
 
   JS::CompileOptions options(prefableOptions);
   RefPtr<JS::Stencil> stencil =
       JS::CompileGlobalScriptToStencil(fc, options, srcBuf);
 
   if (!stencil) {
-    JS::ClearFrontendErrors(fc);
     return ValidatorResult::Other;
   }
 

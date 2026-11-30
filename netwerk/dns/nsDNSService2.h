@@ -6,40 +6,17 @@
 #define nsDNSService2_h_
 
 #include "DNSServiceBase.h"
-#include "nsClassHashtable.h"
-#include "nsPIDNSService.h"
-#include "nsIMemoryReporter.h"
-#include "nsIObserver.h"
-#include "nsHostResolver.h"
-#include "nsString.h"
-#include "nsTHashSet.h"
-#include "nsHashKeys.h"
+#include "TRRService.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/Mutex.h"
-#include "TRRService.h"
-
-class nsAuthSSPI;
-
-class DNSServiceWrapper final : public nsPIDNSService {
- public:
-  NS_DECL_THREADSAFE_ISUPPORTS
-  NS_FORWARD_NSPIDNSSERVICE(PIDNSService()->)
-  NS_FORWARD_NSIDNSSERVICE(DNSService()->)
-
-  DNSServiceWrapper() = default;
-
-  static already_AddRefed<nsIDNSService> GetSingleton();
-  static void SwitchToBackupDNSService();
-
- private:
-  ~DNSServiceWrapper() = default;
-  nsIDNSService* DNSService();
-  nsPIDNSService* PIDNSService();
-
-  mozilla::Mutex mLock{"DNSServiceWrapper.mLock"};
-  nsCOMPtr<nsIDNSService> mDNSServiceInUse MOZ_GUARDED_BY(mLock);
-  nsCOMPtr<nsIDNSService> mBackupDNSService;
-};
+#include "nsClassHashtable.h"
+#include "nsHashKeys.h"
+#include "nsHostResolver.h"
+#include "nsIMemoryReporter.h"
+#include "nsIObserver.h"
+#include "nsPIDNSService.h"
+#include "nsString.h"
+#include "nsTHashSet.h"
 
 class nsDNSService final : public mozilla::net::DNSServiceBase,
                            public nsPIDNSService,
@@ -58,15 +35,6 @@ class nsDNSService final : public mozilla::net::DNSServiceBase,
   size_t SizeOfIncludingThis(mozilla::MallocSizeOf mallocSizeOf);
 
   bool GetOffline() const;
-
- protected:
-  friend class nsAuthSSPI;
-  friend class DNSServiceWrapper;
-
-  nsresult DeprecatedSyncResolve(
-      const nsACString& aHostname, nsIDNSService::DNSFlags flags,
-      const mozilla::OriginAttributes& aOriginAttributes,
-      nsIDNSRecord** result);
 
  private:
   ~nsDNSService() = default;

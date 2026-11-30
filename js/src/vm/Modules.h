@@ -23,9 +23,9 @@ struct ModuleErrorInfo {
   ModuleErrorInfo(uint32_t lineNumber_, JS::ColumnNumberOneOrigin columnNumber_)
       : lineNumber(lineNumber_), columnNumber(columnNumber_) {}
 
-  void setImportedModule(JSContext* cx, ModuleObject* importedModule);
-  void setCircularImport(JSContext* cx, ModuleObject* importedModule);
-  void setForAmbiguousImport(JSContext* cx, ModuleObject* importedModule,
+  void setImportedModule(ModuleObject* importedModule);
+  void setCircularImport(ModuleObject* importedModule);
+  void setForAmbiguousImport(ModuleObject* importedModule,
                              ModuleObject* module1, ModuleObject* module2);
 
   uint32_t lineNumber;
@@ -42,8 +42,20 @@ struct ModuleErrorInfo {
   bool isCircular = false;
 };
 
-ModuleNamespaceObject* GetOrCreateModuleNamespace(JSContext* cx,
-                                                  Handle<ModuleObject*> module);
+ModuleNamespaceObject* GetOrCreateModuleNamespace(
+    JSContext* cx, Handle<ModuleObject*> module,
+    ImportPhase phase = ImportPhase::Evaluation);
+
+ModuleObject* GetImportedModule(JSContext* cx, Handle<ModuleObject*> referrer,
+                                Handle<ModuleRequestObject*> moduleRequest);
+
+// https://tc39.es/proposal-defer-import-eval/#sec-EvaluateModuleSync
+// Synchronously evaluates module, throwing a TypeError before evaluating if
+// module's evaluation would not return an already settled promise.
+bool EvaluateModuleSync(JSContext* cx, Handle<ModuleObject*> module);
+
+// https://tc39.es/proposal-defer-import-eval/#sec-IsModuleSCCEvaluated
+bool IsModuleSCCEvaluated(ModuleObject* module);
 
 void AsyncModuleExecutionFulfilled(JSContext* cx, Handle<ModuleObject*> module);
 
@@ -64,8 +76,18 @@ bool LoadRequestedModules(JSContext* cx, Handle<ModuleObject*> module,
                           HandleValue hostDefined,
                           MutableHandle<JSObject*> promiseOut);
 
+ModuleObject* GetImportedModule(JSContext* cx, Handle<ModuleObject*> referrer,
+                                Handle<ModuleRequestObject*> moduleRequest);
+
+bool ModuleResolveExport(JSContext* cx, Handle<ModuleObject*> module,
+                         Handle<JSAtom*> exportName,
+                         MutableHandle<Value> result,
+                         ModuleErrorInfo* errorInfoOut = nullptr);
+
+bool IsResolvedBinding(JSContext* cx, Handle<Value> resolution);
+
 bool HostLoadImportedModule(
-    JSContext* cx, Handle<JSScript*> referrer, Handle<JSObject*> moduleRequest,
+    JSContext* cx, Handle<Value> referrer, Handle<JSObject*> moduleRequest,
     Handle<Value> hostDefined, Handle<Value> payload, uint32_t lineNumber = 0,
     JS::ColumnNumberOneOrigin columnNumber = JS::ColumnNumberOneOrigin());
 

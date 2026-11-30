@@ -1,27 +1,22 @@
-From: Michael Froman <mfroman@mozilla.com>
-Date: Tue, 7 Apr 2026 18:03:00 -0500
-Subject: Bug 2030139 - (fix-1ccc59d5c9) don't use
- std::make_unique_for_overwrite for now to fix build error
+From: Byron Campen <docfaraday@gmail.com>
+Date: Tue, 26 May 2026 18:03:00 -0500
+Subject: Bug 2040478 - (fix-834ea60925) Add missing std namespace r?mjf
 
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/a4e2ac07bd6f2deb8fde32b147422c3918c31eca
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/89a59f60370f6df6f89b2d03eb7c8d4be7aac1c7
 ---
- rtc_base/copy_on_write_buffer.cc | 6 +++++-
- 1 file changed, 5 insertions(+), 1 deletion(-)
+ rtc_base/ssl_stream_adapter.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
 
-diff --git a/rtc_base/copy_on_write_buffer.cc b/rtc_base/copy_on_write_buffer.cc
-index 68e98ce729..5877f323f6 100644
---- a/rtc_base/copy_on_write_buffer.cc
-+++ b/rtc_base/copy_on_write_buffer.cc
-@@ -28,7 +28,11 @@
- namespace webrtc {
+diff --git a/rtc_base/ssl_stream_adapter.h b/rtc_base/ssl_stream_adapter.h
+index 00fd5f2da9..22a854e3d3 100644
+--- a/rtc_base/ssl_stream_adapter.h
++++ b/rtc_base/ssl_stream_adapter.h
+@@ -129,7 +129,7 @@ class SSLStreamAdapter : public StreamInterface {
+   static std::unique_ptr<SSLStreamAdapter> Create(
+       std::unique_ptr<StreamInterface> stream,
+       absl::AnyInvocable<void(SSLHandshakeError)> handshake_error,
+-      nullptr_t /*field_trials*/) {
++      std::nullptr_t /*field_trials*/) {
+     return Create(std::move(stream), std::move(handshake_error));
+   }
  
- CopyOnWriteBuffer::RawBuffer::RawBuffer(size_t size)
--    : size_(size), data_(std::make_unique_for_overwrite<uint8_t[]>(size)) {}
-+    : size_(size), data_(std::unique_ptr<uint8_t[]>(new uint8_t[size])) {}
-+// We should be able to use the form below, but our current compile setup
-+// doesn't find std::make_unique_for_overwrite.  See Bug 2030186 to revert
-+// this change.
-+//     : size_(size), data_(std::make_unique_for_overwrite<uint8_t[]>(size)) {}
- 
- scoped_refptr<CopyOnWriteBuffer::RefCountedBuffer>
- CopyOnWriteBuffer::CreateBuffer(size_t capacity) {

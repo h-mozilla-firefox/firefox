@@ -13,6 +13,7 @@ include protocol PCycleCollectWithLogs;
 include protocol PDocumentChannel;
 include protocol PExtensions;
 include protocol PExternalHelperApp;
+include protocol PFOGTransport;
 include protocol PHandlerService;
 include protocol PHal;
 include protocol PHeapSnapshotTempFileHelper;
@@ -40,9 +41,15 @@ include protocol PURLClassifierLocal;
 include protocol PURLClassifierLocalByName;
 include protocol PVRManager;
 include protocol PRemoteMediaManager;
+#if !defined(ANDROID) && defined(MOZ_WEBSPEECH)
+include protocol PSpeechRecognition;
+#endif  // !ANDROID && MOZ_WEBSPEECH
 include protocol PRemoteWorkerDebuggerManager;
 include protocol PRemoteWorkerService;
 include protocol PProfiler;
+#ifdef MOZ_WIDGET_ANDROID
+include protocol PProcInfo;
+#endif
 include protocol PScriptCache;
 include protocol PSessionStorageObserver;
 include CrashReporterInitArgs;
@@ -63,7 +70,6 @@ include ClientIPCTypes;
 include HangTypes;
 include PrefsTypes;
 include NeckoChannelParams;
-include PSMIPCTypes;
 include LookAndFeelTypes;
 include ProfilerTypes;
 
@@ -78,7 +84,7 @@ include "mozilla/URLClassifierIPCUtils.h";
 include "mozilla/dom/BindingIPCUtils.h";
 include "mozilla/dom/CSPMessageUtils.h";
 include "mozilla/dom/DocShellMessageUtils.h";
-include "mozilla/dom/FeaturePolicyUtils.h";
+include "mozilla/dom/PermissionsPolicyUtils.h";
 include "mozilla/dom/GeolocationIPCUtils.h";
 include "mozilla/dom/MediaSessionIPCUtils.h";
 include "mozilla/dom/NavigationAPIIPCUtils.h";
@@ -99,7 +105,6 @@ using struct SubstitutionMapping from "mozilla/chrome/RegistryMessageUtils.h";
 using struct OverrideMapping from "mozilla/chrome/RegistryMessageUtils.h";
 using base::ProcessId from "base/process.h";
 using struct IPC::Permission from "mozilla/net/NeckoMessageUtils.h";
-using mozilla::dom::NativeThreadId from "mozilla/dom/NativeThreadId.h";
 using mozilla::hal::ProcessPriority from "mozilla/HalTypes.h";
 using mozilla::gfx::IntSize from "mozilla/gfx/2D.h";
 using mozilla::gfx::SurfaceFormat from "mozilla/gfx/Types.h";
@@ -134,7 +139,7 @@ using mozilla::dom::PermissionState from "mozilla/dom/PermissionMessageUtils.h";
 
 #if defined(XP_WIN)
 [MoveOnly] using mozilla::UntrustedModulesData from "mozilla/UntrustedModulesData.h";
-[MoveOnly] using mozilla::ModulePaths from "mozilla/UntrustedModulesData.h";
+[MoveOnly] using mozilla::ModuleIdentifiers from "mozilla/UntrustedModulesData.h";
 [MoveOnly] using mozilla::ModulesMapResult from "mozilla/UntrustedModulesData.h";
 #endif  // defined(XP_WIN)
 
@@ -151,9 +156,11 @@ using mozilla::dom::WindowContextTransaction from "mozilla/dom/WindowContext.h";
 using gfxSparseBitSet from "gfxSparseBitSet.h";
 using FontVisibility from "gfxTypes.h";
 using mozilla::dom::MediaControlAction from "mozilla/dom/MediaControlKeySource.h";
+using mozilla::dom::AudioFocusInterruptAction from "mozilla/dom/ContentMediaController.h";
 using mozilla::dom::MediaPlaybackState from "mozilla/dom/MediaPlaybackStatus.h";
 using mozilla::dom::MediaAudibleState from "mozilla/dom/MediaPlaybackStatus.h";
 using mozilla::dom::ControlType from "mozilla/dom/MediaPlaybackStatus.h";
+using mozilla::dom::AudioSessionType from "mozilla/dom/AudioSessionBinding.h";
 using mozilla::dom::MediaMetadataBase from "mozilla/dom/MediaMetadata.h";
 using mozilla::dom::MediaSessionAction from "mozilla/dom/MediaSessionBinding.h";
 using mozilla::dom::MediaSessionPlaybackState from "mozilla/dom/MediaSessionBinding.h";
@@ -169,20 +176,20 @@ using mozilla::PermissionDelegateHandler::DelegatedPermissionList from "mozilla/
 using class mozilla::dom::SessionHistoryInfo from "mozilla/dom/SessionHistoryEntry.h";
 using class mozilla::dom::PreviousSessionHistoryInfo from "mozilla/dom/SessionHistoryEntry.h";
 using struct mozilla::dom::LoadingSessionHistoryInfo from "mozilla/dom/SessionHistoryEntry.h";
+using struct mozilla::dom::NewSessionHistorySharedState from "mozilla/dom/SessionHistoryEntry.h";
 using struct nsPoint from "nsPoint.h";
 using mozilla::media::MediaCodecsSupported from "MediaCodecsSupport.h";
 using mozilla::RemoteMediaIn from "mozilla/RemoteMediaManagerChild.h";
 using mozilla::dom::PerformanceTimingData from "mozilla/dom/PerformanceTiming.h";
-using mozilla::dom::MaybeFeaturePolicyInfo from "mozilla/dom/FeaturePolicy.h";
+using mozilla::dom::MaybePermissionsPolicyInfo from "mozilla/dom/PermissionsPolicy.h";
 using mozilla::dom::Wireframe from "mozilla/dom/DocumentBinding.h";
 using mozilla::PerfStats::MetricMask from "mozilla/PerfStats.h";
-[RefCounted] using class nsIX509Cert from "nsIX509Cert.h";
 using nsIDNSService::ResolverMode from "nsIDNSService.h";
 using mozilla::dom::UserActivation::Modifiers from "mozilla/dom/UserActivation.h";
-using mozilla::dom::PrivateAttributionImpressionType from "mozilla/dom/PrivateAttributionIPCUtils.h";
 using nsIClipboard::ClipboardType from "nsIClipboard.h";
 using nsIUrlClassifierFeature::listType from "nsIUrlClassifierFeature.h";
 using mozilla::dom::ReferrerPolicy from "mozilla/dom/ReferrerPolicyBinding.h";
+using struct mozilla::dom::RemoteType from "mozilla/dom/RemoteType.h";
 
 #ifdef MOZ_WMF_CDM
 using nsIOriginStatusEntry from "nsIWindowsMediaFoundationCDMOriginsListService.h";
@@ -209,7 +216,7 @@ struct SystemFontListEntry {
     nsCString faceName;
     nsCString filepath;
     uint32_t  weightRange;
-    uint32_t  stretchRange;
+    uint32_t  widthRange;
     uint32_t  styleRange;
     uint8_t   index;
     FontVisibility visibility;
@@ -322,6 +329,7 @@ struct JSWindowActorInfo
 {
   nsCString name;
   bool allFrames;
+  bool safeForUntrustedWebProcess;
 
   // This is to align with JSProcessActorInfo.
   // This attribute isn't used for JSWindow Actors.
@@ -350,6 +358,8 @@ struct JSProcessActorInfo
 
     // True if the actor should be loaded in the distinct loader dedicated to DevTools.
     bool loadInDevToolsLoader;
+
+    bool safeForUntrustedWebProcess;
 
     // The module of the url.
     nsCString? url;
@@ -597,6 +607,9 @@ child:
     async InitGMPService(Endpoint<PGMPServiceChild> service);
     async InitProcessHangMonitor(Endpoint<PProcessHangMonitorChild> hangMonitor);
     async InitProfiler(Endpoint<PProfilerChild> aEndpoint);
+#ifdef MOZ_WIDGET_ANDROID
+    async InitProcInfo(Endpoint<PProcInfoChild> aEndpoint);
+#endif
 
     // Give the content process its endpoints to the compositor.
     async InitRendering(
@@ -617,7 +630,6 @@ child:
       uint32_t[] namespaces);
 
     async NetworkLinkTypeChange(uint32_t type);
-    async SocketProcessCrashed();
 
     // Re-create the rendering stack for a device reset.
     async ReinitRenderingForDeviceReset();
@@ -635,7 +647,12 @@ child:
                               FileDescriptor? DMDFile)
         returns (uint32_t aGeneration);
 
-    async DecodeImage(nsIURI aURI, ImageIntSize aSize, ColorScheme aColorScheme) returns (nsresult rv, IPCImage? image);
+    async DecodeImage(nsIURI aURI,
+                      ImageIntSize aSize,
+                      bool aStretch,
+                      ColorScheme aColorScheme,
+                      nsIPrincipal aPrincipal)
+        returns (nsresult rv, IPCImage? image);
 
 #if defined(XP_WIN)
     /**
@@ -699,6 +716,12 @@ child:
 
 parent:
     async UpdateScriptCacheEverHitTelemetry(uint64_t aChildId, uint32_t aRate);
+
+    // Sent by the content process immediately before it does an operation which
+    // it believes makes it "untrusted", such as loading untrusted content in an
+    // content docshell, starting a worker, etc. Operations which rely on a
+    // trusted content process must only happen before this message is sent.
+    async BecomeUntrusted();
 
 child:
     async SetOffline(bool offline);
@@ -818,7 +841,12 @@ child:
     /**
      * Send the remote type associated with the content process.
      */
-    async RemoteType(nsCString aRemoteType, nsCString aProfile);
+    async SetRemoteType(RemoteType aRemoteType, nsCString aProfile);
+
+    /**
+     * Record an origin which is being loaded in this content process.
+     */
+    async AddLoadedOrigin(nsIPrincipal aPrincipal);
 
     /**
      * Initialize the RemoteWorkerService thread in the content process.
@@ -1005,6 +1033,15 @@ child:
     async UpdateMediaControlAction(MaybeDiscardedBrowsingContext aContext,
                                    MediaControlAction aAction);
 
+    /**
+     * Dispatch an audio-focus interrupt to a browsing context tree so its
+     * audible sources react to a focus change. This is distinct from a
+     * media-control key: it is not user-initiated and reaches uncontrollable
+     * sources as well.
+     */
+    async UpdateMediaSessionInterrupt(MaybeDiscardedBrowsingContext aContext,
+                                      AudioFocusInterruptAction aAction);
+
     // Begin subscribing to a new BrowsingContextGroup, sending down the current
     // value for every individual BrowsingContext.
     async RegisterBrowsingContextGroup(uint64_t aGroupId,
@@ -1029,8 +1066,7 @@ child:
     async InitSandboxTesting(Endpoint<PSandboxTestingChild> aEndpoint);
 #endif
 
-    async LoadURI(MaybeDiscardedBrowsingContext aContext, nsDocShellLoadState aLoadState, bool aSetNavigating)
-        returns (bool aSuccess);
+    async LoadURI(MaybeDiscardedBrowsingContext aContext, nsDocShellLoadState aLoadState, bool aSetNavigating);
 
     async InternalLoad(nsDocShellLoadState aLoadState);
 
@@ -1042,11 +1078,29 @@ child:
     async Reload(MaybeDiscardedBrowsingContext aContext, uint32_t aReloadFlags);
     async StopLoad(MaybeDiscardedBrowsingContext aContext, uint32_t aStopFlags);
 
-    async DeactivateDocuments(MaybeDiscardedBrowsingContext aContext);
+    async DeactivateDocuments(MaybeDiscardedBrowsingContext aContext,
+                              SessionHistoryInfo? aPageSwapTargetInfo,
+                              NavigationType aNavigationType, bool aForUnload);
+
+    // Fires pageswap with an outbound view transition in the old document and
+    // captures its state in the next rendering update. The reply comes after
+    // the capture, or right away if there is nothing to capture.
+    // aSnapshotTargetTab is the tab of a document restored from BFCache that
+    // takes the snapshots, or 0. captured is true if the old document captured
+    // its state.
+    async BeginOutboundCrossDocumentViewTransition(
+        MaybeDiscardedBrowsingContext aContext,
+        SessionHistoryInfo? aPageSwapTargetInfo,
+        NavigationType aNavigationType,
+        TabId aSnapshotTargetTab) returns (bool captured);
     async ReactivateDocuments(MaybeDiscardedBrowsingContext aContext,
-                              SessionHistoryInfo? aReactivatedEntry,
-                              SessionHistoryInfo[] aNewSHEs,
+                              NavigationReactivationData[] aReactivationData,
                               PreviousSessionHistoryInfo? aPreviousEntryForActivation);
+    // Fires pageswap without a view transition, for a navigation that does not
+    // use BeginOutboundCrossDocumentViewTransition.
+    async FirePageSwap(MaybeDiscardedBrowsingContext aContext,
+                       SessionHistoryInfo? aPageSwapTargetInfo,
+                       NavigationType aNavigationType);
 
     async OnAllowAccessFor(MaybeDiscardedBrowsingContext aParentContext,
                            nsCString aTrackingOrigin,
@@ -1065,7 +1119,8 @@ child:
 
     async HistoryCommitIndexAndLength(MaybeDiscardedBrowsingContext aContext,
                                       uint32_t aIndex, uint32_t aLength,
-                                      nsID aChangeID);
+                                      nsID aChangeID,
+                                      NavigationEntriesTruncation[] aTruncations);
 
     async GetLayoutHistoryState(MaybeDiscardedBrowsingContext aContext)
         returns (nullable nsILayoutHistoryState aState, Wireframe? aWireframe);
@@ -1077,11 +1132,11 @@ child:
     // the `PermitUnloadResult` enum. If `aStartingAt` is an in-process, top-level
     // browsing context, then a "navigate" event will also be dispatched.
     // See https://html.spec.whatwg.org/#preventing-navigation:fire-a-traverse-navigate-event
-    async DispatchBeforeUnloadToSubtree(MaybeDiscardedBrowsingContext aStartingAt, SessionHistoryInfo? info)
+    async DispatchBeforeUnloadToSubtree(MaybeDiscardedBrowsingContext aStartingAt, nsDocShellLoadState? info)
         returns (PermitUnloadResult result);
 
     // Only dispatches "navigate" to the traversable. Used in case we don't want to dispatch beforeunload.
-    async DispatchNavigateToTraversable(MaybeDiscardedBrowsingContext aTraversable, SessionHistoryInfo? info)
+    async DispatchNavigateToTraversable(MaybeDiscardedBrowsingContext aTraversable, nsDocShellLoadState info)
         returns (PermitUnloadResult result);
 
     // Update the cached list of codec supported in the given process.
@@ -1124,7 +1179,7 @@ parent:
     async SessionHistoryEntryWireframe(MaybeDiscardedBrowsingContext aContext,
                                        Wireframe aWireframe);
 
-    async GetLoadingSessionHistoryInfoFromParent(MaybeDiscardedBrowsingContext aContext)
+    async AdoptChildSHEntry(MaybeDiscardedBrowsingContext aContext)
         returns (LoadingSessionHistoryInfo? aLoadingInfo);
 
     async SynchronizeNavigationAPIState(MaybeDiscardedBrowsingContext aContext,
@@ -1169,6 +1224,17 @@ parent:
 
     async CreateAudioIPCConnection() returns (FileDescOrError fd);
 
+#ifndef ANDROID
+    async AcquireHWInferenceProcess();
+#ifdef MOZ_WEBSPEECH
+    async CreateSpeechRecognition(Endpoint<PSpeechRecognitionParent> endpoint);
+#endif
+
+    // One call per AcquireHWInferenceProcess. The process is shut down once
+    // nothing holds it anymore.
+    async ReleaseHWInferenceConnection();
+#endif  // !ANDROID
+
     sync PURLClassifier(nullable nsIPrincipal principal)
         returns (bool success);
 
@@ -1182,8 +1248,8 @@ parent:
     async StartVisitedQueries(nullable nsIURI[] uri);
     async SetURITitle(nullable nsIURI uri, nsString title);
 
-    async LoadURIExternal(nullable nsIURI uri,
-                          nullable nsIPrincipal triggeringPrincipal,
+    async LoadURIExternal(nsIURI uri,
+                          nsIPrincipal triggeringPrincipal,
                           nullable nsIPrincipal redirectPrincipal,
                           MaybeDiscardedBrowsingContext browsingContext,
                           bool wasExternallyTriggered,
@@ -1193,8 +1259,6 @@ parent:
 
     sync SyncMessage(nsString aMessage, StructuredCloneData aData)
       returns (StructuredCloneData[] retval);
-
-    async AddSecurityState(MaybeDiscardedWindowContext aContext, uint32_t aStateFlags);
 
     // Creates a helper for forwarding data from an nsExternalAppHandler
     // running in the content process, to one running in the parent
@@ -1220,7 +1284,6 @@ parent:
                              nsString aContentDispositionFilename,
                              bool aForceSave,
                              int64_t aContentLength,
-                             bool aWasFileChannel,
                              nullable nsIURI aReferrer,
                              MaybeDiscardedBrowsingContext aContext);
 
@@ -1247,6 +1310,16 @@ parent:
     sync GetClipboard(nsCString[] aTypes, ClipboardType aWhichClipboard,
                       MaybeDiscardedWindowContext aRequestingWindowContext)
         returns (IPCTransferableDataOrError transferableDataOrError);
+
+    // Given a list of supported types, returns the clipboard data for the
+    // first type that matches if the data byte size <= aThreshold.
+    // aRequestingWindowContext is the window that is requesting the clipboard,
+    // which is used for content analysis.
+    async GetClipboardDataIfSmallerThan(nsCString[] aTypes,
+                                        uint64_t aThreshold,
+                                        ClipboardType aWhichClipboard,
+                                        MaybeDiscardedWindowContext aRequestingWindowContext)
+        returns (IPCTransferableDataOrError aResult);
 
     // Requests getting data from clipboard.
     async GetClipboardDataSnapshot(nsCString[] aTypes, ClipboardType aWhichClipboard,
@@ -1557,6 +1630,12 @@ parent:
      */
     sync GetHyphDict(nullable nsIURI aURI) returns (ReadOnlySharedMemoryHandle aHandle);
 
+    /**
+     * Clear out the ContentParent's reference to a ParentProcessChannelHandle
+     * which no longer has outstanding references from the content process.
+     */
+    async DropParentProcessChannelHandle(nsID aUuid);
+
     async CreateWindow(PBrowser aThisTab,
                        MaybeDiscardedBrowsingContext aParent,
                        PBrowser aNewTab,
@@ -1575,23 +1654,6 @@ parent:
                        bool aUserActivation,
                        bool aTextDirectiveUserActivation)
         returns (CreatedWindowInfo window);
-
-    async CreateWindowInDifferentProcess(
-      PBrowser aThisTab,
-      MaybeDiscardedBrowsingContext aParent,
-      uint32_t aChromeFlags,
-      bool aCalledFromJS,
-      bool aTopLevelCreatedByContent,
-      nullable nsIURI aURIToLoad,
-      nsCString aFeatures,
-      Modifiers aModifiers,
-      nsString aName,
-      nullable nsIPrincipal aTriggeringPrincipal,
-      nullable nsIPolicyContainer aPolicyContainer,
-      nullable nsIReferrerInfo aReferrerInfo,
-      OriginAttributes aOriginAttributes,
-      bool aUserActivation,
-      bool aTextDirectiveUserActivation);
 
      async GetFilesRequest(nsID aID, nsString[] aDirectories, bool aRecursiveFlag);
      async DeleteGetFilesRequest(nsID aID);
@@ -1621,14 +1683,6 @@ parent:
     async BHRThreadHang(HangDetails aHangDetails);
 
     /*
-     * Adds a certificate exception for the given hostname and port.
-     */
-    async AddCertException(nullable nsIX509Cert aCert, nsCString aHostName,
-                           int32_t aPort, OriginAttributes aOriginAttributes,
-                           bool aIsTemporary)
-          returns (nsresult success);
-
-    /*
      * Determines whether storage access can be granted automatically by the
      * storage access API without showing a user prompt.
      */
@@ -1653,7 +1707,8 @@ parent:
                                  nullable nsIPrincipal aTrackingPrincipal,
                                  nsCString aTrackingOrigin,
                                  uint32_t aCookieBehavior,
-                                 StorageAccessPermissionGrantedReason aReason)
+                                 StorageAccessPermissionGrantedReason aReason,
+                                 bool? aHadPriorUserInteraction)
           returns (StorageAccessPromptChoices? choice);
 
     async StoreUserInteractionAsPermission(nullable nsIPrincipal aPrincipal);
@@ -1680,7 +1735,8 @@ parent:
     */
     async NotifyMediaAudibleChanged(MaybeDiscardedBrowsingContext aContext,
                                     MediaAudibleState aState,
-                                    ControlType aType);
+                                    ControlType aType,
+                                    AudioSessionType aSessionType);
 
    /**
     * When media enabled or disabled the Picture-in-Picture mode, we have to
@@ -1758,8 +1814,12 @@ parent:
      * obtain enough information about a DLL file to determine its
      * trustworthiness. This API asks the chrome process to perform that
      * evaluation.
+     *
+     * Each entry carries a handle to the file backing the module, captured by
+     * the DLL blocklist from the handle the loader opened. The parent derives
+     * the module's path from the handle and evaluates the module it targets.
      */
-    async GetModulesTrust(ModulePaths aModPaths, bool aRunAtNormalPriority)
+    async GetModulesTrust(ModuleIdentifiers aModIdents, bool aRunAtNormalPriority)
         returns (ModulesMapResult? modMapResult);
 #endif  // defined(XP_WIN)
 
@@ -1781,9 +1841,8 @@ parent:
     async HistoryReload(MaybeDiscardedBrowsingContext aContext, uint32_t aReloadFlags);
 
     async NotifyOnHistoryReload(MaybeDiscardedBrowsingContext aContext,
-                                bool aForceReload)
-            returns (bool canReload, nsDocShellLoadState? loadState,
-                     bool? reloadActiveEntry);
+                                uint32_t aReloadFlags)
+            returns (bool canReload, nsDocShellLoadState? loadState);
 
     async HistoryCommit(MaybeDiscardedBrowsingContext aContext,
                         uint64_t aLoadID, nsID aChangeID, uint32_t aLoadType,
@@ -1808,12 +1867,14 @@ parent:
                              nsCString aPartitionKey)
       returns (BlobURLDataRequestResult aResult);
 
-    async SetActiveSessionHistoryEntry(MaybeDiscardedBrowsingContext context,
+    async SetActiveSessionHistoryEntry(MaybeDiscardedWindowContext context,
                                        nsPoint? previousScrollPosition,
                                        SessionHistoryInfo info, uint32_t loadType,
-                                       uint32_t updatedCacheKey, nsID changeID);
+                                       uint32_t updatedCacheKey, nsID changeID,
+                                       NewSessionHistorySharedState? newSharedState);
     async ReplaceActiveSessionHistoryEntry(
-        MaybeDiscardedBrowsingContext context, SessionHistoryInfo info);
+        MaybeDiscardedWindowContext context, SessionHistoryInfo info,
+        NewSessionHistorySharedState? newSharedState);
 
     async RemoveDynEntriesFromActiveSessionHistoryEntry(
         MaybeDiscardedBrowsingContext aContext);
@@ -1856,7 +1917,8 @@ both:
      *
      * This message may only be sent to the parent in limited situations. If the
      * new BrowsingContext has a parent window, it must be owned by the
-     * embedding process, otherwise it must be owned by the opener, if set.
+     * embedding process, otherwise the opener window, if set, must belong to
+     * the sending process.
      */
     [LazySend] async CreateBrowsingContext(uint64_t aGroupId, BrowsingContextInitializer aInit);
 
@@ -1946,6 +2008,8 @@ parent:
     async GeckoTraceExport(ByteBuf aBuf);
 
 child:
+    async CreateFOGTransport(Endpoint<PFOGTransportChild> aChildEndpoint);
+
     // Temporary (bug 1641989) conduit for Glean data in content processes.
     // Tells the child to flush any pending data. Used in tests and ping
     // assembly. Buffer contains bincoded Rust structs.
@@ -1956,8 +2020,8 @@ child:
     async SystemPermissionChanged(PermissionName aName, PermissionState aState);
 
 parent:
-    async SetContainerFeaturePolicy(MaybeDiscardedBrowsingContext aContainerContext,
-                                    MaybeFeaturePolicyInfo aContainerFeaturePolicyInfo);
+    async SetContainerPermissionsPolicy(MaybeDiscardedBrowsingContext aContainerContext,
+                                        MaybePermissionsPolicyInfo aContainerPermissionsPolicyInfo);
 
     // Notify parent process that aContext must update its ancestor origins list
     // This is only used for about:blank, because for normal navigations
@@ -1993,16 +2057,6 @@ parent:
     async KillGPUProcess();
 #endif
 
-  async AttributionEvent(nsCString aSourceHost,
-                         PrivateAttributionImpressionType aType,
-                         uint32_t aIndex, nsString aAd, nsCString aTargetHost);
-
-  async AttributionConversion(nsCString aTargetHost, nsString aTask,
-                              uint32_t aHistogramSize,
-                              uint32_t? aLookbackDays,
-                              PrivateAttributionImpressionType? aImpressionType,
-                              nsString[] aAds,
-                              nsCString[] aImpressionSourceHosts);
 };
 
 }

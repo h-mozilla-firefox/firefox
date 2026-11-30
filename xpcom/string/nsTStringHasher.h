@@ -6,6 +6,7 @@
 #define nsTStringHasher_h_
 
 #include "mozilla/HashTable.h"  // mozilla::{DefaultHasher, HashNumber, HashString}
+#include "nsTString.h"
 
 namespace mozilla {
 
@@ -15,7 +16,7 @@ struct DefaultHasher<nsTString<T>> {
   using Lookup = nsTString<T>;
 
   static mozilla::HashNumber hash(const Lookup& aLookup) {
-    return mozilla::HashString(aLookup.get());
+    return mozilla::HashString(aLookup.get(), aLookup.Length());
   }
 
   static bool match(const Key& aKey, const Lookup& aLookup) {

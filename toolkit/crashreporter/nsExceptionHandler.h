@@ -79,10 +79,15 @@ static inline bool IsDummy() {
 #endif
 }
 
-nsresult OOPInit(nsIFile* aXREDirectory);
+nsresult OOPInit(nsIFile* aXREDirectory, bool force = false);
 void OOPDeinit();
 nsresult SetExceptionHandler(nsIFile* aXREDirectory, bool force = false);
 nsresult UnsetExceptionHandler();
+
+/**
+ * Get the PID of the crash helper process, or 0 if disabled.
+ */
+uint32_t GetCrashHelperPid();
 
 /**
  * Tell the crash reporter to recalculate where crash events files should go.
@@ -137,6 +142,9 @@ nsresult UnrecordAnnotation(Annotation aKey);
 
 nsresult AppendAppNotesToCrashReport(const nsACString& data);
 
+nsresult RecordPlatformAnnotations();
+nsresult RecordXPCOMPlatformAnnotations();
+
 // RAII class for setting a crash annotation during a limited scope of time.
 // Will reset the named annotation to its previous value when destroyed.
 //
@@ -166,11 +174,7 @@ void ClearInactiveStateStart();
 void SetInactiveStateStart();
 
 nsresult SetRestartArgs(int argc, char** argv);
-nsresult SetupExtraData(nsIFile* aAppDataDirectory, const nsACString& aBuildID);
-// Registers an additional memory region to be included in the minidump
-nsresult RegisterAppMemory(void* ptr, size_t length);
-nsresult UnregisterAppMemory(void* ptr);
-
+nsresult SetupExtraData(nsIFile* aAppDataDirectory, nsIFile* aXreDirectory);
 // Include heap regions of the crash context.
 void SetIncludeContextHeap(bool aValue);
 
@@ -246,7 +250,7 @@ ThreadId CurrentThreadId();
  * The .extra information created will not include an 'additional_minidumps'
  * annotation.
  *
- * @param aTargetPid The target process for the minidump.
+ * @param aId The ID of the target process for the minidump.
  * @param aTargetBlamedThread The target thread for the minidump.
  * @param aIncomingPairName The name to apply to the paired dump the caller
  *   passes in.
@@ -254,8 +258,7 @@ ThreadId CurrentThreadId();
  * @param aTargetAnnotations The crash annotations of the target process.
  * @return bool indicating success or failure
  */
-bool CreateMinidumpsAndPair(ProcessHandle aTargetPid,
-                            ThreadId aTargetBlamedThread,
+bool CreateMinidumpsAndPair(GeckoChildID aId, ThreadId aTargetBlamedThread,
                             const nsACString& aIncomingPairName,
                             AnnotationTable& aTargetAnnotations,
                             nsIFile** aTargetDumpOut);
@@ -271,6 +274,17 @@ bool ChildProcessProxyRendezvous(GeckoChildID aID, DWORD aPid, HANDLE aHandle);
 #endif  // defined(XP_WIN)
 
 // Child-side API
+
+/*
+ * Set the exception handler in a child process. The `sCrashReporter` argument
+ * must be present on all platforms. The `sCrashHelper` argument must be
+ * present on Android, Linux and Windows, and the `sCrashHelperSend` and
+ * `sCrashHelperRecv` arguments must be present on macOS and iOS. If any of
+ * these arguments are not present in the argument vector then this function
+ * will assert.
+ *
+ * @return bool If `false` the exception handler has not been set.
+ */
 MOZ_EXPORT bool SetRemoteExceptionHandler(int& aArgc, char** aArgv);
 bool UnsetRemoteExceptionHandler(bool wasSet = true);
 

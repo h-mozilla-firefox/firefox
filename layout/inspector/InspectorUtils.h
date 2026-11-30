@@ -13,7 +13,9 @@
 
 class nsAtom;
 class nsINode;
-class nsRange;
+namespace mozilla::dom {
+class Range;
+}  // namespace mozilla::dom
 
 namespace mozilla {
 class ErrorResult;
@@ -143,6 +145,10 @@ class InspectorUtils {
   static bool IsValidCSSColor(GlobalObject& aGlobal,
                               const nsACString& aColorString);
 
+  // Check whether a given string is a valid CSS <image> value.
+  static bool IsValidCSSImage(GlobalObject& aGlobal,
+                              const nsACString& aImageString);
+
   // Utilities for obtaining information about a CSS property.
 
   // Get a list of the longhands corresponding to the given CSS property.  If
@@ -218,7 +224,7 @@ class InspectorUtils {
                                  ErrorResult& aRv);
   static uint64_t GetContentState(GlobalObject& aGlobal, Element& aElement);
 
-  static void GetUsedFontFaces(GlobalObject& aGlobal, nsRange& aRange,
+  static void GetUsedFontFaces(GlobalObject& aGlobal, dom::Range& aRange,
                                uint32_t aMaxRanges,  // max number of ranges to
                                                      // record for each face
                                bool aSkipCollapsedWhitespace,
@@ -300,6 +306,7 @@ class InspectorUtils {
    * Returns whether or not a CSS property value is valid for the passed syntax
    */
   static bool ValueMatchesSyntax(GlobalObject&, Document& aDocument,
+                                 const nsACString& aProperty,
                                  const nsACString& aValue,
                                  const nsACString& aSyntax);
 
@@ -327,6 +334,17 @@ class InspectorUtils {
                            Nullable<InspectorAnchorElement>&);
   static void GetAnchorNamesFor(GlobalObject& aGlobal, Element&,
                                 nsTArray<nsString>& aResult);
+  static void GetComputationStepsSupportedCSSFunctions(
+      GlobalObject& aGlobal, nsTArray<nsCString>& aResult);
+  static void GetComputationSteps(GlobalObject& aGlobal,
+                                  const nsACString& aProperty,
+                                  const nsACString& aExpression, Element&,
+                                  const nsAString& aPseudo,
+                                  nsTArray<nsCString>& aResult);
+  static void GetSubstitutedValue(GlobalObject& aGlobal,
+                                  const nsACString& aExpression, Element&,
+                                  const nsAString& aPseudo,
+                                  nsACString& aResult);
 };
 
 }  // namespace mozilla::dom

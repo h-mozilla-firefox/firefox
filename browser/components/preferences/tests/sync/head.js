@@ -2,7 +2,7 @@
    http://creativecommons.org/publicdomain/zero/1.0/ */
 
 Services.scriptloader.loadSubScript(
-  "chrome://mochitests/content/browser/browser/components/preferences/tests/head.js",
+  "chrome://mochitests/content/browser/browser/components/preferences/tests/head-common.js",
   this
 );
 
@@ -19,10 +19,18 @@ async function setupPolicyEngineWithJson(json, customSchema) {
  * @param {Function} testCallback - Async function that receives the document
  * @returns {Promise<void>}
  */
-async function runSyncPaneTest(uiStateData, testCallback) {
+async function runSyncPaneTest(
+  uiStateData,
+  testCallback,
+  isPerDeviceSyncEnabled = false
+) {
   let { UIState } = ChromeUtils.importESModule(
     "resource://services-sync/UIState.sys.mjs"
   );
+
+  await SpecialPowers.pushPrefEnv({
+    set: [["services.sync.perDeviceEngineChoices", isPerDeviceSyncEnabled]],
+  });
 
   const oldUIState = UIState.get;
   UIState.get = () => uiStateData;

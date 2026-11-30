@@ -5,11 +5,11 @@
 #ifndef GFX_STACKINGCONTEXTHELPER_H
 #define GFX_STACKINGCONTEXTHELPER_H
 
+#include "Units.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/gfx/MatrixFwd.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "mozilla/webrender/WebRenderTypes.h"
-#include "Units.h"
 
 namespace mozilla {
 
@@ -19,18 +19,30 @@ struct ActiveScrolledRoot;
 namespace layers {
 
 /**
+ * A reference frame a stacking context can be put in.
+ */
+struct DefinedReferenceFrame {
+  wr::WrSpatialId mId;
+  // The frame's origin in its parent reference frame, including the parent's
+  // accumulated external scroll offset, as WebRender places it.
+  LayoutDevicePoint mOrigin;
+  // Whether WebRender snaps the frame's accumulated offset.
+  bool mShouldSnap = false;
+};
+
+/**
  * This is a helper class that pushes/pops a stacking context, and manages
  * some of the coordinate space transformations needed.
  */
 class MOZ_RAII StackingContextHelper {
  public:
-  StackingContextHelper(const StackingContextHelper& aParentSC,
-                        const ActiveScrolledRoot* aAsr,
-                        nsIFrame* aContainerFrame,
-                        nsDisplayItem* aContainerItem,
-                        wr::DisplayListBuilder& aBuilder,
-                        const wr::StackingContextParams& aParams,
-                        const LayoutDeviceRect& aBounds = LayoutDeviceRect());
+  StackingContextHelper(
+      const StackingContextHelper& aParentSC, const ActiveScrolledRoot* aAsr,
+      nsIFrame* aContainerFrame, nsDisplayItem* aContainerItem,
+      wr::DisplayListBuilder& aBuilder,
+      const wr::StackingContextParams& aParams,
+      const Maybe<DefinedReferenceFrame>& aReferenceFrame = Nothing(),
+      const LayoutDeviceSize& aBoundsSize = LayoutDeviceSize());
 
   // This version of the constructor should only be used at the root level
   // of the tree, so that we have a StackingContextHelper to pass down into
@@ -43,6 +55,15 @@ class MOZ_RAII StackingContextHelper {
 
   // Export the inherited scale
   gfx::MatrixScales GetInheritedScale() const { return mScale; }
+
+  // True if the raster scale that applies to this stacking context is too
+  // small for its content to cover a device pixel. GetInheritedScale() reports
+  // 1.0 in that case rather than the real (near-zero) scale, so callers that
+  // size a rasterization buffer from untransformed bounds must not use it:
+  // those bounds are in a coordinate space that can be arbitrarily large (up
+  // to nscoord saturation), and scaling them by 1.0 asks for an enormous
+  // buffer. Such content is scaled out of sight, so skip it. See bug 1906769.
+  bool HasDegenerateRasterScale() const { return mRasterScaleIsDegenerate; }
 
   const gfx::Matrix& GetInheritedTransform() const {
     return mInheritedTransform;
@@ -76,6 +97,7 @@ class MOZ_RAII StackingContextHelper {
   // transforms do *not* create a new snapping surface, so that for example the
   // existence of a non-animated identity transform does not affect snapping.
   gfx::Matrix mSnappingSurfaceTransform;
+  bool mRasterScaleIsDegenerate;
   bool mAffectsClipPositioning;
   Maybe<wr::WrSpatialId> mReferenceFrameId;
   Maybe<wr::SpaceAndClipChainHelper> mSpaceAndClipChainHelper;
@@ -120,8 +142,6 @@ class MOZ_RAII StackingContextHelper {
   // WebRenderCommandBuilder::CreateWebRenderCommandsFromDisplayList.
   mutable nsDisplayTransform* mDeferredTransformItem;
   Maybe<gfx::Matrix4x4> mDeferredAncestorTransform;
-
-  bool mRasterizeLocally;
 };
 
 }  // namespace layers

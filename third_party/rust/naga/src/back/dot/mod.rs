@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// Configuration options for the dot backend
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Only emit function bodies
     pub cfg_only: bool,
@@ -305,6 +305,7 @@ impl StatementGraph {
                             "RayQueryConfirmIntersection"
                         }
                         crate::RayQueryFunction::Terminate => "RayQueryTerminate",
+                        crate::RayQueryFunction::Begin => "RayQueryVariableUsageBegins",
                     }
                 }
                 S::SubgroupBallot { result, predicate } => {
@@ -429,6 +430,15 @@ impl StatementGraph {
                         "TraceRay"
                     }
                 },
+                S::DebugPrintf {
+                    format: _,
+                    ref arguments,
+                } => {
+                    for &expr in arguments {
+                        self.dependencies.push((id, expr, "arg"));
+                    }
+                    "DebugPrintf"
+                }
             };
             // Set the last node to the merge node
             last_node = merge_id;

@@ -26,6 +26,7 @@
 #include "RootAccessible.h"
 #include "mozilla/a11y/PDocAccessible.h"
 #include "mozilla/dom/BrowserParent.h"
+#include "mozilla/dom/Document.h"
 #include "OuterDocAccessible.h"
 #include "nsIAccessibleAnnouncementEvent.h"
 #include "nsChildView.h"
@@ -424,19 +425,17 @@ static bool IsNonNativePopover(Accessible* aAccessible) {
     }
   }
 
-  if (mRole == roles::FORM) {
-    roleAtom = [self ARIARole];
-
-    if (roleAtom == nsGkAtoms::form) {
-      return @"AXLandmarkForm";
-    }
-  }
-
+  // `macSubrole` may be the literal `nil` specified in RoleMap. We cast it to
+  // NSString* before dispatching on it because `nil` expands to `nullptr`
+  // during macro substitution, per a typedef in the SDK. The compiler won't
+  // allow an obj cpp message send on a `nullptr`, though dispatcing on `nil` is
+  // traditionally supported and safe in obj cpp.
 #define ROLE(geckoRole, stringRole, ariaRole, atkRole, macRole, macSubrole, \
              msaaRole, ia2Role, androidClass, iosIsElement, uiaControlType, \
              nameRule)                                                      \
   case roles::geckoRole:                                                    \
-    if (![macSubrole isEqualToString:NSAccessibilityUnknownSubrole]) {      \
+    if (![(NSString*)macSubrole                                             \
+            isEqualToString:NSAccessibilityUnknownSubrole]) {               \
       return macSubrole;                                                    \
     } else {                                                                \
       break;                                                                \
@@ -753,6 +752,11 @@ static bool ProvidesTitle(const Accessible* aAccessible, nsString& aName) {
   return @NO;
 }
 
+- (NSNumber*)moxGrabbed {
+  NSString* grabbed = utils::GetAccAttr(self, nsGkAtoms::aria_grabbed);
+  return @([grabbed isEqualToString:@"true"]);
+}
+
 - (NSNumber*)moxExpanded {
   return @([self stateWithMask:states::EXPANDED] != 0);
 }
@@ -875,11 +879,23 @@ static bool ProvidesTitle(const Accessible* aAccessible, nsString& aName) {
 }
 
 - (NSArray*)moxLinkedUIElements {
-  return [self getRelationsByType:RelationType::FLOWS_TO];
+  // AAM says to use this method to expose both flows-to and controller-for
+  // relations.
+  NSArray* controls = [self getRelationsByType:RelationType::CONTROLLER_FOR];
+  NSArray* flows = [self getRelationsByType:RelationType::FLOWS_TO];
+
+  if ([controls count] && [flows count]) {
+    // If both are used, construct an array that holds all targets.
+    NSArray* allLinkedElements = [controls arrayByAddingObjectsFromArray:flows];
+    // Remove duplicates before returning
+    return [[NSSet setWithArray:allLinkedElements] allObjects];
+  }
+  // If we only have one relation, return only that rel's targets.
+  return [controls count] ? controls : flows;
 }
 
-- (NSArray*)moxARIAControls {
-  return [self getRelationsByType:RelationType::CONTROLLER_FOR];
+- (NSArray*)moxDetailsElements {
+  return [self getRelationsByType:RelationType::DETAILS];
 }
 
 - (mozAccessible*)topWebArea {
@@ -964,7 +980,32 @@ static bool ProvidesTitle(const Accessible* aAccessible, nsString& aName) {
     return nil;
   }
 
-  return nsCocoaUtils::ToNSString(shortcut);
+  // Rename the Meta and Alt keys to the labels printed on Apple keyboards.
+  nsAutoString platformShortcut;
+  auto processAndAppendKey = [&](const nsAString& aKey) {
+    if (aKey.LowerCaseEqualsLiteral("meta")) {
+      platformShortcut.AppendLiteral("Command");
+    } else if (aKey.LowerCaseEqualsLiteral("alt")) {
+      platformShortcut.AppendLiteral("Option");
+    } else {
+      platformShortcut.Append(aKey);
+    }
+  };
+  uint32_t keyStart = 0;
+  for (uint32_t i = 0; i < shortcut.Length(); i++) {
+    char16_t currChar = shortcut[i];
+    if (currChar == '+' || nsCoreUtils::IsWhitespace(currChar)) {
+      // If we've hit a delimiter, fetch the preceding key, convert it, and
+      // append it.
+      processAndAppendKey(Substring(shortcut, keyStart, i - keyStart));
+      platformShortcut.Append(currChar);
+      keyStart = i + 1;
+    }
+  }
+  // Handle the final key
+  processAndAppendKey(Substring(shortcut, keyStart));
+
+  return nsCocoaUtils::ToNSString(platformShortcut);
 }
 
 #ifndef RELEASE_OR_BETA
@@ -1028,7 +1069,9 @@ static bool ProvidesTitle(const Accessible* aAccessible, nsString& aName) {
 
 - (void)moxPerformScrollToVisible {
   MOZ_ASSERT(mGeckoAccessible);
-  mGeckoAccessible->ScrollTo(nsIAccessibleScrollType::SCROLL_TYPE_ANYWHERE);
+  if (RefPtr<Accessible> acc = mGeckoAccessible) {
+    acc->ScrollTo(nsIAccessibleScrollType::SCROLL_TYPE_ANYWHERE);
+  }
 }
 
 - (void)moxPerformShowMenu {
@@ -1051,7 +1094,7 @@ static bool ProvidesTitle(const Accessible* aAccessible, nsString& aName) {
   nsIWidget* widget = [objOrView widget];
   widget->SynthesizeNativeMouseEvent(
       p, nsIWidget::NativeMouseMessage::ButtonDown, MouseButton::eSecondary,
-      nsIWidget::Modifiers::NO_MODIFIERS, nullptr);
+      nsIWidget::NativeModifiers::NO_MODIFIERS, nullptr);
 }
 
 - (void)moxPerformPress {
@@ -1182,7 +1225,7 @@ static bool ProvidesTitle(const Accessible* aAccessible, nsString& aName) {
   if (UAZoomEnabled()) {
     UAZoomChangeFocus(
         &objectRect,
-        focusType == kUAZoomFocusTypeInsertionPoint ? &highlightRect : NULL,
+        focusType == kUAZoomFocusTypeInsertionPoint ? &highlightRect : nullptr,
         focusType);
   }
 }
@@ -1260,6 +1303,17 @@ static bool ProvidesTitle(const Accessible* aAccessible, nsString& aName) {
       nsAutoString nameNotUsed;
       if (ProvidesTitle(mGeckoAccessible, nameNotUsed)) {
         [self moxPostNotification:NSAccessibilityTitleChangedNotification];
+      }
+      break;
+    }
+    case nsIAccessibleEvent::EVENT_DESCRIPTION_CHANGE: {
+      // There is no specific description-change event on macOS, so we use the
+      // announcement requested notification to expose this change manually.
+      nsAutoString description;
+      mGeckoAccessible->Description(description);
+      if (!description.IsEmpty()) {
+        [self handleAnnouncementEvent:nsCocoaUtils::ToNSString(description)
+                             priority:nsIAccessibleAnnouncementEvent::POLITE];
       }
       break;
     }

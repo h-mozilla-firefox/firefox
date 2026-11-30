@@ -7,16 +7,16 @@
 #ifndef mozilla_Variant_h
 #define mozilla_Variant_h
 
+#include <stdint.h>
+
 #include <algorithm>
 #include <new>
-#include <stdint.h>
+#include <type_traits>
+#include <utility>
 
 #include "mozilla/Assertions.h"
 #include "mozilla/HashFunctions.h"
 #include "mozilla/OperatorNewExtensions.h"
-
-#include <type_traits>
-#include <utility>
 
 namespace IPC {
 template <typename T>
@@ -30,19 +30,43 @@ class Variant;
 
 namespace detail {
 
-// Nth<N, types...>::Type is the Nth type (0-based) in the list of types Ts.
+#if defined(__has_builtin)
+#  if __has_builtin(__type_pack_element)
+#    define MOZ_HAS_TYPE_PACK_ELEMENT
+#  endif
+#endif
+
+#ifdef MOZ_HAS_TYPE_PACK_ELEMENT
+
+// Note: not using __type_pack_element directly as a type alias to avoid builtin
+// leaking to the API, see
+// https://github.com/facebook/folly/issues/1991#issuecomment-1524063798
 template <size_t N, typename... Ts>
-struct Nth;
+struct type_pack_element {
+  using type = __type_pack_element<N, Ts...>;
+};
+
+template <size_t N, typename... Ts>
+using Nth = typename type_pack_element<N, Ts...>::type;
+
+#else
+
+template <size_t N, typename... Ts>
+struct NthImpl;
 
 template <typename T, typename... Ts>
-struct Nth<0, T, Ts...> {
+struct NthImpl<0, T, Ts...> {
   using Type = T;
 };
 
 template <size_t N, typename T, typename... Ts>
-struct Nth<N, T, Ts...> {
-  using Type = typename Nth<N - 1, Ts...>::Type;
+struct NthImpl<N, T, Ts...> {
+  using Type = typename NthImpl<N - 1, Ts...>::Type;
 };
+
+template <size_t N, typename... Ts>
+using Nth = typename NthImpl<N, Ts...>::Type;
+#endif
 
 /// SelectVariantTypeHelper is used in the implementation of SelectVariantType.
 template <typename T, typename... Variants>
@@ -220,11 +244,12 @@ struct VariantImplementation<Tag, N, T, Ts...> {
   }
 
   template <typename Variant>
+    requires(std::is_rvalue_reference_v<Variant &&>)
   static void moveConstruct(void* aLhs, Variant&& aRhs) {
     if (aRhs.template is<N>()) {
       ::new (KnownNotNull, aLhs) T(aRhs.template extract<N>());
     } else {
-      Next::moveConstruct(aLhs, std::move(aRhs));
+      Next::moveConstruct(aLhs, std::forward<Variant>(aRhs));
     }
   }
 
@@ -323,9 +348,12 @@ struct VariantImplementation<Tag, N, T, Ts...> {
  */
 template <typename T>
 struct AsVariantTemporary {
+  using StorageType = std::remove_const_t<std::remove_reference_t<T>>;
+
   explicit AsVariantTemporary(const T& aValue) : mValue(aValue) {}
 
   template <typename U>
+    requires(std::is_constructible_v<StorageType, U>)
   explicit AsVariantTemporary(U&& aValue) : mValue(std::forward<U>(aValue)) {}
 
   AsVariantTemporary(const AsVariantTemporary& aOther)
@@ -338,7 +366,7 @@ struct AsVariantTemporary {
   void operator=(const AsVariantTemporary&) = delete;
   void operator=(AsVariantTemporary&&) = delete;
 
-  std::remove_const_t<std::remove_reference_t<T>> mValue;
+  StorageType mValue;
 };
 
 }  // namespace detail
@@ -381,7 +409,7 @@ struct VariantIndex {
  * the variant types.
  *
  *     Variant<char, uint32_t> v1('a');
- *     Variant<UniquePtr<A>, B, C> v2(MakeUnique<A>());
+ *     Variant<UniquePtr<A>, B, C> v2(std::make_unique<A>());
  *     Variant<bool, char> v3(VariantType<char>, 0); // disambiguation needed
  *     Variant<int, int> v4(VariantIndex<1>, 0); // 2nd int
  *
@@ -476,7 +504,7 @@ struct VariantIndex {
  * Additionally, you can turn a `Variant` that `is<T>` into a `T` by moving it
  * out of the containing `Variant` instance with the `extract<T>` method:
  *
- *     Variant<UniquePtr<A>, B, C> v(MakeUnique<A>());
+ *     Variant<UniquePtr<A>, B, C> v(std::make_unique<A>());
  *     auto ptr = v.extract<UniquePtr<A>>();
  *
  * Finally, you can exhaustively match on the contained variant and branch into
@@ -601,6 +629,7 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
             // when ensuring that T is a variant of this type, and getting T's
             // tag, etc.
             typename T = typename detail::SelectVariantType<RefT, Ts...>::Type>
+    requires(std::is_constructible_v<T, RefT>)
   explicit Variant(RefT&& aT) : tag(Impl::template tag<T>()) {
     static_assert(
         detail::SelectVariantType<RefT, Ts...>::count == 1,
@@ -629,7 +658,7 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
    */
   template <size_t N, typename... Args>
   MOZ_IMPLICIT Variant(const VariantIndex<N>&, Args&&... aTs) : tag(N) {
-    using T = typename detail::Nth<N, Ts...>::Type;
+    using T = detail::Nth<N, Ts...>;
     ::new (KnownNotNull, ptr()) T(std::forward<Args>(aTs)...);
   }
 
@@ -697,8 +726,8 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
   }
 
   template <size_t N, typename... Args>
-  typename detail::Nth<N, Ts...>::Type& emplace(Args&&... aTs) {
-    using T = typename detail::Nth<N, Ts...>::Type;
+  detail::Nth<N, Ts...>& emplace(Args&&... aTs) {
+    using T = detail::Nth<N, Ts...>;
     Impl::destroy(*this);
     tag = N;
     ::new (KnownNotNull, ptr()) T(std::forward<Args>(aTs)...);
@@ -749,11 +778,11 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
   }
 
   template <size_t N>
-      typename detail::Nth<N, Ts...>::Type& as() & MOZ_LIFETIME_BOUND {
+      detail::Nth<N, Ts...>& as() & MOZ_LIFETIME_BOUND {
     static_assert(N < sizeof...(Ts),
                   "provided an index outside of this Variant's type list");
     MOZ_RELEASE_ASSERT(is<N>());
-    return *static_cast<typename detail::Nth<N, Ts...>::Type*>(ptr());
+    return *static_cast<detail::Nth<N, Ts...>*>(ptr());
   }
 
   /** Immutable const lvalue-reference. */
@@ -766,11 +795,11 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
   }
 
   template <size_t N>
-  const typename detail::Nth<N, Ts...>::Type& as() const& MOZ_LIFETIME_BOUND {
+  const detail::Nth<N, Ts...>& as() const& MOZ_LIFETIME_BOUND {
     static_assert(N < sizeof...(Ts),
                   "provided an index outside of this Variant's type list");
     MOZ_RELEASE_ASSERT(is<N>());
-    return *static_cast<const typename detail::Nth<N, Ts...>::Type*>(ptr());
+    return *static_cast<const detail::Nth<N, Ts...>*>(ptr());
   }
 
   /** Mutable rvalue-reference. */
@@ -784,12 +813,11 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
   }
 
   template <size_t N>
-      typename detail::Nth<N, Ts...>::Type&& as() && MOZ_LIFETIME_BOUND {
+      detail::Nth<N, Ts...>&& as() && MOZ_LIFETIME_BOUND {
     static_assert(N < sizeof...(Ts),
                   "provided an index outside of this Variant's type list");
     MOZ_RELEASE_ASSERT(is<N>());
-    return std::move(
-        *static_cast<typename detail::Nth<N, Ts...>::Type*>(ptr()));
+    return std::move(*static_cast<detail::Nth<N, Ts...>*>(ptr()));
   }
 
   /** Immutable const rvalue-reference. */
@@ -802,12 +830,11 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
   }
 
   template <size_t N>
-  const typename detail::Nth<N, Ts...>::Type&& as() const&& MOZ_LIFETIME_BOUND {
+  const detail::Nth<N, Ts...>&& as() const&& MOZ_LIFETIME_BOUND {
     static_assert(N < sizeof...(Ts),
                   "provided an index outside of this Variant's type list");
     MOZ_RELEASE_ASSERT(is<N>());
-    return std::move(
-        *static_cast<const typename detail::Nth<N, Ts...>::Type*>(ptr()));
+    return std::move(*static_cast<const detail::Nth<N, Ts...>*>(ptr()));
   }
 
   /**
@@ -826,11 +853,11 @@ MOZ_NON_PARAM MOZ_GSL_OWNER Variant {
   }
 
   template <size_t N>
-  typename detail::Nth<N, Ts...>::Type extract() {
+  detail::Nth<N, Ts...> extract() {
     static_assert(N < sizeof...(Ts),
                   "provided an index outside of this Variant's type list");
     MOZ_RELEASE_ASSERT(is<N>());
-    return typename detail::Nth<N, Ts...>::Type(std::move(as<N>()));
+    return detail::Nth<N, Ts...>(std::move(as<N>()));
   }
 
   // Exhaustive matching of all variant types on the contained value.

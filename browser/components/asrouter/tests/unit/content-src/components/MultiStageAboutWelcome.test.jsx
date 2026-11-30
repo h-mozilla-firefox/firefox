@@ -36,6 +36,7 @@ describe("MultiStageAboutWelcome module", () => {
     globals.set({
       AWEvaluateScreenTargeting: () => {},
       AWGetSelectedTheme: () => Promise.resolve("automatic"),
+      AWGetActiveThemeId: () => Promise.resolve("nova-flare@mozilla.org"),
       AWGetInstalledAddons: () => Promise.resolve(["test-addon-id"]),
       AWGetUnhandledCampaignAction: () => Promise.resolve(false),
       AWSendEventTelemetry: () => {},
@@ -71,6 +72,18 @@ describe("MultiStageAboutWelcome module", () => {
       assert.strictEqual(
         welcomeScreenWrapper.prop("initialTheme"),
         "automatic"
+      );
+    });
+
+    it("should pass activeThemeId prop to WelcomeScreen", async () => {
+      let wrapper = mount(<MultiStageAboutWelcome {...DEFAULT_PROPS} />);
+      await spinEventLoop();
+      wrapper.update();
+
+      let welcomeScreenWrapper = wrapper.find(WelcomeScreen);
+      assert.strictEqual(
+        welcomeScreenWrapper.prop("activeThemeId"),
+        "nova-flare@mozilla.org"
       );
     });
 
@@ -127,6 +140,48 @@ describe("MultiStageAboutWelcome module", () => {
       stub.restore();
     });
 
+    it("should dismiss a screen with auto_dismiss after the configured time", () => {
+      let clock = sinon.useFakeTimers();
+      const screens = [
+        {
+          id: "LAST_CARD",
+          auto_dismiss: { after: 6000 },
+          content: {
+            position: "card-stack",
+            layout: "last-card",
+            title: "test title",
+            subtitle: "test subtitle",
+          },
+        },
+      ];
+      const finishStub = sandbox.stub(global, "AWFinish");
+      const telemetryStub = sandbox.stub(
+        MultiStageUtils,
+        "sendActionTelemetry"
+      );
+      const wrapper = mount(
+        <MultiStageAboutWelcome
+          defaultScreens={screens}
+          message_id="TEST_MESSAGE"
+          startScreen={0}
+        />
+      );
+
+      clock.tick(5999);
+      assert.notCalled(finishStub);
+      clock.tick(1);
+      assert.calledOnce(finishStub);
+      assert.calledOnceWithExactly(
+        telemetryStub,
+        "TEST_MESSAGE_0_LAST_CARD",
+        "auto_dismiss",
+        "AUTO_DISMISS"
+      );
+
+      wrapper.unmount();
+      clock.restore();
+    });
+
     it("should autoAdvance on last screen and send appropriate telemetry", () => {
       let clock = sinon.useFakeTimers();
       const screens = [
@@ -164,6 +219,153 @@ describe("MultiStageAboutWelcome module", () => {
       clock.restore();
       finishStub.restore();
       telemetryStub.restore();
+    });
+
+    describe("out transition timing", () => {
+      let clock;
+
+      // Restored here rather than at the end of each test so that an assertion
+      // failure can't leak fake timers into the rest of the suite.
+      afterEach(() => {
+        clock?.restore();
+        clock = null;
+      });
+
+      const transitionScreens = position => [
+        {
+          id: "SCREEN_1",
+          content: {
+            position,
+            title: "screen 1",
+            primary_button: {
+              label: "Next",
+              action: { navigate: true },
+            },
+          },
+        },
+        {
+          id: "SCREEN_2",
+          content: { position, title: "screen 2" },
+        },
+      ];
+
+      // Mounts a two screen message, clicks through the first screen, and
+      // hands back a clock stopped at the moment the out transition began.
+      const clickThroughFirstScreen = async position => {
+        const wrapper = mount(
+          <MultiStageAboutWelcome
+            {...DEFAULT_PROPS}
+            defaultScreens={transitionScreens(position)}
+            transitions={true}
+          />
+        );
+        await spinEventLoop();
+        wrapper.update();
+
+        clock = sinon.useFakeTimers();
+        wrapper.find("button.primary").simulate("click");
+        wrapper.update();
+        return wrapper;
+      };
+
+      const currentScreen = wrapper =>
+        wrapper.find("main.screen").prop("className");
+
+      it("should advance a card-stack screen after 400ms", async () => {
+        const wrapper = await clickThroughFirstScreen("card-stack");
+
+        clock.tick(399);
+        wrapper.update();
+        assert.include(currentScreen(wrapper), "SCREEN_1");
+
+        clock.tick(2);
+        wrapper.update();
+        assert.include(currentScreen(wrapper), "SCREEN_2");
+      });
+
+      it("should only advance once when navigating before the in transition ends", () => {
+        clock = sinon.useFakeTimers();
+        const wrapper = mount(
+          <MultiStageAboutWelcome
+            {...DEFAULT_PROPS}
+            defaultScreens={[
+              ...transitionScreens("split"),
+              { id: "SCREEN_3", content: { position: "split", title: "3" } },
+            ]}
+            transitions={true}
+          />
+        );
+
+        wrapper.find("button.primary").simulate("click");
+        clock.tick(100);
+        wrapper.update();
+        wrapper.find("button.primary").simulate("click");
+
+        clock.tick(2000);
+        wrapper.update();
+        assert.include(currentScreen(wrapper), "SCREEN_2");
+      });
+
+      it("should advance other positions after the default 1000ms", async () => {
+        const wrapper = await clickThroughFirstScreen("split");
+
+        clock.tick(999);
+        wrapper.update();
+        assert.include(currentScreen(wrapper), "SCREEN_1");
+
+        clock.tick(2);
+        wrapper.update();
+        assert.include(currentScreen(wrapper), "SCREEN_2");
+      });
+
+      // The card stack's exit animation is owned by MultistageWithDismiss, so
+      // waiting here too would leave an empty slot for the duration.
+      const mountLastScreenOnly = async position => {
+        const wrapper = mount(
+          <MultiStageAboutWelcome
+            {...DEFAULT_PROPS}
+            defaultScreens={[
+              {
+                id: "ONLY_SCREEN",
+                content: {
+                  position,
+                  title: "only screen",
+                  primary_button: {
+                    label: "Done",
+                    action: { navigate: true },
+                  },
+                },
+              },
+            ]}
+            transitions={true}
+          />
+        );
+        await spinEventLoop();
+        wrapper.update();
+        return wrapper;
+      };
+
+      it("should finish immediately from the last card-stack screen", async () => {
+        const wrapper = await mountLastScreenOnly("card-stack");
+        const finishStub = sandbox.stub(global, "AWFinish");
+        clock = sinon.useFakeTimers();
+
+        wrapper.find("button.primary").simulate("click");
+
+        assert.calledOnce(finishStub);
+      });
+
+      it("should still defer finishing for other positions", async () => {
+        const wrapper = await mountLastScreenOnly("split");
+        const finishStub = sandbox.stub(global, "AWFinish");
+        clock = sinon.useFakeTimers();
+
+        wrapper.find("button.primary").simulate("click");
+        assert.notCalled(finishStub);
+
+        clock.tick(1001);
+        assert.calledOnce(finishStub);
+      });
     });
 
     it("should autoAdvance with configurable time and send appropriate telemetry", () => {
@@ -435,6 +637,45 @@ describe("MultiStageAboutWelcome module", () => {
       assert.ok(wrapper.find(WelcomeScreen).exists());
     });
 
+    it("should not render multi select container if all multiselect item targeting is false", async () => {
+      const screens = [
+        {
+          id: "TEST_SCREEN_FILTERED_TILES",
+          content: {
+            title: "test title",
+            tiles: {
+              type: "multiselect",
+              data: [
+                { id: "checkbox-1", targeting: "false" },
+                { id: "checkbox-2", targeting: "false" },
+              ],
+            },
+          },
+        },
+      ];
+
+      // Simulate the parent targeting pass filtering out every checkbox
+      //  which should removes the single multiselect tile entirely
+      globals.set("AWEvaluateScreenTargeting", () => {
+        const filtered = JSON.parse(JSON.stringify(screens));
+        delete filtered[0].content.tiles;
+        return Promise.resolve(filtered);
+      });
+
+      const wrapper = mount(
+        <MultiStageAboutWelcome
+          {...DEFAULT_PROPS}
+          gateInitialPaint={true}
+          defaultScreens={screens}
+        />
+      );
+      await spinEventLoop();
+      wrapper.update();
+
+      assert.ok(wrapper.find(WelcomeScreen).exists());
+      assert.isFalse(wrapper.find(".multi-select-container").exists());
+    });
+
     it("does not send telemetry before first paint is ready, but does afterwards", async () => {
       let resolveTargeting;
       const targetingPromise = new Promise(r => (resolveTargeting = r));
@@ -461,12 +702,196 @@ describe("MultiStageAboutWelcome module", () => {
 
       sendEventStub.restore();
     });
+
+    it("records how a pinnable_sites tile was composed on impression", async () => {
+      const screens = [
+        {
+          id: "TEST_SCREEN_AB",
+          content: {
+            title: "test title",
+            tiles: {
+              type: "pinnable_sites",
+              data: [
+                {
+                  id: "site_1",
+                  url: "https://a.example.com",
+                  personalized: true,
+                },
+                {
+                  id: "site_2",
+                  url: "https://b.example.com",
+                  personalized: true,
+                },
+                { id: "curated-gmail", url: "https://mail.google.com" },
+              ],
+            },
+          },
+        },
+      ];
+      const sendEventStub = sinon.stub(global, "AWSendEventTelemetry");
+
+      mount(
+        <MultiStageAboutWelcome {...DEFAULT_PROPS} defaultScreens={screens} />
+      );
+      await spinEventLoop();
+
+      const impression = sendEventStub
+        .getCalls()
+        .map(c => c.args[0])
+        .find(ping => ping?.event === "IMPRESSION");
+
+      assert.equal(
+        impression.event_context.personalized_sites,
+        2,
+        "the impression records how many rows came from the user's history"
+      );
+      assert.equal(
+        impression.event_context.total_sites,
+        3,
+        "and how many rows there were, so conversion has a per-slot denominator"
+      );
+
+      sendEventStub.restore();
+    });
+
+    it("fires a screen's impression_action on impression before recording the impression", async () => {
+      const impression_action = {
+        type: "PIN_FIREFOX_TO_TASKBAR",
+        once: true,
+      };
+      const screens = [
+        {
+          id: "TEST_SCREEN_AB",
+          content: {
+            title: "test title",
+            impression_action,
+          },
+        },
+      ];
+      const handleImpressionStub = sandbox.stub(
+        MultiStageUtils,
+        "handleImpressionAction"
+      );
+      const addScreenImpressionStub = globals.set(
+        "AWAddScreenImpression",
+        sandbox.stub()
+      );
+
+      const wrapper = mount(
+        <MultiStageAboutWelcome {...DEFAULT_PROPS} defaultScreens={screens} />
+      );
+      await spinEventLoop();
+      wrapper.update();
+
+      assert.calledOnce(handleImpressionStub);
+      assert.calledWith(
+        handleImpressionStub,
+        impression_action,
+        sinon.match.string,
+        "TEST_SCREEN_AB"
+      );
+      // The action must fire before the impression is recorded so the parent's
+      // `once` check sees the impression count from before this view.
+      assert.calledOnce(addScreenImpressionStub);
+      assert.ok(
+        handleImpressionStub.calledBefore(addScreenImpressionStub),
+        "Expected impression action to be dispatched before AWAddScreenImpression"
+      );
+    });
+
+    it("does not fire an impression_action when a screen doesn't have one", async () => {
+      const screens = [
+        {
+          id: "TEST_SCREEN_NO_ACTION",
+          content: { title: "test title" },
+        },
+      ];
+      const handleImpressionStub = sandbox.stub(
+        MultiStageUtils,
+        "handleImpressionAction"
+      );
+
+      const wrapper = mount(
+        <MultiStageAboutWelcome {...DEFAULT_PROPS} defaultScreens={screens} />
+      );
+      await spinEventLoop();
+      wrapper.update();
+
+      assert.notCalled(handleImpressionStub);
+    });
+  });
+
+  describe("MultiStageUtils.handleImpressionAction", () => {
+    it("no-ops and sends no telemetry when AWSendImpressionAction is unavailable", async () => {
+      // AWSendImpressionAction is only exported on about:welcome. When it is undefined elsewhere
+      // the impression action should silently not dispatch without error.
+      const telemetryStub = sandbox.stub(
+        MultiStageUtils,
+        "sendActionTelemetry"
+      );
+
+      await MultiStageUtils.handleImpressionAction(
+        { type: "PIN_FIREFOX_TO_TASKBAR" },
+        "MSG_1",
+        "SCREEN_1"
+      );
+
+      assert.notCalled(telemetryStub);
+    });
+
+    it("dispatches the wrapped action when on about:welcome", () => {
+      const action = { type: "PIN_FIREFOX_TO_TASKBAR", once: true };
+      const sendStub = globals.set("AWSendImpressionAction", sandbox.stub());
+
+      MultiStageUtils.handleImpressionAction(action, "MSG_1", "SCREEN_1");
+
+      assert.calledOnce(sendStub);
+      assert.calledWithMatch(sendStub, {
+        action,
+        message_id: "MSG_1",
+        screen_id: "SCREEN_1",
+      });
+    });
+
+    it("sends action telemetry when the parent confirms the action fired", async () => {
+      const action = { type: "PIN_FIREFOX_TO_TASKBAR" };
+      globals.set("AWSendImpressionAction", () => Promise.resolve(true));
+      const telemetryStub = sandbox.stub(
+        MultiStageUtils,
+        "sendActionTelemetry"
+      );
+
+      await MultiStageUtils.handleImpressionAction(action, "MSG_1", "SCREEN_1");
+
+      assert.calledOnceWithExactly(
+        telemetryStub,
+        "MSG_1",
+        "PIN_FIREFOX_TO_TASKBAR",
+        "IMPRESSION_ACTION"
+      );
+    });
+
+    it("does not send action telemetry when the action did not fire", async () => {
+      globals.set("AWSendImpressionAction", () => Promise.resolve(false));
+      const telemetryStub = sandbox.stub(
+        MultiStageUtils,
+        "sendActionTelemetry"
+      );
+
+      await MultiStageUtils.handleImpressionAction(
+        { type: "PIN_FIREFOX_TO_TASKBAR" },
+        "MSG_1",
+        "SCREEN_1"
+      );
+
+      assert.notCalled(telemetryStub);
+    });
   });
 
   describe("WelcomeScreen component", () => {
     describe("easy setup screen", () => {
       const easySetupScreen = AboutWelcomeDefaults.getDefaults().screens.find(
-        s => s.id === "AW_EASY_SETUP_NEEDS_DEFAULT_AND_PIN"
+        s => s.id === "AW_EASY_SETUP"
       );
       let EASY_SETUP_SCREEN_PROPS;
 

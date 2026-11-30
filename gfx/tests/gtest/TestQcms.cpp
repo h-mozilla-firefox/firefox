@@ -2,17 +2,16 @@
  * http://creativecommons.org/publicdomain/zero/1.0/
  */
 
-#include "gtest/gtest.h"
-#include "gtest/MozGTestBench.h"
-#include "gmock/gmock.h"
+#include <cmath>
 
-#include "mozilla/UniquePtr.h"
+#include "gmock/gmock.h"
+#include "gtest/MozGTestBench.h"
+#include "gtest/gtest.h"
 #include "mozilla/SSE.h"
+#include "mozilla/UniquePtr.h"
 #include "mozilla/arm.h"
 #include "qcms.h"
 #include "qcmsint.h"
-
-#include <cmath>
 
 /* SSEv1 is only included in non-Windows or non-x86-64-bit builds. */
 #if defined(MOZILLA_MAY_SUPPORT_SSE) && \
@@ -72,7 +71,7 @@ static size_t GetRgbInputBufferImpl(UniquePtr<uint8_t[]>& aOutBuffer) {
   const size_t pixelSize = kHasAlpha ? 4 : 3;
   const size_t pixelCount = colorSampleMax * colorSampleMax * 256 * 3;
 
-  aOutBuffer = MakeUnique<uint8_t[]>(pixelCount * pixelSize);
+  aOutBuffer = std::make_unique<uint8_t[]>(pixelCount * pixelSize);
   if (!aOutBuffer) {
     return 0;
   }
@@ -171,13 +170,13 @@ static void ClearRgbaBuffer(uint8_t* aBuffer, size_t aPixels) {
 }
 
 static UniquePtr<uint8_t[]> GetRgbOutputBuffer(size_t aPixels) {
-  UniquePtr<uint8_t[]> buffer = MakeUnique<uint8_t[]>(aPixels * 3);
+  auto buffer = std::make_unique<uint8_t[]>(aPixels * 3);
   ClearRgbBuffer(buffer.get(), aPixels);
   return buffer;
 }
 
 static UniquePtr<uint8_t[]> GetRgbaOutputBuffer(size_t aPixels) {
-  UniquePtr<uint8_t[]> buffer = MakeUnique<uint8_t[]>(aPixels * 4);
+  auto buffer = std::make_unique<uint8_t[]>(aPixels * 4);
   ClearRgbaBuffer(buffer.get(), aPixels);
   return buffer;
 }
@@ -406,3 +405,33 @@ MOZ_GTEST_BENCH_F(GfxQcmsPerf_Rgba, TransformPlatform,
 MOZ_GTEST_BENCH_F(GfxQcmsPerf_Bgra, TransformC, [this] { TransformPerf(); });
 MOZ_GTEST_BENCH_F(GfxQcmsPerf_Bgra, TransformPlatform,
                   [this] { TransformPlatformPerf(); });
+
+// The "stripped" displaycal profile has only an A2B0 LUT (no matrix/TRC), so a
+// transform from it exercises qcms's tetrahedral CLUT path (qcms_transform_data
+// -> qcms_transform_data_tetra_clut_rgba), unlike the matrix-shaper perf tests
+// above.
+class GfxQcms_DisplayCalLut_To_sRGB : public GfxQcms_ProfilePairBase {
+ protected:
+  void SetUp() override {
+    GfxQcms_ProfilePairBase::SetUp();
+    mInProfile = qcms_profile_from_path("displaycal-lut-stripped.icc");
+    mOutProfile = qcms_profile_sRGB();
+  }
+};
+
+class GfxQcmsPerf_Clut : public GfxQcms_DisplayCalLut_To_sRGB {
+ protected:
+  GfxQcmsPerf_Clut() { mStorageType = QCMS_DATA_RGBA_8; }
+
+  void ClutPerf() {
+    qcms_transform_data(mTransform, mInput.get(), mRef.get(), mPixels);
+  }
+
+  void SetUp() override {
+    GfxQcms_DisplayCalLut_To_sRGB::SetUp();
+    SetBuffers(mStorageType);
+    SetTransform(mStorageType);
+  }
+};
+
+MOZ_GTEST_BENCH_F(GfxQcmsPerf_Clut, TransformClut, [this] { ClutPerf(); });

@@ -4,9 +4,11 @@
 
 #include "GLContext.h"
 
-#include <algorithm>
-#include <string.h>
 #include <ctype.h>
+#include <string.h>
+
+#include <algorithm>
+#include <memory>
 #include <regex>
 #include <string>
 #include <vector>
@@ -20,33 +22,31 @@
 #endif
 
 #include "GLBlitHelper.h"
+#include "GLContextProvider.h"
+#include "GLLibraryLoader.h"
 #include "GLReadTexImageHelper.h"
 #include "GLScreenBuffer.h"
-
+#include "GLTextureImage.h"
+#include "GfxTexturesReporter.h"
+#include "OGLShaderProgram.h"  // for ShaderProgramType
+#include "ScopedGLHelpers.h"
+#include "SharedSurfaceGL.h"
+#include "gfx2DGlue.h"
 #include "gfxCrashReporterUtils.h"
 #include "gfxEnv.h"
 #include "gfxUtils.h"
-#include "GLContextProvider.h"
-#include "GLLibraryLoader.h"
-#include "GLTextureImage.h"
+#include "mozilla/IntegerPrintfMacros.h"
+#include "mozilla/Maybe.h"
+#include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/StaticPrefs_gl.h"
+#include "mozilla/gfx/Logging.h"
+#include "mozilla/layers/BuildConstants.h"
+#include "mozilla/layers/TextureForwarder.h"  // for LayersIPCChannel
+#include "nsCharSeparatedTokenizer.h"
 #include "nsPrintfCString.h"
 #include "nsThreadUtils.h"
 #include "prenv.h"
 #include "prlink.h"
-#include "ScopedGLHelpers.h"
-#include "SharedSurfaceGL.h"
-#include "GfxTexturesReporter.h"
-#include "gfx2DGlue.h"
-#include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/StaticPrefs_gl.h"
-#include "mozilla/IntegerPrintfMacros.h"
-#include "mozilla/gfx/Logging.h"
-#include "mozilla/layers/BuildConstants.h"
-#include "mozilla/layers/TextureForwarder.h"  // for LayersIPCChannel
-
-#include "OGLShaderProgram.h"  // for ShaderProgramType
-
-#include "mozilla/Maybe.h"
 
 #ifdef XP_MACOSX
 #  include <CoreServices/CoreServices.h>
@@ -95,6 +95,7 @@ static const char* const sExtensionNames[] = {
     "GL_APPLE_vertex_array_object",
     "GL_ARB_ES2_compatibility",
     "GL_ARB_ES3_compatibility",
+    "GL_ARB_clip_control",
     "GL_ARB_color_buffer_float",
     "GL_ARB_compatibility",
     "GL_ARB_copy_buffer",
@@ -113,6 +114,7 @@ static const char* const sExtensionNames[] = {
     "GL_ARB_map_buffer_range",
     "GL_ARB_occlusion_query2",
     "GL_ARB_pixel_buffer_object",
+    "GL_ARB_polygon_offset_clamp",
     "GL_ARB_provoking_vertex",
     "GL_ARB_robust_buffer_access_behavior",
     "GL_ARB_robustness",
@@ -124,6 +126,7 @@ static const char* const sExtensionNames[] = {
     "GL_ARB_texture_compression_bptc",
     "GL_ARB_texture_compression_rgtc",
     "GL_ARB_texture_float",
+    "GL_ARB_texture_mirror_clamp_to_edge",
     "GL_ARB_texture_non_power_of_two",
     "GL_ARB_texture_rectangle",
     "GL_ARB_texture_rg",
@@ -137,6 +140,7 @@ static const char* const sExtensionNames[] = {
     "GL_CHROMIUM_color_buffer_float_rgba",
     "GL_EXT_bgra",
     "GL_EXT_blend_minmax",
+    "GL_EXT_clip_control",
     "GL_EXT_color_buffer_float",
     "GL_EXT_color_buffer_half_float",
     "GL_EXT_copy_texture",
@@ -156,6 +160,7 @@ static const char* const sExtensionNames[] = {
     "GL_EXT_multisampled_render_to_texture",
     "GL_EXT_occlusion_query_boolean",
     "GL_EXT_packed_depth_stencil",
+    "GL_EXT_polygon_offset_clamp",
     "GL_EXT_provoking_vertex",
     "GL_EXT_read_format_bgra",
     "GL_EXT_robustness",
@@ -169,6 +174,7 @@ static const char* const sExtensionNames[] = {
     "GL_EXT_texture_compression_s3tc_srgb",
     "GL_EXT_texture_filter_anisotropic",
     "GL_EXT_texture_format_BGRA8888",
+    "GL_EXT_texture_mirror_clamp_to_edge",
     "GL_EXT_texture_norm16",
     "GL_EXT_texture_sRGB",
     "GL_EXT_texture_storage",
@@ -524,13 +530,49 @@ bool GLContext::InitImpl() {
 
   if (!fnLoadSymbols(coreSymbols, "GL")) return false;
 
+  const auto* const versionRawStr = (const char*)fGetString(LOCAL_GL_VERSION);
+  if (!versionRawStr || !*versionRawStr) {
+    // This can happen with Pernosco.
+    NS_WARNING("Empty GL version string");
+    return false;
+  }
+
+  const std::string versionStr = versionRawStr;
+  if (versionStr.starts_with("OpenGL ES")) {
+    mProfile = ContextProfile::OpenGLES;
+  }
+
+  uint32_t majorVer, minorVer;
+  if (!ParseVersion(versionStr, &majorVer, &minorVer)) {
+    MOZ_ASSERT(false, "Failed to parse GL_VERSION");
+    return false;
+  }
+  MOZ_ASSERT(majorVer < 10);
+  MOZ_ASSERT(minorVer < 10);
+  mVersion = majorVer * 100 + minorVer * 10;
+  if (mVersion < 200) return false;
+
   {
-    const SymLoadStruct symbols[] = {
+    const SymLoadStruct allSymbols[] = {
         {(PRFuncPtr*)&mSymbols.fGetGraphicsResetStatus,
          {{"glGetGraphicsResetStatus", "glGetGraphicsResetStatusARB",
            "glGetGraphicsResetStatusKHR", "glGetGraphicsResetStatusEXT"}}},
         END_SYMBOLS};
-    (void)fnLoadSymbols(symbols, nullptr);
+    const SymLoadStruct extensionSymbols[] = {
+        {(PRFuncPtr*)&mSymbols.fGetGraphicsResetStatus,
+         {{"glGetGraphicsResetStatusKHR", "glGetGraphicsResetStatusARB",
+           "glGetGraphicsResetStatusEXT"}}},
+        END_SYMBOLS};
+
+    // Some drivers (e.g. ANGLE) will allow loading the core symbol when using a
+    // context version that does not support it, but will subsequently raise an
+    // error when it is called. We therefore avoid attempting to load the core
+    // symbol on unsupported context versions.
+    const bool useExtensionSymbols = (mProfile == ContextProfile::OpenGLES)
+                                         ? (mVersion < 320)
+                                         : (mVersion < 450);
+    (void)fnLoadSymbols(useExtensionSymbols ? extensionSymbols : allSymbols,
+                        nullptr);
 
     // We need to call the fGetError symbol directly here because if there is an
     // unflushed reset status, we don't want to mark the context as lost. That
@@ -550,30 +592,6 @@ bool GLContext::InitImpl() {
       return false;
     }
   }
-
-  ////////////////
-
-  const auto* const versionRawStr = (const char*)fGetString(LOCAL_GL_VERSION);
-  if (!versionRawStr || !*versionRawStr) {
-    // This can happen with Pernosco.
-    NS_WARNING("Empty GL version string");
-    return false;
-  }
-
-  const std::string versionStr = versionRawStr;
-  if (versionStr.find("OpenGL ES") == 0) {
-    mProfile = ContextProfile::OpenGLES;
-  }
-
-  uint32_t majorVer, minorVer;
-  if (!ParseVersion(versionStr, &majorVer, &minorVer)) {
-    MOZ_ASSERT(false, "Failed to parse GL_VERSION");
-    return false;
-  }
-  MOZ_ASSERT(majorVer < 10);
-  MOZ_ASSERT(minorVer < 10);
-  mVersion = majorVer * 100 + minorVer * 10;
-  if (mVersion < 200) return false;
 
   ////
 
@@ -639,8 +657,8 @@ bool GLContext::InitImpl() {
   // The order of these strings must match up with the order of the enum
   // defined in GLContext.h for vendor IDs.
   const char* vendorMatchStrings[size_t(GLVendor::Other) + 1] = {
-      "Intel",   "NVIDIA",  "ATI",          "Qualcomm", "Imagination",
-      "nouveau", "Vivante", "VMware, Inc.", "ARM",      "Unknown"};
+      "Intel",   "NVIDIA",       "ATI", "Qualcomm", "Imagination", "nouveau",
+      "Vivante", "VMware, Inc.", "ARM", "AMD",      "Unknown"};
 
   mVendor = GLVendor::Other;
   for (size_t i = 0; i < size_t(GLVendor::Other); ++i) {
@@ -752,7 +770,7 @@ bool GLContext::InitImpl() {
 
     if (Renderer() == GLRenderer::AndroidEmulator) {
       // Bug 1665300
-      mSymbols.fGetGraphicsResetStatus = 0;
+      mSymbols.fGetGraphicsResetStatus = nullptr;
     }
 
     if (Vendor() == GLVendor::Vivante) {
@@ -1459,22 +1477,36 @@ void GLContext::LoadMoreSymbols(const SymbolLoader& loader) {
         fnLoadForFeature(symbols, GLFeature::prim_restart);
     }
 
-    if (IsExtensionSupported(KHR_debug)) {
-        const SymLoadStruct symbols[] = {
-            { (PRFuncPtr*) &mSymbols.fDebugMessageControl,  {{ "glDebugMessageControl",  "glDebugMessageControlKHR", }} },
-            { (PRFuncPtr*) &mSymbols.fDebugMessageInsert,   {{ "glDebugMessageInsert",   "glDebugMessageInsertKHR",  }} },
-            { (PRFuncPtr*) &mSymbols.fDebugMessageCallback, {{ "glDebugMessageCallback", "glDebugMessageCallbackKHR" }} },
-            { (PRFuncPtr*) &mSymbols.fGetDebugMessageLog,   {{ "glGetDebugMessageLog",   "glGetDebugMessageLogKHR",  }} },
-            { (PRFuncPtr*) &mSymbols.fGetPointerv,          {{ "glGetPointerv",          "glGetPointervKHR",         }} },
-            { (PRFuncPtr*) &mSymbols.fPushDebugGroup,       {{ "glPushDebugGroup",       "glPushDebugGroupKHR",      }} },
-            { (PRFuncPtr*) &mSymbols.fPopDebugGroup,        {{ "glPopDebugGroup",        "glPopDebugGroupKHR",       }} },
-            { (PRFuncPtr*) &mSymbols.fObjectLabel,          {{ "glObjectLabel",          "glObjectLabelKHR",         }} },
-            { (PRFuncPtr*) &mSymbols.fGetObjectLabel,       {{ "glGetObjectLabel",       "glGetObjectLabelKHR",      }} },
-            { (PRFuncPtr*) &mSymbols.fObjectPtrLabel,       {{ "glObjectPtrLabel",       "glObjectPtrLabelKHR",      }} },
-            { (PRFuncPtr*) &mSymbols.fGetObjectPtrLabel,    {{ "glGetObjectPtrLabel",    "glGetObjectPtrLabelKHR",   }} },
+    if (IsSupported(GLFeature::debug)) {
+        const SymLoadStruct coreSymbols[] = {
+            { (PRFuncPtr*) &mSymbols.fDebugMessageControl,  {{ "glDebugMessageControl" }} },
+            { (PRFuncPtr*) &mSymbols.fDebugMessageInsert,   {{ "glDebugMessageInsert" }} },
+            { (PRFuncPtr*) &mSymbols.fDebugMessageCallback, {{ "glDebugMessageCallback" }} },
+            { (PRFuncPtr*) &mSymbols.fGetDebugMessageLog,   {{ "glGetDebugMessageLog" }} },
+            { (PRFuncPtr*) &mSymbols.fGetPointerv,          {{ "glGetPointerv" }} },
+            { (PRFuncPtr*) &mSymbols.fPushDebugGroup,       {{ "glPushDebugGroup" }} },
+            { (PRFuncPtr*) &mSymbols.fPopDebugGroup,        {{ "glPopDebugGroup" }} },
+            { (PRFuncPtr*) &mSymbols.fObjectLabel,          {{ "glObjectLabel" }} },
+            { (PRFuncPtr*) &mSymbols.fGetObjectLabel,       {{ "glGetObjectLabel" }} },
+            { (PRFuncPtr*) &mSymbols.fObjectPtrLabel,       {{ "glObjectPtrLabel" }} },
+            { (PRFuncPtr*) &mSymbols.fGetObjectPtrLabel,    {{ "glGetObjectPtrLabel" }} },
             END_SYMBOLS
         };
-        fnLoadForExt(symbols, KHR_debug);
+        const SymLoadStruct extSymbols[] = {
+            { (PRFuncPtr*) &mSymbols.fDebugMessageControl,  {{ "glDebugMessageControlKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fDebugMessageInsert,   {{ "glDebugMessageInsertKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fDebugMessageCallback, {{ "glDebugMessageCallbackKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fGetDebugMessageLog,   {{ "glGetDebugMessageLogKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fGetPointerv,          {{ "glGetPointervKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fPushDebugGroup,       {{ "glPushDebugGroupKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fPopDebugGroup,        {{ "glPopDebugGroupKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fObjectLabel,          {{ "glObjectLabelKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fGetObjectLabel,       {{ "glGetObjectLabelKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fObjectPtrLabel,       {{ "glObjectPtrLabelKHR" }} },
+            { (PRFuncPtr*) &mSymbols.fGetObjectPtrLabel,    {{ "glGetObjectPtrLabelKHR" }} },
+            END_SYMBOLS
+        };
+        fnLoadFeatureByCore(coreSymbols, extSymbols, GLFeature::debug);
     }
 
     if (IsExtensionSupported(NV_fence)) {
@@ -1520,6 +1552,21 @@ void GLContext::LoadMoreSymbols(const SymbolLoader& loader) {
                                       }}},
                                      END_SYMBOLS};
     fnLoadForFeature(symbols, GLFeature::provoking_vertex);
+  }
+
+  if (IsSupported(GLFeature::polygon_offset_clamp)) {
+    const SymLoadStruct symbols[] = {
+        {(PRFuncPtr*)&mSymbols.fPolygonOffsetClamp,
+         {{"glPolygonOffsetClamp", "glPolygonOffsetClampEXT"}}},
+        END_SYMBOLS};
+    fnLoadForFeature(symbols, GLFeature::polygon_offset_clamp);
+  }
+
+  if (IsSupported(GLFeature::clip_control)) {
+    const SymLoadStruct symbols[] = {{(PRFuncPtr*)&mSymbols.fClipControl,
+                                      {{"glClipControl", "glClipControlEXT"}}},
+                                     END_SYMBOLS};
+    fnLoadForFeature(symbols, GLFeature::clip_control);
   }
 
   if (IsExtensionSupported(EXT_semaphore)) {
@@ -1709,7 +1756,7 @@ void GLContext::InitExtensions() {
     const char* rawExts =
         reinterpret_cast<const char*>(fGetString(LOCAL_GL_EXTENSIONS));
     if (rawExts) {
-      for (auto extension : nsDependentCString(rawExts).Split(' ')) {
+      for (const auto& extension : nsDependentCString(rawExts).Split(' ')) {
         if (!extension.IsEmpty()) {
           mExtensionStrings.AppendElement(extension);
         }
@@ -2191,7 +2238,7 @@ bool GLContext::IsValidOwningThread() const {
 
 GLBlitHelper* GLContext::BlitHelper() {
   if (!mBlitHelper) {
-    mBlitHelper.reset(new GLBlitHelper(this));
+    mBlitHelper = std::make_unique<GLBlitHelper>(this);
   }
 
   return mBlitHelper.get();
@@ -2199,7 +2246,7 @@ GLBlitHelper* GLContext::BlitHelper() {
 
 GLReadTexImageHelper* GLContext::ReadTexImageHelper() {
   if (!mReadTexImageHelper) {
-    mReadTexImageHelper = MakeUnique<GLReadTexImageHelper>(this);
+    mReadTexImageHelper = std::make_unique<GLReadTexImageHelper>(this);
   }
 
   return mReadTexImageHelper.get();
@@ -2441,7 +2488,7 @@ UniquePtr<Texture> CreateTexture(GLContext& gl, const gfx::IntSize& size) {
   const GLenum target = LOCAL_GL_TEXTURE_2D;
   const GLenum format = LOCAL_GL_RGBA;
 
-  auto tex = MakeUnique<Texture>(gl);
+  auto tex = std::make_unique<Texture>(gl);
   ScopedBindTexture autoTex(&gl, tex->name, target);
 
   gl.fTexParameteri(target, LOCAL_GL_TEXTURE_MIN_FILTER, LOCAL_GL_LINEAR);
@@ -2669,7 +2716,7 @@ void GLContext::BeforeGLCall_Debug(const char* const funcName) const {
   }
 
   MOZ_ASSERT(!mDebugErrorScope);
-  mDebugErrorScope.reset(new LocalErrorScope(*this));
+  mDebugErrorScope = std::make_unique<LocalErrorScope>(*this);
 }
 
 void GLContext::AfterGLCall_Debug(const char* const funcName) const {
@@ -2713,7 +2760,7 @@ void GLContext::OnImplicitMakeCurrentFailure(const char* const funcName) {
 }
 
 bool GLContext::CreateOffscreenDefaultFb(const gfx::IntSize& size) {
-  mOffscreenDefaultFb = MozFramebuffer::Create(this, size, 0, true);
+  mOffscreenDefaultFb = MozFramebuffer::Create(this, size, 0, true, true);
   return bool(mOffscreenDefaultFb);
 }
 

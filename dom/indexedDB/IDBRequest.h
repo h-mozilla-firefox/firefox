@@ -5,6 +5,7 @@
 #ifndef mozilla_dom_idbrequest_h_
 #define mozilla_dom_idbrequest_h_
 
+#include "IDBTransaction.h"
 #include "ReportInternalError.h"
 #include "SafeRefPtr.h"
 #include "js/RootingAPI.h"
@@ -139,7 +140,7 @@ class IDBRequest : public DOMEventTargetHelper {
     mHaveResultOrErrorCode = true;
   }
 
-  void SetError(nsresult aRv);
+  void SetError(nsresult aRv, const nsACString& aMessage = EmptyCString());
 
   nsresult GetErrorCode() const
 #ifdef DEBUG

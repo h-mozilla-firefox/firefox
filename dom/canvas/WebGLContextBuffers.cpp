@@ -131,8 +131,6 @@ void WebGLContext::BindBuffer(GLenum target, WebGLBuffer* buffer) {
   if (IsContextLost()) return;
   funcScope.mBindFailureGuard = true;
 
-  if (buffer && !ValidateObject("buffer", *buffer)) return;
-
   const auto& slot = ValidateBufferSlot(target);
   if (!slot) return;
 
@@ -176,7 +174,6 @@ void WebGLContext::BindBufferRange(GLenum target, GLuint index,
                                    WebGLBuffer* buffer, uint64_t offset,
                                    uint64_t size) {
   FuncScope funcScope(*this, "bindBufferBase/Range");
-  if (buffer && !ValidateObject("buffer", *buffer)) return;
   funcScope.mBindFailureGuard = true;
 
   RefPtr<WebGLBuffer>* genericBinding;
@@ -282,7 +279,7 @@ RefPtr<WebGLBuffer> WebGLContext::CreateBuffer() {
   GLuint buf = 0;
   gl->fGenBuffers(1, &buf);
 
-  return new WebGLBuffer(this, buf);
+  return MakeRefPtr<WebGLBuffer>(this, buf);
 }
 
 }  // namespace mozilla

@@ -42,7 +42,6 @@
 #include "mozilla/StaticPrefs_editor.h"
 #include "mozilla/StyleSheet.h"
 #include "mozilla/StyleSheetInlines.h"
-#include "mozilla/glean/EditorLibeditorMetrics.h"
 #include "mozilla/TextControlElement.h"
 #include "mozilla/TextEditor.h"
 #include "mozilla/TextEvents.h"
@@ -69,6 +68,7 @@
 #include "mozilla/dom/Selection.h"
 
 #include "mozilla/dom/ContentList.h"
+#include "mozilla/Utf16.h"
 #include "nsContentUtils.h"
 #include "nsCRT.h"
 #include "nsDebug.h"
@@ -259,25 +259,6 @@ HTMLEditor::HTMLEditor(const Document& aDocument)
       mDefaultParagraphSeparator(ParagraphSeparator::div) {}
 
 HTMLEditor::~HTMLEditor() {
-  glean::htmleditors::with_beforeinput_listeners
-      .EnumGet(static_cast<glean::htmleditors::WithBeforeinputListenersLabel>(
-          MayHaveBeforeInputEventListenersForTelemetry() ? 1 : 0))
-      .Add();
-  glean::htmleditors::overridden_by_beforeinput_listeners
-      .EnumGet(static_cast<
-               glean::htmleditors::OverriddenByBeforeinputListenersLabel>(
-          mHasBeforeInputBeenCanceled ? 1 : 0))
-      .Add();
-  glean::htmleditors::with_mutation_observers_without_beforeinput_listeners
-      .EnumGet(static_cast<
-               glean::htmleditors::
-                   WithMutationObserversWithoutBeforeinputListenersLabel>(
-          !MayHaveBeforeInputEventListenersForTelemetry() &&
-                  MutationObserverHasObservedNodeForTelemetry()
-              ? 1
-              : 0))
-      .Add();
-
   mPendingStylesToApplyToNewContent = nullptr;
 
   if (mDisabledLinkHandling) {
@@ -296,6 +277,7 @@ NS_IMPL_CYCLE_COLLECTION_CLASS(HTMLEditor)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN_INHERITED(HTMLEditor, EditorBase)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mPendingStylesToApplyToNewContent)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mComposerCommandsUpdater)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mSelectedRangeForTopLevelEditSubAction)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mChangedRangeForTopLevelEditSubAction)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mPaddingBRElementForEmptyEditor)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mLastCollapsibleWhiteSpaceAppendedTextNode)
@@ -305,6 +287,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INHERITED(HTMLEditor, EditorBase)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mPendingStylesToApplyToNewContent)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mComposerCommandsUpdater)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mSelectedRangeForTopLevelEditSubAction)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mChangedRangeForTopLevelEditSubAction)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mPaddingBRElementForEmptyEditor)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLastCollapsibleWhiteSpaceAppendedTextNode)
@@ -478,17 +461,22 @@ void HTMLEditor::PreDestroy() {
   PreDestroyInternal();
 }
 
-bool HTMLEditor::IsStyleEditable() const {
-  if (IsInDesignMode()) {
-    return true;
-  }
+bool HTMLEditor::IsStyleEditable(const Element* aEditingHost) const {
   if (IsPlaintextMailComposer()) {
     return false;
   }
-  const Element* const editingHost = ComputeEditingHost(LimitInBodyElement::No);
+  if (IsInDesignMode()) {
+    return true;
+  }
+  const Element* const editingHost =
+      aEditingHost ? aEditingHost : ComputeEditingHost(LimitInBodyElement::No);
   // Let's return true if there is no focused editing host for the backward
   // compatibility.
-  return !editingHost || !editingHost->IsContentEditablePlainTextOnly();
+  if (!editingHost) {
+    return true;
+  }
+  return !editingHost->IsContentEditablePlainTextOnly() &&
+         !editingHost->HasFlag(ELEMENT_HAS_EDIT_CONTEXT);
 }
 
 NS_IMETHODIMP HTMLEditor::GetDocumentCharacterSet(nsACString& aCharacterSet) {
@@ -550,9 +538,9 @@ NS_IMETHODIMP HTMLEditor::SetDocumentCharacterSet(
           [&aCharacterSet](HTMLEditor&, Element& aMetaElement,
                            const EditorDOMPoint&) {
             MOZ_ASSERT(!aMetaElement.IsInComposedDoc());
-            DebugOnly<nsresult> rvIgnored =
-                aMetaElement.SetAttr(kNameSpaceID_None, nsGkAtoms::httpEquiv,
-                                     u"Content-Type"_ns, false);
+            DebugOnly<nsresult> rvIgnored = aMetaElement.SetAttr(
+                kNameSpaceID_None, nsGkAtoms::httpEquiv, u"Content-Type"_ns,
+                false, IsKnownNewAttr::Yes);
             NS_WARNING_ASSERTION(
                 NS_SUCCEEDED(rvIgnored),
                 "Element::SetAttr(nsGkAtoms::httpEquiv, \"Content-Type\", "
@@ -561,7 +549,7 @@ NS_IMETHODIMP HTMLEditor::SetDocumentCharacterSet(
                 aMetaElement.SetAttr(kNameSpaceID_None, nsGkAtoms::content,
                                      u"text/html;charset="_ns +
                                          NS_ConvertASCIItoUTF16(aCharacterSet),
-                                     false);
+                                     false, IsKnownNewAttr::Yes);
             NS_WARNING_ASSERTION(
                 NS_SUCCEEDED(rvIgnored),
                 nsPrintfCString(
@@ -589,15 +577,15 @@ bool HTMLEditor::UpdateMetaCharsetWithTransaction(
     return false;
   }
 
-  for (uint32_t i = 0; i < metaElementList->Length(true); ++i) {
+  for (uint32_t i = 0; i < metaElementList->Length(); ++i) {
     RefPtr<Element> metaElement = metaElementList->Item(i);
     MOZ_ASSERT(metaElement);
 
     nsAutoString currentValue;
     metaElement->GetAttr(nsGkAtoms::httpEquiv, currentValue);
 
-    if (!FindInReadable(u"content-type"_ns, currentValue,
-                        nsCaseInsensitiveStringComparator)) {
+    // XXX: Should this use AsciiCaseInsensitive?
+    if (!CaseInsensitiveFindInReadable(u"content-type"_ns, currentValue)) {
       continue;
     }
 
@@ -607,8 +595,7 @@ bool HTMLEditor::UpdateMetaCharsetWithTransaction(
     nsAString::const_iterator originalStart, start, end;
     originalStart = currentValue.BeginReading(start);
     currentValue.EndReading(end);
-    if (!FindInReadable(charsetEquals, start, end,
-                        nsCaseInsensitiveStringComparator)) {
+    if (!CaseInsensitiveFindInReadable(charsetEquals, start, end)) {
       continue;
     }
 
@@ -662,6 +649,20 @@ NS_IMETHODIMP HTMLEditor::NotifySelectionChanged(Document* aDocument,
     }
   }
 
+  if (mHasFocus) {
+    if (RefPtr focusedElement = GetFocusedElement()) {
+      // Selection may have moved into/out of contenteditable=false, so
+      // we should update IME state to reflect that.
+      auto newStateOrError = GetPreferredIMEState();
+      NS_WARNING_ASSERTION(newStateOrError.isOk(),
+                           "EditorBase::GetPreferredIMEState() failed");
+      if (MOZ_LIKELY(newStateOrError.isOk())) {
+        IMEStateManager::UpdateIMEState(newStateOrError.unwrap(),
+                                        focusedElement, *this);
+      }
+    }
+  }
+
   if (mComposerCommandsUpdater) {
     RefPtr<ComposerCommandsUpdater> updater = mComposerCommandsUpdater;
     updater->OnSelectionChange();
@@ -688,6 +689,48 @@ void HTMLEditor::UpdateRootElement() {
     }
     // else leave it null, for lack of anything better.
   }
+}
+
+static bool ShouldHandleFocusOn(const nsINode* aNode) {
+  if (!aNode) {
+    // Don't handle the window level focus event.
+    return false;
+  }
+  if (aNode->IsDocument()) {
+    if (!aNode->IsInDesignMode()) {
+      return false;
+    }
+  } else if (!aNode->IsContent()) {
+    return false;
+  }
+  return true;
+}
+
+// static
+void HTMLEditor::WillFocusNode(PresShell& aPresShell, nsINode* aNode) {
+  if (!ShouldHandleFocusOn(aNode)) {
+    return;
+  }
+  const RefPtr<HTMLEditor> htmlEditor =
+      nsContentUtils::GetHTMLEditor(aPresShell.GetPresContext());
+  if (!htmlEditor) {
+    return;
+  }
+  DebugOnly<nsresult> rv = htmlEditor->OnFocus(*aNode);
+  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                       "HTMLEditor::OnFocus() failed, but ignore");
+}
+
+// static
+void HTMLEditor::WillBlurNode(PresShell& aPresShell, nsINode* aNode) {
+  const RefPtr<HTMLEditor> htmlEditor =
+      nsContentUtils::GetHTMLEditor(aPresShell.GetPresContext());
+  if (!htmlEditor) {
+    return;
+  }
+  DebugOnly<nsresult> rv = htmlEditor->OnBlur(aNode);
+  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                       "HTMLEditor::OnBlur() failed, but ignore");
 }
 
 nsresult HTMLEditor::FocusedElementOrDocumentBecomesEditable(
@@ -727,11 +770,11 @@ nsresult HTMLEditor::FocusedElementOrDocumentBecomesEditable(
       if (textControlElement &&
           textControlElement->IsSingleLineTextControlOrTextArea()) {
         // Let's emulate blur first.
+        mHasFocus = false;
         DebugOnly<nsresult> rv = FinalizeSelection();
         NS_WARNING_ASSERTION(
             NS_SUCCEEDED(rv),
             "HTMLEditor::FinalizeSelection() failed, but ignored");
-        mHasFocus = false;
         mIsInDesignMode = false;
       }
       IMEStateManager::UpdateIMEState(newStateOrError.unwrap(), focusedElement,
@@ -774,7 +817,7 @@ nsresult HTMLEditor::FocusedElementOrDocumentBecomesEditable(
 
 nsresult HTMLEditor::OnFocus(const nsINode& aOriginalEventTargetNode) {
   MOZ_LOG(gHTMLEditorFocusLog, LogLevel::Info,
-          ("%s(aOriginalEventTarget=%s): mIsInDesignMode=%s, "
+          ("%s(aOriginalEventTargetNode=%s): mIsInDesignMode=%s, "
            "aOriginalEventTargetNode.IsInDesignMode()=%s",
            __FUNCTION__, ToString(RefPtr{&aOriginalEventTargetNode}).c_str(),
            mIsInDesignMode ? "true" : "false",
@@ -791,19 +834,48 @@ nsresult HTMLEditor::OnFocus(const nsINode& aOriginalEventTargetNode) {
     return NS_ERROR_FAILURE;
   }
 
+  mHasFocus = true;
   nsresult rv = EditorBase::OnFocus(aOriginalEventTargetNode);
   if (NS_FAILED(rv)) {
+    mHasFocus = false;
     NS_WARNING("EditorBase::OnFocus() failed");
     return rv;
   }
-  mHasFocus = true;
   mIsInDesignMode = aOriginalEventTargetNode.IsInDesignMode();
   if (StaticPrefs::dom_editcontext_enabled() && EditContext::IsAnyAttached()) {
     // Active EditContext may have changed
-    aOriginalEventTargetNode.OwnerDoc()->UpdateTextEditContext();
+    RefPtr doc = aOriginalEventTargetNode.OwnerDoc();
+    doc->UpdateTextEditContext();
   }
 
   return NS_OK;
+}
+
+void HTMLEditor::PostHandleFocusEvent(const nsINode& aFocusEventTargetNode) {
+  if (!ShouldHandleFocusOn(&aFocusEventTargetNode)) {
+    return;
+  }
+
+  MOZ_LOG(
+      gHTMLEditorFocusLog, LogLevel::Info,
+      ("%s(aFocusEvent={ GetOriginalDOMEventTarget()=%s }): "
+       "mIsInDesignMode=%s, "
+       "aOriginalEventTargetNode.IsInDesignMode()=%s, mHasFocus=%s, "
+       "GetFocusedElement()=%s",
+       __FUNCTION__, ToString(RefPtr{&aFocusEventTargetNode}).c_str(),
+       mIsInDesignMode ? "true" : "false",
+       aFocusEventTargetNode.IsInDesignMode() ? "true" : "false",
+       TrueOrFalse(mHasFocus), ToString(RefPtr{GetFocusedElement()}).c_str()));
+
+  if (!CanKeepHandlingFocusEvent(aFocusEventTargetNode)) {
+    return;
+  }
+
+  AutoEditActionDataSetter editActionData(*this, EditAction::eNotEditing);
+  if (NS_WARN_IF(!editActionData.CanHandle())) [[unlikely]] {
+    return;
+  }
+  return EditorBase::PostHandleFocusEvent(aFocusEventTargetNode);
 }
 
 nsresult HTMLEditor::FocusedElementOrDocumentBecomesNotEditable(
@@ -830,10 +902,10 @@ nsresult HTMLEditor::FocusedElementOrDocumentBecomesNotEditable(
     }
 
     // Let's emulate blur first.
+    aHTMLEditor->mHasFocus = false;
     nsresult rv = aHTMLEditor->FinalizeSelection();
     NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                          "HTMLEditor::FinalizeSelection() failed");
-    aHTMLEditor->mHasFocus = false;
     aHTMLEditor->mIsInDesignMode = false;
 
     if (StaticPrefs::dom_editcontext_enabled() &&
@@ -926,15 +998,16 @@ nsresult HTMLEditor::OnBlur(const EventTarget* aEventTarget) {
     return NS_OK;
   }
 
+  mHasFocus = false;
   nsresult rv = FinalizeSelection();
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "EditorBase::FinalizeSelection() failed");
   mIsInDesignMode = false;
-  mHasFocus = false;
   if (StaticPrefs::dom_editcontext_enabled() && EditContext::IsAnyAttached() &&
       eventTargetAsElement) {
     // Active EditContext may have changed
-    eventTargetAsElement->OwnerDoc()->UpdateTextEditContext();
+    RefPtr doc = eventTargetAsElement->OwnerDoc();
+    doc->UpdateTextEditContext();
   }
 
   return rv;
@@ -973,6 +1046,23 @@ bool HTMLEditor::EntireDocumentIsEditable() const {
   return document && document->GetDocumentElement() &&
          (document->GetDocumentElement()->IsEditable() ||
           (document->GetBody() && document->GetBody()->IsEditable()));
+}
+
+dom::EditContext* HTMLEditor::ComputeEditContext() const {
+  if (!StaticPrefs::dom_editcontext_enabled() ||
+      !EditContext::IsAnyAttached()) {
+    return nullptr;
+  }
+  Document* document = GetDocument();
+  if (!document) {
+    return nullptr;
+  }
+  return document->GetActiveEditContext();
+}
+
+bool HTMLEditor::IsFiringTextUpdate() const {
+  EditContext* editContext = GetEditActionEditContext();
+  return editContext && editContext->IsFiringTextUpdate();
 }
 
 void HTMLEditor::CreateEventListeners() {
@@ -1097,7 +1187,7 @@ void HTMLEditor::InitializeSelectionAncestorLimit(
   bool tryToCollapseSelectionAtFirstEditableNode = true;
   if (SelectionRef().RangeCount() == 1 && SelectionRef().IsCollapsed()) {
     Element* editingHost = ComputeEditingHost();
-    const nsRange* range = SelectionRef().GetRangeAt(0);
+    const dom::Range* range = SelectionRef().GetRangeAt(0);
     if (range->GetStartContainer() == editingHost && !range->StartOffset()) {
       // JS or user operation has already collapsed selection at start of
       // the editing host.  So, we don't need to try to change selection
@@ -1144,7 +1234,7 @@ nsresult HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(
   // start of the editing host, we shouldn't reset selection.  E.g., window
   // is activated when the editor had focus before inactivated.
   if (aIgnoreIfSelectionInEditingHost && SelectionRef().RangeCount() == 1) {
-    const nsRange* range = SelectionRef().GetRangeAt(0);
+    const dom::Range* range = SelectionRef().GetRangeAt(0);
     if (!range->Collapsed() ||
         range->GetStartContainer() != editingHost.get() ||
         range->StartOffset()) {
@@ -1491,7 +1581,7 @@ nsresult HTMLEditor::HandleKeyPressEvent(WidgetKeyboardEvent* aKeyboardEvent) {
   if (!StaticPrefs::dom_event_keypress_dispatch_once_per_surrogate_pair() &&
       !StaticPrefs::dom_event_keypress_key_allow_lone_surrogate() &&
       aKeyboardEvent->mKeyValue.IsEmpty() &&
-      IS_SURROGATE(aKeyboardEvent->mCharCode)) {
+      mozilla::IsSurrogate(aKeyboardEvent->mCharCode)) {
     return NS_OK;
   }
   nsAutoString str(aKeyboardEvent->mKeyValue);
@@ -1725,12 +1815,22 @@ Result<EditActionResult, nsresult> HTMLEditor::HandleTabKeyPressInTable(
     return Err(NS_ERROR_FAILURE);
   }
   // ...so that we can ask for first cell in that row...
-  cell = GetTableCellElementAt(*tblElement, row, 0);
+  const RefPtr<Element> firstEditableRow = [&]() -> Element* {
+    uint32_t colIndex = 0;
+    while (Element* cellInTheRow = GetMaybeGeneratedTableCellElementAt(
+               *tblElement, row, colIndex++)) {
+      if (HTMLEditUtils::IsSimplyEditableNode(*cellInTheRow)) {
+        MOZ_ASSERT(!cellInTheRow->IsInNativeAnonymousSubtree());
+        return cellInTheRow;
+      }
+    }
+    return nullptr;
+  }();
   // ...and then set selection there.  (Note that normally you should use
   // CollapseSelectionToDeepestNonTableFirstChild(), but we know cell is an
   // empty new cell, so this works fine)
-  if (cell) {
-    nsresult rv = CollapseSelectionToStartOf(*cell);
+  if (firstEditableRow) {
+    nsresult rv = CollapseSelectionToStartOf(*firstEditableRow);
     if (NS_FAILED(rv)) {
       NS_WARNING("EditorBase::CollapseSelectionToStartOf() failed");
       return Err(NS_ERROR_EDITOR_DESTROYED);
@@ -2167,11 +2267,11 @@ nsresult HTMLEditor::AppendContentToSelectionAsRange(nsIContent& aContent) {
     return NS_ERROR_FAILURE;
   }
 
-  RefPtr<nsRange> range = nsRange::Create(
+  RefPtr<dom::Range> range = dom::Range::Create(
       atContent.ToRawRangeBoundary(),
       atContent.NextPoint().ToRawRangeBoundary(), IgnoreErrors());
   if (NS_WARN_IF(!range)) {
-    NS_WARNING("nsRange::Create() failed");
+    NS_WARNING("Range::Create() failed");
     return NS_ERROR_FAILURE;
   }
 
@@ -2216,7 +2316,7 @@ nsresult HTMLEditor::FormatBlockAsAction(const nsAString& aParagraphFormat,
 
   const RefPtr<Element> editingHost =
       ComputeEditingHost(LimitInBodyElement::No);
-  if (!editingHost || editingHost->IsContentEditablePlainTextOnly()) {
+  if (!editingHost || !IsStyleEditable(editingHost)) {
     return NS_SUCCESS_DOM_NO_OPERATION;
   }
 
@@ -2269,7 +2369,7 @@ nsresult HTMLEditor::SetParagraphStateAsAction(
 
   const RefPtr<Element> editingHost =
       ComputeEditingHost(LimitInBodyElement::No);
-  if (!editingHost || editingHost->IsContentEditablePlainTextOnly()) {
+  if (!editingHost || !IsStyleEditable(editingHost)) {
     return NS_SUCCESS_DOM_NO_OPERATION;
   }
 
@@ -2433,7 +2533,7 @@ nsresult HTMLEditor::GetCSSBackgroundColorState(
   // the default background color is transparent
   aOutColor.AssignLiteral("transparent");
 
-  RefPtr<const nsRange> firstRange = SelectionRef().GetRangeAt(0);
+  RefPtr<const dom::Range> firstRange = SelectionRef().GetRangeAt(0);
   if (NS_WARN_IF(!firstRange)) {
     return NS_ERROR_FAILURE;
   }
@@ -2719,7 +2819,7 @@ nsresult HTMLEditor::MakeOrChangeListAsAction(
 
   const RefPtr<Element> editingHost =
       ComputeEditingHost(LimitInBodyElement::No);
-  if (!editingHost || editingHost->IsContentEditablePlainTextOnly()) {
+  if (!editingHost || !IsStyleEditable(editingHost)) {
     return NS_SUCCESS_DOM_NO_OPERATION;
   }
 
@@ -2955,7 +3055,7 @@ nsresult HTMLEditor::IndentAsAction(nsIPrincipal* aPrincipal) {
 
   const RefPtr<Element> editingHost =
       ComputeEditingHost(LimitInBodyElement::No);
-  if (!editingHost || editingHost->IsContentEditablePlainTextOnly()) {
+  if (!editingHost || !IsStyleEditable(editingHost)) {
     return NS_SUCCESS_DOM_NO_OPERATION;
   }
 
@@ -2987,7 +3087,7 @@ nsresult HTMLEditor::OutdentAsAction(nsIPrincipal* aPrincipal) {
 
   const RefPtr<Element> editingHost =
       ComputeEditingHost(LimitInBodyElement::No);
-  if (!editingHost || editingHost->IsContentEditablePlainTextOnly()) {
+  if (!editingHost || !IsStyleEditable(editingHost)) {
     return NS_SUCCESS_DOM_NO_OPERATION;
   }
 
@@ -3018,7 +3118,7 @@ nsresult HTMLEditor::AlignAsAction(const nsAString& aAlignType,
 
   const RefPtr<Element> editingHost =
       ComputeEditingHost(LimitInBodyElement::No);
-  if (!editingHost || editingHost->IsContentEditablePlainTextOnly()) {
+  if (!editingHost || !IsStyleEditable(editingHost)) {
     return NS_SUCCESS_DOM_NO_OPERATION;
   }
 
@@ -3207,7 +3307,7 @@ already_AddRefed<Element> HTMLEditor::GetSelectedElement(const nsAtom* aTagName,
   bool isLinkTag = aTagName && IsLinkTag(*aTagName);
   bool isNamedAnchorTag = aTagName && IsNamedAnchorTag(*aTagName);
 
-  RefPtr<nsRange> firstRange = SelectionRef().GetRangeAt(0);
+  RefPtr<dom::Range> firstRange = SelectionRef().GetRangeAt(0);
   MOZ_ASSERT(firstRange);
 
   const RangeBoundary& startRef = firstRange->StartRef();
@@ -3628,8 +3728,7 @@ nsresult HTMLEditor::InsertLinkAroundSelectionAsAction(
     return NS_ERROR_FAILURE;
   }
 
-  if (IsPlaintextMailComposer() ||
-      editingHost->IsContentEditablePlainTextOnly()) {
+  if (!IsStyleEditable(editingHost)) {
     return NS_SUCCESS_DOM_NO_OPERATION;
   }
 
@@ -3922,11 +4021,12 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteTextWithTransaction(
 }
 
 Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
-    dom::Text& aTextNode, const ReplaceWhiteSpacesData& aData) {
+    dom::Text& aTextNode, const ReplaceWhiteSpacesData& aData,
+    InsertTextFor aPurpose) {
   Result<InsertTextResult, nsresult> insertTextResultOrError =
       ReplaceTextWithTransaction(aTextNode, aData.mReplaceStartOffset,
-                                 aData.ReplaceLength(),
-                                 aData.mNormalizedString);
+                                 aData.ReplaceLength(), aData.mNormalizedString,
+                                 aPurpose);
   if (MOZ_UNLIKELY(insertTextResultOrError.isErr()) ||
       aData.mNewOffsetAfterReplace > aTextNode.TextDataLength()) {
     return insertTextResultOrError;
@@ -3940,7 +4040,7 @@ Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
 
 Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
     Text& aTextNode, uint32_t aOffset, uint32_t aLength,
-    const nsAString& aStringToInsert) {
+    const nsAString& aStringToInsert, InsertTextFor aPurpose) {
   MOZ_ASSERT(IsEditActionDataAvailable());
   MOZ_ASSERT(aLength > 0 || !aStringToInsert.IsEmpty());
 
@@ -3957,9 +4057,9 @@ Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
 
   if (!aLength) {
     Result<InsertTextResult, nsresult> insertTextResult =
-        InsertTextWithTransaction(aStringToInsert,
-                                  EditorDOMPoint(&aTextNode, aOffset),
-                                  InsertTextTo::ExistingTextNodeIfAvailable);
+        InsertTextWithTransaction(
+            aStringToInsert, EditorDOMPoint(&aTextNode, aOffset),
+            InsertTextTo::ExistingTextNodeIfAvailable, aPurpose);
     NS_WARNING_ASSERTION(insertTextResult.isOk(),
                          "HTMLEditor::InsertTextWithTransaction() failed");
     return insertTextResult;
@@ -4043,18 +4143,18 @@ Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
 Result<InsertTextResult, nsresult>
 HTMLEditor::InsertOrReplaceTextWithTransaction(
     const EditorDOMPoint& aPointToInsert,
-    const NormalizedStringToInsertText& aData) {
+    const NormalizedStringToInsertText& aData, InsertTextFor aPurpose) {
   MOZ_ASSERT(aPointToInsert.IsInContentNodeAndValid());
   MOZ_ASSERT_IF(aData.ReplaceLength(), aPointToInsert.IsInTextNode());
 
   Result<InsertTextResult, nsresult> insertTextResultOrError =
-      !aData.ReplaceLength()
+      !aData.ReplaceLength() || NS_WARN_IF(!aPointToInsert.IsInTextNode())
           ? InsertTextWithTransaction(aData.mNormalizedString, aPointToInsert,
-                                      InsertTextTo::SpecifiedPoint)
+                                      InsertTextTo::SpecifiedPoint, aPurpose)
           : ReplaceTextWithTransaction(
                 MOZ_KnownLive(*aPointToInsert.ContainerAs<Text>()),
                 aData.mReplaceStartOffset, aData.ReplaceLength(),
-                aData.mNormalizedString);
+                aData.mNormalizedString, aPurpose);
   if (MOZ_UNLIKELY(insertTextResultOrError.isErr())) {
     NS_WARNING(!aData.ReplaceLength()
                    ? "HTMLEditor::InsertTextWithTransaction() failed"
@@ -4093,7 +4193,7 @@ HTMLEditor::InsertOrReplaceTextWithTransaction(
 
 Result<InsertTextResult, nsresult> HTMLEditor::InsertTextWithTransaction(
     const nsAString& aStringToInsert, const EditorDOMPoint& aPointToInsert,
-    InsertTextTo aInsertTextTo) {
+    InsertTextTo aInsertTextTo, InsertTextFor aPurpose) {
   if (NS_WARN_IF(!aPointToInsert.IsSet())) {
     return Err(NS_ERROR_INVALID_ARG);
   }
@@ -4105,7 +4205,7 @@ Result<InsertTextResult, nsresult> HTMLEditor::InsertTextWithTransaction(
   }
 
   return EditorBase::InsertTextWithTransaction(aStringToInsert, aPointToInsert,
-                                               aInsertTextTo);
+                                               aInsertTextTo, aPurpose);
 }
 
 Result<EditorDOMPoint, nsresult> HTMLEditor::PrepareToInsertLineBreak(
@@ -4349,23 +4449,6 @@ nsresult HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak(
   MOZ_ASSERT(aNextOrAfterModifiedPoint.IsInContentNode());
   MOZ_ASSERT(aNextOrAfterModifiedPoint.IsSetAndValid());
 
-  // If the point is in a mailcite in plaintext mail composer (it is a <span>
-  // styled as block), we should not treat its padding <br> as unnecessary
-  // because it's required by the serializer to give next content of the
-  // mailcite has its own line.
-  if (IsPlaintextMailComposer()) {
-    const Element* const blockElement =
-        HTMLEditUtils::GetInclusiveAncestorElement(
-            *aNextOrAfterModifiedPoint.ContainerAs<nsIContent>(),
-            HTMLEditUtils::ClosestEditableBlockElement,
-            BlockInlineCheck::UseComputedDisplayStyle);
-    if (blockElement && HTMLEditUtils::IsMailCiteElement(*blockElement) &&
-        HTMLEditUtils::IsInlineContent(*blockElement,
-                                       BlockInlineCheck::UseHTMLDefaultStyle)) {
-      return NS_OK;
-    }
-  }
-
   const bool isWhiteSpacePreformatted = EditorUtils::IsWhiteSpacePreformatted(
       *aNextOrAfterModifiedPoint.ContainerAs<nsIContent>());
   const DebugOnly<bool> isNewLinePreformatted =
@@ -4374,26 +4457,22 @@ nsresult HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak(
 
   const WSScanResult nextThing =
       HTMLEditUtils::ScanInclusiveNextThingWithIgnoringUnnecessaryLineBreak(
-          aNextOrAfterModifiedPoint, aPaddingForEmptyBlock, aEditingHost);
+          aNextOrAfterModifiedPoint,
+          aPaddingForEmptyBlock == PaddingForEmptyBlock::Unnecessary
+              ? TreatAsUnnecessaryLineBreak{LineBreakFor::PaddingForEmptyBlock}
+              : TreatAsUnnecessaryLineBreak{},
+          aEditingHost);
   const Maybe<EditorLineBreak>& unnecessaryLineBreak =
       nextThing.MaybeIgnoredLineBreak();
   if (unnecessaryLineBreak.isNothing() ||
       !unnecessaryLineBreak->IsInclusiveDescendantOf(aEditingHost) ||
-      !unnecessaryLineBreak->IsDeletableFromComposedDoc()) [[likely]] {
+      !unnecessaryLineBreak->IsDeletableFromComposedDoc() ||
+      (IsPlaintextMailComposer() &&
+       nextThing.IgnoredLineBreakIsRequiredInPlaintextMailComposer()))
+      [[likely]] {
     return NS_OK;
   }
   if (unnecessaryLineBreak->IsHTMLBRElement()) {
-    // If the found unnecessary <br> is a preceding one of a mailcite which is a
-    // <span> styled as block, we need to preserve the <br> element for the
-    // serializer to cause a line break before the mailcite.
-    if (IsPlaintextMailComposer()) {
-      if (nextThing.ReachedOtherBlockElement() &&
-          HTMLEditUtils::IsMailCiteElement(*nextThing.ElementPtr()) &&
-          HTMLEditUtils::IsInlineContent(
-              *nextThing.ElementPtr(), BlockInlineCheck::UseHTMLDefaultStyle)) {
-        return NS_OK;
-      }
-    }
     // If the invisible break is a placeholder of ancestor inline elements, we
     // should not delete it to allow users to insert text with the format
     // specified by them.
@@ -4598,9 +4677,9 @@ HTMLEditor::ReplaceContainerWithTransactionInternal(
     MOZ_ASSERT(&aAttribute == nsGkAtoms::_empty);
     CloneAttributesWithTransaction(*newContainer, aOldContainer);
   } else if (&aAttribute != nsGkAtoms::_empty) {
-    nsresult rv = newContainer->SetAttr(kNameSpaceID_None,
-                                        const_cast<nsAtom*>(&aAttribute),
-                                        aAttributeValue, true);
+    nsresult rv = newContainer->SetAttr(
+        kNameSpaceID_None, const_cast<nsAtom*>(&aAttribute), aAttributeValue,
+        true, IsKnownNewAttr::Yes);
     if (NS_FAILED(rv)) {
       NS_WARNING("Element::SetAttr() failed");
       return Err(NS_ERROR_FAILURE);
@@ -4818,6 +4897,13 @@ nsresult HTMLEditor::SelectAllInternal() {
     if (MOZ_UNLIKELY(!computedSelectionRootContent->IsElement())) {
       return computedSelectionRootContent;
     }
+    // GetSelectionRootContent() returns shadow host element if selection is in
+    // a shadow in the focused editing host. Then, we should select all content
+    // in the shadow root rather than the host.
+    if (ShadowRoot* const shadowRoot =
+            computedSelectionRootContent->GetShadowRootForSelection()) {
+      return shadowRoot;
+    }
     return GetBodyElementIfElementIsParentOfHTMLBody(
         *computedSelectionRootContent->AsElement());
   }();
@@ -4875,7 +4961,7 @@ bool HTMLEditor::SetCaretInTableCell(Element* aElement) {
  * Uses HTMLEditor::JoinNodesWithTransaction() so action is undoable.
  * Should be called within the context of a batch transaction.
  */
-nsresult HTMLEditor::CollapseAdjacentTextNodes(nsRange& aRange) {
+nsresult HTMLEditor::CollapseAdjacentTextNodes(dom::Range& aRange) {
   AutoTransactionsConserveSelection dontChangeMySelection(*this);
 
   // we can't actually do anything during iteration, so store the text nodes in
@@ -5279,7 +5365,7 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
   AutoTArray<SavedRange, 10> savedRanges;
   for (SelectionType selectionType : kPresentSelectionTypes) {
     SavedRange savingRange;
-    savingRange.mSelection = GetSelection(selectionType);
+    savingRange.mSelection = GetExistingSelection(selectionType);
     if (NS_WARN_IF(!savingRange.mSelection &&
                    selectionType == SelectionType::eNormal)) {
       return Err(NS_ERROR_FAILURE);
@@ -5290,7 +5376,7 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
     }
 
     for (uint32_t j : IntegerRange(savingRange.mSelection->RangeCount())) {
-      const nsRange* r = savingRange.mSelection->GetRangeAt(j);
+      const dom::Range* r = savingRange.mSelection->GetRangeAt(j);
       MOZ_ASSERT(r);
       MOZ_ASSERT(r->IsPositioned());
       // XXX Looks like that SavedRange should have mStart and mEnd which
@@ -5339,17 +5425,18 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
                            "Text::SubstringData() failed, but ignored");
       error.SuppressException();
 
-      // XXX This call may destroy us.
-      DoDeleteText(MOZ_KnownLive(*originalTextNode), cutStartOffset, cutLength,
-                   error);
-      NS_WARNING_ASSERTION(!error.Failed(),
-                           "EditorBase::DoDeleteText() failed, but ignored");
-      error.SuppressException();
-
-      // XXX This call may destroy us.
-      DoSetText(MOZ_KnownLive(*newTextNode), movingText, error);
-      NS_WARNING_ASSERTION(!error.Failed(),
-                           "EditorBase::DoSetText() failed, but ignored");
+      nsresult rvDeleteText = DoDeleteText(MOZ_KnownLive(*originalTextNode),
+                                           cutStartOffset, cutLength);
+      // To avoid dataloss, we should keep setting to the new node.
+      nsresult rvSetText = DoSetText(MOZ_KnownLive(*newTextNode), movingText);
+      if (NS_FAILED(rvDeleteText)) [[unlikely]] {
+        NS_WARNING("EditorBase::DoDeleteText() failed");
+        return rvDeleteText;
+      }
+      if (NS_FAILED(rvSetText)) [[unlikely]] {
+        NS_WARNING("EditorBase::DoSetText() failed");
+        return rvSetText;
+      }
       return NS_OK;
     }
 
@@ -5457,11 +5544,11 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
     AdjustDOMPoint(savedRange.mStartContainer, savedRange.mStartOffset);
     AdjustDOMPoint(savedRange.mEndContainer, savedRange.mEndOffset);
 
-    RefPtr<nsRange> newRange =
-        nsRange::Create(savedRange.mStartContainer, savedRange.mStartOffset,
-                        savedRange.mEndContainer, savedRange.mEndOffset, error);
+    RefPtr<dom::Range> newRange = dom::Range::Create(
+        savedRange.mStartContainer, savedRange.mStartOffset,
+        savedRange.mEndContainer, savedRange.mEndOffset, error);
     if (MOZ_UNLIKELY(error.Failed())) {
-      NS_WARNING("nsRange::Create() failed");
+      NS_WARNING("Range::Create() failed");
       return Err(error.StealNSResult());
     }
     // The `MOZ_KnownLive` annotation is only necessary because of a bug
@@ -5632,7 +5719,7 @@ nsresult HTMLEditor::DoJoinNodes(nsIContent& aContentToKeep,
     EditorRawDOMPoint atNodeToKeep(&aContentToKeep);
     for (SelectionType selectionType : kPresentSelectionTypes) {
       SavedRange savingRange;
-      savingRange.mSelection = GetSelection(selectionType);
+      savingRange.mSelection = GetExistingSelection(selectionType);
       if (selectionType == SelectionType::eNormal) {
         if (NS_WARN_IF(!savingRange.mSelection)) {
           return NS_ERROR_FAILURE;
@@ -5645,7 +5732,7 @@ nsresult HTMLEditor::DoJoinNodes(nsIContent& aContentToKeep,
       const uint32_t rangeCount = savingRange.mSelection->RangeCount();
       for (const uint32_t j : IntegerRange(rangeCount)) {
         MOZ_ASSERT(savingRange.mSelection->RangeCount() == rangeCount);
-        const RefPtr<nsRange> r = savingRange.mSelection->GetRangeAt(j);
+        const RefPtr<dom::Range> r = savingRange.mSelection->GetRangeAt(j);
         MOZ_ASSERT(r);
         MOZ_ASSERT(r->IsPositioned());
         savingRange.mStartContainer = r->GetStartContainer();
@@ -5700,15 +5787,13 @@ nsresult HTMLEditor::DoJoinNodes(nsIContent& aContentToKeep,
       }
       // Even if we've already destroyed, let's update aContentToKeep for
       // avoiding a dataloss bug.
-      IgnoredErrorResult ignoredError;
-      DoInsertText(MOZ_KnownLive(*aContentToKeep.AsText()),
-                   aContentToKeep.AsText()->TextDataLength(), rightText,
-                   ignoredError);
-      if (NS_WARN_IF(Destroyed())) {
-        return NS_ERROR_EDITOR_DESTROYED;
+      nsresult rv =
+          DoInsertText(MOZ_KnownLive(*aContentToKeep.AsText()),
+                       aContentToKeep.AsText()->TextDataLength(), rightText);
+      if (NS_FAILED(rv)) [[unlikely]] {
+        NS_WARNING("EditorBase::DoSetText() failed");
+        return rv;
       }
-      NS_WARNING_ASSERTION(!ignoredError.Failed(),
-                           "EditorBase::DoSetText() failed, but ignored");
       return NS_OK;
     }
     // Otherwise it's an interior node, so shuffle around the children.
@@ -5800,11 +5885,11 @@ nsresult HTMLEditor::DoJoinNodes(nsIContent& aContentToKeep,
     AdjustDOMPoint(savedRange.mStartContainer, savedRange.mStartOffset);
     AdjustDOMPoint(savedRange.mEndContainer, savedRange.mEndOffset);
 
-    const RefPtr<nsRange> newRange = nsRange::Create(
+    const RefPtr<dom::Range> newRange = dom::Range::Create(
         savedRange.mStartContainer, savedRange.mStartOffset,
         savedRange.mEndContainer, savedRange.mEndOffset, IgnoreErrors());
     if (!newRange) {
-      NS_WARNING("nsRange::Create() failed");
+      NS_WARNING("Range::Create() failed");
       return NS_ERROR_FAILURE;
     }
 
@@ -6429,7 +6514,7 @@ nsresult HTMLEditor::SetBlockBackgroundColorWithCSSAsSubAction(
 
   AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
   MOZ_ALWAYS_TRUE(selectionRanges.SaveAndTrackRanges(*this));
-  for (const OwningNonNull<nsRange>& domRange : selectionRanges.Ranges()) {
+  for (const OwningNonNull<dom::Range>& domRange : selectionRanges.Ranges()) {
     EditorDOMRange range(domRange);
     if (NS_WARN_IF(!range.IsPositioned())) {
       continue;
@@ -6877,7 +6962,7 @@ Element* HTMLEditor::GetSelectionContainerElement() const {
     MOZ_ASSERT(rangeCount, "If 0, Selection::IsCollapsed() should return true");
 
     if (rangeCount == 1) {
-      const nsRange* range = SelectionRef().GetRangeAt(0);
+      const dom::Range* range = SelectionRef().GetRangeAt(0);
 
       const RangeBoundary& startRef = range->StartRef();
       const RangeBoundary& endRef = range->EndRef();
@@ -6905,7 +6990,7 @@ Element* HTMLEditor::GetSelectionContainerElement() const {
     } else {
       for (const uint32_t i : IntegerRange(rangeCount)) {
         MOZ_ASSERT(SelectionRef().RangeCount() == rangeCount);
-        const nsRange* range = SelectionRef().GetRangeAt(i);
+        const dom::Range* range = SelectionRef().GetRangeAt(i);
         MOZ_ASSERT(range);
         nsINode* startContainer = range->GetStartContainer();
         if (!focusNode) {
@@ -7171,11 +7256,20 @@ Element* HTMLEditor::ComputeEditingHostInternal(
     if (aContent) {
       return aContent;
     }
+    // If an EditContext is active, always return its associated element.
+    // (The selection may be set in accessible content for <canvas>-based
+    //  EditContext for example, so we shouldn't look at it.)
+    if (EditContext* editContext = document->GetActiveEditContext()) {
+      MOZ_ASSERT(
+          editContext->GetAssociatedElement(),
+          "EditContext should not be active without an associated element.");
+      return editContext->GetAssociatedElement();
+    }
     // If there are selection ranges, let's look for their common ancestor's
     // editing host because selection ranges may be visible for users.
     nsIContent* selectionCommonAncestor = nullptr;
     for (uint32_t i : IntegerRange(SelectionRef().RangeCount())) {
-      nsRange* range = SelectionRef().GetRangeAt(i);
+      dom::Range* range = SelectionRef().GetRangeAt(i);
       MOZ_ASSERT(range);
       nsIContent* commonAncestor =
           nsIContent::FromNodeOrNull(range->GetCommonAncestorContainer(
@@ -7231,7 +7325,7 @@ Element* HTMLEditor::ComputeEditingHostInternal(
     return body && body->IsEditable() ? body : nullptr;
   }
 
-  if (NS_WARN_IF(!content)) {
+  if (!content) {
     return nullptr;
   }
 
@@ -7245,7 +7339,16 @@ Element* HTMLEditor::ComputeEditingHostInternal(
   // shouldn't touch native anonymous subtree so that return nullptr in such
   // case.
   if (MOZ_UNLIKELY(content->IsInNativeAnonymousSubtree())) {
-    return nullptr;
+    bool isInEditContextSubtree = false;
+    if (EditContext* editContext = document->GetActiveEditContext()) {
+      // If content is inside the EditContext anonymous subtree,
+      // then we don't want to return null here.
+      isInEditContextSubtree = content == &editContext->TextContainer() ||
+                               content == &editContext->TextNode();
+    }
+    if (!isInEditContextSubtree) {
+      return nullptr;
+    }
   }
 
   // Note that `Selection` can be in <input> or <textarea>.  In the case, we
@@ -7277,7 +7380,7 @@ void HTMLEditor::NotifyEditingHostMaybeChanged() {
   }
 
   // Compute current editing host.
-  Element* const editingHost = ComputeEditingHost();
+  const RefPtr<Element> editingHost = ComputeEditingHost();
   if (NS_WARN_IF(!editingHost)) {
     return;
   }
@@ -7474,7 +7577,28 @@ bool HTMLEditor::IsAcceptableInputEvent(WidgetGUIEvent* aGUIEvent) const {
 
 Result<widget::IMEState, nsresult> HTMLEditor::GetPreferredIMEState() const {
   // HTML editor don't prefer the CSS ime-mode because IE didn't do so too.
-  return IMEState{IsReadonly() ? IMEEnabled::Disabled : IMEEnabled::Enabled,
+  bool enableIME = [&]() {
+    if (ComputeEditContext()) {
+      // Always enable IME if EditContext is active, regardless of selection.
+      return true;
+    }
+    if (IsReadonly()) {
+      return false;
+    }
+    const Selection* selection = GetSelection();
+    if (NS_WARN_IF(!selection)) {
+      return false;
+    }
+    if (selection->RangeCount() == 0) {
+      return true;
+    }
+    // Don't show IME when first selection range is in a non-editable node.
+    // (Currently, first selection range determines whether input is allowed.)
+    const dom::Range* range = selection->GetRangeAt(0);
+    return range->IsPositioned() && range->GetStartContainer()->IsEditable() &&
+           range->GetEndContainer()->IsEditable();
+  }();
+  return IMEState{enableIME ? IMEEnabled::Enabled : IMEEnabled::Disabled,
                   IMEState::DONT_CHANGE_OPEN_STATE};
 }
 

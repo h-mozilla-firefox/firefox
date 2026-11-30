@@ -41,15 +41,15 @@ mailing address.
 
 #include <stddef.h>
 
-#include "imgFrame.h"
-#include "mozilla/EndianUtils.h"
+#include <algorithm>
+
 #include "RasterImage.h"
 #include "SurfacePipeFactory.h"
-
 #include "gfxColor.h"
 #include "gfxPlatform.h"
+#include "imgFrame.h"
+#include "mozilla/EndianUtils.h"
 #include "qcms.h"
-#include <algorithm>
 
 using namespace mozilla::gfx;
 
@@ -206,7 +206,8 @@ bool nsGIFDecoder2::CheckForTransparency(const OrientedIntRect& aFrameRect) {
 
 //******************************************************************************
 nsresult nsGIFDecoder2::BeginImageFrame(const OrientedIntRect& aFrameRect,
-                                        uint16_t aDepth, bool aIsInterlaced) {
+                                        uint16_t /*aDepth*/,
+                                        bool aIsInterlaced) {
   MOZ_ASSERT(HasSize());
 
   bool hasTransparency = CheckForTransparency(aFrameRect);
@@ -310,7 +311,7 @@ void nsGIFDecoder2::EndImageFrame() {
   // Reset graphic control extension parameters that we shouldn't reuse
   // between frames.
   mGIFStruct.delay_time = 0;
-  mGIFStruct.is_transparent = 0;
+  mGIFStruct.is_transparent = false;
   mGIFStruct.tpixel = 0;
   mGIFStruct.disposal_method = 0;
 

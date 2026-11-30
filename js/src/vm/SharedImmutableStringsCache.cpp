@@ -2,11 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "vm/SharedImmutableStringsCache-inl.h"
-
 #include "util/Text.h"
 #include "vm/MutexIDs.h"  // js::mutexid
 #include "vm/Runtime.h"   // JSRuntime
+
+#include "vm/SharedImmutableStringsCache-inl.h"
 
 namespace js {
 
@@ -70,7 +70,11 @@ SharedImmutableString::~SharedImmutableString() {
 
   box_->refcount--;
   if (box_->refcount == 0) {
-    box_->chars_.reset(nullptr);
+    SharedImmutableStringsCache::Hasher::Lookup lookup(
+        box_->hash(), box_->chars(), box_->length());
+    auto ptr = locked->set.lookup(lookup);
+    MOZ_RELEASE_ASSERT(ptr && ptr->get() == box_);
+    locked->set.remove(ptr);
   }
 }
 

@@ -18,6 +18,9 @@ add_setup(async () => {
 registerCleanupFunction(async () => {
   await SidebarController.toggleExpandOnHover(false);
   await SidebarController.waitUntilStable();
+  // Reset visibility so SidebarManager doesn't persist "expand-on-hover" when
+  // popPrefEnv disables vertical tabs, leaking that state into the next test.
+  Services.prefs.clearUserPref(SIDEBAR_VISIBILITY_PREF);
   await SpecialPowers.popPrefEnv();
 });
 
@@ -29,48 +32,45 @@ add_task(async function test_escape_collapses_hover_expanded_sidebar() {
     type: "mousemove",
   });
 
-  await BrowserTestUtils.waitForMutationCondition(
-    SidebarController.sidebarContainer,
-    { attributes: true },
-    async () => {
-      await SidebarController.waitUntilStable();
-      return (
-        SidebarController.sidebarContainer.hasAttribute(
-          "sidebar-launcher-expanded"
-        ) &&
-        SidebarController.sidebarMain.expanded &&
-        SidebarController._state.launcherExpanded &&
-        window.getComputedStyle(SidebarController.sidebarContainer).position ===
-          "absolute"
-      );
-    },
-    "The sidebar launcher is expanded on mouse over"
-  );
+  await TestUtils.waitForCondition(async () => {
+    await SidebarController.waitUntilStable();
+    return (
+      SidebarController.sidebarContainer.hasAttribute(
+        "sidebar-launcher-expanded"
+      ) &&
+      SidebarController.sidebarMain.expanded &&
+      SidebarController._state.launcherExpanded &&
+      window.getComputedStyle(SidebarController.sidebarContainer).position ===
+        "absolute"
+    );
+  }, "The sidebar launcher is expanded on mouse over");
 
   info("The sidebar launcher is expanded, now pressing Escape");
 
   EventUtils.synthesizeKey("KEY_Escape", {}, window);
 
-  await BrowserTestUtils.waitForMutationCondition(
-    SidebarController.sidebarContainer,
-    { attributes: true },
-    async () => {
-      await SidebarController.waitUntilStable();
-      return (
-        !SidebarController.sidebarContainer.hasAttribute(
-          "sidebar-launcher-expanded"
-        ) &&
-        !SidebarController.sidebarMain.expanded &&
-        !SidebarController._state.launcherExpanded
-      );
-    },
-    "The sidebar launcher is collapsed after Escape"
-  );
+  await TestUtils.waitForCondition(async () => {
+    await SidebarController.waitUntilStable();
+    return (
+      !SidebarController.sidebarContainer.hasAttribute(
+        "sidebar-launcher-expanded"
+      ) &&
+      !SidebarController.sidebarMain.expanded &&
+      !SidebarController._state.launcherExpanded
+    );
+  }, "The sidebar launcher is collapsed after Escape");
 
   ok(
     !SidebarController._state.launcherExpanded,
     "Sidebar is collapsed after pressing Escape even with mouse still hovering"
   );
+
+  // Move the mouse away so the escaped hover state doesn't leak.
+  EventUtils.synthesizeMouseAtCenter(SidebarController.contentArea, {
+    type: "mousemove",
+  });
+  await SidebarController.waitUntilStable();
+  ok(SidebarController._mouseLeftSinceEscape, "Mouse left the launcher.");
 
   window.windowUtils.disableNonTestMouseEvents(false);
 });

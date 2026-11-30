@@ -70,6 +70,9 @@ const gOsSpecificLoggingPresets = (() => {
 
 const gLoggingPresets = {
   networking: {
+    // Keep these MOZ_LOG modules in sync with the "networking-with-logs"
+    // profiler preset in devtools/shared/performance-new/prefs-presets.sys.mjs
+    // (the profiler preset omits the "timestamp" and "sync" modules used here).
     modules:
       "timestamp,sync,nsHttp:5,cache2:5,nsSocketTransport:5,nsHostResolver:5,EarlyHint:5",
     l10nIds: {
@@ -115,7 +118,7 @@ const gLoggingPresets = {
   },
   "media-playback": {
     modules:
-      "AudioSink:5,AudioSinkWrapper:5,Autoplay:5,CompositableTextureParent:5,EME:5,FFmpegAudio:5,FFmpegLib:4,FFmpegVideo:5,GMP:5,GVAutoplay:5,HTMLMediaElement:4,HTMLMediaElementEvents:4,MFMediaEngine:5,MediaDecoder:4,MediaDecoderStateMachine:4,MediaFormatReader:5,MediaSource:5,MediaSourceSamples:5,PlatformDecoderModule:5,VideoFrameContainer:5,cubeb:5",
+      "AudioSink:5,AudioSinkWrapper:5,Autoplay:5,CompositableTextureParent:5,EME:5,FFmpegAudio:5,FFmpegLib:4,FFmpegVideo:5,GMP:5,GVAutoplay:5,HTMLMediaElement:4,HTMLMediaElementEvents:4,MFMediaEngine:5,MediaCapabilities:5,MediaDecoder:4,MediaDecoderStateMachine:4,MediaFormatReader:5,MediaSource:5,MediaSourceSamples:5,PlatformDecoderModule:5,VideoFrameContainer:5,cubeb:5",
     l10nIds: {
       label: "about-logging-preset-media-playback-label",
       description: "about-logging-preset-media-playback-description",
@@ -128,7 +131,7 @@ const gLoggingPresets = {
   */
   webrtc: {
     modules:
-      "CamerasChild:5,CamerasParent:5,DataChannel:5,DriftCompensator:5,ForwardedInputTrack:5,GetUserMedia:5,HTMLMediaElement:5,HTMLMediaElementEvents:5,MediaChild:5,MediaEncoder:5,MediaManager:5,MediaParent:5,MediaPipeline:5,MediaRecorder:5,MediaStream:5,MediaStreamTrack:5,MediaTrackGraph:5,Muxer:5,RTCDMTFSender:5,RTCRtpReceiver:5,RTCRtpSender:5,RTCRtpTransceiver:5,ShmemPool:5,TabShare:5,TrackEncoder:5,VP8TrackEncoder:5,VideoEngine:5,WebAudioAPI:5,WebrtcTCPSocket:5,cubeb:5,jsep:5,mtransport:5,nicer:5,sdp:5,signaling:5,usrsctp:5,webrtc_trace:5",
+      "CamerasChild:5,CamerasParent:5,DataChannel:5,DriftCompensator:5,ForwardedInputTrack:5,GetUserMedia:5,HTMLMediaElement:5,HTMLMediaElementEvents:5,MediaCapabilities:5,MediaChild:5,MediaEncoder:5,MediaManager:5,MediaParent:5,MediaPipeline:5,MediaRecorder:5,MediaStream:5,MediaStreamTrack:5,MediaTrackGraph:5,Muxer:5,RTCDMTFSender:5,RTCRtpReceiver:5,RTCRtpSender:5,RTCRtpTransceiver:5,ShmemPool:5,TabShare:5,TrackEncoder:5,VP8TrackEncoder:5,VideoEngine:5,WebAudioAPI:5,WebrtcTCPSocket:5,cubeb:5,jsep:5,mtransport:5,nicer:5,sdp:5,signaling:5,usrsctp:5,webrtc_trace:5",
     l10nIds: {
       label: "about-logging-preset-webrtc-label",
       description: "about-logging-preset-webrtc-description",
@@ -186,6 +189,18 @@ const gLoggingPresets = {
       label: "about-logging-preset-navigation",
       description: "about-logging-preset-navigation-description",
     },
+  },
+  vpn: {
+    modules:
+      "IPP_ProxyManager:5,IPP_GuardianClient:5,IPP_GuardianTypes:5,IPP_Serverlist:5,IPP_NetworkUtils:5,IPP_AlwaysOn:5,IPP_EnterpriseAuthProvider:5,IPP_FxaActivateAuthProvider:5,IPP_SiteRuleManager:5,IPP_SiteRuleProviders:5,GeckoView.IPProtection:5",
+    l10nIds: {
+      label: "about-logging-preset-vpn-label",
+      description: "about-logging-preset-vpn-description",
+    },
+    // The IP Protection log modules all run on the parent process main thread;
+    // firefox-platform records GeckoMain so the log markers are captured.
+    profilerPreset: "firefox-platform",
+    javascriptTracing: true,
   },
   ...gOsSpecificLoggingPresets,
   custom: {
@@ -257,6 +272,7 @@ function populatePresets() {
     }
     setPresetAndDescription(dropdown.value);
     Services.prefs.setCharPref("logging.config.preset", dropdown.value);
+    updateJavascriptTracing();
   };
 
   $("#log-modules").value = gLoggingPresets[dropdown.value].modules;
@@ -265,6 +281,13 @@ function populatePresets() {
   $("#log-modules").oninput = () => {
     dropdown.value = "custom";
   };
+}
+
+function updateJavascriptTracing() {
+  const preset = gLoggingPresets[gLoggingSettings.loggingPreset];
+  $("#with-javascript-tracing-checkbox").checked =
+    !!preset?.javascriptTracing ||
+    Services.prefs.getBoolPref("logging.config.javascriptTracing", false);
 }
 
 function updateLoggingOutputType(profilerOutputType) {
@@ -516,6 +539,15 @@ function init() {
   gDashboard.enableLogging = true;
 
   populatePresets();
+
+  // This must happen before parseURL, otherwise it would clobber the logging
+  // preset the URL parameters have selected: setting the module list from the
+  // URL switches the dropdown to "custom", which writes "custom" to this pref.
+  try {
+    let loggingPreset = Services.prefs.getCharPref("logging.config.preset");
+    gLoggingSettings.loggingPreset = loggingPreset;
+  } catch {}
+
   parseURL();
 
   $("#log-file-configuration").addEventListener("submit", e => {
@@ -567,15 +599,7 @@ function init() {
     false
   );
 
-  $("#with-javascript-tracing-checkbox").checked = Services.prefs.getBoolPref(
-    "logging.config.javascriptTracing",
-    false
-  );
-
-  try {
-    let loggingPreset = Services.prefs.getCharPref("logging.config.preset");
-    gLoggingSettings.loggingPreset = loggingPreset;
-  } catch {}
+  updateJavascriptTracing();
 
   try {
     let running = Services.prefs.getBoolPref("logging.config.running");
@@ -899,7 +923,7 @@ function startLogging() {
         features.push("audiocallbacktracing");
       }
     }
-    if (Services.prefs.getBoolPref("logging.config.javascriptTracing", false)) {
+    if ($("#with-javascript-tracing-checkbox").checked) {
       dump(" add tracing\n");
       features.push("tracing");
     }

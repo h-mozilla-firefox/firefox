@@ -82,12 +82,6 @@
 # If there's an argument named 'result', the generated CacheIRWriter method will
 # return a new OperandId of this type.
 
-- name: ReturnFromIC
-  shared: false
-  transpile: true
-  cost_estimate: 1
-  args:
-
 - name: GuardToObject
   shared: true
   transpile: true
@@ -111,6 +105,13 @@
     input: ValId
 
 - name: GuardIsUndefined
+  shared: true
+  transpile: true
+  cost_estimate: 1
+  args:
+    input: ValId
+
+- name: GuardIsNotObject
   shared: true
   transpile: true
   cost_estimate: 1
@@ -508,13 +509,6 @@
   args:
     obj: ObjId
 
-- name: GuardIsTypedArray
-  shared: true
-  transpile: true
-  cost_estimate: 1
-  args:
-    obj: ObjId
-
 - name: GuardIsNonResizableTypedArray
   shared: true
   transpile: true
@@ -646,10 +640,10 @@
 - name: StringToAtom
   shared: true
   transpile: true
-  custom_writer: true
   cost_estimate: 4
   args:
     str: StringId
+    result: StringId
 
 - name: BooleanToNumber
   shared: true
@@ -856,13 +850,6 @@
   args:
     obj: ObjId
     offset: Int32Id
-
-- name: GuardNoAllocationMetadataBuilder
-  shared: true
-  transpile: true
-  cost_estimate: 1
-  args:
-    builderAddr: RawPointerField
 
 - name: GuardFunctionHasJitEntry
   shared: true
@@ -2163,11 +2150,26 @@
   shared: false
   transpile: true
   cost_estimate: 3
+  inlining_candidate: true
   args:
     callee: ObjId
     target: ObjId
     argc: Int32Id
     flags: CallFlagsImm
+    numBoundArgs: UInt32Imm
+
+# Like CallBoundScriptedFunction, but the target is trial-inlined so we have to
+# push the inlined ICScript and use the non-Ion jit entry.
+- name: CallInlinedBoundFunction
+  shared: false
+  transpile: true
+  cost_estimate: 3
+  args:
+    callee: ObjId
+    target: ObjId
+    argc: Int32Id
+    flags: CallFlagsImm
+    icScript: ICScriptField
     numBoundArgs: UInt32Imm
 
 - name: CallWasmFunction
@@ -2327,7 +2329,15 @@
     obj: ObjId
     offset: RawInt32Field
 
-- name: LoadFixedSlotTypedResult
+- name: LoadReservedFixedSlotResult
+  shared: false
+  transpile: true
+  cost_estimate: 1
+  args:
+    obj: ObjId
+    offset: RawInt32Field
+
+- name: LoadReservedFixedSlotTypedResult
   shared: false
   transpile: true
   cost_estimate: 1
@@ -3461,12 +3471,12 @@
     lhs: ValId
     rhs: ValId
 
-- name: CallIsSuspendedGeneratorResult
+- name: IsSuspendedGeneratorResult
   shared: true
-  transpile: false
+  transpile: true
   cost_estimate: 2
   args:
-    val: ValId
+    obj: ObjId
 
 - name: CompareStringResult
   shared: false
@@ -3871,6 +3881,24 @@
     templateObject: ObjectField
     utcTime: NumberId
 
+- name: UnpackTimeResult
+  shared: true
+  transpile: true
+  cost_estimate: 1
+  args:
+    packed: ValId
+    shift: UInt32Imm
+    mask: UInt32Imm
+
+- name: EpochMillisecondsResult
+  shared: true
+  transpile: true
+  cost_estimate: 2
+  args:
+    obj: ObjId
+    secondsOffset: UInt32Imm
+    nanosecondsOffset: UInt32Imm
+
 - name: ArrayFromArgumentsObjectResult
   shared: true
   transpile: true
@@ -3938,6 +3966,13 @@
     id: IdField
     slot: RawInt32Field
 
+- name: AssertNoAllocationMetadataBuilder
+  shared: true
+  transpile: true
+  cost_estimate: 1
+  args:
+    hasBuilderAddr: RawPointerField
+
 #ifdef FUZZING_JS_FUZZILLI
 - name: FuzzilliHashResult
   shared: true
@@ -3946,3 +3981,11 @@
   args:
     val: ValId
 #endif
+
+# This is a pseudo-op used by PBL to simplify dispatch. It is never generated,
+# but PBL will dispatch to it when the end of the CacheIR sequence is reached.
+- name: PblReturn
+  shared: true
+  transpile: false
+  cost_estimate: 1
+  args:

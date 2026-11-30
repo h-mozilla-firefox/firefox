@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/strings/string_view.h"
 #include "api/crypto/crypto_options.h"
@@ -34,6 +35,7 @@
 #include "api/media_types.h"
 #include "api/rtc_error.h"
 #include "api/rtp_headers.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_sender_interface.h"
 #include "api/scoped_refptr.h"
@@ -41,7 +43,7 @@
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/transport/bitrate_settings.h"
-#include "api/transport/rtp/rtp_source.h"
+#include "api/units/timestamp.h"
 #include "api/video/recordable_encoded_frame.h"
 #include "api/video/video_bitrate_allocator_factory.h"
 #include "api/video/video_frame.h"
@@ -52,6 +54,7 @@
 #include "call/call.h"
 #include "call/flexfec_receive_stream.h"
 #include "call/rtp_config.h"
+#include "call/sframe_options.h"
 #include "call/video_receive_stream.h"
 #include "call/video_send_stream.h"
 #include "media/base/codec.h"
@@ -61,6 +64,7 @@
 #include "media/base/media_engine.h"
 #include "media/base/stream_params.h"
 #include "modules/rtp_rtcp/source/rtp_packet_received.h"
+#include "modules/sframe/sframe_encryption_config.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/network/sent_packet.h"
 #include "rtc_base/network_route.h"
@@ -108,13 +112,16 @@ class WebRtcVideoEngine : public VideoEngineInterface {
       const CryptoOptions& crypto_options,
       VideoBitrateAllocatorFactory* video_bitrate_allocator_factory,
       VideoMediaSendChannelInterface::EncoderSwitchRequestCallback
-          video_encoder_switch_request_callback = nullptr) override;
+          video_encoder_switch_request_callback,
+      absl::AnyInvocable<void()> parameters_changed_callback) override;
   std::unique_ptr<VideoMediaReceiveChannelInterface> CreateReceiveChannel(
       const Environment& env,
       Call* call,
       const MediaConfig& config,
-      const VideoOptions& options,
-      const CryptoOptions& crypto_options) override;
+      const CryptoOptions& crypto_options,
+      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
+      absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                             const> on_frame_delivered_callback) override;
 
   // TODO: https://issues.webrtc.org/360058654 - remove Legacy functions.
   std::vector<Codec> LegacySendCodecs() const override {
@@ -126,16 +133,25 @@ class WebRtcVideoEngine : public VideoEngineInterface {
   std::vector<Codec> LegacySendCodecs(bool include_rtx) const override;
   std::vector<Codec> LegacyRecvCodecs(bool include_rtx) const override;
 
+  VideoEncoderFactory* encoder_factory() const override {
+    return encoder_factory_.get();
+  }
+  VideoDecoderFactory* decoder_factory() const override {
+    return decoder_factory_.get();
+  }
+  std::vector<SdpVideoFormat> GetSupportedFormats(
+      bool is_decoder) const override;
+
+  bool NeedsAuxiliaryCodecsAdded() const override { return true; }
+
+ private:
   std::vector<RtpHeaderExtensionCapability> GetRtpHeaderExtensions(
       /* optional field trials from PeerConnection that override those from
          PeerConnectionFactory */
       const FieldTrialsView* field_trials) const override;
 
- private:
   const std::unique_ptr<VideoDecoderFactory> decoder_factory_;
   const std::unique_ptr<VideoEncoderFactory> encoder_factory_;
-  const std::unique_ptr<VideoBitrateAllocatorFactory>
-      bitrate_allocator_factory_;
   const FieldTrialsView& trials_;  // from PeerConnectionFactory
 };
 
@@ -171,7 +187,8 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
       VideoEncoderFactory* encoder_factory,
       VideoBitrateAllocatorFactory* bitrate_allocator_factory,
       VideoMediaSendChannelInterface::EncoderSwitchRequestCallback
-          video_encoder_switch_request_callback);
+          video_encoder_switch_request_callback,
+      absl::AnyInvocable<void()> parameters_changed_callback = nullptr);
   ~WebRtcVideoSendChannel() override;
 
   MediaType media_type() const override { return MediaType::VIDEO; }
@@ -187,9 +204,6 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
   }
   void SetExtmapAllowMixed(bool extmap_allow_mixed) override {
     MediaChannelUtil::SetExtmapAllowMixed(extmap_allow_mixed);
-  }
-  bool ExtmapAllowMixed() const override {
-    return MediaChannelUtil::ExtmapAllowMixed();
   }
 
   // Common functions between sender and receiver
@@ -211,14 +225,13 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
   bool RemoveSendStream(uint32_t ssrc) override;
   void FillBitrateInfo(BandwidthEstimationInfo* bwe_info) override;
   bool GetStats(VideoMediaSendInfo* info) override;
-  absl::AnyInvocable<std::optional<VideoMediaSendInfo>()> GetStatsCallback()
+  absl::AnyInvocable<std::optional<VideoMediaSendInfo>()> GetStatsTask()
       override;
 
   void OnPacketSent(const SentPacketInfo& sent_packet) override;
   void OnReadyToSend(bool ready) override;
   void OnNetworkRouteChanged(absl::string_view transport_name,
                              const NetworkRoute& network_route) override;
-  bool SetOptions(const VideoOptions& options) override;
 
   // Set a frame encryptor to a particular ssrc that will intercept all
   // outgoing video frames and attempt to encrypt them and forward the result
@@ -227,26 +240,31 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
       uint32_t ssrc,
       scoped_refptr<FrameEncryptorInterface> frame_encryptor) override;
 
+  void SetSframeEncryptionConfig(
+      SframeEncryptionConfig sframe_encryption_config) override;
+
   // note: The encoder_selector object must remain valid for the lifetime of the
   // MediaChannel, unless replaced.
   void SetEncoderSelector(
       uint32_t ssrc,
-      VideoEncoderFactory::EncoderSelectorInterface* encoder_selector) override;
+      scoped_refptr<VideoEncoderFactory::EncoderSelectorInterface>
+          encoder_selector) override;
+  bool SetEncoderFactoryOverride(
+      uint32_t ssrc,
+      absl_nonnull std::unique_ptr<VideoEncoderFactory> encoder_factory)
+      override;
+  void ResetEncoderFactoryOverride(uint32_t ssrc) override;
 
   void SetSsrcListChangedCallback(
       absl::AnyInvocable<void(const std::set<uint32_t>&)> callback) override {
     ssrc_list_changed_callback_ = std::move(callback);
   }
 
-  void SetParametersChangedCallback(
-      absl::AnyInvocable<void()> callback) override {
-    RTC_DCHECK_RUN_ON(&thread_checker_);
-    parameters_changed_callback_ = std::move(callback);
-  }
+  void EnableSframe() override;
 
   // Implemented for VideoMediaChannelTest.
   bool sending() const {
-    RTC_DCHECK_RUN_ON(&thread_checker_);
+    RTC_DCHECK_RUN_ON(worker_thread_);
     return sending_;
   }
 
@@ -270,15 +288,6 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
   void SetEncoderToPacketizerFrameTransformer(
       uint32_t ssrc,
       scoped_refptr<FrameTransformerInterface> frame_transformer) override;
-  // Information queries to support SetReceiverFeedbackParameters
-  bool SendCodecHasNack() const override {
-    RTC_DCHECK_RUN_ON(&thread_checker_);
-    if (!send_codec()) {
-      return false;
-    }
-    return HasNack(send_codec()->codec);
-  }
-
  private:
   struct ChangedSenderParameters {
     // These optionals are unset if not changed.
@@ -295,14 +304,15 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
 
   bool GetChangedSenderParameters(const VideoSenderParameters& params,
                                   ChangedSenderParameters* changed_params) const
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(thread_checker_);
-  bool ApplyChangedParams(const ChangedSenderParameters& changed_params);
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
+  bool ApplyChangedParams(const ChangedSenderParameters& changed_params,
+                          bool applying_encoder_switch = false);
   bool ValidateSendSsrcAvailability(const StreamParams& sp) const
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(thread_checker_);
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
   // Executes the actual encoder switch operation.
   void ApplyEncoderSwitch(std::optional<SdpVideoFormat> format,
                           bool allow_default_fallback)
-      RTC_RUN_ON(thread_checker_);
+      RTC_RUN_ON(worker_thread_);
 
   // Wrapper for the sender part.
   class WebRtcVideoSendStream {
@@ -330,15 +340,19 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
     void SetFrameEncryptor(
         scoped_refptr<FrameEncryptorInterface> frame_encryptor);
 
+    void UpdateSframeOptions(const SframeSendOptions& options);
+
     bool SetVideoSend(const VideoOptions* options,
                       VideoSourceInterface<VideoFrame>* source);
 
     // note: The encoder_selector object must remain valid for the lifetime of
     // the MediaChannel, unless replaced.
     void SetEncoderSelector(
-        VideoEncoderFactory::EncoderSelectorInterface* encoder_selector);
-
-    void SetOptions(const VideoOptions& options);
+        scoped_refptr<VideoEncoderFactory::EncoderSelectorInterface>
+            encoder_selector);
+    void SetEncoderFactoryOverride(
+        absl_nonnull std::unique_ptr<VideoEncoderFactory> encoder_factory);
+    void ResetEncoderFactoryOverride();
 
     void SetSend(bool send);
 
@@ -396,7 +410,6 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
     WebRtcVideoSendChannel* const send_channel_;
     const Environment env_;
     RTC_NO_UNIQUE_ADDRESS SequenceChecker thread_checker_;
-    TaskQueueBase* const worker_thread_;
     const std::vector<uint32_t> ssrcs_ RTC_GUARDED_BY(&thread_checker_);
     const std::vector<SsrcGroup> ssrc_groups_ RTC_GUARDED_BY(&thread_checker_);
     Call* const call_;
@@ -422,17 +435,21 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
     // DegrationPreferences::MAINTAIN_RESOLUTION isn't sufficient to disable
     // downscaling everywhere in the pipeline.
     const bool disable_automatic_resize_;
+
+    // If set, this factory overrides the default video encoder factory used by
+    // this WebRtcVideoSendStream.
+    std::unique_ptr<VideoEncoderFactory> encoder_factory_override_
+        RTC_GUARDED_BY(&thread_checker_);
   };
 
   // Get all codecs that are compatible with the receiver.
   std::vector<VideoCodecSettings> SelectSendVideoCodecs(
       const std::vector<VideoCodecSettings>& remote_mapped_codecs) const
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(thread_checker_);
-
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
   void FillSenderStats(VideoMediaSendInfo* info, bool log_stats)
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(thread_checker_);
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
   void FillSendCodecStats(VideoMediaSendInfo* video_media_info)
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(thread_checker_);
+      RTC_EXCLUSIVE_LOCKS_REQUIRED(worker_thread_);
 
   // Accessor function for send_codec_. Introduced in order to ensure
   // that a receive channel does not touch the send codec directly.
@@ -448,38 +465,42 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
   ScopedTaskSafety task_safety_;
   RTC_NO_UNIQUE_ADDRESS SequenceChecker network_thread_checker_{
       SequenceChecker::kDetached};
-  RTC_NO_UNIQUE_ADDRESS SequenceChecker thread_checker_;
 
-  bool sending_ RTC_GUARDED_BY(thread_checker_);
+  bool sending_ RTC_GUARDED_BY(worker_thread_);
   Call* const call_;
 
-  const MediaConfig::Video video_config_ RTC_GUARDED_BY(thread_checker_);
+  const MediaConfig::Video video_config_;
 
   // Using primary-ssrc (first ssrc) as key.
   std::map<uint32_t, WebRtcVideoSendStream*> send_streams_
-      RTC_GUARDED_BY(thread_checker_);
-  std::set<uint32_t> send_ssrcs_ RTC_GUARDED_BY(thread_checker_);
+      RTC_GUARDED_BY(worker_thread_);
+  std::set<uint32_t> send_ssrcs_ RTC_GUARDED_BY(worker_thread_);
 
-  std::optional<VideoCodecSettings> send_codec_ RTC_GUARDED_BY(thread_checker_);
+  std::optional<VideoCodecSettings> send_codec_ RTC_GUARDED_BY(worker_thread_);
   std::vector<VideoCodecSettings> negotiated_codecs_
-      RTC_GUARDED_BY(thread_checker_);
-  std::vector<VideoCodecSettings> send_codecs_ RTC_GUARDED_BY(thread_checker_);
+      RTC_GUARDED_BY(worker_thread_);
+  // A version of `negotiated_codecs_` that is modified every time the encoder
+  // switches e.g. due to encoder failure. Thus represents the remaining
+  // fallback codecs, in negotiation order.
+  std::vector<VideoCodecSettings> available_negotiated_codecs_
+      RTC_GUARDED_BY(worker_thread_);
+  std::vector<VideoCodecSettings> send_codecs_ RTC_GUARDED_BY(worker_thread_);
 
-  std::vector<RtpExtension> send_rtp_extensions_
-      RTC_GUARDED_BY(thread_checker_);
+  std::vector<RtpExtension> send_rtp_extensions_ RTC_GUARDED_BY(worker_thread_);
 
-  VideoEncoderFactory* const encoder_factory_ RTC_GUARDED_BY(thread_checker_);
+  VideoEncoderFactory* const encoder_factory_ RTC_GUARDED_BY(worker_thread_);
   VideoBitrateAllocatorFactory* const bitrate_allocator_factory_
-      RTC_GUARDED_BY(thread_checker_);
+      RTC_GUARDED_BY(worker_thread_);
   // See reason for keeping track of the FlexFEC payload type separately in
   // comment in WebRtcVideoChannel::ChangedReceiverParameters.
-  BitrateConstraints bitrate_config_ RTC_GUARDED_BY(thread_checker_);
-  VideoSenderParameters send_params_ RTC_GUARDED_BY(thread_checker_);
-  VideoOptions default_send_options_ RTC_GUARDED_BY(thread_checker_);
-  int64_t last_send_stats_log_ms_ RTC_GUARDED_BY(thread_checker_);
+  BitrateConstraints bitrate_config_ RTC_GUARDED_BY(worker_thread_);
+  VideoSenderParameters send_params_ RTC_GUARDED_BY(worker_thread_);
+  const VideoOptions default_send_options_;
+  int64_t last_send_stats_log_ms_ RTC_GUARDED_BY(worker_thread_);
   // Per peer connection crypto options that last for the lifetime of the peer
   // connection.
-  const CryptoOptions crypto_options_ RTC_GUARDED_BY(thread_checker_);
+  const CryptoOptions crypto_options_;
+  SframeSendOptions sframe_options_ RTC_GUARDED_BY(worker_thread_);
 
   // Callback invoked whenever the list of SSRCs changes.
   absl::AnyInvocable<void(const std::set<uint32_t>&)>
@@ -487,7 +508,7 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
 
   // Callback invoked whenever the sender parameters change.
   absl::AnyInvocable<void()> parameters_changed_callback_
-      RTC_GUARDED_BY(&thread_checker_);
+      RTC_GUARDED_BY(worker_thread_);
 
   // Callback to intercept the encoder switch request.
   VideoMediaSendChannelInterface::EncoderSwitchRequestCallback
@@ -497,12 +518,15 @@ class WebRtcVideoSendChannel : public MediaChannelUtil,
 class WebRtcVideoReceiveChannel : public MediaChannelUtil,
                                   public VideoMediaReceiveChannelInterface {
  public:
-  WebRtcVideoReceiveChannel(const Environment& env,
-                            Call* call,
-                            const MediaConfig& config,
-                            const VideoOptions& options,
-                            const CryptoOptions& crypto_options,
-                            VideoDecoderFactory* decoder_factory);
+  WebRtcVideoReceiveChannel(
+      const Environment& env,
+      Call* absl_nonnull call,
+      const MediaConfig& config,
+      const CryptoOptions& crypto_options,
+      VideoDecoderFactory* absl_nullable decoder_factory,
+      absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet,
+      absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                             const> on_frame_delivered_callback);
   ~WebRtcVideoReceiveChannel() override;
 
  public:
@@ -522,6 +546,7 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
   RtpParameters GetRtpReceiverParameters(uint32_t ssrc) const override;
   RtpParameters GetDefaultRtpReceiveParameters() const override;
   void SetReceive(bool receive) override;
+  void SetReceiveNonSenderRttEnabled(bool enabled) override;
   bool AddRecvStream(const StreamParams& sp) override;
   bool AddDefaultRecvStreamForTesting(const StreamParams& sp) override {
     // Invokes private AddRecvStream variant function
@@ -529,13 +554,15 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
   }
   bool RemoveRecvStream(uint32_t ssrc) override;
   void ResetUnsignaledRecvStream() override;
+  absl::AnyInvocable<void() &&> GetResetUnsignaledRecvStreamTask() override;
   std::optional<uint32_t> GetUnsignaledSsrc() const override;
+  std::vector<uint32_t> GetUnsignaledSsrcs() const override;
   void OnDemuxerCriteriaUpdatePending() override;
   void OnDemuxerCriteriaUpdateComplete() override;
   bool SetSink(uint32_t ssrc, VideoSinkInterface<VideoFrame>* sink) override;
   void SetDefaultSink(VideoSinkInterface<VideoFrame>* sink) override;
   bool GetStats(VideoMediaReceiveInfo* info) override;
-  absl::AnyInvocable<std::optional<VideoMediaReceiveInfo>()> GetStatsCallback()
+  absl::AnyInvocable<std::optional<VideoMediaReceiveInfo>()> GetStatsTask()
       override;
   void OnPacketReceived(RtpPacketReceived packet) override;
   bool SetBaseMinimumPlayoutDelayMs(uint32_t ssrc, int delay_ms) override;
@@ -557,7 +584,8 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
   void SetDepacketizerToDecoderFrameTransformer(
       uint32_t ssrc,
       scoped_refptr<FrameTransformerInterface> frame_transformer) override;
-  std::vector<RtpSource> GetSources(uint32_t ssrc) const override;
+
+  void EnableSframe() override;
 
  private:
   class WebRtcVideoReceiveStream;
@@ -611,24 +639,14 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
         const FlexfecReceiveStream::Config& flexfec_config);
     ~WebRtcVideoReceiveStream() override;
 
-    VideoReceiveStreamInterface& stream();
-    // Return value may be nullptr.
-    FlexfecReceiveStream* flexfec_stream();
-
     const std::vector<uint32_t>& GetSsrcs() const;
-
-    std::vector<RtpSource> GetSources();
 
     // Does not return codecs, nor header extensions,  they are filled by the
     // owning WebRtcVideoChannel.
     RtpParameters GetRtpParameters() const;
 
-    // TODO(deadbeef): Move these feedback parameters into the recv parameters.
-    void SetFeedbackParameters(bool lntf_enabled,
-                               bool nack_enabled,
-                               RtcpMode rtcp_mode,
-                               std::optional<int> rtx_time);
     void SetReceiverParameters(const ChangedReceiverParameters& recv_params);
+    void SetNonSenderRttMeasurement(bool enabled);
 
     void OnFrame(const VideoFrame& frame) override;
     bool IsDefaultStream() const;
@@ -662,13 +680,10 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
     // when disabled.
     void SetFlexFecPayload(int payload_type);
 
-    void RecreateReceiveStream();
     void CreateReceiveStream();
 
-    // Applies a new receive codecs configration to `config_`. Returns true
-    // if the internal stream needs to be reconstructed, or false if no changes
-    // were applied.
-    bool ReconfigureCodecs(const std::vector<VideoCodecSettings>& recv_codecs);
+    // Applies a new receive codecs configuration to `config_` and `stream_`.
+    void ReconfigureCodecs(const std::vector<VideoCodecSettings>& recv_codecs);
 
     const Environment env_;
     Call* const call_;
@@ -680,8 +695,11 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
     VideoReceiveStreamInterface* stream_;
     const bool default_stream_;
     VideoReceiveStreamInterface::Config config_;
+    const absl::AnyInvocable<void(const RtpPacketInfos&, Timestamp) const>
+        on_frame_delivered_callback_;
     FlexfecReceiveStream::Config flexfec_config_;
     FlexfecReceiveStream* flexfec_stream_;
+    std::optional<VideoReceiveStreamInterface::Stats> previous_stats_;
 
     Mutex sink_lock_;
     VideoSinkInterface<VideoFrame>* sink_ RTC_GUARDED_BY(sink_lock_);
@@ -692,6 +710,10 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
 
     RTC_NO_UNIQUE_ADDRESS SequenceChecker thread_checker_;
     bool receiving_ RTC_GUARDED_BY(&thread_checker_);
+    // One-shot callback invoked when this specific stream receives its first
+    // packet.
+    absl::AnyInvocable<void(uint32_t) &&> on_first_packet_
+        RTC_GUARDED_BY(&thread_checker_);
   };
   bool GetChangedReceiverParameters(const VideoReceiverParameters& params,
                                     ChangedReceiverParameters* changed_params)
@@ -699,6 +721,7 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
 
   std::map<uint32_t, WebRtcVideoReceiveStream*> receive_streams_
       RTC_GUARDED_BY(thread_checker_);
+  bool enable_non_sender_rtt_ RTC_GUARDED_BY(thread_checker_) = false;
   void FillReceiverStats(VideoMediaReceiveInfo* info, bool log_stats)
       RTC_EXCLUSIVE_LOCKS_REQUIRED(thread_checker_);
   void FillReceiveCodecStats(VideoMediaReceiveInfo* video_media_info)
@@ -710,7 +733,6 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
   }
   // Variables.
   const Environment env_;
-  TaskQueueBase* const worker_thread_;
   ScopedTaskSafety task_safety_;
   scoped_refptr<PendingTaskSafetyFlag> network_thread_safety_;
   RTC_NO_UNIQUE_ADDRESS SequenceChecker network_thread_checker_{
@@ -725,7 +747,7 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
   // Delay for unsignaled streams, which may be set before the stream exists.
   int default_recv_base_minimum_delay_ms_ RTC_GUARDED_BY(thread_checker_) = 0;
 
-  const MediaConfig::Video video_config_ RTC_GUARDED_BY(thread_checker_);
+  const MediaConfig::Video video_config_;
 
   // When the channel and demuxer get reconfigured, there is a window of time
   // where we have to be prepared for packets arriving based on the old demuxer
@@ -756,7 +778,7 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
   // send_params/recv_params, rtp_extensions, options, etc.
   VideoReceiverParameters recv_params_ RTC_GUARDED_BY(thread_checker_);
   int64_t last_receive_stats_log_ms_ RTC_GUARDED_BY(thread_checker_);
-  const bool discard_unknown_ssrc_packets_ RTC_GUARDED_BY(thread_checker_);
+  const bool discard_unknown_ssrc_packets_;
   // This is a stream param that comes from the remote description, but wasn't
   // signaled with any a=ssrc lines. It holds information that was signaled
   // before the unsignaled receive stream is created when the first packet is
@@ -764,13 +786,22 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
   StreamParams unsignaled_stream_params_ RTC_GUARDED_BY(thread_checker_);
   // Per peer connection crypto options that last for the lifetime of the peer
   // connection.
-  const CryptoOptions crypto_options_ RTC_GUARDED_BY(thread_checker_);
+  const CryptoOptions crypto_options_;
+  SframeReceiveOptions sframe_options_ RTC_GUARDED_BY(thread_checker_);
 
   // Optional frame transformer set on unsignaled streams.
   scoped_refptr<FrameTransformerInterface> unsignaled_frame_transformer_
       RTC_GUARDED_BY(thread_checker_);
+  const absl::AnyInvocable<void(uint32_t ssrc, const RtpPacketInfos&, Timestamp)
+                               const>
+      on_frame_delivered_callback_;
 
   const int receive_buffer_size_;
+
+  // Channel-level callback invoked when a receive stream on this channel
+  // receives its first packet. Can be invoked multiple times (e.g. simulcast).
+  absl::AnyInvocable<void(uint32_t ssrc)> on_first_packet_
+      RTC_GUARDED_BY(thread_checker_);
 };
 
 // Keeping the old name "WebRtcVideoChannel" around because some external

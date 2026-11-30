@@ -118,7 +118,8 @@ class MediaEngineFakeVideoSource : public MediaEngineSource {
     mGeneratedImageListener.DisconnectIfExists();
   }
 
-  void OnGeneratedImage(RefPtr<layers::Image> aImage, TimeStamp aTime);
+  void OnGeneratedImage(RefPtr<layers::Image> aImage, TimeStamp aTime,
+                        VideoRotation aRotation);
 
   // Owning thread only.
   RefPtr<FakeVideoSource> mCapturer;
@@ -355,11 +356,13 @@ nsresult MediaEngineFakeVideoSource::Reconfigure(
 }
 
 void MediaEngineFakeVideoSource::OnGeneratedImage(RefPtr<layers::Image> aImage,
-                                                  TimeStamp aTime) {
+                                                  TimeStamp aTime,
+                                                  VideoRotation aRotation) {
   VideoSegment segment;
-  segment.AppendFrame(aImage.forget(),
-                      gfx::IntSize(mOpts.mWidth, mOpts.mHeight),
-                      mPrincipalHandle, /*aForceBlack=*/false, aTime);
+  segment.AppendFrame(
+      aImage.forget(), gfx::IntSize(mOpts.mWidth, mOpts.mHeight),
+      mPrincipalHandle, /*aForceBlack=*/false, aTime,
+      media::TimeUnit::Invalid(), media::TimeUnit::Invalid(), aRotation);
   mTrack->AppendData(&segment);
 }
 
@@ -372,7 +375,7 @@ class AudioSourcePullListener : public MediaTrackListener {
                           uint32_t aFrequency)
       : mTrack(std::move(aTrack)),
         mPrincipalHandle(aPrincipalHandle),
-        mSineGenerator(MakeUnique<SineWaveGenerator<int16_t>>(
+        mSineGenerator(std::make_unique<SineWaveGenerator<int16_t>>(
             mTrack->mSampleRate, aFrequency)) {
     MOZ_COUNT_CTOR(AudioSourcePullListener);
   }
@@ -618,9 +621,9 @@ RefPtr<MediaEngineSource> MediaEngineFake::CreateSource(
   MOZ_ASSERT(aMediaDevice->mEngine == this);
   switch (aMediaDevice->mMediaSource) {
     case MediaSourceEnum::Camera:
-      return new MediaEngineFakeVideoSource();
+      return MakeRefPtr<MediaEngineFakeVideoSource>();
     case MediaSourceEnum::Microphone:
-      return new MediaEngineFakeAudioSource();
+      return MakeRefPtr<MediaEngineFakeAudioSource>();
     default:
       MOZ_ASSERT_UNREACHABLE("Unsupported source type");
       return nullptr;
@@ -636,7 +639,7 @@ RefPtr<MediaEngineSource> MediaEngineFake::CreateSourceFrom(
           static_cast<const MediaEngineFakeVideoSource*>(aSource));
     case MediaSourceEnum::Microphone:
       // No main thread members that need to be deep cloned.
-      return new MediaEngineFakeAudioSource();
+      return MakeRefPtr<MediaEngineFakeAudioSource>();
     default:
       MOZ_ASSERT_UNREACHABLE("Unsupported source type");
       return nullptr;

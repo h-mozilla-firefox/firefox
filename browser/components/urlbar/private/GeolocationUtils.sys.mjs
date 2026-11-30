@@ -6,11 +6,11 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   MerinoClient: "moz-src:///browser/components/urlbar/MerinoClient.sys.mjs",
-  UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "logger", () =>
-  lazy.UrlbarUtils.getLogger({ prefix: "GeolocationUtils" })
+  lazy.UrlbarShared.getLogger({ prefix: "GeolocationUtils" })
 );
 
 // Cache period for Merino's geolocation response. This is intentionally a small
@@ -32,7 +32,9 @@ class _GeolocationUtils {
    * Fetches the client's geolocation from Merino. Merino gets the geolocation
    * by looking up the client's IP address in its MaxMind database. We cache
    * responses for a brief period of time so that fetches during a urlbar
-   * session don't ping Merino over and over.
+   * session don't ping Merino over and over. Concurrent calls share one
+   * request, because `MerinoClient` aborts a pending fetch when a new one
+   * starts.
    *
    * @returns {Promise<object>}
    *   An object with the following properties (see Merino source for latest):
@@ -56,7 +58,22 @@ class _GeolocationUtils {
    *     {number} radius
    *       Accuracy radius in km.
    */
-  async geolocation() {
+  geolocation() {
+    if (!this.#pendingGeolocation) {
+      this.#pendingGeolocation = this.#fetchGeolocation().finally(() => {
+        this.#pendingGeolocation = null;
+      });
+    }
+    return this.#pendingGeolocation;
+  }
+
+  /**
+   * Fetches the geolocation from Merino. See `geolocation()` for the shape of
+   * the returned object.
+   *
+   * @returns {Promise<object>}
+   */
+  async #fetchGeolocation() {
     if (!this.#merino) {
       this.#merino = new lazy.MerinoClient("GeolocationUtils", {
         cachePeriodMs: GEOLOCATION_CACHE_PERIOD_MS,
@@ -279,6 +296,9 @@ class _GeolocationUtils {
 
   // `MerinoClient`
   #merino;
+
+  // Pending `geolocation()` promise shared by concurrent callers.
+  #pendingGeolocation = null;
 }
 
 function toRadians(deg) {

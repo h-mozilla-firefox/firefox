@@ -5,7 +5,9 @@
 #include "IDBFactory.h"
 
 #include "BackgroundChildImpl.h"
+#include "ErrorList.h"
 #include "IDBRequest.h"
+#include "IndexedDBCommon.h"
 #include "IndexedDatabaseManager.h"
 #include "ProfilerHelpers.h"
 #include "ReportInternalError.h"
@@ -117,7 +119,7 @@ Result<RefPtr<IDBFactory>, nsresult> IDBFactory::CreateForWindow(
 
   MOZ_ASSERT(principal);
 
-  auto principalInfo = MakeUnique<PrincipalInfo>();
+  auto principalInfo = std::make_unique<PrincipalInfo>();
   rv = PrincipalToPrincipalInfo(principal, principalInfo.get());
   if (NS_WARN_IF(NS_FAILED(rv))) {
     IDB_REPORT_INTERNAL_ERR();
@@ -161,7 +163,7 @@ Result<RefPtr<IDBFactory>, nsresult> IDBFactory::CreateForMainThreadJS(
     return Err(NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR);
   }
 
-  auto principalInfo = MakeUnique<PrincipalInfo>();
+  auto principalInfo = std::make_unique<PrincipalInfo>();
   nsIPrincipal* principal = sop->GetEffectiveStoragePrincipal();
   MOZ_ASSERT(principal);
   bool isSystem;
@@ -466,6 +468,13 @@ already_AddRefed<Promise> IDBFactory::Databases(JSContext* const aCx,
     return promise.forget();
   }
 
+  // If this request would fail in the parent process, fail early in content.
+  if (!BackgroundChild::ValidatePrincipalInfo(
+          *mPrincipalInfo, indexedDB::PrincipalValidationOptions())) {
+    promise->MaybeRejectWithSecurityError(kAccessError);
+    return promise.forget();
+  }
+
   PersistenceType persistenceType = GetPersistenceType(*mPrincipalInfo);
 
   QM_TRY(MOZ_TO_RESULT(EnsureBackgroundActor()), [&promise](const nsresult rv) {
@@ -725,6 +734,13 @@ RefPtr<IDBOpenDBRequest> IDBFactory::OpenInternal(
       }
     }
     principalInfo = *mPrincipalInfo;
+  }
+
+  // If this request would fail in the parent process, fail early in content.
+  if (!BackgroundChild::ValidatePrincipalInfo(
+          principalInfo, indexedDB::PrincipalValidationOptions())) {
+    aRv.ThrowSecurityError(kAccessError);
+    return nullptr;
   }
 
   uint64_t version = 0;

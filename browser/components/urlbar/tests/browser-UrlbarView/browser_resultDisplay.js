@@ -44,11 +44,22 @@ async function testResult(input, expected, index = 1) {
     input.title,
     "Should have the expected title"
   );
-  Assert.equal(
-    result.displayed.typeIcon,
-    "none",
-    "Should not have a type icon"
-  );
+
+  // The heuristic currently doesn't have a type icon even if it's from history.
+  if (!result.heuristic) {
+    Assert.equal(
+      result.displayed.typeIcon,
+      'url("chrome://browser/skin/urlbar/badge-history.svg#ltr-icon")',
+      "Should have the history type icon"
+    );
+  } else {
+    Assert.equal(
+      result.displayed.typeIcon,
+      "none",
+      "Should not have a type icon"
+    );
+  }
+
   if (index > 0) {
     Assert.equal(
       result.image,

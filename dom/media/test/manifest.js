@@ -399,6 +399,8 @@ var gPlayTests = [
     duration: 0.27,
     contentDuration: 0.267,
   },
+  // Two adjacent colr boxes in the video sample entry (bug 2044320).
+  { name: "two-colr.mp4", type: "video/mp4", duration: 0.512 },
   // Test playback of a MP4 file with a non-zero start time (and audio starting
   // a second later).
   { name: "bipbop-lateaudio.mp4", type: "video/mp4" },
@@ -516,6 +518,12 @@ var gMKVtests = [
     type: 'audio/matroska; codecs="opus"',
     duration: 1.0,
   },
+  // ffmpeg -f lavfi -i sine=frequency=1000:duration=1 -c:a libopus -ac 6 -mapping_family 1 output_opus_surround.mkv
+  {
+    name: "output_opus_surround.mkv",
+    type: 'audio/matroska; codecs="opus"',
+    duration: 1.0,
+  },
   // ffmpeg -f lavfi -i testsrc=size=320x240:rate=30 -t 1 -c:v libvpx output_vp8.mkv
   {
     name: "output_vp8.mkv",
@@ -532,6 +540,24 @@ var gMKVtests = [
   {
     name: "output_av1.mkv",
     type: 'video/matroska; codecs="av1"',
+    duration: 1.0,
+  },
+  // ffmpeg -f lavfi -i sine=frequency=1000:duration=1 -c:a libmp3lame output_mp3.mkv
+  {
+    name: "output_mp3.mkv",
+    type: 'audio/matroska; codecs="mp3"',
+    duration: 1.0,
+  },
+  // ffmpeg -f lavfi -i sine=frequency=1000:duration=1 -c:a flac output_flac.mkv
+  {
+    name: "output_flac.mkv",
+    type: 'audio/matroska; codecs="flac"',
+    duration: 1.0,
+  },
+  // ffmpeg -f lavfi -i sine=frequency=1000:duration=1 -c:a pcm_s16le output_pcm.mkv
+  {
+    name: "output_pcm.mkv",
+    type: 'audio/matroska; codecs="pcm"',
     duration: 1.0,
   },
 ];
@@ -601,28 +627,6 @@ gMKVtests.push(
     duration: 0.1,
   }
 );
-
-// The following files should be added to gMKVtests once they are supported.
-var gUnsupportedMKVtests = [
-  // ffmpeg -f lavfi -i sine=frequency=1000:duration=1 -c:a flac output_flac.mkv
-  {
-    name: "output_flac.mkv",
-    type: "audio/matroska",
-    duration: 1.0,
-  },
-  // ffmpeg -f lavfi -i sine=frequency=1000:duration=1 -c:a libmp3lame output_mp3.mkv
-  {
-    name: "output_mp3.mkv",
-    type: "audio/matroska",
-    duration: 1.0,
-  },
-  // ffmpeg -f lavfi -i sine=frequency=1000:duration=1 -c:a pcm_s16le output_pcm.mkv
-  {
-    name: "output_pcm.mkv",
-    type: "audio/matroska",
-    duration: 1.0,
-  },
-];
 
 // AAC files with different sample rates. We add these here as some are added
 // conditionally.
@@ -982,6 +986,7 @@ var gDecodeErrorTests = [
   { name: "dirac.ogg", type: "video/ogg" },
   // Invalid files
   { name: "bogus.wav", type: "audio/x-wav" },
+  { name: "invalid-crop-wrap.webm", type: "video/webm" },
 
   { name: "bogus.duh", type: "bogus/duh" },
 ];
@@ -2177,6 +2182,23 @@ function getMajorMimeType(mimetype) {
   }
   return "audio";
 }
+
+// removeNodeAndSource() below intentionally aborts any in-flight media
+// resource fetch. If a play() promise is still pending at that point, it
+// rejects with AbortError; callers aren't expected to catch that themselves,
+// so silence just this specific rejection instead of letting it show up as a
+// JS error in logs.
+window.addEventListener("unhandledrejection", function (event) {
+  if (
+    event.reason instanceof DOMException &&
+    event.reason.name == "AbortError" &&
+    event.reason.message.startsWith(
+      "The fetching process for the media resource was aborted"
+    )
+  ) {
+    event.preventDefault();
+  }
+});
 
 // Force releasing decoder to avoid timeout in waiting for decoding resource.
 function removeNodeAndSource(n) {

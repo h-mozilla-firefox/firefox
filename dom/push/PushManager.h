@@ -54,7 +54,7 @@ nsresult GetSubscriptionParams(nsIPushSubscription* aSubscription,
 
 class PushManager final : public nsISupports, public nsWrapperCache {
  public:
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(PushManager)
 
   enum SubscriptionAction {
@@ -73,9 +73,14 @@ class PushManager final : public nsISupports, public nsWrapperCache {
   JSObject* WrapObject(JSContext* aCx,
                        JS::Handle<JSObject*> aGivenProto) override;
 
-  static already_AddRefed<PushManager> Constructor(GlobalObject& aGlobal,
-                                                   const nsAString& aScope,
-                                                   ErrorResult& aRv);
+  static already_AddRefed<PushManager> Create(GlobalObject& aGlobal,
+                                              const nsAString& aScope,
+                                              ErrorResult& aRv);
+
+  // Constructor for window.pushManager
+  static already_AddRefed<PushManager> Create(JSContext* aCx,
+                                              nsGlobalWindowInner* aWindow,
+                                              ErrorResult& aRv);
 
   static bool IsEnabled(JSContext* aCx, JSObject* aGlobal);
 

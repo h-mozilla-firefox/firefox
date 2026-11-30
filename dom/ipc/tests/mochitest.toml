@@ -3,7 +3,6 @@
 ["test_Preallocated.html"]
 skip-if = [
   "os == 'android'",
-  "tsan", # Bug 1525959. tsan: Bug 1683730
 ]
 
 ["test_bcg_processes.html"]
@@ -27,6 +26,9 @@ support-files = [
   "blob_verify.sjs",
   "!/dom/canvas/test/captureStream_common.js",
 ]
+
+["test_windowGlobalParent_documentChannel.html"]
+support-files = ["file_pdf.pdf"]
 
 ["test_window_open_discarded_bc.html"]
 skip-if = [

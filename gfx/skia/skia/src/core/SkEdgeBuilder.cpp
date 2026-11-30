@@ -39,6 +39,9 @@ SkEdgeBuilder::Combine SkBasicEdgeBuilder::combineVertical(const SkEdge* edge, S
         }
         return kNo_Combine;
     }
+    if (!fCanCullToTheRight) {
+        return kNo_Combine;
+    }
     if (edge->fFirstY == last->fFirstY) {
         if (edge->fLastY == last->fLastY) {
             return kTotal_Combine;
@@ -86,6 +89,9 @@ SkEdgeBuilder::Combine SkAnalyticEdgeBuilder::combineVertical(const SkAnalyticEd
             last->fLowerY = edge->fLowerY;
             return kPartial_Combine;
         }
+        return kNo_Combine;
+    }
+    if (!fCanCullToTheRight) {
         return kNo_Combine;
     }
     if (approximately_equal(edge->fUpperY, last->fUpperY)) {
@@ -346,7 +352,8 @@ int SkEdgeBuilder::build(const SkPathRaw& raw, const SkIRect* iclip, bool canCul
 int SkEdgeBuilder::buildEdges(const SkPathRaw& raw,
                               const SkIRect* shiftedClip) {
     // If we're convex, then we need both edges, even if the right edge is past the clip.
-    const bool canCullToTheRight = !raw.isConvex();
+    const bool canCullToTheRight = !raw.isKnownToBeConvex();
+    fCanCullToTheRight = canCullToTheRight;
 
     // We can use our buildPoly() optimization if all the segments are lines.
     // (Edges are homogeneous and stored contiguously in memory, no need for indirection.)
@@ -364,5 +371,8 @@ int SkEdgeBuilder::buildEdges(const SkPathRaw& raw,
 }
 
 int SkEdgeBuilder::buildEdges(const SkPath& path, const SkIRect* shiftedClip) {
-    return buildEdges(SkPathPriv::Raw(path), shiftedClip);
+    if (auto raw = SkPathPriv::Raw(path, SkResolveConvexity::kYes)) {
+        return buildEdges(*raw, shiftedClip);
+    }
+    return 0;   // no edges were built
 }

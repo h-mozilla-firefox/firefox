@@ -21,4 +21,34 @@
   &.large-widget {
     grid-row: span 4;
   }
+
+  &:has(> .large-widget) {
+    grid-column: span 4;
+    grid-row: span 4;
+  }
+
+  > moz-widget {
+    inline-size: 100%;
+    // stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens -- Using newtab variables from _variables.scss.
+    block-size: var(--newtab-card-height-small);
+    transition: block-size var(--widget-size-transition-duration) var(--widget-size-transition-easing);
+
+    @media (prefers-reduced-motion: reduce) {
+      transition: none;
+    }
+  }
+
+  &.large-widget > moz-widget {
+    // stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens -- Using newtab variables from _variables.scss.
+    block-size: var(--newtab-card-height);
+  }
+}
+
+// When a widget throws, its ErrorBoundary renders this fallback in place of the
+// widget article. Fill the grid cell so the message centers in the slot instead
+// of collapsing to its text height.
+.widget-error-fallback {
+  block-size: 100%;
+  padding: var(--space-large);
+  text-align: center;
 }

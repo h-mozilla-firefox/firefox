@@ -4,6 +4,8 @@
 
 #include "PerformanceTiming.h"
 
+#include <memory>
+
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/dom/BrowsingContext.h"
@@ -12,6 +14,7 @@
 #include "mozilla/dom/PerformanceResourceTimingBinding.h"
 #include "mozilla/dom/PerformanceTimingBinding.h"
 #include "mozilla/glean/DomPerformanceMetrics.h"
+#include "nsICacheInfoChannel.h"
 #include "nsIDocShell.h"
 #include "nsIDocShellTreeItem.h"
 #include "nsIHttpChannel.h"
@@ -22,7 +25,7 @@ namespace mozilla::dom {
 NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE(PerformanceTiming, mPerformance)
 
 /* static */
-PerformanceTimingData* PerformanceTimingData::Create(
+UniquePtr<PerformanceTimingData> PerformanceTimingData::Create(
     nsITimedChannel* aTimedChannel, nsIHttpChannel* aChannel,
     DOMHighResTimeStamp aZeroTime, nsAString& aInitiatorType,
     nsAString& aEntryName) {
@@ -68,11 +71,11 @@ PerformanceTimingData* PerformanceTimingData::Create(
   // The last argument is the "zero time" (offset). Since we don't want
   // any offset for the resource timing, this will be set to "0" - the
   // resource timing returns a relative timing (no offset).
-  return new PerformanceTimingData(aTimedChannel, aChannel, 0);
+  return std::make_unique<PerformanceTimingData>(aTimedChannel, aChannel, 0);
 }
 
 /* static */
-PerformanceTimingData* PerformanceTimingData::Create(
+UniquePtr<PerformanceTimingData> PerformanceTimingData::Create(
     const CacheablePerformanceTimingData& aCachedData,
     DOMHighResTimeStamp aZeroTime, TimeStamp aStartTime, TimeStamp aEndTime,
     RenderBlockingStatusType aRenderBlockingStatus) {
@@ -83,8 +86,11 @@ PerformanceTimingData* PerformanceTimingData::Create(
     return nullptr;
   }
 
-  return new PerformanceTimingData(aCachedData, aZeroTime, aStartTime, aEndTime,
-                                   aRenderBlockingStatus);
+  // (Note: we have to use WrapUnique(new...) here instead of std::make_unique,
+  // because the PerformanceTimingData constructor that we're invoking
+  // happens to be private.)
+  return WrapUnique(new PerformanceTimingData(
+      aCachedData, aZeroTime, aStartTime, aEndTime, aRenderBlockingStatus));
 }
 
 PerformanceTiming::PerformanceTiming(Performance* aPerformance,
@@ -94,11 +100,11 @@ PerformanceTiming::PerformanceTiming(Performance* aPerformance,
     : mPerformance(aPerformance) {
   MOZ_ASSERT(aPerformance, "Parent performance object should be provided");
 
-  mTimingData.reset(new PerformanceTimingData(
+  mTimingData = std::make_unique<PerformanceTimingData>(
       aChannel, aHttpChannel,
       nsRFPService::ReduceTimePrecisionAsMSecs(
           aZeroTime, aPerformance->GetRandomTimelineSeed(),
-          aPerformance->GetRTPCallerType())));
+          aPerformance->GetRTPCallerType()));
 
   // Non-null aHttpChannel implies that this PerformanceTiming object is being
   // used for subresources, which is irrelevant to this probe.
@@ -151,6 +157,10 @@ CacheablePerformanceTimingData::CacheablePerformanceTimingData(
   // in subframes, and resources linked from a document.
   if (aHttpChannel) {
     SetCacheablePropertiesFromHttpChannel(aHttpChannel, aChannel);
+    // Fetch fails the TAO check for every response after a redirect hop fails
+    // it. Navigation timing entries don't go through here, so they keep only
+    // checking the final response in CheckTimingAllowedForOrigin.
+    mTimingAllowed = mTimingAllowed && mAllRedirectsPassTAO;
   }
 }
 
@@ -233,6 +243,7 @@ PerformanceTimingData::PerformanceTimingData(nsITimedChannel* aChannel,
     // NOTE: Other fields are set by SetCacheablePropertiesFromHttpChannel,
     // called inside CacheablePerformanceTimingData constructor.
     SetTransferSizeFromHttpChannel(aHttpChannel);
+    SetServedFromCacheFromHttpChannel(aHttpChannel);
   }
 
   bool renderBlocking = false;
@@ -272,6 +283,7 @@ PerformanceTimingData::PerformanceTimingData(
       mResponseEnd(aEndTime),
       mZeroTime(aZeroTime),
       mTransferSize(kLocalCacheTransferSize),
+      mServedFromCache(true),
       mRenderBlockingStatus(aRenderBlockingStatus) {
   if (!StaticPrefs::dom_enable_performance()) {
     mZeroTime = 0;
@@ -323,6 +335,7 @@ PerformanceTimingData::PerformanceTimingData(
       mZeroTime(aIPCData.zeroTime()),
       mFetchStart(aIPCData.fetchStart()),
       mTransferSize(aIPCData.transferSize()),
+      mServedFromCache(aIPCData.servedFromCache()),
       mRenderBlockingStatus(aIPCData.renderBlocking()
                                 ? RenderBlockingStatusType::Blocking
                                 : RenderBlockingStatusType::Non_blocking) {}
@@ -349,7 +362,7 @@ IPCPerformanceTimingData PerformanceTimingData::ToIPC() {
       mEncodedBodySize, mTransferSize, mDecodedBodySize, mResponseStatus,
       mRedirectCount, renderBlocking, mContentType, mAllRedirectsSameOrigin,
       mAllRedirectsPassTAO, mSecureConnection, mBodyInfoAccessAllowed,
-      mTimingAllowed, mInitialized);
+      mTimingAllowed, mInitialized, mServedFromCache);
 }
 
 void CacheablePerformanceTimingData::SetCacheablePropertiesFromHttpChannel(
@@ -386,11 +399,27 @@ void PerformanceTimingData::SetPropertiesFromHttpChannel(
     nsIHttpChannel* aHttpChannel, nsITimedChannel* aChannel) {
   SetCacheablePropertiesFromHttpChannel(aHttpChannel, aChannel);
   SetTransferSizeFromHttpChannel(aHttpChannel);
+  SetServedFromCacheFromHttpChannel(aHttpChannel);
 }
 
 void PerformanceTimingData::SetTransferSizeFromHttpChannel(
     nsIHttpChannel* aHttpChannel) {
   (void)aHttpChannel->GetTransferSize(&mTransferSize);
+}
+
+void PerformanceTimingData::SetServedFromCacheFromHttpChannel(
+    nsIHttpChannel* aHttpChannel) {
+  nsCOMPtr<nsICacheInfoChannel> cacheInfo = do_QueryInterface(aHttpChannel);
+  if (!cacheInfo) {
+    return;
+  }
+  nsICacheInfoChannel::CacheDisposition disposition =
+      nsICacheInfoChannel::kCacheUnresolved;
+  if (NS_FAILED(cacheInfo->GetCacheDisposition(&disposition))) {
+    return;
+  }
+  mServedFromCache = disposition == nsICacheInfoChannel::kCacheHit ||
+                     disposition == nsICacheInfoChannel::kCacheHitViaReval;
 }
 
 PerformanceTiming::~PerformanceTiming() = default;

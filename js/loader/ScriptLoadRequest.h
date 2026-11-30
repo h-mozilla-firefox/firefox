@@ -5,23 +5,26 @@
 #ifndef js_loader_ScriptLoadRequest_h
 #define js_loader_ScriptLoadRequest_h
 
-#include "js/experimental/JSStencil.h"
-#include "js/RootingAPI.h"
-#include "js/SourceText.h"
-#include "js/TypeDecls.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/dom/CacheExpirationTime.h"
 #include "mozilla/dom/SRIMetadata.h"
+#include "mozilla/Encoding.h"
 #include "mozilla/LinkedList.h"
 #include "mozilla/PreloaderBase.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/SharedSubResourceCache.h"  // mozilla::SubResourceNetworkMetadataHolder
 #include "mozilla/StaticPrefs_dom.h"
+
+#include "LoadedScript.h"
 #include "nsCycleCollectionParticipant.h"
 #include "nsIGlobalObject.h"
-#include "LoadedScript.h"
-#include "ScriptKind.h"
 #include "ScriptFetchOptions.h"
+#include "ScriptKind.h"
+
+#include "js/experimental/JSStencil.h"
+#include "js/RootingAPI.h"
+#include "js/SourceText.h"
+#include "js/TypeDecls.h"
 
 namespace mozilla::dom {
 
@@ -90,7 +93,8 @@ class ScriptLoadRequest : public nsISupports,
  public:
   using SRIMetadata = mozilla::dom::SRIMetadata;
   ScriptLoadRequest(ScriptKind aKind, const SRIMetadata& aIntegrity,
-                    nsIURI* aReferrer, LoadContextBase* aContext);
+                    nsIURI* aReferrer, LoadContextBase* aContext,
+                    const mozilla::Encoding* aClassicScriptHintEncoding);
 
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS(ScriptLoadRequest)
@@ -101,8 +105,12 @@ class ScriptLoadRequest : public nsISupports,
   template <typename T, typename D = DeletePolicy<T>>
   using UniquePtr = mozilla::UniquePtr<T, D>;
 
+  bool IsClassicScript() const { return mKind == ScriptKind::eClassic; }
   bool IsModuleRequest() const { return mKind == ScriptKind::eModule; }
   bool IsImportMapRequest() const { return mKind == ScriptKind::eImportMap; }
+  bool IsSpeculationRulesRequest() const {
+    return mKind == ScriptKind::eSpeculationRules;
+  }
 
   ModuleLoadRequest* AsModuleRequest();
   const ModuleLoadRequest* AsModuleRequest() const;
@@ -127,10 +135,37 @@ class ScriptLoadRequest : public nsISupports,
   virtual void SetReady();
 
   enum class State : uint8_t {
+    // The initial state before checking the in-memory cache.
     CheckingCache,
+
+    // One of the following:
+    //   * Fetching the script text from the network
+    //   * Fetching the script text from the necko cache
+    //   * Fetching the serialized stencil from the necko cache
     Fetching,
+
+    // Retrieved the already-compiled script from the in-memory cache, but not
+    // yet transitioned to Ready state, in order to avoid processing the script
+    // in the same timing as the script is inserted.
+    DelayingReady,
+
+    // Fetched the script text either from the network or the necko cache,
+    // and performing off-thread compilation.
+    //
+    // NOTE: This state is not used when the compilation is done on the
+    //       main thread.
     Compiling,
+
+    // One of the following:
+    //   * Fetched the script text from the network or the necko cache,
+    //     and the compilation is done
+    //   * Fetched the serialized stencil from the necko cache, and the
+    //     decoding is done
+    //   * Retrieved from the stencil in-memory cache
+    // The script can be executed, or is already executed.
     Ready,
+
+    // The request is cancelled, and the script is no longer used.
     Canceled
   };
 
@@ -143,6 +178,7 @@ class ScriptLoadRequest : public nsISupports,
   // Setup and load resources, to fill the LoadedScript and make it usable by
   // the JavaScript engine.
   bool IsFetching() const { return mState == State::Fetching; }
+  bool IsDelayingReady() const { return mState == State::DelayingReady; }
   bool IsCompiling() const { return mState == State::Compiling; }
   bool IsCanceled() const { return mState == State::Canceled; }
 
@@ -181,14 +217,21 @@ class ScriptLoadRequest : public nsISupports,
     return FetchOptions()->mTriggeringPrincipal;
   }
 
-  // Convert a CheckingCache ScriptLoadRequest into a Ready one, by populating
-  // the script data from cached script.
+  // Convert a CheckingCache ScriptLoadRequest into a DelayingReady
+  // (for classic script and import map) or Fetching (for module script),
+  // by populating the script data from the cached script.
+  //
+  // The DelayingReady state should be converted into Ready state, by calling
+  // SetReady in the next event tick.
   //
   // aFetchOptions is the current request's fetch option, which can have
   // different nonce value.
   void CacheEntryFound(LoadedScript* aLoadedScript,
                        ScriptFetchOptions* aFetchOptions);
 
+  // Use the cached entry, reviving from the dirty state.
+  // This should be called when the request is getting fetched from necko,
+  // and this keeps the request in the Fetching state.
   void CacheEntryRevived(LoadedScript* aLoadedScript);
 
   // Convert a CheckingCache ScriptLoadRequest into a Fetching one, by creating
@@ -339,7 +382,8 @@ class ScriptLoadRequest : public nsISupports,
  public:
   // Fields.
 
-  // Whether this is a classic script, a module script, or an import map.
+  // Whether this is a classic script, a module script, an import map, or a
+  // speculation rule set.
   const ScriptKind mKind;
 
   // Are we still waiting for a load to complete?
@@ -421,6 +465,15 @@ class ScriptLoadRequest : public nsISupports,
   // a default of value of 0 indicating that this request is not an early hints
   // preload.
   uint64_t mEarlyHintPreloaderId;
+
+  // The charset attribute of the script element or the link element.
+  // This can be nullptr if there's no charset attribute, or the charset
+  // attribute has no effect (modules etc).
+  //
+  // The actual encoding used for decoding the received script source can be
+  // different than this.
+  // See ScriptLoadHandler::TrySetDecoder for more details.
+  const mozilla::Encoding* mClassicScriptHintEncoding = nullptr;
 };
 
 }  // namespace JS::loader

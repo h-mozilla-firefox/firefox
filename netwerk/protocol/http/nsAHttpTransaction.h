@@ -5,11 +5,11 @@
 #ifndef nsAHttpTransaction_h_
 #define nsAHttpTransaction_h_
 
-#include "nsTArray.h"
-#include "nsWeakReference.h"
+#include "nsILoadInfo.h"
 #include "nsIRequest.h"
 #include "nsITRRSkipReason.h"
-#include "nsILoadInfo.h"
+#include "nsTArray.h"
+#include "nsWeakReference.h"
 
 #ifdef Status
 /* Xlib headers insist on this for some reason... Nuke it because
@@ -34,6 +34,8 @@ class nsAHttpSegmentReader;
 class nsAHttpSegmentWriter;
 class nsHttpTransaction;
 class nsHttpRequestHead;
+class nsHttpResponseHead;
+class ProxyConnectResponseHead;
 class nsHttpConnectionInfo;
 class NullHttpTransaction;
 
@@ -115,8 +117,11 @@ class nsAHttpTransaction : public nsSupportsWeakReference {
   // called to indicate a failure with proxy CONNECT
   virtual void SetProxyConnectFailed() = 0;
 
-  // called to retrieve the request headers of the transaction
-  virtual nsHttpRequestHead* RequestHead() = 0;
+  // called to retrieve the request headers of the transaction. Returns a
+  // const pointer so that callers cannot mutate it. nsHttpTransaction does not
+  // snapshot the request head: this points at the request head of the
+  // channel, which nsHttpRequestHead protects with its own lock.
+  virtual const nsHttpRequestHead* RequestHead() = 0;
 
   // determine the number of real http/1.x transactions on this
   // abstract object. Pipelines had multiple, SPDY has 0,
@@ -147,6 +152,10 @@ class nsAHttpTransaction : public nsSupportsWeakReference {
   // its IO functions all the time.
   virtual bool IsNullTransaction() { return false; }
   virtual NullHttpTransaction* QueryNullTransaction() { return nullptr; }
+
+  // True only for the speculative transaction Happy Eyeballs uses to drive an
+  // outer proxy connection; lets StartSpdy defer wildcard/reset handling to it.
+  virtual bool IsHappyEyeballsTransaction() { return false; }
 
   // If we used rtti this would be the result of doing
   // dynamic_cast<nsHttpTransaction *>(this).. i.e. it can be nullptr for
@@ -235,7 +244,13 @@ class nsAHttpTransaction : public nsSupportsWeakReference {
     return 0;
   }
 
-  virtual void OnProxyConnectComplete(int32_t aResponseCode) {}
+  virtual void OnProxyConnectComplete(ProxyConnectResponseHead* aResponseHead) {
+  }
+
+  // TLS handshake saw the server's CertificateRequest / the user's selection.
+  // No-op by default; HE overrides to pause around the cert dialog.
+  virtual void OnClientAuthCertificateRequested() {}
+  virtual void OnClientAuthCertificateSelected() {}
 
   virtual nsresult FetchHTTPSRR() { return NS_ERROR_NOT_IMPLEMENTED; }
   virtual nsresult OnHTTPSRRAvailable(nsIDNSHTTPSSVCRecord* aHTTPSSVCRecord,
@@ -249,6 +264,9 @@ class nsAHttpTransaction : public nsSupportsWeakReference {
 
   virtual void InvokeCallback() {}
   virtual bool IsForFallback() { return false; }
+  // The transaction validating an alt-svc mapping, which must reach the
+  // alternate rather than fall back to the origin.
+  virtual bool IsAltSvcValidation() { return false; }
 };
 
 #define NS_DECL_NSAHTTPTRANSACTION                                             \
@@ -267,7 +285,7 @@ class nsAHttpTransaction : public nsSupportsWeakReference {
   virtual void Close(nsresult reason) override;                                \
   nsHttpConnectionInfo* ConnectionInfo() override;                             \
   void SetProxyConnectFailed() override;                                       \
-  virtual nsHttpRequestHead* RequestHead() override;                           \
+  virtual const nsHttpRequestHead* RequestHead() override;                     \
   uint32_t Http1xTransactionCount() override;                                  \
   [[nodiscard]] nsresult TakeSubTransactions(                                  \
       nsTArray<RefPtr<nsAHttpTransaction> >& outTransactions) override;

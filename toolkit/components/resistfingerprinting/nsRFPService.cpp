@@ -59,6 +59,7 @@
 #include "nsAboutProtocolUtils.h"
 #include "nsBaseHashtable.h"
 #include "nsComponentManagerUtils.h"
+#include "nsCRT.h"
 #include "nsCOMPtr.h"
 #include "nsContentUtils.h"
 #include "nsCoord.h"
@@ -3181,6 +3182,8 @@ void nsRFPService::GetExemptedDomainsLowercase(nsCString& aExemptedDomains) {
 #define EXEMPTED_DOMAINS_PREF_NAME \
   "privacy.resistFingerprinting.exemptedDomains"
 
+  // Callers compare this against a lower-cased host, and
+  // nsContentUtils::IsURIInList() asserts that the list is lower-case.
   static bool sInited = false;
   if (!sInited) {
     sInited = true;
@@ -3188,10 +3191,12 @@ void nsRFPService::GetExemptedDomainsLowercase(nsCString& aExemptedDomains) {
     ClearOnShutdown(sExemptedDomainsLowercase);
     Preferences::GetCString(EXEMPTED_DOMAINS_PREF_NAME,
                             *sExemptedDomainsLowercase);
+    ToLowerCase(*sExemptedDomainsLowercase);
     Preferences::RegisterCallback(
         [](const char* aPref, void* aData) {
           Preferences::GetCString(EXEMPTED_DOMAINS_PREF_NAME,
                                   *sExemptedDomainsLowercase);
+          ToLowerCase(*sExemptedDomainsLowercase);
         },
         EXEMPTED_DOMAINS_PREF_NAME);
   }
@@ -3217,13 +3222,22 @@ CSSIntRect nsRFPService::GetSpoofedScreenAvailSize(const nsRect& aRect,
   spoofedHeightOffset =
       NS_lround(float(spoofedHeightOffset) / aScale * AppUnitsPerCSSPixel());
 
-  return CSSIntRect::FromAppUnitsRounded(
-      nsRect{0, 0, aRect.width, aRect.height - spoofedHeightOffset});
+  int spoofedHeightStart = aIsFullscreen ? 0 :
+#ifdef XP_MACOSX
+                                         25;
+#else
+                                         0;
+#endif
+  spoofedHeightStart =
+      NS_lround(float(spoofedHeightStart) / aScale * AppUnitsPerCSSPixel());
+
+  return CSSIntRect::FromAppUnitsRounded(nsRect{
+      0, spoofedHeightStart, aRect.width, aRect.height - spoofedHeightOffset});
 }
 
 /* static */
-uint64_t nsRFPService::GetSpoofedStorageLimit() {
-  uint64_t limit = 50ULL * 1024ULL * 1024ULL * 1024ULL;  // 50 GiB
+int64_t nsRFPService::GetSpoofedStorageLimit() {
+  int64_t limit = 50LL * 1024LL * 1024LL * 1024LL;  // 50 GiB
   MOZ_ASSERT(limit / 5 ==
              dom::quota::QuotaManager::GetGroupLimitForLimit(limit));
 
@@ -3377,9 +3391,11 @@ void nsRFPService::CalculateFontLocaleAllowlist() {
 #elif defined(XP_MACOSX)
 #  include "../../gfx/thebes/StandardFonts-macos.inc"
 #elif defined(XP_LINUX)
-#  include "../../gfx/thebes/StandardFonts-linux.inc"
-#elif defined(XP_ANDROID)
-#  include "../../gfx/thebes/StandardFonts-android.inc"
+#  if defined(ANDROID)
+#    include "../../gfx/thebes/StandardFonts-android.inc"
+#  else
+#    include "../../gfx/thebes/StandardFonts-linux.inc"
+#  endif
 #endif
 
 #undef FontInclusionByLocaleRules

@@ -5,21 +5,24 @@
 #include "RenderCompositorNative.h"
 
 #include "GLContext.h"
+#include "GLContextEGL.h"
 #include "GLContextProvider.h"
+#include "RenderCompositorRecordedFrame.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
-#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/gfx/Logging.h"
+#include "mozilla/gfx/gfxVars.h"
 #include "mozilla/layers/CompositionRecorder.h"
-#include "mozilla/layers/GpuFence.h"
 #include "mozilla/layers/NativeLayer.h"
+#if defined(MOZ_WAYLAND)
+#  include "mozilla/layers/NativeLayerWayland.h"
+#endif
 #include "mozilla/layers/ProfilerScreenshots.h"
 #include "mozilla/layers/SurfacePool.h"
-#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/webrender/RenderTextureHost.h"
 #include "mozilla/webrender/RenderThread.h"
 #include "mozilla/widget/CompositorWidget.h"
-#include "RenderCompositorRecordedFrame.h"
 
 namespace mozilla::wr {
 
@@ -33,6 +36,12 @@ RenderCompositorNative::RenderCompositorNative(
   LOG("RenderCompositorNative::RenderCompositorNative()");
 
   MOZ_ASSERT(mNativeLayerRoot);
+
+#if defined(MOZ_WAYLAND)
+  if (auto* rootWayland = mNativeLayerRoot->AsNativeLayerRootWayland()) {
+    rootWayland->SetGLContext(aGL);
+  }
+#endif
 
 #if defined(XP_DARWIN) || defined(MOZ_WAYLAND)
   auto pool = RenderThread::Get()->SharedSurfacePool();
@@ -91,7 +100,7 @@ RenderedFrameId RenderCompositorNative::EndFrame(
 
   DoSwap();
 
-  MOZ_ASSERT(mPendingGpuFeces.empty());
+  MOZ_ASSERT(mPendingGpuFences.empty());
 
   if (mNativeLayerForEntireWindow) {
     mNativeLayerForEntireWindow->NotifySurfaceReady();
@@ -244,7 +253,15 @@ void RenderCompositorNative::WaitUntilPresentationFlushed() {
   mNativeLayerRoot->WaitUntilCommitToScreenHasBeenProcessed();
 }
 
+// Without the native compositor, WebRender's only swapchain is
+// mNativeLayerForEntireWindow, which BeginFrame and EndFrame manage, so the
+// base class implementations apply.
+
 void RenderCompositorNative::CompositorBeginFrame() {
+  if (!ShouldUseNativeCompositor()) {
+    RenderCompositor::CompositorBeginFrame();
+    return;
+  }
   mAddedLayers.Clear();
   mAddedTilePixelCount = 0;
   mAddedClippedPixelCount = 0;
@@ -254,6 +271,10 @@ void RenderCompositorNative::CompositorBeginFrame() {
 }
 
 void RenderCompositorNative::CompositorEndFrame() {
+  if (!ShouldUseNativeCompositor()) {
+    RenderCompositor::CompositorEndFrame();
+    return;
+  }
   if (profiler_thread_is_being_profiled_for_markers()) {
     auto bufferSize = GetBufferSize();
     uint64_t windowPixelCount = uint64_t(bufferSize.width) * bufferSize.height;
@@ -314,7 +335,6 @@ void RenderCompositorNative::UnbindNativeLayer() {
 }
 
 void RenderCompositorNative::CreateSurface(wr::NativeSurfaceId aId,
-                                           wr::DeviceIntPoint aVirtualOffset,
                                            wr::DeviceIntSize aTileSize,
                                            bool aIsOpaque) {
   MOZ_RELEASE_ASSERT(mSurfaces.find(aId) == mSurfaces.end());
@@ -323,6 +343,7 @@ void RenderCompositorNative::CreateSurface(wr::NativeSurfaceId aId,
 
 void RenderCompositorNative::CreateExternalSurface(wr::NativeSurfaceId aId,
                                                    bool aIsOpaque) {
+  MOZ_RELEASE_ASSERT(ShouldUseNativeCompositor());
   MOZ_RELEASE_ASSERT(mSurfaces.find(aId) == mSurfaces.end());
 
   RefPtr<layers::NativeLayer> layer =
@@ -372,12 +393,20 @@ void RenderCompositorNativeOGL::AttachExternalImage(
   // image->Lock only uses the channel index to populate the returned
   // `WrExternalImage`. Since we don't use that, it doesn't matter
   // what channel index we pass.
-  image->Lock(0, mGL);
+  // A DMABUF buffer is attached to the wl_surface as-is and is never sampled
+  // here, so locking it without a GL context skips a per-frame EGLImage import
+  // and BO mapping. Every other backend still requires a context (e.g.
+  // RenderMacIOSurfaceTextureHost).
+  image->Lock(0, image->AsRenderDMABUFTextureHost() ? nullptr : mGL.get());
 
   RenderCompositorNative::AttachExternalImage(aId, aExternalImage);
 }
 
 void RenderCompositorNative::DestroySurface(NativeSurfaceId aId) {
+  if (!ShouldUseNativeCompositor()) {
+    RenderCompositor::DestroySurface(aId);
+    return;
+  }
   auto surfaceCursor = mSurfaces.find(aId);
   MOZ_RELEASE_ASSERT(surfaceCursor != mSurfaces.end());
 
@@ -439,6 +468,11 @@ void RenderCompositorNative::AddSurface(
     wr::NativeSurfaceId aId, const wr::CompositorSurfaceTransform& aTransform,
     wr::DeviceIntRect aClipRect, wr::ImageRendering aImageRendering,
     wr::DeviceIntRect aRoundedClipRect, wr::ClipRadius aClipRadius) {
+  if (!ShouldUseNativeCompositor()) {
+    RenderCompositor::AddSurface(aId, aTransform, aClipRect, aImageRendering,
+                                 aRoundedClipRect, aClipRadius);
+    return;
+  }
   MOZ_RELEASE_ASSERT(!mCurrentlyBoundNativeLayer);
 
   auto surfaceCursor = mSurfaces.find(aId);
@@ -477,7 +511,7 @@ void RenderCompositorNative::AddSurface(
     if (surface.mIsExternal) {
       RefPtr<layers::GpuFence> fence = layer->GetGpuFence();
       if (fence && BackendType() == layers::WebRenderBackend::HARDWARE) {
-        mPendingGpuFeces.emplace_back(fence);
+        mPendingGpuFences.emplace_back(fence);
       }
     }
 
@@ -506,7 +540,7 @@ UniquePtr<RenderCompositor> RenderCompositorNativeOGL::Create(
                     << gfx::hexa(gl.get());
     return nullptr;
   }
-  return MakeUnique<RenderCompositorNativeOGL>(aWidget, std::move(gl));
+  return std::make_unique<RenderCompositorNativeOGL>(aWidget, std::move(gl));
 }
 
 RenderCompositorNativeOGL::RenderCompositorNativeOGL(
@@ -556,7 +590,22 @@ void RenderCompositorNativeOGL::DoSwap() {
   }
 }
 
-void RenderCompositorNativeOGL::DoFlush() { mGL->fFlush(); }
+void RenderCompositorNativeOGL::DoFlush() {
+  if (mGL->GetContextType() == gl::GLContextType::EGL) {
+    const auto* gle = gl::GLContextEGL::Cast(mGL);
+    const auto& egl = gle->mEgl;
+
+    // When setting a Metal-rendered IOSurface as a CALayer's contents, pending
+    // Metal commands must be explicitly scheduled to ensure they are committed
+    // with the next transaction.
+    // https://groups.google.com/g/angleproject/c/6UeZshVzt28/m/pRCjGEfmEwAJ
+    if (egl->IsExtensionSupported(
+            gl::EGLExtension::ANGLE_wait_until_work_scheduled)) {
+      egl->fWaitUntilWorkScheduledANGLE();
+    }
+  }
+  mGL->fFlush();
+}
 
 void RenderCompositorNativeOGL::InsertFrameDoneSync() {
 #ifdef XP_DARWIN
@@ -566,7 +615,7 @@ void RenderCompositorNativeOGL::InsertFrameDoneSync() {
     mGL->fDeleteSync(mThisFrameDoneFences->mSync);
   }
   mThisFrameDoneFences =
-      MakeUnique<BackPressureFences>(std::move(mPendingGpuFeces));
+      std::make_unique<BackPressureFences>(std::move(mPendingGpuFences));
   mThisFrameDoneFences->mSync =
       mGL->fFenceSync(LOCAL_GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 #endif
@@ -574,19 +623,8 @@ void RenderCompositorNativeOGL::InsertFrameDoneSync() {
 
 bool RenderCompositorNativeOGL::WaitForGPU() {
   if (mPreviousFrameDoneFences) {
-    bool complete = false;
-    while (!complete) {
-      complete = true;
-      for (const auto& fence : mPreviousFrameDoneFences->mGpuFeces) {
-        if (!fence->HasCompleted()) {
-          complete = false;
-          break;
-        }
-      }
-
-      if (!complete) {
-        PR_Sleep(PR_MillisecondsToInterval(1));
-      }
+    for (const auto& fence : mPreviousFrameDoneFences->mGpuFences) {
+      fence->ClientWait(TimeDuration::Forever());
     }
 
     if (mPreviousFrameDoneFences->mSync) {
@@ -605,7 +643,7 @@ bool RenderCompositorNativeOGL::WaitForGPU() {
 
 void RenderCompositorNativeOGL::Bind(wr::NativeTileId aId,
                                      wr::DeviceIntPoint* aOffset,
-                                     uint32_t* aFboId,
+                                     uint64_t* aSurfaceHandle,
                                      wr::DeviceIntRect aDirtyRect,
                                      wr::DeviceIntRect aValidRect) {
   gfx::IntRect validRect(aValidRect.min.x, aValidRect.min.y, aValidRect.width(),
@@ -618,7 +656,7 @@ void RenderCompositorNativeOGL::Bind(wr::NativeTileId aId,
   Maybe<GLuint> fbo = mCurrentlyBoundNativeLayer->NextSurfaceAsFramebuffer(
       validRect, dirtyRect, true);
 
-  *aFboId = *fbo;
+  *aSurfaceHandle = *fbo;
   *aOffset = wr::DeviceIntPoint{0, 0};
 }
 
@@ -636,7 +674,7 @@ UniquePtr<RenderCompositor> RenderCompositorNativeSWGL::Create(
     gfxCriticalNote << "Failed SWGL context creation for WebRender";
     return nullptr;
   }
-  return MakeUnique<RenderCompositorNativeSWGL>(aWidget, ctx);
+  return std::make_unique<RenderCompositorNativeSWGL>(aWidget, ctx);
 }
 
 RenderCompositorNativeSWGL::RenderCompositorNativeSWGL(

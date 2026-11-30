@@ -5,6 +5,8 @@
 #include "SMILAnimationController.h"
 
 #include <algorithm>
+#include <memory>
+#include <utility>
 
 #include "SMILCSSProperty.h"
 #include "SMILCompositor.h"
@@ -231,6 +233,9 @@ void SMILAnimationController::DoSample(bool aSkipUnchangedContainers) {
   AutoRestore<bool> autoRestoreRunningSample(mRunningSample);
   mRunningSample = true;
 
+  nsCOMPtr<dom::Document> kungFuDeathGrip(mDocument);
+  (void)kungFuDeathGrip;
+
   // STEP 1: Bring model up to date
   // (i)  Rewind elements where necessary
   // (ii) Run milestone samples
@@ -277,15 +282,31 @@ void SMILAnimationController::DoSample(bool aSkipUnchangedContainers) {
   // save iterating over the animation elements twice.
 
   // Create the compositor table
-  std::unique_ptr<SMILCompositorTable> currentCompositorTable(
-      new SMILCompositorTable(0));
-  nsTArray<RefPtr<SVGAnimationElement>> animElems(
-      mAnimationElementTable.Count());
+  auto currentCompositorTable = std::make_unique<SMILCompositorTable>(0);
+
+  // Compositors hold raw pointers to animation functions owned by their
+  // animation elements, and composing can run script, so keep those elements
+  // alive for as long as the table refers to them (bug 1347168). Elements that
+  // didn't contribute an entry aren't referenced by the table, so there's no
+  // need to hold those: a document full of animation elements with no target
+  // produces no entries and so does no refcounting here at all.
+  nsTArray<RefPtr<SVGAnimationElement>> animElems;
 
   for (SVGAnimationElement* animElem : mAnimationElementTable.Keys()) {
+    const auto key = GetTargetIdentifierForAnimation(animElem);
+    // An animation with nothing to animate only needs sampling when its timing
+    // model can advance (to fire events, notify dependents and so on), and
+    // that only happens at milestones or when finishing a seek. Skipping it
+    // otherwise avoids walking up to its time container on every tick. If it
+    // later gains a target, the attribute change requests a resample.
+    if (!key && animElem->TimedElement().IsTimingSettled()) {
+      continue;
+    }
     SampleTimedElement(animElem, &activeContainers);
-    AddAnimationToCompositorTable(animElem, currentCompositorTable.get());
-    animElems.AppendElement(animElem);
+    if (key && AddAnimationToCompositorTable(animElem, *key,
+                                             currentCompositorTable.get())) {
+      animElems.AppendElement(animElem);
+    }
   }
   activeContainers.Clear();
 
@@ -479,14 +500,9 @@ void SMILAnimationController::SampleTimedElement(
 }
 
 /*static*/
-void SMILAnimationController::AddAnimationToCompositorTable(
-    SVGAnimationElement* aElement, SMILCompositorTable* aCompositorTable) {
-  // Add a compositor to the hash table if there's not already one there
-  SMILTargetIdentifier key;
-  if (!GetTargetIdentifierForAnimation(aElement, key))
-    // Something's wrong/missing about animation's target; skip this animation
-    return;
-
+bool SMILAnimationController::AddAnimationToCompositorTable(
+    SVGAnimationElement* aElement, const SMILTargetIdentifier& aKey,
+    SMILCompositorTable* aCompositorTable) {
   SMILAnimationFunction& func = aElement->AnimationFunction();
 
   // Only add active animation functions. If there are no active animations
@@ -495,23 +511,28 @@ void SMILAnimationController::AddAnimationToCompositorTable(
   if (func.IsActiveOrFrozen()) {
     // Look up the compositor for our target, & add our animation function
     // to its list of animation functions.
-    SMILCompositor* result = aCompositorTable->PutEntry(key);
+    SMILCompositor* result = aCompositorTable->PutEntry(aKey);
     result->AddAnimationFunction(&func);
-
-  } else if (func.HasChanged()) {
-    // Look up the compositor for our target, and force it to skip the
-    // "nothing's changed so don't bother compositing" optimization for this
-    // sample. |func| is inactive, but it's probably *newly* inactive (since
-    // it's got HasChanged() == true), so we need to make sure to recompose
-    // its target.
-    SMILCompositor* result = aCompositorTable->PutEntry(key);
-    result->ToggleForceCompositing();
-
-    // We've now made sure that |func|'s inactivity will be reflected as of
-    // this sample. We need to clear its HasChanged() flag so that it won't
-    // trigger this same clause in future samples (until it changes again).
-    func.ClearHasChanged();
+    return true;
   }
+
+  if (!func.HasChanged()) {
+    return false;
+  }
+
+  // Look up the compositor for our target, and force it to skip the
+  // "nothing's changed so don't bother compositing" optimization for this
+  // sample. |func| is inactive, but it's probably *newly* inactive (since
+  // it's got HasChanged() == true), so we need to make sure to recompose
+  // its target.
+  SMILCompositor* result = aCompositorTable->PutEntry(aKey);
+  result->ToggleForceCompositing();
+
+  // We've now made sure that |func|'s inactivity will be reflected as of
+  // this sample. We need to clear its HasChanged() flag so that it won't
+  // trigger this same clause in future samples (until it changes again).
+  func.ClearHasChanged();
+  return true;
 }
 
 static inline bool IsTransformAttribute(const Element* aElement,
@@ -527,16 +548,17 @@ static inline bool IsTransformAttribute(const Element* aElement,
 }
 
 // Helper function that, given a SVGAnimationElement, looks up its target
-// element & target attribute and populates a SMILTargetIdentifier
+// element & target attribute and returns a SMILTargetIdentifier
 // for this target.
 /*static*/
-bool SMILAnimationController::GetTargetIdentifierForAnimation(
-    SVGAnimationElement* aAnimElem, SMILTargetIdentifier& aResult) {
+Maybe<SMILTargetIdentifier>
+SMILAnimationController::GetTargetIdentifierForAnimation(
+    SVGAnimationElement* aAnimElem) {
   // Look up target (animated) element
   Element* targetElem = aAnimElem->GetTargetElementContent();
   if (!targetElem)
     // Animation has no target elem -- skip it.
-    return false;
+    return Nothing();
 
   // Look up target (animated) attribute
   // SMILANIM section 3.1, attributeName may
@@ -546,20 +568,21 @@ bool SMILAnimationController::GetTargetIdentifierForAnimation(
   if (!aAnimElem->GetTargetAttributeName(&attributeNamespaceID,
                                          getter_AddRefs(attributeName)))
     // Animation has no target attr -- skip it.
-    return false;
+    return Nothing();
 
   // animateTransform can only animate transforms, conversely transforms
   // can only be animated by animateTransform
   if (IsTransformAttribute(targetElem, attributeNamespaceID, attributeName) !=
       aAnimElem->IsSVGElement(nsGkAtoms::animateTransform))
-    return false;
+    return Nothing();
 
   // Construct the key
-  aResult.mElement = targetElem;
-  aResult.mAttributeName = attributeName;
-  aResult.mAttributeNamespaceID = attributeNamespaceID;
+  SMILTargetIdentifier result;
+  result.mElement = targetElem;
+  result.mAttributeName = std::move(attributeName);
+  result.mAttributeNamespaceID = attributeNamespaceID;
 
-  return true;
+  return Some(std::move(result));
 }
 
 void SMILAnimationController::PreTraverse() { PreTraverseInSubtree(nullptr); }
@@ -577,8 +600,8 @@ void SMILAnimationController::PreTraverseInSubtree(Element* aRoot) {
   }
 
   for (SVGAnimationElement* animElement : mAnimationElementTable.Keys()) {
-    SMILTargetIdentifier key;
-    if (!GetTargetIdentifierForAnimation(animElement, key)) {
+    const auto key = GetTargetIdentifierForAnimation(animElement);
+    if (!key) {
       // Something's wrong/missing about animation's target; skip this animation
       continue;
     }
@@ -586,12 +609,12 @@ void SMILAnimationController::PreTraverseInSubtree(Element* aRoot) {
     // Ignore restyles that aren't in the flattened tree subtree rooted at
     // aRoot.
     if (aRoot && !nsContentUtils::ContentIsFlattenedTreeDescendantOf(
-                     key.mElement, aRoot)) {
+                     key->mElement, aRoot)) {
       continue;
     }
 
     context->RestyleManager()->PostRestyleEventForAnimations(
-        key.mElement, PseudoStyleRequest::NotPseudo(),
+        key->mElement, PseudoStyleRequest::NotPseudo(),
         RestyleHint::RESTYLE_SMIL);
   }
 

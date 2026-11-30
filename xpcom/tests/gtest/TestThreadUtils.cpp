@@ -4,15 +4,14 @@
 
 #include <type_traits>
 
-#include "nsComponentManagerUtils.h"
-#include "nsIThread.h"
-#include "nsThreadUtils.h"
+#include "gtest/gtest.h"
 #include "mozilla/IdleTaskRunner.h"
 #include "mozilla/RefCounted.h"
 #include "mozilla/SpinEventLoopUntil.h"
 #include "mozilla/UniquePtr.h"
-
-#include "gtest/gtest.h"
+#include "nsComponentManagerUtils.h"
+#include "nsIThread.h"
+#include "nsThreadUtils.h"
 
 using namespace mozilla;
 
@@ -506,13 +505,13 @@ static void TestNewRunnableMethod(bool aNamed) {
   // Scope the smart ptrs so that the runnables need to hold on to whatever they
   // need
   {
-    RefPtr<nsFoo> foo = new nsFoo();
-    RefPtr<nsBar> bar = new nsBar();
+    RefPtr foo = MakeRefPtr<nsFoo>();
+    RefPtr bar = MakeRefPtr<nsBar>();
     RefPtr<const nsBar> constBar = bar;
 
     // This pointer will be freed at the end of the block
     // Do not dereference this pointer in the runnable method!
-    RefPtr<nsFoo> rawFoo = new nsFoo();
+    RefPtr rawFoo = MakeRefPtr<nsFoo>();
 
     // Read only string. Dereferencing in runnable method to check this works.
     char* message = (char*)"Test message";
@@ -611,7 +610,7 @@ TEST(ThreadUtils, NamedRunnableMethod)
 
   // Test naming.
   {
-    RefPtr<nsFoo> foo = new nsFoo();
+    RefPtr foo = MakeRefPtr<nsFoo>();
     const char* expectedName = "NamedRunnable";
     bool unused;
     RefPtr<Runnable> NamedRunnable =
@@ -755,9 +754,8 @@ class IdleObject final {
 TEST(ThreadUtils, IdleRunnableMethod)
 {
   {
-    RefPtr<IdleObject> idle = new IdleObject();
-    RefPtr<IdleObjectWithoutSetDeadline> idleNoSetDeadline =
-        new IdleObjectWithoutSetDeadline();
+    RefPtr idle = MakeRefPtr<IdleObject>();
+    RefPtr idleNoSetDeadline = MakeRefPtr<IdleObjectWithoutSetDeadline>();
     RefPtr<IdleObjectInheritedSetDeadline> idleInheritedSetDeadline =
         new IdleObjectInheritedSetDeadline();
 
@@ -1613,7 +1611,7 @@ TEST(ThreadUtils, main)
 
   // Unique pointer as xvalue.
   {
-    mozilla::UniquePtr<int> upi = mozilla::MakeUnique<int>(1);
+    auto upi = std::make_unique<int>(1);
     r1 = NewRunnableMethod<mozilla::UniquePtr<int>&&>(
         "TestThreadUtils::ThreadUtilsObject::Test1upi", rpt,
         &ThreadUtilsObject::Test1upi, std::move(upi));
@@ -1623,7 +1621,7 @@ TEST(ThreadUtils, main)
   EXPECT_EQ(1, rpt->mA0);
 
   {
-    mozilla::UniquePtr<int> upi = mozilla::MakeUnique<int>(1);
+    auto upi = std::make_unique<int>(1);
     r1 = NewRunnableMethod<StoreCopyPassByRRef<mozilla::UniquePtr<int>>>(
         "TestThreadUtils::ThreadUtilsObject::Test1upi", rpt,
         &ThreadUtilsObject::Test1upi, std::move(upi));
@@ -1635,7 +1633,7 @@ TEST(ThreadUtils, main)
   // Unique pointer as prvalue.
   r1 = NewRunnableMethod<mozilla::UniquePtr<int>&&>(
       "TestThreadUtils::ThreadUtilsObject::Test1upi", rpt,
-      &ThreadUtilsObject::Test1upi, mozilla::MakeUnique<int>(2));
+      &ThreadUtilsObject::Test1upi, std::make_unique<int>(2));
   r1->Run();
   EXPECT_EQ(count += 2, rpt->mCount);
   EXPECT_EQ(2, rpt->mA0);

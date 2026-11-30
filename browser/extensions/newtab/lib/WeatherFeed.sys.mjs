@@ -2,54 +2,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { WEATHER_OPTIN_REGIONS } from "./ActivityStream.sys.mjs";
+/** @import {Store} from "resource://newtab/lib/Store.sys.mjs" */
 
-// eslint-disable-next-line mozilla/use-static-import
-const { AppConstants } = ChromeUtils.importESModule(
-  "resource://gre/modules/AppConstants.sys.mjs"
-);
+import { WEATHER_OPTIN_REGIONS } from "./ActivityStream.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
+  GeolocationUtils:
+    "moz-src:///browser/components/urlbar/private/GeolocationUtils.sys.mjs",
+  MerinoClient: "moz-src:///browser/components/urlbar/MerinoClient.sys.mjs",
   PersistentCache: "resource://newtab/lib/PersistentCache.sys.mjs",
   Region: "resource://gre/modules/Region.sys.mjs",
-});
-
-ChromeUtils.defineLazyGetter(lazy, "MerinoClient", () => {
-  // @backward-compat { version 151 }
-  // Bug 2018111 - TemporaryMerinoClientShim backports fetchWeatherReport() and
-  // fetchHourlyForecasts() with endpoint URL support. Remove this block
-  // and use MerinoClient directly once Firefox 151 ships to release.
-  if (Services.vc.compare(AppConstants.MOZ_APP_VERSION, "151.0a1") < 0) {
-    return ChromeUtils.importESModule(
-      "resource://newtab/lib/TemporaryMerinoClientShim.sys.mjs"
-    ).TemporaryMerinoClientShim;
-  }
-  try {
-    return ChromeUtils.importESModule(
-      "moz-src:///browser/components/urlbar/MerinoClient.sys.mjs"
-    ).MerinoClient;
-  } catch {
-    // Fallback to URI format prior to FF 144.
-    return ChromeUtils.importESModule(
-      "resource:///modules/MerinoClient.sys.mjs"
-    ).MerinoClient;
-  }
-});
-
-ChromeUtils.defineLazyGetter(lazy, "GeolocationUtils", () => {
-  try {
-    return ChromeUtils.importESModule(
-      "moz-src:///browser/components/urlbar/private/GeolocationUtils.sys.mjs"
-    ).GeolocationUtils;
-  } catch {
-    // Fallback to URI format prior to FF 144.
-    return ChromeUtils.importESModule(
-      "resource:///modules/urlbar/private/GeolocationUtils.sys.mjs"
-    ).GeolocationUtils;
-  }
 });
 
 import {
@@ -73,6 +38,9 @@ const PREF_WIDGETS_WEATHER_ENABLED = "widgets.weather.enabled";
  * A feature that periodically fetches weather suggestions from Merino for HNT.
  */
 export class WeatherFeed {
+  /** @type {Store} */
+  store = null;
+
   constructor() {
     this.loaded = false;
     this.merino = null;
@@ -110,12 +78,15 @@ export class WeatherFeed {
       ? values[PREF_WIDGETS_WEATHER_ENABLED]
       : values[PREF_SHOW_WEATHER];
     const systemValue = values[PREF_SYSTEM_SHOW_WEATHER];
-    const experimentValue = values.trainhopConfig?.weather?.enabled || false;
+    const experimentValue =
+      values.trainhopConfig?.widgetWeather?.visible ||
+      values.trainhopConfig?.weather?.enabled ||
+      false;
     return userValue && (systemValue || experimentValue);
   }
 
   async init() {
-    await this.loadWeather(true /* isStartup */);
+    await this.loadWeather();
   }
 
   stopFetching() {
@@ -169,7 +140,7 @@ export class WeatherFeed {
     this.update();
   }
 
-  async loadWeather(isStartup = false) {
+  async loadWeather() {
     const cachedData = (await this.cache.get()) || {};
     const { weather, locationData } = cachedData;
 
@@ -182,7 +153,7 @@ export class WeatherFeed {
       !weather?.lastUpdated ||
       !(this.Date().now() - weather.lastUpdated < WEATHER_UPDATE_TIME)
     ) {
-      await this.fetch(isStartup);
+      await this.fetch();
     } else if (!this.lastUpdated) {
       this.suggestions = weather.suggestions;
       this.hourlyForecasts = weather.hourlyForecasts || [];
@@ -229,14 +200,14 @@ export class WeatherFeed {
       timeoutMs: 7000,
     });
 
-    if (data?.locations.length) {
-      this.store.dispatch(
-        ac.BroadcastToContent({
-          type: at.WEATHER_LOCATION_SUGGESTIONS_UPDATE,
-          data: data.locations,
-        })
-      );
-    }
+    // Send an empty list when nothing matches so the previous query's
+    // suggestions don't stay visible.
+    this.store.dispatch(
+      ac.BroadcastToContent({
+        type: at.WEATHER_LOCATION_SUGGESTIONS_UPDATE,
+        data: data?.locations ?? [],
+      })
+    );
   }
 
   async onPrefChangedAction(action) {
@@ -374,6 +345,23 @@ export class WeatherFeed {
         let country;
         let region;
         if (!locationName) {
+          const { values: prefValues } = this.store.getState().Prefs;
+          const optInRequired =
+            prefValues["system.showWeatherOptIn"] ||
+            (prefValues.trainhopConfig?.widgetWeather?.weatherOptInEnabled ??
+              prefValues.trainhopConfig?.weather?.weatherOptInEnabled);
+          // @nova-cleanup(remove-conditional): Remove the PREF_NOVA_ENABLED guard
+          // once the legacy widget is gone; the opt-in fetch gate should then apply
+          // unconditionally. The guard exists because the legacy widget renders its
+          // opt-in dialog only over a fetched suggestion, so gating its fetch would
+          // suppress the dialog.
+          if (
+            prefValues[PREF_NOVA_ENABLED] &&
+            optInRequired &&
+            !prefValues["weather.optInAccepted"]
+          ) {
+            return { suggestions: [], hourlyForecasts: [] };
+          }
           const geolocation = await lazy.GeolocationUtils.geolocation();
           if (!geolocation) {
             return { suggestions: [], hourlyForecasts: [] };
@@ -403,18 +391,8 @@ export class WeatherFeed {
             (values["widgets.system.weatherForecast.enabled"] ||
               values.trainhopConfig?.widgets?.weatherForecastEnabled)) ||
             values["widgets.system.weather.enabled"] ||
-            values.trainhopConfig?.widgets?.weatherEnabled);
-
-        // @backward-compat { version 151 }
-        // Read endpoint URLs from trainhopConfig or ActivityStream prefs so
-        // they can be configured without a tree change. Remove once shipped;
-        // MerinoClient will have the endpoints defined via UrlbarPrefs.
-        const reportEndpointUrl =
-          values.trainhopConfig?.weather?.reportEndpoint ||
-          values["weather.reportEndpoint"];
-        const hourlyEndpointUrl =
-          values.trainhopConfig?.weather?.hourlyEndpoint ||
-          values["weather.hourlyEndpoint"];
+            values.trainhopConfig?.widgets?.weatherEnabled ||
+            values.trainhopConfig?.widgetWeather?.visible);
 
         const [reportResult, hourlyResult] = await Promise.all([
           this.merino.fetchWeatherReport({
@@ -424,7 +402,6 @@ export class WeatherFeed {
             region,
             country,
             timeoutMs: 7000,
-            endpointUrl: reportEndpointUrl,
           }),
           weatherForecastWidgetEnabled
             ? // When locationName is set, city/region/country are unresolved
@@ -438,7 +415,6 @@ export class WeatherFeed {
                   city: city || this.locationData?.city,
                   region: region || this.locationData?.adminName?.id,
                   country: country || this.locationData?.country?.id,
-                  endpointUrl: hourlyEndpointUrl,
                 })
                 .catch(() => null)
             : Promise.resolve(null),

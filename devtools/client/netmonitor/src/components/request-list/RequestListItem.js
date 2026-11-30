@@ -156,9 +156,6 @@ const UPDATED_REQ_ITEM_PROPS = [
   "status",
   "statusText",
   "fromCache",
-  // @backward-compat { version 151 } isRacing can be removed once 151 is on
-  // release. It was part of RCWN which was removed in Bug 2020946.
-  "isRacing",
   "fromServiceWorker",
   "method",
   "url",
@@ -291,6 +288,7 @@ class RequestListItem extends Component {
       onDragStart: PropTypes.func.isRequired,
       onFocusedNodeChange: PropTypes.func,
       onInitiatorBadgeMouseDown: PropTypes.func.isRequired,
+      onClick: PropTypes.func.isRequired,
       onMouseDown: PropTypes.func.isRequired,
       onSecurityIconMouseDown: PropTypes.func.isRequired,
       onWaterfallMouseDown: PropTypes.func.isRequired,
@@ -373,6 +371,7 @@ class RequestListItem extends Component {
       networkActionOpen,
       onDoubleClick,
       onDragStart,
+      onClick,
       onContextMenu,
       onMouseDown,
       onWaterfallMouseDown,
@@ -395,6 +394,9 @@ class RequestListItem extends Component {
           networkActionOpen &&
           selectedActionBarTabId === PANELS.BLOCKING,
         tabIndex: 0,
+        role: "option",
+        "aria-selected": isSelected,
+        onClick,
         onContextMenu,
         onMouseDown,
         onDoubleClick,

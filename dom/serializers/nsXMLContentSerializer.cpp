@@ -960,10 +960,8 @@ static bool ElementNeedsSeparateEndTag(Element* aElement,
   // HTML container tags should have a separate end tag even if empty, per spec.
   // See
   // https://w3c.github.io/DOM-Parsing/#dfn-concept-xml-serialization-algorithm
-  nsAtom* localName = aElement->NodeInfo()->NameAtom();
-  bool isHTMLContainer = nsHTMLElement::IsContainer(
-      nsHTMLTags::CaseSensitiveAtomTagToId(localName));
-  return isHTMLContainer;
+  return nsHTMLElement::IsContainer(
+      aElement->NodeInfo()->HTMLTag().valueOr(eHTMLTag_userdefined));
 }
 
 bool nsXMLContentSerializer::AppendEndOfElementStart(Element* aElement,
@@ -1203,6 +1201,13 @@ const char* const nsXMLContentSerializer::kEntityStrings[] = {
     /* 6 */ "&#xA;",
     /* 7 */ "&#xD;",
 };
+
+/* static */
+bool nsXMLContentSerializer::AppendAndTranslateEntitiesInXMLAttributeValue(
+    const nsAString& aStr, nsAString& aOutputStr) {
+  return AppendAndTranslateEntities<kGTVal>(aStr, aOutputStr, kAttrEntities,
+                                            kEntityStrings);
+}
 
 bool nsXMLContentSerializer::AppendAndTranslateEntities(const nsAString& aStr,
                                                         nsAString& aOutputStr) {

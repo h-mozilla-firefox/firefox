@@ -2,17 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include <stdio.h>
+#include <string.h>
+
+#include <memory>
+#include <string>
+
 #include "mozilla/Assertions.h"
 #include "mozilla/JSONWriter.h"
-#include "mozilla/UniquePtr.h"
-#include <stdio.h>
-#include <string>
-#include <string.h>
 
 using mozilla::JSONWriteFunc;
 using mozilla::JSONWriter;
 using mozilla::MakeStringSpan;
-using mozilla::MakeUnique;
 using mozilla::Span;
 
 // This writes all the output into a big buffer.
@@ -98,7 +99,7 @@ void TestBasicProperties() {
 }\n\
 ";
 
-  JSONWriter w(MakeUnique<StringWriteFunc>());
+  JSONWriter w(std::make_unique<StringWriteFunc>());
 
   w.Start();
   {
@@ -276,7 +277,7 @@ void TestBasicElements() {
 }\n\
 ";
 
-  JSONWriter w(MakeUnique<StringWriteFunc>());
+  JSONWriter w(std::make_unique<StringWriteFunc>());
 
   w.Start();
   w.StartArrayProperty("array");
@@ -404,7 +405,7 @@ void TestOneLineObject() {
 {\"i\": 1, \"array\": [null, [{}], {\"o\": {}}, \"s\"], \"d\": 3.33}\n\
 ";
 
-  JSONWriter w(MakeUnique<StringWriteFunc>());
+  JSONWriter w(std::make_unique<StringWriteFunc>());
 
   w.Start(w.SingleLineStyle);
 
@@ -501,7 +502,7 @@ void TestStringEscaping() {
 }\n\
 ";
 
-  JSONWriter w(MakeUnique<StringWriteFunc>());
+  JSONWriter w(std::make_unique<StringWriteFunc>());
 
   // Test the string escaping behaviour.
   w.Start();
@@ -590,7 +591,7 @@ void TestDeepNesting() {
 }\n\
 ";
 
-  JSONWriter w(MakeUnique<StringWriteFunc>());
+  JSONWriter w(std::make_unique<StringWriteFunc>());
 
   w.Start();
   {
@@ -615,7 +616,7 @@ void TestEscapedPropertyNames() {
 {\"i\\t\": 1, \"array\\t\": [null, [{}], {\"o\\t\": {}}, \"s\"], \"d\": 3.33}\n\
 ";
 
-  JSONWriter w(MakeUnique<StringWriteFunc>());
+  JSONWriter w(std::make_unique<StringWriteFunc>());
 
   w.Start(w.SingleLineStyle);
 

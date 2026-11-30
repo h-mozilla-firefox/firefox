@@ -11,11 +11,11 @@
 #include "MainThreadUtils.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/Assertions.h"
+#include "mozilla/Components.h"
 #include "mozilla/DataMutex.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/Services.h"
-#include "mozilla/dom/ContentChild.h"
-#include "mozilla/dom/RemoteType.h"
+#include "mozilla/StaticPtr.h"
 #include "mozIStorageBindingParamsArray.h"
 #include "mozIStorageError.h"
 #include "mozIStorageResultSet.h"
@@ -27,6 +27,7 @@
 #include "nsError.h"
 #include "nsINavHistoryService.h"
 #include "nsIObserverService.h"
+#include "nsITimer.h"
 #include "nsIWritablePropertyBag.h"
 #include "nsPlacesMacros.h"
 #include "nsServiceManagerUtils.h"
@@ -37,6 +38,12 @@
 namespace mozilla::places {
 
 namespace {
+
+#ifdef MOZ_TSAN
+static const uint32_t kPlacesInitFallbackTimeoutMs = 120 * 1000;
+#else
+static const uint32_t kPlacesInitFallbackTimeoutMs = 10 * 1000;
+#endif
 
 // StaticDataMutex makes GetInstance() safe from any thread. StaticRefPtr
 // avoids a static destructor; the reference is released explicitly in
@@ -103,8 +110,8 @@ NS_IMPL_ISUPPORTS(ConcurrentConnection, nsIObserver, nsISupportsWeakReference,
                   mozIStorageStatementCallback)
 
 ConcurrentConnection::ConcurrentConnection() {
-  MOZ_DIAGNOSTIC_ASSERT(IsSupportedProcessType(),
-                        "Can only instantiate in supported processes");
+  MOZ_DIAGNOSTIC_ASSERT(XRE_IsParentProcess(),
+                        "Can only instantiate in the parent process");
 }
 
 void ConcurrentConnection::Init() {
@@ -122,7 +129,7 @@ void ConcurrentConnection::InitializeOnMainThread() {
 
   // Check shutdown and try to add this as a blocker.
   nsCOMPtr<nsIAsyncShutdownService> asyncShutdownSvc =
-      services::GetAsyncShutdownService();
+      components::AsyncShutdown::Service();
   MOZ_ASSERT(asyncShutdownSvc);
   if (AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed) ||
       !asyncShutdownSvc) {
@@ -145,53 +152,36 @@ void ConcurrentConnection::InitializeOnMainThread() {
     }
   }
 
-  // TOPIC_PLACES_INIT_COMPLETE is fired by the parent-process Places service
-  // and will never reach a content process.
-  // Ideally when the content process sends a request, the parent should have
-  // initialized Places already, but if that should become an issue, we may
-  // either retry opening after a while, or find a way to notify the
-  // content processes.
-  if (XRE_IsParentProcess()) {
-    nsCOMPtr<nsIObserverService> os = mozilla::services::GetObserverService();
-    if (os) {
-      MOZ_ALWAYS_SUCCEEDS(
-          os->AddObserver(this, TOPIC_PLACES_INIT_COMPLETE, true));
-    }
+  // TOPIC_PLACES_INIT_COMPLETE is fired by the parent-process Places service.
+  nsCOMPtr<nsIObserverService> os = mozilla::services::GetObserverService();
+  if (os) {
+    MOZ_ALWAYS_SUCCEEDS(
+        os->AddObserver(this, TOPIC_PLACES_INIT_COMPLETE, true));
   }
 
   mState = AWAITING_DATABASE_READY;
-  TryToOpenConnection();
-}
-
-void ConcurrentConnection::MaybeInterrupt() {
-  AssertIsOnMainThread();
-  RefPtr<ConcurrentConnection> instance;
-  {
-    auto lock = sCCInstance.Lock();
-    instance = *lock;
-  }
-  if (instance) {
-    instance->mConnectionReadyMutex.NoteOnMainThread();
-    if (instance->mConn) {
-      (void)instance->mConn->Interrupt();
+  // Opening concurrently with EnsureConnection() may cause lock contention
+  // while the main connection sets up the database (for example changing its
+  // journal mode), returning SQLITE_BUSY or SQLITE_IOERR depending on the
+  // filesystem.
+  // Defer our open until TOPIC_PLACES_INIT_COMPLETE, which fires only after
+  // EnsureConnection() has succeeded and the main connection is established.
+  // If the connection is already open (CC started after Places initialized),
+  // open immediately. Otherwise, the fallback timer opens if the notification
+  // never arrives.
+  RefPtr<Database> db = Database::GetDatabase();
+  if (db && db->IsConnectionOpen()) {
+    mPlacesIsInitialized = true;
+    TryToOpenConnection();
+  } else {
+    mPlacesInitFallbackTimer = NS_NewTimer();
+    if (mPlacesInitFallbackTimer) {
+      mPlacesInitFallbackTimer->InitWithNamedFuncCallback(
+          PlacesInitFallbackTimerCallback, this, kPlacesInitFallbackTimeoutMs,
+          nsITimer::TYPE_ONE_SHOT,
+          "ConcurrentConnection::PlacesInitFallback"_ns);
     }
   }
-}
-
-bool ConcurrentConnection::IsSupportedProcessType() {
-  if (XRE_IsParentProcess()) {
-    return true;
-  }
-  if (!XRE_IsContentProcess()) {
-    return false;
-  }
-  const auto* cc = dom::ContentChild::GetSingleton();
-  if (!cc) {
-    return false;
-  }
-  const nsACString& remoteType = cc->GetRemoteType();
-  return remoteType == PRIVILEGEDABOUT_REMOTE_TYPE ||
-         remoteType == PRIVILEGEDMOZILLA_REMOTE_TYPE;
 }
 
 Maybe<RefPtr<ConcurrentConnection>> ConcurrentConnection::GetInstance() {
@@ -206,7 +196,7 @@ Maybe<RefPtr<ConcurrentConnection>> ConcurrentConnection::GetInstance() {
     if (AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
       return Nothing();
     }
-    if (!IsSupportedProcessType()) {
+    if (!XRE_IsParentProcess()) {
       return Nothing();
     }
     *lock = new ConcurrentConnection();
@@ -259,9 +249,10 @@ ConcurrentConnection::BlockShutdown(nsIAsyncShutdownClient* aBarrierClient) {
   if (mConn) {
     (void)mConn->Interrupt();
     CloseConnection();
-  } else {
+  } else if (!mIsOpening && !mIsClosing) {
     Shutdown();
   }
+  // Otherwise Complete() or CloseConnectionComplete() will unblock shutdown.
   return NS_OK;
 }
 
@@ -280,14 +271,16 @@ ConcurrentConnection::Complete(nsresult aRv, nsISupports* aData) {
   }
 #endif
 
-  // It's possible we got shutdown while the connection was being opened. We
-  // don't even assign the connection, just try to close it.
-  if (mIsShuttingDown && aData) {
-    nsCOMPtr<mozIStorageAsyncConnection> conn = do_QueryInterface(aData);
-    if (conn) {
-      (void)conn->AsyncClose(nullptr);
-    }
+  // It's possible we got shutdown while the connection was being opened. Close
+  // it before unblocking shutdown.
+  if (mIsShuttingDown) {
     mIsOpening = false;
+    mConn = do_QueryInterface(aData);
+    if (mConn) {
+      CloseConnection();
+    } else {
+      Shutdown();
+    }
     return NS_OK;
   }
 
@@ -295,26 +288,16 @@ ConcurrentConnection::Complete(nsresult aRv, nsISupports* aData) {
     // The database file is not present or cannot be opened.
     // It's possible in the meanwhile Places was initialized, then we can try
     // again.
+    mIsOpening = false;
     if (mPlacesIsInitialized && mRetryOpening) {
-      // We only retry once. mIsOpening stays true for the new open.
       mRetryOpening = false;
       TryToOpenConnection();
-      return NS_OK;
     }
-    mIsOpening = false;
     return NS_OK;
   }
   // Assign and setup connection.
   mConn = do_QueryInterface(aData);
   mIsOpening = false;
-
-  // In some rare conditions WAL may return SQLITE_BUSY when the same database
-  // is used across multiple threads, we must handle that.
-  nsAutoCString busyTimeoutPragma("PRAGMA busy_timeout = ");
-  busyTimeoutPragma.AppendInt(DATABASE_BUSY_TIMEOUT_MS);
-  nsCOMPtr<mozIStoragePendingStatement> busyPs;
-  (void)mConn->ExecuteSimpleSQLAsync(busyTimeoutPragma, nullptr,
-                                     getter_AddRefs(busyPs));
 
   // Verify the schema version. If outdated, wait for Places to finish
   // initializing.
@@ -381,8 +364,8 @@ NS_IMETHODIMP ConcurrentConnection::HandleCompletion(uint16_t aReason) {
       CloseConnection();
     }
   } else if (aReason == mozIStorageStatementCallback::REASON_CANCELED) {
-    // The PRAGMA was interrupted (e.g. via MaybeInterrupt()). Close so the
-    // connection can be reopened once Places is ready.
+    // The PRAGMA was interrupted. Close so the connection can be reopened
+    // once Places is ready.
     CloseConnection();
   }
   return NS_OK;
@@ -396,6 +379,11 @@ void ConcurrentConnection::CloseConnection() {
     mConnectionReadyMutex.NoteExclusiveAccess();
     mIsConnectionReady = false;
     conn = mConn.forget();
+  }
+  // The connection may already have been closed, for example by a statement
+  // error notified after shutdown started.
+  if (!conn) {
+    return;
   }
 
   if (mAsyncStatements) {
@@ -414,13 +402,16 @@ void ConcurrentConnection::CloseConnection() {
   nsCOMPtr<mozIStorageCompletionCallback> cb =
       MakeAndAddRef<CallbackOnComplete>(
           this, &ConcurrentConnection::CloseConnectionComplete);
+  mIsClosing = true;
   if (NS_FAILED(conn->AsyncClose(cb))) {
+    mIsClosing = false;
     Shutdown();
   }
 }
 
 void ConcurrentConnection::CloseConnectionComplete(nsresult rv) {
   AssertIsOnMainThread();
+  mIsClosing = false;
   if (mIsShuttingDown || NS_FAILED(rv)) {
     Shutdown();
     return;
@@ -458,8 +449,8 @@ void ConcurrentConnection::SetupConnection() {
     MutexAutoLock lock(mConnectionReadyMutex.Lock());
     mConnectionReadyMutex.NoteExclusiveAccess();
     // Create the statements caches.
-    mAsyncStatements = MakeUnique<AsyncStatementCache>(mConn);
-    mHelperThreadStatements = MakeUnique<StatementCache>(mConn);
+    mAsyncStatements = std::make_unique<AsyncStatementCache>(mConn);
+    mHelperThreadStatements = std::make_unique<StatementCache>(mConn);
     mIsConnectionReady = true;
   }
 
@@ -468,26 +459,23 @@ void ConcurrentConnection::SetupConnection() {
 
 nsresult ConcurrentConnection::AttachDatabase(const nsString& aFileName,
                                               const nsCString& aSchemaName) {
-  // No reason to cache this statement, so not using GetStatement here.
-  nsCOMPtr<mozIStorageAsyncStatement> stmt;
-  nsresult rv = mConn->CreateAsyncStatement(
-      "ATTACH DATABASE :path AS "_ns + DATABASE_FAVICONS_SCHEMANAME,
-      getter_AddRefs(stmt));
-  NS_ENSURE_SUCCESS(rv, rv);
-
   nsCOMPtr<nsIFile> databaseFile =
       GetDatabaseFileInProfile(DATABASE_FAVICONS_FILENAME);
-  NS_ENSURE_SUCCESS(rv, rv);
+
   nsString path;
-  rv = databaseFile->GetPath(path);
-  NS_ENSURE_SUCCESS(rv, rv);
-  rv = stmt->BindStringByName("path"_ns, path);
+  nsresult rv = databaseFile->GetPath(path);
   NS_ENSURE_SUCCESS(rv, rv);
 
   nsCOMPtr<mozIStoragePendingStatement> ps;
   nsCOMPtr<mozIStorageStatementCallback> cb = MakeAndAddRef<CallbackOnError>(
       this, &ConcurrentConnection::CloseConnection);
-  rv = stmt->ExecuteAsync(cb, getter_AddRefs(ps));
+
+  NS_ConvertUTF16toUTF8 utf8Path(path);
+
+  const char* cPath = utf8Path.get();
+  const char* cSchema = DATABASE_FAVICONS_SCHEMANAME.AsString().get();
+
+  rv = mConn->AttachDatabase(cPath, cSchema, cb, getter_AddRefs(ps));
   NS_ENSURE_SUCCESS(rv, rv);
 
   return NS_OK;
@@ -500,6 +488,10 @@ ConcurrentConnection::Observe(nsISupports* aSubject, const char* aTopic,
   AssertIsOnMainThread();
   if (strcmp(aTopic, TOPIC_PLACES_INIT_COMPLETE) == 0) {
     mPlacesIsInitialized = true;
+    if (mPlacesInitFallbackTimer) {
+      mPlacesInitFallbackTimer->Cancel();
+      mPlacesInitFallbackTimer = nullptr;
+    }
     TryToOpenConnection();
   }
   return NS_OK;
@@ -614,7 +606,10 @@ void ConcurrentConnection::TryToOpenConnection() {
   mConnectionReadyMutex.NoteOnMainThread();
   // Avoid re-entering as this may be invoked multiple times. mIsOpening is
   // used until mConn is assigned.
-  if (mIsShuttingDown || mIsOpening || mConn) {
+  // Places notifies TOPIC_PLACES_INIT_COMPLETE again when shutdown starts, so
+  // check for shutdown too, as it's too late to open the connection.
+  if (mIsShuttingDown || mIsOpening || mConn ||
+      AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
     return;
   }
 
@@ -648,7 +643,19 @@ void ConcurrentConnection::TryToOpenConnection() {
 #undef SHUTDOWN_AND_RETURN_IF_FALSE
 }
 
+/* static */
+void ConcurrentConnection::PlacesInitFallbackTimerCallback(nsITimer*,
+                                                           void* aClosure) {
+  auto* self = static_cast<ConcurrentConnection*>(aClosure);
+  self->mPlacesInitFallbackTimer = nullptr;
+  self->mPlacesIsInitialized = true;
+  self->TryToOpenConnection();
+}
+
 void ConcurrentConnection::Shutdown() {
+  if (mState == CLOSED) {
+    return;
+  }
   // Keep a strong reference: nulling sCCInstance below drops the singleton's
   // RefPtr, which could be the last one, destroying us mid-method.
 #ifdef DEBUG
@@ -659,6 +666,11 @@ void ConcurrentConnection::Shutdown() {
     MOZ_CRASH("Connection should be closed");
   }
 #endif
+
+  if (mPlacesInitFallbackTimer) {
+    mPlacesInitFallbackTimer->Cancel();
+    mPlacesInitFallbackTimer = nullptr;
+  }
 
   RefPtr<ConcurrentConnection> kungFuDeathGrip = this;
   {

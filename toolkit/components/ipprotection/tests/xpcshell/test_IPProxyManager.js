@@ -17,6 +17,29 @@ const { IPPChannelFilter } = ChromeUtils.importESModule(
   "moz-src:///toolkit/components/ipprotection/IPPChannelFilter.sys.mjs"
 );
 
+const TIMEOUT_PREF = "browser.ipProtection.guardian.timeout";
+const RETRY_AFTER_PREF = "browser.ipProtection.guardian.retryAfter";
+const ATTEMPT_TIMEOUT_PREF = "browser.ipProtection.guardian.attemptTimeout";
+const MODE_PREF = "browser.ipProtection.mode";
+
+/**
+ * Returns a promise that never resolves and rejects with the signal's reason
+ * once it aborts, modelling a fetch that hangs until it is cancelled.
+ *
+ * @param {AbortSignal} signal
+ */
+function hangUntilAbort(signal) {
+  return new Promise((_resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    signal?.addEventListener("abort", () => reject(signal.reason), {
+      once: true,
+    });
+  });
+}
+
 add_setup(async function () {
   await putServerInRemoteSettings();
 });
@@ -25,8 +48,7 @@ add_setup(async function () {
  * Tests that starting the service gets a state changed event.
  */
 add_task(async function test_IPPProxyManager_start() {
-  let sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   let readyEventPromise = waitForEvent(
     IPProtectionService,
@@ -83,15 +105,13 @@ add_task(async function test_IPPProxyManager_start() {
   );
 
   IPProtectionService.uninit();
-  sandbox.restore();
 });
 
 /**
  * Tests that stopping the service gets stop events.
  */
 add_task(async function test_IPPProxyManager_stop() {
-  let sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   const waitForReady = waitForEvent(
     IPProtectionService,
@@ -136,7 +156,6 @@ add_task(async function test_IPPProxyManager_stop() {
   );
 
   IPProtectionService.uninit();
-  sandbox.restore();
 });
 
 /**
@@ -144,8 +163,7 @@ add_task(async function test_IPPProxyManager_stop() {
  * and removes the connection after after stop.
  */
 add_task(async function test_IPPProxyManager_start_stop_reset() {
-  const sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   let readyEvent = waitForEvent(
     IPProtectionService,
@@ -178,8 +196,6 @@ add_task(async function test_IPPProxyManager_start_stop_reset() {
     !IPPProxyManager.isolationKey,
     "Should not have an isolationKey after stopping"
   );
-
-  sandbox.restore();
 });
 
 /**
@@ -187,8 +203,7 @@ add_task(async function test_IPPProxyManager_start_stop_reset() {
  * and removes them after stop / reset.
  */
 add_task(async function test_IPPProxyManager_reset() {
-  let sandbox = sinon.createSandbox();
-  sandbox.stub(IPPFxaAuthProvider, "fetchProxyPass").returns({
+  IPPDummyAuthProvider.setProxyPass({
     status: 200,
     error: undefined,
     pass: new ProxyPass(createProxyPassToken()),
@@ -227,7 +242,6 @@ add_task(async function test_IPPProxyManager_reset() {
     "Should not have a proxy pass after reset"
   );
   IPProtectionService.uninit();
-  sandbox.restore();
 });
 
 /**
@@ -235,7 +249,6 @@ add_task(async function test_IPPProxyManager_reset() {
  * previous account doesn't carry over when using the same profile.
  */
 add_task(async function test_IPPProxyManager_reset_clears_usage() {
-  let sandbox = sinon.createSandbox();
   const oldUsage = new ProxyUsage(
     "5368709120",
     "4294967296",
@@ -246,7 +259,7 @@ add_task(async function test_IPPProxyManager_reset_clears_usage() {
     "1073741824",
     "3026-03-01T00:00:00.000Z"
   );
-  setupStubs(sandbox, { proxyUsage: oldUsage });
+  setupStubs({ proxyUsage: oldUsage });
 
   const readyEvent = waitForEvent(
     IPProtectionService,
@@ -264,13 +277,14 @@ add_task(async function test_IPPProxyManager_reset_clears_usage() {
     "Should have old account's usage info after starting"
   );
 
-  // Simulate an account switch: the next fetchProxyUsage call returns new data.
-  let usageRefreshed = new Promise(resolve => {
-    IPPFxaAuthProvider.fetchProxyUsage.callsFake(() => {
-      resolve();
-      return Promise.resolve(newUsage);
-    });
-  });
+  // Simulate an account switch: the next fetchProxyUsage call returns new
+  // data. UsageChanged fires after the refresh completes, so we use it to
+  // know when the refresh has been applied.
+  let usageRefreshed = waitForEvent(
+    IPPProxyManager,
+    "IPPProxyManager:UsageChanged"
+  );
+  IPPDummyAuthProvider.setProxyUsage(newUsage);
 
   await IPPProxyManager.reset();
   await usageRefreshed;
@@ -282,7 +296,6 @@ add_task(async function test_IPPProxyManager_reset_clears_usage() {
   );
 
   IPProtectionService.uninit();
-  sandbox.restore();
 });
 
 /**
@@ -291,8 +304,7 @@ add_task(async function test_IPPProxyManager_reset_clears_usage() {
  * - Stopping the proxy clears the ERROR state and returns the proxy to READY.
  */
 add_task(async function test_IPPProxyStates_error() {
-  let sandbox = sinon.createSandbox();
-  setupStubs(sandbox, { validProxyPass: true });
+  setupStubs({ validProxyPass: true });
 
   const readyPromise = waitForEvent(
     IPProtectionService,
@@ -310,10 +322,8 @@ add_task(async function test_IPPProxyStates_error() {
   IPPProxyManager.start();
   await activeEvent;
 
-  sandbox.restore();
-  sandbox = sinon.createSandbox();
-  sandbox.stub(IPPFxaAuthProvider, "fetchProxyPass").resolves({
-    status: 500,
+  IPPDummyAuthProvider.setProxyPass({
+    status: 403,
     error: undefined,
     pass: undefined,
     usage: undefined,
@@ -347,18 +357,149 @@ add_task(async function test_IPPProxyStates_error() {
   );
 
   IPProtectionService.uninit();
-  sandbox.restore();
+});
+
+/**
+ * Tests that a non-string error reaching the error state is normalized to a
+ * string errorType, so it survives serialization to GeckoView (where it is read
+ * back with GeckoBundle.getString and would otherwise throw ClassCastException).
+ */
+add_task(async function test_IPPProxyManager_non_string_error_normalized() {
+  setupStubs({ validProxyPass: true });
+
+  const readyPromise = waitForEvent(
+    IPProtectionService,
+    "IPProtectionService:StateChanged",
+    () => IPProtectionService.state === IPProtectionStates.READY
+  );
+  IPProtectionService.init();
+  await readyPromise;
+
+  const activeEvent = waitForEvent(
+    IPPProxyManager,
+    "IPPProxyManager:StateChanged",
+    () => IPPProxyManager.state === IPPProxyStates.ACTIVE
+  );
+  IPPProxyManager.start();
+  await activeEvent;
+
+  // Simulate a provider surfacing a non-string error
+  IPPDummyAuthProvider.setProxyPass({
+    status: 403,
+    error: new Error("boom"),
+    pass: undefined,
+    usage: undefined,
+  });
+
+  const errorPromise = waitForEvent(
+    IPPProxyManager,
+    "IPPProxyManager:StateChanged",
+    () => IPPProxyManager.state === IPPProxyStates.ERROR
+  );
+  await IPPProxyManager.rotateProxyPass();
+  await errorPromise;
+
+  Assert.equal(
+    typeof IPPProxyManager.errorType,
+    "string",
+    "errorType must be a string so it serializes to GeckoView"
+  );
+  Assert.equal(
+    IPPProxyManager.errorType,
+    ERRORS.GENERIC,
+    "A non-string error is normalized to ERRORS.GENERIC"
+  );
+
+  const resetPromise = waitForEvent(
+    IPPProxyManager,
+    "IPPProxyManager:StateChanged",
+    () => IPPProxyManager.state === IPPProxyStates.READY
+  );
+  await IPPProxyManager.stop();
+  await resetPromise;
+
+  IPProtectionService.uninit();
+});
+
+/**
+ * Tests the source reported with an error state. FOG is reset between the
+ * cases because each one asserts on the single event it just recorded.
+ */
+add_task(async function test_IPPProxyManager_error_source() {
+  const source = () =>
+    Glean.ipprotection.error.testGetValue()?.at(-1).extra.source;
+
+  Services.fog.testResetFOG();
+  const error = new Error("boom");
+  error.stack = [
+    "activate@moz-src:///toolkit/components/ipprotection/IPPProxyManager.sys.mjs:1:2",
+    "onClick@https://example.com/page.js:3:4",
+    "run@resource://gre/modules/Foo.sys.mjs:5:6",
+    "start@chrome://browser/content/ipprotection/ipprotection-content.mjs:7:8",
+  ].join("\n");
+  IPPProxyManager.setErrorState(error);
+  Assert.equal(
+    source(),
+    [
+      "activate@IPPProxyManager.sys.mjs:1:2",
+      "run@Foo.sys.mjs:5:6",
+      "start@ipprotection-content.mjs:7:8",
+    ].join("\n"),
+    "A thrown error reports its privileged frames, without paths"
+  );
+
+  Services.fog.testResetFOG();
+  IPPProxyManager.setErrorState({ code: 500 });
+  Assert.stringContains(
+    source() ?? "",
+    "@IPPProxyManager.sys.mjs:",
+    "An error that was never thrown reports where we handled it"
+  );
+
+  Services.fog.testResetFOG();
+  IPPProxyManager.setErrorState(ERRORS.SERVER_NOT_FOUND);
+  Assert.equal(
+    source(),
+    "ProxyManager",
+    "One of our error codes reports the module"
+  );
+
+  Services.fog.testResetFOG();
+});
+
+/**
+ * Tests that a non-string provider error does not reach the activation result,
+ * where it would not survive serialization to GeckoView.
+ */
+add_task(async function test_IPPProxyManager_non_string_error_on_activation() {
+  setupStubs();
+  IPPDummyAuthProvider.setProxyPass({
+    status: 403,
+    error: new Error("boom"),
+    pass: undefined,
+    usage: undefined,
+  });
+
+  await IPProtectionService.init();
+  const result = await IPPProxyManager.start(false);
+
+  Assert.equal(
+    result.error,
+    ERRORS.PASS_UNAVAILABLE,
+    "A non-string provider error is reported as ERRORS.PASS_UNAVAILABLE"
+  );
+
+  IPProtectionService.uninit();
 });
 
 /**
  * Tests that a 500 from Guardian during activation surfaces as CATASTROPHIC.
  */
 add_task(async function test_IPPProxyManager_catastrophic_on_500() {
-  const sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
-  IPPFxaAuthProvider.fetchProxyPass.resolves({
+  setupStubs();
+  IPPDummyAuthProvider.setProxyPass({
     status: 500,
-    error: undefined,
+    error: AUTH_ERRORS.SERVER_ERROR,
     pass: undefined,
     usage: undefined,
   });
@@ -373,21 +514,21 @@ add_task(async function test_IPPProxyManager_catastrophic_on_500() {
   );
 
   IPProtectionService.uninit();
-  sandbox.restore();
 });
 
 /**
- * Tests that activation failures reset the proxy state to the previous state.
+ * Starts the service with a proxy pass request that fails.
  */
-add_task(async function test_IPPProxyManager_activation_failure() {
-  let sandbox = sinon.createSandbox();
-  sandbox.stub(IPPSignInWatcher, "isSignedIn").get(() => true);
-  sandbox
-    .stub(IPPFxaAuthProvider, "getEntitlement")
-    .resolves({ entitlement: createTestEntitlement() });
-  sandbox
-    .stub(IPPFxaAuthProvider, "fetchProxyPass")
-    .resolves({ status: 500, error: "test_error", usage: null });
+async function initServiceWithFailingPass() {
+  IPPDummyAuthProvider.simulateSignIn(true);
+  IPPDummyAuthProvider.setGetEntitlementResponse({
+    entitlement: createTestEntitlement(),
+  });
+  IPPDummyAuthProvider.setProxyPass({
+    status: 500,
+    error: "test_error",
+    usage: null,
+  });
 
   await IPProtectionService.init();
 
@@ -396,17 +537,167 @@ add_task(async function test_IPPProxyManager_activation_failure() {
     IPProtectionStates.READY,
     "IP Protection service should be ready"
   );
+}
 
-  await IPPProxyManager.start(false);
+/**
+ * Tests that a user activation that fails returns to the previous state.
+ */
+add_task(async function test_IPPProxyManager_user_activation_failure() {
+  await initServiceWithFailingPass();
+
+  await IPPProxyManager.start(true);
 
   Assert.equal(
     IPPProxyManager.state,
     IPPProxyStates.READY,
     "Proxy should return to READY state after activation failure"
   );
+  Assert.ok(
+    !IPPProxyManager.channelFilter(),
+    "The channel filter should be gone"
+  );
 
   IPProtectionService.uninit();
-  sandbox.restore();
+});
+
+/**
+ * Tests that a system activation that fails stays in ERROR, holding traffic,
+ * until it is stopped.
+ */
+add_task(async function test_IPPProxyManager_system_activation_failure() {
+  await initServiceWithFailingPass();
+
+  await IPPProxyManager.start(false);
+
+  Assert.equal(
+    IPPProxyManager.state,
+    IPPProxyStates.ERROR,
+    "Proxy should be in ERROR after a system activation failure"
+  );
+  Assert.ok(
+    IPPProxyManager.channelFilter()?.active,
+    "The channel filter should still hold traffic"
+  );
+
+  IPPProxyManager.updateState();
+  Assert.equal(
+    IPPProxyManager.state,
+    IPPProxyStates.ERROR,
+    "Recomputing the state should not leave ERROR"
+  );
+
+  await IPPProxyManager.stop(false);
+  Assert.equal(
+    IPPProxyManager.state,
+    IPPProxyStates.READY,
+    "Stopping should leave ERROR"
+  );
+  Assert.ok(
+    !IPPProxyManager.channelFilter(),
+    "Stopping should remove the channel filter"
+  );
+
+  IPProtectionService.uninit();
+});
+
+/**
+ * Tests that a user start retries out of ERROR, going straight to ACTIVATING
+ * without announcing READY in between.
+ */
+add_task(async function test_IPPProxyManager_user_start_retries_error() {
+  await initServiceWithFailingPass();
+  await IPPProxyManager.start(false, false, undefined, IPPMode.MODE_INCLUSION);
+  Assert.equal(IPPProxyManager.state, IPPProxyStates.ERROR);
+
+  IPPDummyAuthProvider.setProxyPass({
+    status: 200,
+    error: undefined,
+    pass: new ProxyPass(createProxyPassToken()),
+  });
+  const states = [];
+  const record = () => states.push(IPPProxyManager.state);
+  IPPProxyManager.addEventListener("IPPProxyManager:StateChanged", record);
+
+  const { started } = await IPPProxyManager.start(true);
+
+  IPPProxyManager.removeEventListener("IPPProxyManager:StateChanged", record);
+  Assert.ok(started, "The user start should succeed");
+  Assert.deepEqual(
+    states,
+    [IPPProxyStates.ACTIVATING, IPPProxyStates.ACTIVE],
+    "The retry should not pass through READY"
+  );
+  Assert.equal(
+    IPPProxyManager.mode,
+    IPPMode.getDefault(),
+    "The retry should use the default mode"
+  );
+
+  await IPPProxyManager.stop(false);
+  IPProtectionService.uninit();
+});
+
+/**
+ * Tests that a system start does not retry out of ERROR.
+ */
+add_task(async function test_IPPProxyManager_system_start_keeps_error() {
+  await initServiceWithFailingPass();
+  await IPPProxyManager.start(false);
+
+  const { started, error } = await IPPProxyManager.start(false);
+
+  Assert.ok(!started, "The system start should be refused");
+  Assert.ok(error, "The refusal should carry the error");
+  Assert.equal(IPPProxyManager.state, IPPProxyStates.ERROR);
+
+  await IPPProxyManager.stop(false);
+  IPProtectionService.uninit();
+});
+
+/**
+ * Tests that a load held by a user activation that fails is cancelled with a
+ * proxy error rather than aborted.
+ */
+add_task(
+  async function test_IPPProxyManager_user_activation_failure_fails_held_load() {
+    await initServiceWithFailingPass();
+
+    const started = IPPProxyManager.start(true);
+    const channel = makeDocumentChannel("https://example.com/");
+    applyFilter(IPPProxyManager.channelFilter(), channel);
+    await started;
+
+    Assert.equal(
+      channel.cancelStatus,
+      Cr.NS_ERROR_PROXY_CONNECTION_REFUSED,
+      "The held load should be cancelled with a proxy error"
+    );
+
+    IPProtectionService.uninit();
+  }
+);
+
+/**
+ * Tests that in ERROR, new loads are cancelled with a proxy error.
+ */
+add_task(async function test_IPPProxyManager_error_fails_proxied_loads() {
+  await initServiceWithFailingPass();
+  await IPPProxyManager.start(false);
+
+  const later = makeDocumentChannel("https://example.com/");
+  Assert.strictEqual(
+    applyFilter(IPPProxyManager.channelFilter(), later),
+    null,
+    "A new load should not get a connection"
+  );
+  Assert.equal(
+    later.cancelStatus,
+    Cr.NS_ERROR_PROXY_CONNECTION_REFUSED,
+    "A new load should be cancelled with a proxy error"
+  );
+
+  await IPPProxyManager.stop(false);
+  IPProtectionService.uninit();
 });
 
 /**
@@ -414,15 +705,14 @@ add_task(async function test_IPPProxyManager_activation_failure() {
  */
 add_task(async function test_IPPProxyManager_quota_exceeded() {
   Services.fog.testResetFOG();
-  let sandbox = sinon.createSandbox();
 
-  sandbox.stub(IPPSignInWatcher, "isSignedIn").get(() => true);
-  sandbox
-    .stub(IPPFxaAuthProvider, "getEntitlement")
-    .resolves({ entitlement: createTestEntitlement() });
+  IPPDummyAuthProvider.simulateSignIn(true);
+  IPPDummyAuthProvider.setGetEntitlementResponse({
+    entitlement: createTestEntitlement(),
+  });
   await putServerInRemoteSettings();
 
-  sandbox.stub(IPPFxaAuthProvider, "fetchProxyPass").resolves({
+  IPPDummyAuthProvider.setProxyPass({
     status: 429,
     error: "quota_exceeded",
     pass: undefined,
@@ -509,7 +799,6 @@ add_task(async function test_IPPProxyManager_quota_exceeded() {
     usageListener
   );
   IPProtectionService.uninit();
-  sandbox.restore();
   Services.fog.testResetFOG();
 });
 
@@ -518,8 +807,7 @@ add_task(async function test_IPPProxyManager_quota_exceeded() {
  * and that the proxy activates instead of pausing despite a null remaining.
  */
 add_task(async function test_IPPProxyManager_unlimited_usage() {
-  let sandbox = sinon.createSandbox();
-  setupStubs(sandbox, {
+  setupStubs({
     proxyUsage: new ProxyUsage(null, null, null, true),
   });
   Services.prefs.clearUserPref("browser.ipProtection.usageCache");
@@ -567,26 +855,20 @@ add_task(async function test_IPPProxyManager_unlimited_usage() {
   await IPPProxyManager.stop(false);
   IPProtectionService.uninit();
   Services.prefs.clearUserPref("browser.ipProtection.usageCache");
-  sandbox.restore();
 });
 
 /**
  * Tests the active state.
  */
 add_task(async function test_IPPProxytates_active() {
-  let sandbox = sinon.createSandbox();
-  sandbox.stub(IPPSignInWatcher, "isSignedIn").get(() => true);
-  sandbox
-    .stub(IPPFxaAuthProvider, "getEntitlement")
-    .resolves({ entitlement: createTestEntitlement() });
-  sandbox.stub(IPPFxaAuthProvider, "fetchProxyPass").resolves({
+  IPPDummyAuthProvider.simulateSignIn(true);
+  IPPDummyAuthProvider.setGetEntitlementResponse({
+    entitlement: createTestEntitlement(),
+  });
+  IPPDummyAuthProvider.setProxyPass({
     status: 200,
     error: undefined,
-    pass: new ProxyPass(
-      options.validProxyPass
-        ? createProxyPassToken()
-        : createExpiredProxyPassToken()
-    ),
+    pass: new ProxyPass(createProxyPassToken()),
     usage: new ProxyUsage(
       "5368709120",
       "4294967296",
@@ -641,26 +923,20 @@ add_task(async function test_IPPProxytates_active() {
   );
 
   IPProtectionService.uninit();
-  sandbox.restore();
 });
 
 /**
  * Tests the quick start/stop calls.
  */
 add_task(async function test_IPPProxytates_start_stop() {
-  let sandbox = sinon.createSandbox();
-  sandbox.stub(IPPSignInWatcher, "isSignedIn").get(() => true);
-  sandbox
-    .stub(IPPFxaAuthProvider, "getEntitlement")
-    .resolves({ entitlement: createTestEntitlement() });
-  sandbox.stub(IPPFxaAuthProvider, "fetchProxyPass").resolves({
+  IPPDummyAuthProvider.simulateSignIn(true);
+  IPPDummyAuthProvider.setGetEntitlementResponse({
+    entitlement: createTestEntitlement(),
+  });
+  IPPDummyAuthProvider.setProxyPass({
     status: 200,
     error: undefined,
-    pass: new ProxyPass(
-      options.validProxyPass
-        ? createProxyPassToken()
-        : createExpiredProxyPassToken()
-    ),
+    pass: new ProxyPass(createProxyPassToken()),
     usage: new ProxyUsage(
       "5368709120",
       "123456789",
@@ -726,59 +1002,16 @@ add_task(async function test_IPPProxytates_start_stop() {
 
   IPProtectionService.uninit();
   IPPProxyManager.uninit();
-  sandbox.restore();
 });
 
 add_task(
-  async function test_IPPProxyManager_paused_on_activation_with_zero_quota() {
-    let sandbox = sinon.createSandbox();
-    setupStubs(sandbox, {
-      validProxyPass: false,
-      proxyUsage: new ProxyUsage("1000000", "0", "3026-02-05T00:00:00.000Z"),
-    });
-
-    // Register before init so we catch the PAUSED event from refreshUsage()
-    // completing during init (zero quota is detected without needing to call start()).
-    const pausedEventPromise = waitForEvent(
-      IPPProxyManager,
-      "IPPProxyManager:StateChanged",
-      () => IPPProxyManager.state === IPPProxyStates.PAUSED
-    );
-
-    IPProtectionService.init();
-    await pausedEventPromise;
-
-    Assert.equal(
-      IPPProxyManager.state,
-      IPPProxyStates.PAUSED,
-      "Proxy should be in PAUSED state when quota exhausted during activation"
-    );
-    Assert.equal(
-      IPPProxyManager.isolationKey,
-      null,
-      "Should not have an isolationKey when paused, as the connection is paused"
-    );
-    Assert.notEqual(
-      IPPProxyManager.usageInfo,
-      null,
-      "Usage info should be set even in PAUSED state"
-    );
-    Assert.equal(
-      IPPProxyManager.usageInfo.remaining,
-      BigInt("0"),
-      "Usage remaining should be 0"
-    );
-    IPProtectionService.uninit();
-    sandbox.restore();
-  }
-);
-
-add_task(
   async function test_IPPProxyManager_restart_after_pause_during_activation() {
+    // setupStubs first so the implicit refreshUsage inside reset() picks up
+    // the default (non-zero) usage instead of stale state from a previous
+    // task — otherwise the proxy briefly transitions to PAUSED during init
+    // and the listener below misses the expected event.
+    setupStubs();
     await IPPProxyManager.reset();
-
-    let sandbox = sinon.createSandbox();
-    setupStubs(sandbox);
 
     const readyEvent = waitForEvent(
       IPProtectionService,
@@ -796,8 +1029,7 @@ add_task(
       () => IPPProxyManager.state === IPPProxyStates.PAUSED
     );
 
-    sandbox.restore();
-    setupStubs(sandbox, {
+    setupStubs({
       validProxyPass: false,
       proxyUsage: new ProxyUsage("1000000", "0", "3026-02-05T00:00:00.000Z"),
     });
@@ -812,8 +1044,7 @@ add_task(
     );
 
     // Refresh usage with available bandwidth to unpause the proxy.
-    sandbox.restore();
-    setupStubs(sandbox, {
+    setupStubs({
       validProxyPass: true,
       proxyUsage: new ProxyUsage(
         "1000000",
@@ -855,7 +1086,6 @@ add_task(
     Assert.ok(IPPProxyManager.active, "Should have an active connection");
 
     IPProtectionService.uninit();
-    sandbox.restore();
   }
 );
 
@@ -863,8 +1093,7 @@ add_task(
   async function test_IPPProxyManager_paused_on_rotation_with_zero_quota() {
     Services.fog.testResetFOG();
     IPPProxyManager.uninit();
-    let sandbox = sinon.createSandbox();
-    setupStubs(sandbox, {
+    setupStubs({
       validProxyPass: true,
       proxyUsage: new ProxyUsage(
         "1000000",
@@ -897,10 +1126,9 @@ add_task(
       "Proxy should be active after initial start"
     );
 
-    // Replace the Sandbox with a new one that now returns a zero quota to simulate quota exhaustion on rotation
-    sandbox.restore();
-    sandbox = sinon.createSandbox();
-    setupStubs(sandbox, {
+    // Re-configure the dummy to return a zero quota and simulate quota
+    // exhaustion on rotation.
+    setupStubs({
       validProxyPass: false,
       proxyUsage: new ProxyUsage("1000000", "0", "3026-02-05T00:00:00.000Z"),
     });
@@ -944,14 +1172,12 @@ add_task(
     );
 
     IPProtectionService.uninit();
-    sandbox.restore();
     Services.fog.testResetFOG();
   }
 );
 
 add_task(async function test_IPPProxyManager_rotateProxyPass_changes_pass() {
-  let sandbox = sinon.createSandbox();
-  setupStubs(sandbox, { validProxyPass: true });
+  setupStubs({ validProxyPass: true });
 
   const readyEvent = waitForEvent(
     IPProtectionService,
@@ -971,17 +1197,13 @@ add_task(async function test_IPPProxyManager_rotateProxyPass_changes_pass() {
   IPPProxyManager.start();
   await activeEventPromise;
 
-  sandbox.restore();
-  sandbox = sinon.createSandbox();
-  setupStubs(sandbox, { validProxyPass: false });
+  setupStubs({ validProxyPass: false });
 
   const firstPass = await IPPProxyManager.rotateProxyPass();
   Assert.ok(firstPass, "First rotation should return a pass");
   Assert.ok(!firstPass.isValid(), "First pass should be invalid/expired");
 
-  sandbox.restore();
-  sandbox = sinon.createSandbox();
-  setupStubs(sandbox, { validProxyPass: true });
+  setupStubs({ validProxyPass: true });
 
   const secondPass = await IPPProxyManager.rotateProxyPass();
   Assert.ok(secondPass, "Second rotation should return a pass");
@@ -998,12 +1220,61 @@ add_task(async function test_IPPProxyManager_rotateProxyPass_changes_pass() {
   );
 
   IPProtectionService.uninit();
-  sandbox.restore();
+});
+
+/**
+ * fromResponse anchors a proxy pass to the local clock at receipt: the pass is
+ * valid from now for the token's lifetime (exp - nbf), regardless of how far
+ * Guardian's clock has drifted from ours. This preserves rotation scheduling
+ * even for a token that looks long-expired to a skewed client, and is what
+ * prevents the 0ms rotation-reschedule loop.
+ */
+add_task(async function test_ProxyPass_fromResponse_reanchors_to_now() {
+  const now = Temporal.Now.instant();
+  const cases = [
+    {
+      desc: "large drift (client clock ~2h ahead of a 1h token)",
+      from: now.subtract({ hours: 2 }),
+      until: now.subtract({ hours: 1 }),
+    },
+    {
+      desc: "accurate clock (freshly issued 24h token)",
+      from: now.subtract({ seconds: 30 }),
+      until: now.add({ hours: 24 }),
+    },
+  ];
+
+  for (const { desc, from, until } of cases) {
+    const token = createProxyPassToken(from, until);
+    const response = { ok: true, json: async () => ({ token }) };
+
+    const pass = await ProxyPass.fromResponse(response);
+    Assert.ok(pass, `${desc}: fromResponse returns a pass`);
+
+    const lifetimeMs = until.epochMilliseconds - from.epochMilliseconds;
+    const expectedFromMs = Temporal.Now.instant().epochMilliseconds;
+
+    Assert.less(
+      Math.abs(pass.from.epochMilliseconds - expectedFromMs),
+      1000,
+      `${desc}: from is re-anchored to now`
+    );
+    Assert.less(
+      Math.abs(pass.until.epochMilliseconds - (expectedFromMs + lifetimeMs)),
+      1000,
+      `${desc}: the token lifetime is preserved`
+    );
+    Assert.ok(pass.isValid(), `${desc}: pass is valid`);
+    Assert.ok(
+      !pass.shouldRotate(),
+      `${desc}: a just-received pass does not want immediate rotation`
+    );
+  }
 });
 
 add_task(async function test_IPPProxyManager_stop_during_rotation() {
   let sandbox = sinon.createSandbox();
-  setupStubs(sandbox, { validProxyPass: true });
+  setupStubs({ validProxyPass: true });
 
   const readyEvent = waitForEvent(
     IPProtectionService,
@@ -1022,11 +1293,10 @@ add_task(async function test_IPPProxyManager_stop_during_rotation() {
   await activeEvent;
 
   let resolveFetch;
-  IPPFxaAuthProvider.fetchProxyPass.callsFake(
-    () =>
-      new Promise(resolve => {
-        resolveFetch = resolve;
-      })
+  IPPDummyAuthProvider.setProxyPass(
+    new Promise(resolve => {
+      resolveFetch = resolve;
+    })
   );
 
   const resumeSpy = sandbox.spy(
@@ -1075,6 +1345,198 @@ add_task(async function test_IPPProxyManager_stop_during_rotation() {
   sandbox.restore();
 });
 
+add_task(
+  async function test_IPPProxyManager_rotation_retries_transient_error() {
+    let sandbox = sinon.createSandbox();
+    setupStubs({ validProxyPass: true });
+    try {
+      await initServiceToReady();
+      await IPPProxyManager.start();
+
+      Services.prefs.setIntPref(RETRY_AFTER_PREF, 1);
+      Services.prefs.setIntPref(TIMEOUT_PREF, 10000);
+
+      const validPass = new ProxyPass(createProxyPassToken());
+      const transient = { status: 503 };
+      const fetchStub = sandbox.stub(IPPDummyAuthProvider, "fetchProxyPass");
+      fetchStub.onCall(0).resolves(transient);
+      fetchStub.onCall(1).resolves(transient);
+      fetchStub.resolves({ status: 200, pass: validPass });
+
+      const newPass = await IPPProxyManager.rotateProxyPass();
+
+      Assert.ok(newPass, "Rotation should return a pass once the 5xx clears");
+      Assert.equal(
+        newPass.token,
+        validPass.token,
+        "Rotation should return the pass fetched after the retries"
+      );
+      Assert.greaterOrEqual(
+        fetchStub.callCount,
+        3,
+        "A 5xx response should be retried until it succeeds"
+      );
+      Assert.equal(
+        IPPProxyManager.state,
+        IPPProxyStates.ACTIVE,
+        "Proxy should stay ACTIVE after a successful retried rotation"
+      );
+    } finally {
+      sandbox.restore();
+      await IPPProxyManager.stop(false).catch(() => {});
+      IPProtectionService.uninit();
+      Services.prefs.clearUserPref(RETRY_AFTER_PREF);
+      Services.prefs.clearUserPref(TIMEOUT_PREF);
+    }
+  }
+);
+
+add_task(async function test_IPPProxyManager_rotation_retries_offline_errors() {
+  const { IPPNetworkUtils } = ChromeUtils.importESModule(
+    "moz-src:///toolkit/components/ipprotection/IPPNetworkUtils.sys.mjs"
+  );
+  let sandbox = sinon.createSandbox();
+  setupStubs({ validProxyPass: true });
+  try {
+    await initServiceToReady();
+    await IPPProxyManager.start();
+
+    Services.prefs.setIntPref(RETRY_AFTER_PREF, 5);
+    Services.prefs.setIntPref(TIMEOUT_PREF, 100);
+
+    sandbox.stub(IPPNetworkUtils, "isOffline").get(() => true);
+    const fetchSpy = sandbox.spy(IPPDummyAuthProvider, "fetchProxyPass");
+    IPPDummyAuthProvider.setProxyPassError(new Error("network down"));
+
+    const errorEvent = waitForProxyState(IPPProxyStates.ERROR);
+    const result = await IPPProxyManager.rotateProxyPass();
+    await errorEvent;
+
+    Assert.equal(
+      result,
+      null,
+      "Rotation should not surface an offline error directly"
+    );
+    Assert.greater(
+      fetchSpy.callCount,
+      1,
+      "An offline failure should be retried rather than thrown"
+    );
+    Assert.equal(
+      IPPProxyManager.state,
+      IPPProxyStates.ERROR,
+      "Proxy should move to ERROR when offline retries time out"
+    );
+  } finally {
+    IPPDummyAuthProvider.setProxyPassError(null);
+    sandbox.restore();
+    await IPPProxyManager.stop(false).catch(() => {});
+    IPProtectionService.uninit();
+    Services.prefs.clearUserPref(RETRY_AFTER_PREF);
+    Services.prefs.clearUserPref(TIMEOUT_PREF);
+  }
+});
+
+/**
+ * A single fetch that hangs (flaky transport) is bounded by the per-attempt
+ * timeout and retried, rather than consuming the whole rotation budget. Once the
+ * transport recovers the rotation succeeds.
+ */
+add_task(async function test_rotation_recovers_from_slow_fetch() {
+  let sandbox = sinon.createSandbox();
+  setupStubs({ validProxyPass: true });
+  try {
+    await initServiceToReady();
+    await IPPProxyManager.start();
+
+    Services.prefs.setIntPref(ATTEMPT_TIMEOUT_PREF, 20);
+    Services.prefs.setIntPref(RETRY_AFTER_PREF, 1);
+    Services.prefs.setIntPref(TIMEOUT_PREF, 10000);
+
+    const validPass = new ProxyPass(createProxyPassToken());
+    const fetchStub = sandbox.stub(IPPDummyAuthProvider, "fetchProxyPass");
+    fetchStub.onCall(0).callsFake(signal => hangUntilAbort(signal));
+    fetchStub.onCall(1).callsFake(signal => hangUntilAbort(signal));
+    fetchStub.resolves({ status: 200, pass: validPass });
+
+    const newPass = await IPPProxyManager.rotateProxyPass();
+
+    Assert.ok(newPass, "Rotation should succeed once the transport recovers");
+    Assert.equal(
+      newPass.token,
+      validPass.token,
+      "Rotation should return the pass fetched after the slow attempts"
+    );
+    Assert.greaterOrEqual(
+      fetchStub.callCount,
+      3,
+      "A hanging fetch should be aborted per-attempt and retried"
+    );
+    Assert.equal(
+      IPPProxyManager.state,
+      IPPProxyStates.ACTIVE,
+      "Proxy should stay ACTIVE after recovering from slow fetches"
+    );
+  } finally {
+    sandbox.restore();
+    await IPPProxyManager.stop(false).catch(() => {});
+    IPProtectionService.uninit();
+    Services.prefs.clearUserPref(ATTEMPT_TIMEOUT_PREF);
+    Services.prefs.clearUserPref(RETRY_AFTER_PREF);
+    Services.prefs.clearUserPref(TIMEOUT_PREF);
+  }
+});
+
+/**
+ * A fetch that hangs indefinitely is retried multiple times within the overall
+ * budget thanks to the per-attempt timeout, then moves to ERROR once the budget
+ * is exhausted. Without the per-attempt timeout a single hang would consume the
+ * whole budget in one attempt.
+ */
+add_task(async function test_rotation_retries_slow_fetch_until_budget() {
+  let sandbox = sinon.createSandbox();
+  setupStubs({ validProxyPass: true });
+  try {
+    await initServiceToReady();
+    await IPPProxyManager.start();
+
+    Services.prefs.setIntPref(ATTEMPT_TIMEOUT_PREF, 20);
+    Services.prefs.setIntPref(RETRY_AFTER_PREF, 1);
+    Services.prefs.setIntPref(TIMEOUT_PREF, 200);
+
+    const fetchSpy = sandbox.spy(IPPDummyAuthProvider, "fetchProxyPass");
+    IPPDummyAuthProvider.setProxyPassHang(true);
+
+    const errorEvent = waitForProxyState(IPPProxyStates.ERROR);
+    const result = await IPPProxyManager.rotateProxyPass();
+    await errorEvent;
+
+    Assert.equal(
+      result,
+      null,
+      "A perpetually hanging fetch fails the rotation"
+    );
+    Assert.greater(
+      fetchSpy.callCount,
+      1,
+      "A hanging fetch should be retried across the budget, not consume it once"
+    );
+    Assert.equal(
+      IPPProxyManager.state,
+      IPPProxyStates.ERROR,
+      "Proxy should move to ERROR when the overall budget is exhausted"
+    );
+  } finally {
+    IPPDummyAuthProvider.setProxyPassHang(false);
+    sandbox.restore();
+    await IPPProxyManager.stop(false).catch(() => {});
+    IPProtectionService.uninit();
+    Services.prefs.clearUserPref(ATTEMPT_TIMEOUT_PREF);
+    Services.prefs.clearUserPref(RETRY_AFTER_PREF);
+    Services.prefs.clearUserPref(TIMEOUT_PREF);
+  }
+});
+
 add_task(async function test_IPPProxyManager_restores_cached_usage() {
   Services.prefs.setBoolPref("browser.ipProtection.cacheDisabled", false);
 
@@ -1085,7 +1547,7 @@ add_task(async function test_IPPProxyManager_restores_cached_usage() {
   const cachedUsage = new ProxyUsage(
     "5000000000",
     "2500000000",
-    "2026-03-01T00:00:00Z"
+    "3026-03-01T00:00:00Z"
   );
   IPPStartupCache.storeUsageInfo(cachedUsage);
 
@@ -1174,8 +1636,7 @@ refreshUsageTestCases.forEach(testCase => {
     async function test_IPPProxyManager_refreshUsage_state_transitions() {
       info(`Running test: ${testCase.name}`);
       IPPStartupCache.storeUsageInfo(testCase.initialUsage);
-      let sandbox = sinon.createSandbox();
-      setupStubs(sandbox, {
+      setupStubs({
         validProxyPass: testCase.initialState === IPPProxyStates.READY,
         proxyUsage: testCase.initialUsage,
       });
@@ -1205,9 +1666,7 @@ refreshUsageTestCases.forEach(testCase => {
         `Initial state should be ${testCase.initialState}`
       );
 
-      sandbox.restore();
-      sandbox = sinon.createSandbox();
-      setupStubs(sandbox, {
+      setupStubs({
         proxyUsage: testCase.refreshedUsage,
       });
 
@@ -1235,7 +1694,6 @@ refreshUsageTestCases.forEach(testCase => {
       );
 
       IPProtectionService.uninit();
-      sandbox.restore();
     }
   );
 });
@@ -1247,8 +1705,6 @@ refreshUsageTestCases.forEach(testCase => {
 add_task(
   async function test_IPPProxyManager_refreshes_stale_startup_cache_on_init() {
     Services.prefs.setBoolPref("browser.ipProtection.cacheDisabled", false);
-
-    let sandbox = sinon.createSandbox();
 
     const pastReset = Temporal.Now.instant().subtract({ hours: 1 });
 
@@ -1266,7 +1722,7 @@ add_task(
         .toString()
     );
 
-    setupStubs(sandbox, { validProxyPass: true, proxyUsage: freshUsage });
+    setupStubs({ validProxyPass: true, proxyUsage: freshUsage });
     IPPStartupCache.storeUsageInfo(staleCached);
 
     const usageRefreshed = new Promise(resolve => {
@@ -1300,8 +1756,6 @@ add_task(
     Services.prefs.clearUserPref("browser.ipProtection.cacheDisabled");
     Services.prefs.clearUserPref("browser.ipProtection.usageCache");
     Services.prefs.clearUserPref("browser.ipProtection.stateCache");
-
-    sandbox.restore();
   }
 );
 
@@ -1554,8 +2008,7 @@ add_task(async function test_scheduleCallback_abort_stops_loop_promptly() {
 [401, 403, 407].forEach(httpStatus => {
   add_task(async function test_handleProxyErrorEvent_triggers_rotation() {
     info(`Running test for HTTP ${httpStatus} proxy error`);
-    let sandbox = sinon.createSandbox();
-    setupStubs(sandbox, { validProxyPass: true });
+    setupStubs({ validProxyPass: true });
 
     const readyEvent = waitForEvent(
       IPProtectionService,
@@ -1577,9 +2030,7 @@ add_task(async function test_scheduleCallback_abort_stops_loop_promptly() {
 
     const isolationKey = IPPProxyManager.isolationKey;
 
-    sandbox.restore();
-    sandbox = sinon.createSandbox();
-    setupStubs(sandbox, { validProxyPass: true });
+    setupStubs({ validProxyPass: true });
 
     const oldIsolationKey = IPPProxyManager.isolationKey;
     await IPPProxyManager.handleProxyErrorEvent(
@@ -1600,7 +2051,6 @@ add_task(async function test_scheduleCallback_abort_stops_loop_promptly() {
     );
 
     IPProtectionService.uninit();
-    sandbox.restore();
   });
 });
 
@@ -1609,7 +2059,7 @@ add_task(async function test_IPPProxyManager_start_forwards_country() {
   await putServerInRemoteSettings();
 
   let sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   const getLocationSpy = sandbox.spy(IPProtectionServerlist, "getLocation");
   const getRecommendedSpy = sandbox.spy(
@@ -1653,7 +2103,7 @@ add_task(
     await putServerInRemoteSettings();
 
     let sandbox = sinon.createSandbox();
-    setupStubs(sandbox);
+    setupStubs();
 
     const getRecommendedSpy = sandbox.spy(
       IPProtectionServerlist,
@@ -1692,7 +2142,7 @@ add_task(async function test_IPPProxyManager_switch_noop_when_not_active() {
   await putServerInRemoteSettings();
 
   let sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   const getLocationSpy = sandbox.spy(IPProtectionServerlist, "getLocation");
 
@@ -1710,8 +2160,8 @@ add_task(async function test_IPPProxyManager_switch_noop_when_not_active() {
 
   Assert.deepEqual(
     result,
-    { switched: false },
-    "switch() should return {switched: false} when not ACTIVE"
+    { switched: false, error: ERRORS.NOT_READY },
+    "switch() should return {switched: false} with a reason when not ACTIVE"
   );
 
   Assert.ok(
@@ -1728,7 +2178,7 @@ add_task(async function test_IPPProxyManager_switch_from_active() {
   await putServerInRemoteSettings();
 
   let sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   const getLocationSpy = sandbox.spy(IPProtectionServerlist, "getLocation");
   const suspendSpy = sandbox.spy(IPPChannelFilter.prototype, "suspend");
@@ -1780,7 +2230,7 @@ add_task(async function test_IPPProxyManager_switch_recommended() {
   await putServerInRemoteSettings();
 
   let sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   const getRecommendedSpy = sandbox.spy(
     IPProtectionServerlist,
@@ -1823,12 +2273,46 @@ add_task(async function test_IPPProxyManager_switch_recommended() {
   sandbox.restore();
 });
 
+/**
+ * Tests that IPPProxyManager refreshes usage info automatically when
+ * IPProtectionService transitions into READY, and does not re-trigger the
+ * refresh when the state remains READY across subsequent updateState() calls.
+ */
+add_task(
+  async function test_IPPProxyManager_refreshes_usage_on_transition_into_ready() {
+    await IPPProxyManager.reset();
+    let sandbox = sinon.createSandbox();
+    setupStubs(sandbox);
+
+    // Stub refreshUsage before the state transitions to READY so we can
+    // observe the listener-driven call.
+    const refreshUsageStub = sandbox.stub(IPPProxyManager, "refreshUsage");
+
+    const readyEvent = waitForEvent(
+      IPProtectionService,
+      "IPProtectionService:StateChanged",
+      () => IPProtectionService.state === IPProtectionStates.READY
+    );
+
+    IPProtectionService.init();
+    await readyEvent;
+
+    Assert.ok(
+      refreshUsageStub.calledOnce,
+      "refreshUsage should be called when IPProtectionService transitions into READY"
+    );
+
+    IPProtectionService.uninit();
+    sandbox.restore();
+  }
+);
+
 add_task(async function test_IPPProxyManager_switch_no_server_found() {
   await IPPProxyManager.reset();
   await putServerInRemoteSettings();
 
   let sandbox = sinon.createSandbox();
-  setupStubs(sandbox);
+  setupStubs();
 
   const readyEvent = waitForEvent(
     IPProtectionService,
@@ -1870,6 +2354,223 @@ add_task(async function test_IPPProxyManager_switch_no_server_found() {
   );
 
   await IPPProxyManager.stop();
+  IPProtectionService.uninit();
+  sandbox.restore();
+});
+
+/**
+ * A start() issued while an activation is running must join it rather than
+ * open a second one racing for the same channel filter.
+ */
+add_task(
+  async function test_IPPProxyManager_start_joins_activation_in_flight() {
+    await IPPProxyManager.reset();
+    await putServerInRemoteSettings();
+    setupStubs();
+    await initServiceToReady();
+    await IPProtectionServerlist.maybeFetchList();
+
+    const sandbox = sinon.createSandbox();
+    const fetching = Promise.withResolvers();
+    const fetchingList = Promise.withResolvers();
+    const fetchList = sandbox
+      .stub(IPProtectionServerlist, "maybeFetchList")
+      .callsFake(() => {
+        fetching.resolve();
+        return fetchingList.promise;
+      });
+
+    const first = IPPProxyManager.start(true, false);
+    await fetching.promise;
+
+    const second = IPPProxyManager.start(false, false);
+    Assert.equal(
+      fetchList.callCount,
+      1,
+      "the second start() joins the activation instead of opening another"
+    );
+
+    const active = waitForProxyState(IPPProxyStates.ACTIVE);
+    fetchingList.resolve();
+    Assert.deepEqual(
+      await Promise.all([first, second]),
+      [{ started: true }, { started: true }],
+      "both callers get the result of the one activation"
+    );
+    await active;
+
+    await IPPProxyManager.stop();
+    IPProtectionService.uninit();
+    sandbox.restore();
+  }
+);
+
+add_task(async function test_IPPProxyManager_modes() {
+  await IPPProxyManager.reset();
+  await putServerInRemoteSettings();
+  setupStubs();
+  await initServiceToReady();
+  registerCleanupFunction(() => Services.prefs.clearUserPref(MODE_PREF));
+
+  const connect = async mode => {
+    const activeEvent = waitForProxyState(IPPProxyStates.ACTIVE);
+    await IPPProxyManager.start(true, false, undefined, mode);
+    await activeEvent;
+  };
+
+  Assert.deepEqual(
+    IPPProxyManager.setMode(IPPMode.MODE_TRACKER),
+    { changed: false, error: ERRORS.NOT_READY },
+    "setMode should refuse while the proxy is not active"
+  );
+
+  Services.prefs.setIntPref(MODE_PREF, IPPMode.MODE_INCLUSION);
+  await connect();
+
+  Assert.equal(
+    IPPProxyManager.mode,
+    IPPMode.MODE_INCLUSION,
+    "the mode pref should seed a connection"
+  );
+  Assert.equal(
+    IPPProxyManager.channelFilter().mode,
+    IPPMode.MODE_INCLUSION,
+    "the channel filter should be routing in the seeded mode"
+  );
+
+  await IPPProxyManager.stop();
+
+  Assert.equal(
+    IPPProxyManager.mode,
+    null,
+    "a stopped proxy should have no mode"
+  );
+
+  await connect(IPPMode.MODE_TRACKER);
+
+  Assert.equal(
+    IPPProxyManager.mode,
+    IPPMode.MODE_TRACKER,
+    "a mode passed to start() should beat the pref"
+  );
+
+  const sandbox = sinon.createSandbox();
+  const suspendSpy = sandbox.spy(IPPChannelFilter.prototype, "suspend");
+  const initSpy = sandbox.spy(IPPChannelFilter.prototype, "initialize");
+  const modeEvent = waitForEvent(
+    IPPProxyManager,
+    "IPPProxyManager:ModeChanged"
+  );
+
+  Assert.deepEqual(
+    IPPProxyManager.setMode(42),
+    { changed: true },
+    "setMode should report success"
+  );
+  const { detail } = await modeEvent;
+
+  Assert.equal(
+    detail.mode,
+    IPPMode.MODE_FULL,
+    "an unknown mode should fall back to MODE_FULL and be announced as such"
+  );
+  Assert.equal(
+    IPPProxyManager.channelFilter().mode,
+    IPPMode.MODE_FULL,
+    "the live channel filter should have the new mode"
+  );
+  Assert.ok(
+    suspendSpy.notCalled && initSpy.notCalled,
+    "a mode change should not re-point the connection"
+  );
+
+  await IPPProxyManager.stop();
+  IPProtectionService.uninit();
+  sandbox.restore();
+});
+
+/**
+ * Tests that start() before the service is READY holds traffic in the asked
+ * mode and consults nothing until the service arrives, then completes the
+ * activation on its own. It starts before the service init, as a helper does,
+ * so the cached non-READY state the init publishes lands on the wait.
+ */
+add_task(async function test_IPPProxyManager_start_waits_for_the_service() {
+  await IPPProxyManager.reset();
+  setupStubs({ signedIn: false });
+  // Reopens the startup cache window the manifest closes for every test. Both
+  // getters are shadowed: the real `state` throws once startup has completed.
+  Object.defineProperty(IPPStartupCache, "isStartupCompleted", {
+    get: () => false,
+    configurable: true,
+  });
+  Object.defineProperty(IPPStartupCache, "state", {
+    get: () => IPProtectionStates.UNAUTHENTICATED,
+    configurable: true,
+  });
+  const sandbox = sinon.createSandbox();
+  const fetchList = sandbox.spy(IPProtectionServerlist, "maybeFetchList");
+  const aboutToStart = sandbox.spy(IPPDummyAuthProvider, "aboutToStart");
+
+  const states = [];
+  const record = () =>
+    states.push({
+      state: IPPProxyManager.state,
+      connected: !!IPPProxyManager.channelFilter()?.proxyInfo,
+    });
+  IPPProxyManager.addEventListener("IPPProxyManager:StateChanged", record);
+
+  const startPromise = IPPProxyManager.start(
+    false,
+    false,
+    undefined,
+    IPPMode.MODE_INCLUSION
+  );
+  IPProtectionService.init();
+
+  Assert.equal(
+    IPPProxyManager.state,
+    IPPProxyStates.ACTIVATING,
+    "The wait should read as activating"
+  );
+  Assert.ok(
+    IPPProxyManager.channelFilter()?.active,
+    "The filter should hold traffic while the service is not ready"
+  );
+  Assert.equal(
+    IPPProxyManager.channelFilter().mode,
+    IPPMode.MODE_INCLUSION,
+    "The filter should hold traffic for the mode this activation asked for"
+  );
+  Assert.ok(
+    !fetchList.called && !aboutToStart.called,
+    "Neither the server list nor the auth provider should be consulted yet"
+  );
+
+  setupStubs({ signedIn: true });
+  delete IPPStartupCache.isStartupCompleted;
+  delete IPPStartupCache.state;
+  IPProtectionService.updateState();
+  await IPProtectionService.initOnStartupCompleted();
+  const result = await startPromise;
+
+  Assert.ok(result.started, "The activation should complete on its own");
+  Assert.ok(
+    fetchList.called && aboutToStart.called,
+    "The server list and the auth provider should be consulted once ready"
+  );
+  Assert.ok(IPPProxyManager.hasValidProxyPass, "A pass should be fetched");
+  IPPProxyManager.removeEventListener("IPPProxyManager:StateChanged", record);
+  Assert.deepEqual(
+    states,
+    [
+      { state: IPPProxyStates.ACTIVATING, connected: false },
+      { state: IPPProxyStates.ACTIVE, connected: true },
+    ],
+    "The activation should own the state from the ask to the connection"
+  );
+
+  await IPPProxyManager.stop(false);
   IPProtectionService.uninit();
   sandbox.restore();
 });

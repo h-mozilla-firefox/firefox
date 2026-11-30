@@ -88,14 +88,6 @@ void LIRGenerator::visitUnbox(MUnbox* unbox) {
   define(lir, unbox);
 }
 
-void LIRGenerator::visitReturnImpl(MDefinition* opd, bool isGenerator) {
-  MOZ_ASSERT(opd->type() == MIRType::Value);
-
-  LReturn* ins = new (alloc()) LReturn(isGenerator);
-  ins->setOperand(0, useFixed(opd, JSReturnReg));
-  add(ins);
-}
-
 // x = !y
 void LIRGeneratorARM64::lowerForALU(LInstructionHelper<1, 1, 0>* ins,
                                     MDefinition* mir, MDefinition* input) {
@@ -195,10 +187,96 @@ void LIRGeneratorARM64::lowerUntypedPhiInput(MPhi* phi, uint32_t inputPosition,
   lowerTypedPhiInput(phi, inputPosition, block, lirIndex);
 }
 
+static bool IsFoldableShift(MDefinition* def) {
+  if (!def->isLsh() && !def->isRsh() && !def->isUrsh()) {
+    return false;
+  }
+  if (def->type() != MIRType::Int32 || !def->getOperand(1)->isConstant()) {
+    return false;
+  }
+  if ((def->getOperand(1)->toConstant()->toInt32() & 0x1F) == 0) {
+    return false;
+  }
+  return !def->isUrsh() || !def->toUrsh()->fallible();
+}
+
+// Whether |shift| can be lowered as the shifted-register operand of its only
+// use, an Int32 add, sub or bitwise op in the same block.
+static bool CanFoldShiftIntoUse(MDefinition* shift) {
+  if (!IsFoldableShift(shift) || !shift->hasOneUse()) {
+    return false;
+  }
+
+  MNode* node = shift->usesBegin()->consumer();
+  if (!node->isDefinition()) {
+    return false;
+  }
+  MDefinition* use = node->toDefinition();
+  if (use->block() != shift->block() || use->type() != MIRType::Int32 ||
+      use->isRecoveredOnBailout()) {
+    return false;
+  }
+  if (!use->isAdd() && !use->isSub() && !use->isBitAnd() && !use->isBitOr() &&
+      !use->isBitXor() && !use->isWasmBinaryBitwise()) {
+    return false;
+  }
+
+  MDefinition* lhs = use->getOperand(0);
+  MDefinition* rhs = use->getOperand(1);
+  if (rhs == shift) {
+    // The non-shifted operand must be a register, not an immediate.
+    return !lhs->isConstant();
+  }
+  // We can reverse the operands for non-Sub nodes.
+  MOZ_ASSERT(lhs == shift);
+  return !use->isSub() && !rhs->isConstant();
+}
+
 void LIRGeneratorARM64::lowerForShift(LInstructionHelper<1, 2, 0>* ins,
                                       MDefinition* mir, MDefinition* lhs,
                                       MDefinition* rhs) {
+  if (mir->isInstruction() && mir->canEmitAtUses() &&
+      CanFoldShiftIntoUse(mir)) {
+    emitAtUses(mir->toInstruction());
+    return;
+  }
   lowerForALU(ins, mir, lhs, rhs);
+}
+
+// A constant zero is stored from the zero register.
+bool LIRGeneratorARM64::canStoreConstantWithoutRegister(MDefinition* value) {
+  return value->isConstant() &&
+         (value->toConstant()->isInt32(0) || value->toConstant()->isInt64(0));
+}
+
+bool LIRGeneratorARM64::lowerForALUWithShiftedOperand(JSOp op,
+                                                      MBinaryInstruction* mir,
+                                                      MDefinition* lhs,
+                                                      MDefinition* rhs) {
+  MDefinition* shift;
+  if (rhs->isEmittedAtUses() && IsFoldableShift(rhs)) {
+    shift = rhs;
+  } else if (op != JSOp::Sub && lhs->isEmittedAtUses() &&
+             IsFoldableShift(lhs)) {
+    shift = lhs;
+    lhs = rhs;
+  } else {
+    return false;
+  }
+
+  JSOp shiftOp = shift->isLsh()   ? JSOp::Lsh
+                 : shift->isRsh() ? JSOp::Rsh
+                                  : JSOp::Ursh;
+  int32_t amount = shift->getOperand(1)->toConstant()->toInt32() & 0x1F;
+  auto* lir = new (alloc()) LShiftedOpI(
+      useRegisterAtStart(lhs), useRegisterAtStart(shift->getOperand(0)), op,
+      shiftOp, amount);
+  if ((mir->isAdd() && mir->toAdd()->fallible()) ||
+      (mir->isSub() && mir->toSub()->fallible())) {
+    assignSnapshot(lir, mir->bailoutKind());
+  }
+  define(lir, mir);
+  return true;
 }
 
 void LIRGeneratorARM64::lowerDivI(MDiv* div) {
@@ -263,13 +341,12 @@ void LIRGeneratorARM64::lowerMulI(MMul* mul, MDefinition* lhs,
 }
 
 void LIRGeneratorARM64::lowerModI(MMod* mod) {
-  LAllocation lhs = useRegister(mod->lhs());
-
   if (mod->rhs()->isConstant()) {
     int32_t rhs = mod->rhs()->toConstant()->toInt32();
     int32_t shift = mozilla::FloorLog2(mozilla::Abs(rhs));
 
     if (rhs != 0 && uint32_t(1) << shift == mozilla::Abs(rhs)) {
+      LAllocation lhs = useRegisterAtStart(mod->lhs());
       auto* lir = new (alloc()) LModPowTwoI(lhs, shift);
       if (mod->fallible()) {
         assignSnapshot(lir, mod->bailoutKind());
@@ -278,6 +355,7 @@ void LIRGeneratorARM64::lowerModI(MMod* mod) {
       return;
     }
 
+    LAllocation lhs = useRegister(mod->lhs());
     auto* lir = new (alloc()) LModConstantI(lhs, rhs);
     if (mod->fallible()) {
       assignSnapshot(lir, mod->bailoutKind());
@@ -286,6 +364,7 @@ void LIRGeneratorARM64::lowerModI(MMod* mod) {
     return;
   }
 
+  LAllocation lhs = useRegister(mod->lhs());
   auto* lir = new (alloc()) LModI(lhs, useRegister(mod->rhs()));
   if (mod->fallible()) {
     assignSnapshot(lir, mod->bailoutKind());
@@ -317,24 +396,25 @@ void LIRGeneratorARM64::lowerDivI64(MDiv* div) {
 }
 
 void LIRGeneratorARM64::lowerModI64(MMod* mod) {
-  LAllocation lhs = useRegister(mod->lhs());
-
   if (mod->rhs()->isConstant()) {
     int64_t rhs = mod->rhs()->toConstant()->toInt64();
 
     if (std::has_single_bit(mozilla::Abs(rhs))) {
       int32_t shift = mozilla::FloorLog2(mozilla::Abs(rhs));
 
+      LAllocation lhs = useRegisterAtStart(mod->lhs());
       auto* lir = new (alloc()) LModPowTwoI64(lhs, shift);
       define(lir, mod);
       return;
     }
 
+    LAllocation lhs = useRegister(mod->lhs());
     auto* lir = new (alloc()) LModConstantI64(lhs, rhs);
     define(lir, mod);
     return;
   }
 
+  LAllocation lhs = useRegister(mod->lhs());
   auto* lir = new (alloc()) LModI64(lhs, useRegister(mod->rhs()));
   define(lir, mod);
 }
@@ -365,8 +445,6 @@ void LIRGeneratorARM64::lowerUDivI64(MDiv* div) {
 }
 
 void LIRGeneratorARM64::lowerUModI64(MMod* mod) {
-  LAllocation lhs = useRegister(mod->lhs());
-
   if (mod->rhs()->isConstant()) {
     // NOTE: the result of toInt64 is coerced to uint64_t.
     uint64_t rhs = mod->rhs()->toConstant()->toInt64();
@@ -374,16 +452,19 @@ void LIRGeneratorARM64::lowerUModI64(MMod* mod) {
     if (std::has_single_bit(rhs)) {
       int32_t shift = mozilla::FloorLog2(rhs);
 
+      LAllocation lhs = useRegisterAtStart(mod->lhs());
       auto* lir = new (alloc()) LModPowTwoI64(lhs, shift);
       define(lir, mod);
       return;
     }
 
+    LAllocation lhs = useRegister(mod->lhs());
     auto* lir = new (alloc()) LUModConstantI64(lhs, rhs);
     define(lir, mod);
     return;
   }
 
+  LAllocation lhs = useRegister(mod->lhs());
   auto* lir = new (alloc()) LUModI64(lhs, useRegister(mod->rhs()));
   define(lir, mod);
 }
@@ -519,7 +600,7 @@ void LIRGeneratorARM64::lowerBigIntPtrMod(MBigIntPtrMod* ins) {
   define(lir, ins);
 }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 
 bool LIRGeneratorARM64::canFoldReduceSimd128AndBranch(wasm::SimdOp op) {
   switch (op) {
@@ -606,14 +687,13 @@ void LIRGeneratorARM64::lowerUDiv(MDiv* div) {
 }
 
 void LIRGeneratorARM64::lowerUMod(MMod* mod) {
-  LAllocation lhs = useRegister(mod->lhs());
-
   if (mod->rhs()->isConstant()) {
     // NOTE: the result of toInt32 is coerced to uint32_t.
     uint32_t rhs = mod->rhs()->toConstant()->toInt32();
     int32_t shift = mozilla::FloorLog2(rhs);
 
     if (rhs != 0 && uint32_t(1) << shift == rhs) {
+      LAllocation lhs = useRegisterAtStart(mod->lhs());
       auto* lir = new (alloc()) LModPowTwoI(lhs, shift);
       if (mod->fallible()) {
         assignSnapshot(lir, mod->bailoutKind());
@@ -622,6 +702,7 @@ void LIRGeneratorARM64::lowerUMod(MMod* mod) {
       return;
     }
 
+    LAllocation lhs = useRegister(mod->lhs());
     auto* lir = new (alloc()) LUModConstant(lhs, rhs);
     if (mod->fallible()) {
       assignSnapshot(lir, mod->bailoutKind());
@@ -630,69 +711,12 @@ void LIRGeneratorARM64::lowerUMod(MMod* mod) {
     return;
   }
 
+  LAllocation lhs = useRegister(mod->lhs());
   auto* lir = new (alloc()) LUMod(lhs, useRegister(mod->rhs()));
   if (mod->fallible()) {
     assignSnapshot(lir, mod->bailoutKind());
   }
   define(lir, mod);
-}
-
-void LIRGenerator::visitWasmUnsignedToDouble(MWasmUnsignedToDouble* ins) {
-  MOZ_ASSERT(ins->input()->type() == MIRType::Int32);
-  LWasmUint32ToDouble* lir =
-      new (alloc()) LWasmUint32ToDouble(useRegisterAtStart(ins->input()));
-  define(lir, ins);
-}
-
-void LIRGenerator::visitWasmUnsignedToFloat32(MWasmUnsignedToFloat32* ins) {
-  MOZ_ASSERT(ins->input()->type() == MIRType::Int32);
-  LWasmUint32ToFloat32* lir =
-      new (alloc()) LWasmUint32ToFloat32(useRegisterAtStart(ins->input()));
-  define(lir, ins);
-}
-
-void LIRGenerator::visitAsmJSLoadHeap(MAsmJSLoadHeap* ins) {
-  MDefinition* base = ins->base();
-  MOZ_ASSERT(base->type() == MIRType::Int32);
-
-  MDefinition* boundsCheckLimit = ins->boundsCheckLimit();
-  MOZ_ASSERT_IF(ins->needsBoundsCheck(),
-                boundsCheckLimit->type() == MIRType::Int32);
-
-  LAllocation baseAlloc = useRegisterAtStart(base);
-
-  LAllocation limitAlloc = ins->needsBoundsCheck()
-                               ? useRegisterAtStart(boundsCheckLimit)
-                               : LAllocation();
-
-  // We have no memory-base value, meaning that HeapReg is to be used as the
-  // memory base.  This follows from the definition of
-  // FunctionCompiler::maybeLoadMemoryBase() in WasmIonCompile.cpp.
-  MOZ_ASSERT(!ins->hasMemoryBase());
-  auto* lir =
-      new (alloc()) LAsmJSLoadHeap(baseAlloc, limitAlloc, LAllocation());
-  define(lir, ins);
-}
-
-void LIRGenerator::visitAsmJSStoreHeap(MAsmJSStoreHeap* ins) {
-  MDefinition* base = ins->base();
-  MOZ_ASSERT(base->type() == MIRType::Int32);
-
-  MDefinition* boundsCheckLimit = ins->boundsCheckLimit();
-  MOZ_ASSERT_IF(ins->needsBoundsCheck(),
-                boundsCheckLimit->type() == MIRType::Int32);
-
-  LAllocation baseAlloc = useRegisterAtStart(base);
-
-  LAllocation limitAlloc = ins->needsBoundsCheck()
-                               ? useRegisterAtStart(boundsCheckLimit)
-                               : LAllocation();
-
-  // See comment in LIRGenerator::visitAsmJSStoreHeap just above.
-  MOZ_ASSERT(!ins->hasMemoryBase());
-  add(new (alloc()) LAsmJSStoreHeap(baseAlloc, useRegisterAtStart(ins->value()),
-                                    limitAlloc, LAllocation()),
-      ins);
 }
 
 void LIRGenerator::visitWasmCompareExchangeHeap(MWasmCompareExchangeHeap* ins) {
@@ -809,14 +833,8 @@ void LIRGenerator::visitAtomicTypedArrayElementBinop(
     return;
   }
 
-  LDefinition tempDef1 = temp();
-  LDefinition tempDef2 = LDefinition::BogusTemp();
-  if (ins->arrayType() == Scalar::Uint32) {
-    tempDef2 = temp();
-  }
-
-  LAtomicTypedArrayElementBinop* lir = new (alloc())
-      LAtomicTypedArrayElementBinop(elements, index, value, tempDef1, tempDef2);
+  auto* lir = new (alloc())
+      LAtomicTypedArrayElementBinop(elements, index, value, temp());
 
   define(lir, ins);
 }
@@ -844,18 +862,8 @@ void LIRGenerator::visitCompareExchangeTypedArrayElement(
   const LAllocation oldval = useRegister(ins->oldval());
   const LAllocation newval = useRegister(ins->newval());
 
-  // If the target is an FPReg then we need a temporary at the CodeGenerator
-  // level for creating the result.
-
-  LDefinition outTemp = LDefinition::BogusTemp();
-  if (ins->arrayType() == Scalar::Uint32) {
-    outTemp = temp();
-  }
-
-  LCompareExchangeTypedArrayElement* lir =
-      new (alloc()) LCompareExchangeTypedArrayElement(elements, index, oldval,
-                                                      newval, outTemp);
-
+  auto* lir = new (alloc())
+      LCompareExchangeTypedArrayElement(elements, index, oldval, newval);
   define(lir, ins);
 }
 
@@ -881,14 +889,8 @@ void LIRGenerator::visitAtomicExchangeTypedArrayElement(
 
   const LAllocation value = useRegister(ins->value());
 
-  LDefinition tempDef = LDefinition::BogusTemp();
-  if (ins->arrayType() == Scalar::Uint32) {
-    tempDef = temp();
-  }
-
-  LAtomicExchangeTypedArrayElement* lir = new (alloc())
-      LAtomicExchangeTypedArrayElement(elements, index, value, tempDef);
-
+  auto* lir =
+      new (alloc()) LAtomicExchangeTypedArrayElement(elements, index, value);
   define(lir, ins);
 }
 
@@ -968,31 +970,13 @@ void LIRGenerator::visitWasmStore(MWasmStore* ins) {
   LAllocation baseAlloc = useRegisterOrConstantAtStart(base);
 
   if (ins->access().type() == Scalar::Int64) {
-    LInt64Allocation valueAlloc = useInt64RegisterAtStart(value);
+    LInt64Allocation valueAlloc = useInt64RegisterOrZeroAtStart(value);
     auto* lir = new (alloc()) LWasmStoreI64(baseAlloc, valueAlloc, memoryBase);
     add(lir, ins);
     return;
   }
 
-  LAllocation valueAlloc;
-  switch (ins->access().type()) {
-    case Scalar::Int8:
-    case Scalar::Uint8:
-    case Scalar::Int16:
-    case Scalar::Uint16:
-    case Scalar::Int32:
-    case Scalar::Uint32:
-      if (value->type() == MIRType::Int32 && value->isConstant() &&
-          value->toConstant()->toInt32() == 0) {
-        valueAlloc = useRegisterOrConstantAtStart(value);
-      } else {
-        valueAlloc = useRegisterAtStart(value);
-      }
-      break;
-    default:
-      valueAlloc = useRegisterAtStart(value);
-      break;
-  }
+  LAllocation valueAlloc = useRegisterOrZeroAtStart(value);
   auto* lir = new (alloc()) LWasmStore(baseAlloc, valueAlloc, memoryBase);
   add(lir, ins);
 }
@@ -1041,7 +1025,7 @@ void LIRGenerator::visitSignExtendInt64(MSignExtendInt64* ins) {
 }
 
 void LIRGenerator::visitWasmTernarySimd128(MWasmTernarySimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MOZ_ASSERT(ins->v0()->type() == MIRType::Simd128);
   MOZ_ASSERT(ins->v1()->type() == MIRType::Simd128);
   MOZ_ASSERT(ins->v2()->type() == MIRType::Simd128);
@@ -1095,7 +1079,7 @@ void LIRGenerator::visitWasmTernarySimd128(MWasmTernarySimd128* ins) {
 }
 
 void LIRGenerator::visitWasmBinarySimd128(MWasmBinarySimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MDefinition* lhs = ins->lhs();
   MDefinition* rhs = ins->rhs();
   wasm::SimdOp op = ins->simdOp();
@@ -1120,7 +1104,7 @@ void LIRGenerator::visitWasmBinarySimd128(MWasmBinarySimd128* ins) {
 #endif
 }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 bool MWasmTernarySimd128::specializeBitselectConstantMaskAsShuffle(
     int8_t shuffle[16]) {
   return false;
@@ -1128,20 +1112,86 @@ bool MWasmTernarySimd128::specializeBitselectConstantMaskAsShuffle(
 bool MWasmTernarySimd128::canRelaxBitselect() { return false; }
 
 bool MWasmBinarySimd128::canPmaddubsw() { return false; }
+
+bool MWasmBinarySimd128::canTestBits() { return true; }
+
+bool MWasmReplaceLaneSimd128::canMoveLane() { return true; }
 #endif
 
 bool MWasmBinarySimd128::specializeForConstantRhs() {
-  // Probably many we want to do here
-  return false;
+  // Compares against zero have their own encodings; other constants are
+  // loaded into the scratch register.
+  switch (simdOp()) {
+    case wasm::SimdOp::I8x16Eq:
+    case wasm::SimdOp::I8x16Ne:
+    case wasm::SimdOp::I8x16LtS:
+    case wasm::SimdOp::I8x16LtU:
+    case wasm::SimdOp::I8x16GtS:
+    case wasm::SimdOp::I8x16GtU:
+    case wasm::SimdOp::I8x16LeS:
+    case wasm::SimdOp::I8x16LeU:
+    case wasm::SimdOp::I8x16GeS:
+    case wasm::SimdOp::I8x16GeU:
+    case wasm::SimdOp::I16x8Eq:
+    case wasm::SimdOp::I16x8Ne:
+    case wasm::SimdOp::I16x8LtS:
+    case wasm::SimdOp::I16x8LtU:
+    case wasm::SimdOp::I16x8GtS:
+    case wasm::SimdOp::I16x8GtU:
+    case wasm::SimdOp::I16x8LeS:
+    case wasm::SimdOp::I16x8LeU:
+    case wasm::SimdOp::I16x8GeS:
+    case wasm::SimdOp::I16x8GeU:
+    case wasm::SimdOp::I32x4Eq:
+    case wasm::SimdOp::I32x4Ne:
+    case wasm::SimdOp::I32x4LtS:
+    case wasm::SimdOp::I32x4LtU:
+    case wasm::SimdOp::I32x4GtS:
+    case wasm::SimdOp::I32x4GtU:
+    case wasm::SimdOp::I32x4LeS:
+    case wasm::SimdOp::I32x4LeU:
+    case wasm::SimdOp::I32x4GeS:
+    case wasm::SimdOp::I32x4GeU:
+    case wasm::SimdOp::I64x2Eq:
+    case wasm::SimdOp::I64x2Ne:
+    case wasm::SimdOp::I64x2LtS:
+    case wasm::SimdOp::I64x2GtS:
+    case wasm::SimdOp::I64x2LeS:
+    case wasm::SimdOp::I64x2GeS:
+    case wasm::SimdOp::F32x4Eq:
+    case wasm::SimdOp::F32x4Ne:
+    case wasm::SimdOp::F32x4Lt:
+    case wasm::SimdOp::F32x4Gt:
+    case wasm::SimdOp::F32x4Le:
+    case wasm::SimdOp::F32x4Ge:
+    case wasm::SimdOp::F64x2Eq:
+    case wasm::SimdOp::F64x2Ne:
+    case wasm::SimdOp::F64x2Lt:
+    case wasm::SimdOp::F64x2Gt:
+    case wasm::SimdOp::F64x2Le:
+    case wasm::SimdOp::F64x2Ge:
+      return true;
+    default:
+      return false;
+  }
 }
 
 void LIRGenerator::visitWasmBinarySimd128WithConstant(
     MWasmBinarySimd128WithConstant* ins) {
-  MOZ_CRASH("binary SIMD with constant NYI");
+#ifdef ENABLE_JIT_SIMD
+  MOZ_ASSERT(ins->lhs()->type() == MIRType::Simd128);
+  MOZ_ASSERT(ins->type() == MIRType::Simd128);
+
+  auto* lir = new (alloc()) LWasmBinarySimd128WithConstant(
+      useRegisterAtStart(ins->lhs()), LDefinition::BogusTemp(), ins->rhs());
+  define(lir, ins);
+#else
+  MOZ_CRASH("No SIMD");
+#endif
 }
 
 void LIRGenerator::visitWasmShiftSimd128(MWasmShiftSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MDefinition* lhs = ins->lhs();
   MDefinition* rhs = ins->rhs();
 
@@ -1198,7 +1248,7 @@ void LIRGenerator::visitWasmShiftSimd128(MWasmShiftSimd128* ins) {
 }
 
 void LIRGenerator::visitWasmShuffleSimd128(MWasmShuffleSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MOZ_ASSERT(ins->lhs()->type() == MIRType::Simd128);
   MOZ_ASSERT(ins->rhs()->type() == MIRType::Simd128);
   MOZ_ASSERT(ins->type() == MIRType::Simd128);
@@ -1264,7 +1314,7 @@ void LIRGenerator::visitWasmShuffleSimd128(MWasmShuffleSimd128* ins) {
 }
 
 void LIRGenerator::visitWasmReplaceLaneSimd128(MWasmReplaceLaneSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MOZ_ASSERT(ins->lhs()->type() == MIRType::Simd128);
   MOZ_ASSERT(ins->type() == MIRType::Simd128);
 
@@ -1276,11 +1326,7 @@ void LIRGenerator::visitWasmReplaceLaneSimd128(MWasmReplaceLaneSimd128* ins) {
         LWasmReplaceInt64LaneSimd128(lhs, useInt64Register(ins->rhs()));
     defineReuseInput(lir, ins, 0);
   } else {
-    LAllocation rhsAlloc =
-        (ins->rhs()->type() == MIRType::Int32 && ins->rhs()->isConstant() &&
-         ins->rhs()->toConstant()->toInt32() == 0)
-            ? useRegisterOrConstant(ins->rhs())
-            : useRegister(ins->rhs());
+    LAllocation rhsAlloc = useRegisterOrZero(ins->rhs());
     auto* lir = new (alloc()) LWasmReplaceLaneSimd128(lhs, rhsAlloc);
     defineReuseInput(lir, ins, 0);
   }
@@ -1289,8 +1335,26 @@ void LIRGenerator::visitWasmReplaceLaneSimd128(MWasmReplaceLaneSimd128* ins) {
 #endif
 }
 
+void LIRGenerator::visitWasmMoveLaneSimd128(MWasmMoveLaneSimd128* ins) {
+#ifdef ENABLE_JIT_SIMD
+  // The output reuses lhs, and the allocator may copy lhs into it before the
+  // lane move reads rhs, so rhs must not share the output's register unless it
+  // is the same value as lhs.
+  MDefinition* lhs = ins->lhs();
+  MDefinition* rhs = ins->rhs();
+  LAllocation rhsAlloc = willHaveDifferentLIRNodes(lhs, rhs)
+                             ? useRegister(rhs)
+                             : useRegisterAtStart(rhs);
+  auto* lir =
+      new (alloc()) LWasmMoveLaneSimd128(useRegisterAtStart(lhs), rhsAlloc);
+  defineReuseInput(lir, ins, 0);
+#else
+  MOZ_CRASH("No SIMD");
+#endif
+}
+
 void LIRGenerator::visitWasmScalarToSimd128(MWasmScalarToSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MOZ_ASSERT(ins->type() == MIRType::Simd128);
 
   switch (ins->input()->type()) {
@@ -1324,7 +1388,7 @@ void LIRGenerator::visitWasmScalarToSimd128(MWasmScalarToSimd128* ins) {
 }
 
 void LIRGenerator::visitWasmUnarySimd128(MWasmUnarySimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MOZ_ASSERT(ins->input()->type() == MIRType::Simd128);
   MOZ_ASSERT(ins->type() == MIRType::Simd128);
 
@@ -1400,7 +1464,7 @@ void LIRGenerator::visitWasmUnarySimd128(MWasmUnarySimd128* ins) {
 }
 
 void LIRGenerator::visitWasmReduceSimd128(MWasmReduceSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   if (canEmitWasmReduceSimd128AtUses(ins)) {
     emitAtUses(ins);
     return;
@@ -1449,7 +1513,7 @@ void LIRGenerator::visitWasmReduceSimd128(MWasmReduceSimd128* ins) {
 }
 
 void LIRGenerator::visitWasmLoadLaneSimd128(MWasmLoadLaneSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   // On 64-bit systems, the base pointer can be 32 bits or 64 bits.  Either way,
   // it fits in a GPR so we can ignore the Register/Register64 distinction here.
 
@@ -1471,7 +1535,7 @@ void LIRGenerator::visitWasmLoadLaneSimd128(MWasmLoadLaneSimd128* ins) {
 }
 
 void LIRGenerator::visitWasmStoreLaneSimd128(MWasmStoreLaneSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   // See comment above about the base pointer.
 
   LUse base = useRegisterAtStart(ins->base());

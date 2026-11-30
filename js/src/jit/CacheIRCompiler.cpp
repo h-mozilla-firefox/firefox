@@ -40,7 +40,6 @@
 #include "vm/ArrayBufferViewObject.h"
 #include "vm/BigIntType.h"
 #include "vm/FunctionFlags.h"  // js::FunctionFlags
-#include "vm/GeneratorObject.h"
 #include "vm/GetterSetter.h"
 #include "vm/Interpreter.h"
 #include "vm/ObjectFuse.h"
@@ -524,7 +523,7 @@ Register CacheRegisterAllocator::allocateRegister(MacroAssembler& masm) {
     masm.push(reg);
     stackPushed_ += sizeof(uintptr_t);
 
-    masm.propagateOOM(spilledRegs_.append(SpilledRegister(reg, stackPushed_)));
+    masm.propagateOOM(spilledRegs_.emplaceBack(reg, stackPushed_));
 
     availableRegs_.add(reg);
   }
@@ -560,7 +559,7 @@ void CacheRegisterAllocator::allocateFixedRegister(MacroAssembler& masm,
     masm.push(reg);
     stackPushed_ += sizeof(uintptr_t);
 
-    masm.propagateOOM(spilledRegs_.append(SpilledRegister(reg, stackPushed_)));
+    masm.propagateOOM(spilledRegs_.emplaceBack(reg, stackPushed_));
     currentOpRegs_.add(reg);
     return;
   }
@@ -1285,6 +1284,45 @@ static inline bool ShouldTraceWeakEdgeInStub(JSTracer* trc) {
   }
 }
 
+class GetCacheIROpsFunctor : public JS::TracingContext::Functor {
+  const CacheIRStubInfo* stubInfo;
+
+ public:
+  explicit GetCacheIROpsFunctor(const CacheIRStubInfo* stubInfo)
+      : stubInfo(stubInfo) {}
+  virtual void operator()(JS::TracingContext* trc, const char* name, char* buf,
+                          size_t bufsize) override;
+};
+
+void GetCacheIROpsFunctor::operator()(JS::TracingContext* tcx, const char* name,
+                                      char* buf, size_t bufsize) {
+  CacheIRReader reader(stubInfo);
+
+  int nameWritten = snprintf(buf, bufsize, "%s [kind: %s, ops:",
+                             CacheKindNames[uint8_t(stubInfo->kind())], name);
+  if (nameWritten < 0 || size_t(nameWritten) >= bufsize) {
+    return;
+  }
+  size_t totalWritten = size_t(nameWritten);
+
+  while (reader.more()) {
+    CacheOp op = reader.readOp();
+    CacheIROpInfo opInfo = CacheIROpInfos[size_t(op)];
+
+    size_t totalRemaining = bufsize - totalWritten;
+    int written = snprintf(buf + totalWritten, bufsize - totalWritten, " %s",
+                           CacheIRCodeName(op));
+    if (written < 0 || size_t(written) >= totalRemaining) {
+      return;
+    }
+
+    totalWritten += written;
+
+    reader.skip(opInfo.argLength);
+  }
+  snprintf(buf + totalWritten, bufsize - totalWritten, "]");
+}
+
 template <typename T>
 void jit::TraceCacheIRStub(JSTracer* trc, T* stub,
                            const CacheIRStubInfo* stubInfo) {
@@ -1308,6 +1346,8 @@ void jit::TraceCacheIRStub(JSTracer* trc, T* stub,
         // cross-zone shapes.
         GCPtr<Shape*>& shapeField =
             stubInfo->getStubField<T, Type::Shape>(stub, offset);
+        GetCacheIROpsFunctor func(stubInfo);
+        JS::AutoTracingDetails details(trc, func);
         TraceSameZoneCrossCompartmentEdge(trc, &shapeField, "cacheir-shape");
         break;
       }
@@ -1322,6 +1362,8 @@ void jit::TraceCacheIRStub(JSTracer* trc, T* stub,
         }
         break;
       case Type::JSObject: {
+        GetCacheIROpsFunctor func(stubInfo);
+        JS::AutoTracingDetails details(trc, func);
         TraceEdge(trc, &stubInfo->getStubField<T, Type::JSObject>(stub, offset),
                   "cacheir-object");
         break;
@@ -1333,14 +1375,20 @@ void jit::TraceCacheIRStub(JSTracer* trc, T* stub,
                     "cacheir-weak-object");
         }
         break;
-      case Type::Symbol:
+      case Type::Symbol: {
+        GetCacheIROpsFunctor func(stubInfo);
+        JS::AutoTracingDetails details(trc, func);
         TraceEdge(trc, &stubInfo->getStubField<T, Type::Symbol>(stub, offset),
                   "cacheir-symbol");
         break;
-      case Type::String:
+      }
+      case Type::String: {
+        GetCacheIROpsFunctor func(stubInfo);
+        JS::AutoTracingDetails details(trc, func);
         TraceEdge(trc, &stubInfo->getStubField<T, Type::String>(stub, offset),
                   "cacheir-string");
         break;
+      }
       case Type::WeakBaseScript:
         if (ShouldTraceWeakEdgeInStub<T>(trc)) {
           TraceEdge(
@@ -1357,10 +1405,13 @@ void jit::TraceCacheIRStub(JSTracer* trc, T* stub,
         TraceEdge(trc, &stubInfo->getStubField<T, Type::Id>(stub, offset),
                   "cacheir-id");
         break;
-      case Type::Value:
+      case Type::Value: {
+        GetCacheIROpsFunctor func(stubInfo);
+        JS::AutoTracingDetails details(trc, func);
         TraceEdge(trc, &stubInfo->getStubField<T, Type::Value>(stub, offset),
                   "cacheir-value");
         break;
+      }
       case Type::WeakValue:
         if (ShouldTraceWeakEdgeInStub<T>(trc)) {
           TraceEdge(trc,
@@ -1395,7 +1446,7 @@ bool jit::TraceWeakCacheIRStub(JSTracer* trc, T* stub,
 
   // Trace all fields before returning because this stub can be traced again
   // later through TraceBaselineStubFrame.
-  bool isDead = false;
+  bool anyDead = false;
 
   uint32_t field = 0;
   size_t offset = 0;
@@ -1405,42 +1456,46 @@ bool jit::TraceWeakCacheIRStub(JSTracer* trc, T* stub,
       case Type::WeakShape: {
         WeakHeapPtr<Shape*>& shapeField =
             stubInfo->getStubField<T, Type::WeakShape>(stub, offset);
-        auto r = TraceWeakEdge(trc, &shapeField, "cacheir-weak-shape");
-        if (r.isDead()) {
-          isDead = true;
+        bool isLive =
+            TraceOrClearWeakEdge(trc, &shapeField, "cacheir-weak-shape");
+        if (!isLive) {
+          anyDead = true;
         }
         break;
       }
       case Type::WeakObject: {
         WeakHeapPtr<JSObject*>& objectField =
             stubInfo->getStubField<T, Type::WeakObject>(stub, offset);
-        auto r = TraceWeakEdge(trc, &objectField, "cacheir-weak-object");
-        if (r.isDead()) {
-          isDead = true;
+        bool isLive =
+            TraceOrClearWeakEdge(trc, &objectField, "cacheir-weak-object");
+        if (!isLive) {
+          anyDead = true;
         }
         break;
       }
       case Type::WeakBaseScript: {
         WeakHeapPtr<BaseScript*>& scriptField =
             stubInfo->getStubField<T, Type::WeakBaseScript>(stub, offset);
-        auto r = TraceWeakEdge(trc, &scriptField, "cacheir-weak-script");
-        if (r.isDead()) {
-          isDead = true;
+        bool isLive =
+            TraceOrClearWeakEdge(trc, &scriptField, "cacheir-weak-script");
+        if (!isLive) {
+          anyDead = true;
         }
         break;
       }
       case Type::WeakValue: {
         WeakHeapPtr<Value>& valueField =
             stubInfo->getStubField<T, Type::WeakValue>(stub, offset);
-        auto r = TraceWeakEdge(trc, &valueField, "cacheir-weak-value");
-        if (r.isDead()) {
-          isDead = true;
+        bool isLive =
+            TraceOrClearWeakEdge(trc, &valueField, "cacheir-weak-value");
+        if (!isLive) {
+          anyDead = true;
         }
         break;
       }
       case Type::Limit:
         // Done.
-        return !isDead;
+        return !anyDead;
       case Type::RawInt32:
       case Type::RawPointer:
       case Type::ICScript:
@@ -1500,7 +1555,10 @@ bool CacheIRWriter::stubDataEqualsIgnoringShapeAndOffset(
     if (offset == shapeFieldOffset) {
       // Don't compare shapeField.
     } else if (offsetFieldOffset.isSome() && offset == *offsetFieldOffset) {
-      // Skip offsetField, the "FromOffset" variant doesn't have this.
+      // Skip offsetField, the "FromOffset" variant doesn't have this. Assert
+      // the offset field is the last stub field: if that ever changes, we
+      // should make sure we handle trailing fields correctly.
+      MOZ_RELEASE_ASSERT(&field == &stubFields_.back());
       continue;
     } else {
       if (field.sizeIsWord()) {
@@ -1520,13 +1578,6 @@ bool CacheIRWriter::stubDataEqualsIgnoringShapeAndOffset(
   }
 
   return true;
-}
-
-HashNumber CacheIRStubKey::hash(const CacheIRStubKey::Lookup& l) {
-  HashNumber hash = mozilla::HashBytes(l.code, l.length);
-  hash = mozilla::AddToHash(hash, uint32_t(l.kind));
-  hash = mozilla::AddToHash(hash, uint32_t(l.engine));
-  return hash;
 }
 
 bool CacheIRStubKey::match(const CacheIRStubKey& entry,
@@ -1755,11 +1806,7 @@ bool CacheIRCompiler::emitGuardIsNullOrUndefined(ValOperandId inputId) {
     return false;
   }
 
-  Label success;
-  masm.branchTestNull(Assembler::Equal, input, &success);
-  masm.branchTestUndefined(Assembler::NotEqual, input, failure->label());
-
-  masm.bind(&success);
+  masm.branchTestNullOrUndefined(Assembler::NotEqual, input, failure->label());
   return true;
 }
 
@@ -1794,6 +1841,25 @@ bool CacheIRCompiler::emitGuardIsUndefined(ValOperandId inputId) {
   }
 
   masm.branchTestUndefined(Assembler::NotEqual, input, failure->label());
+  return true;
+}
+
+bool CacheIRCompiler::emitGuardIsNotObject(ValOperandId inputId) {
+  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
+
+  JSValueType knownType = allocator.knownType(inputId);
+  if (knownType != JSVAL_TYPE_UNKNOWN && knownType != JSVAL_TYPE_OBJECT) {
+    return true;
+  }
+
+  ValueOperand input = allocator.useValueRegister(masm, inputId);
+
+  FailurePath* failure;
+  if (!addFailurePath(&failure)) {
+    return false;
+  }
+
+  masm.branchTestObject(Assembler::Equal, input, failure->label());
   return true;
 }
 
@@ -2077,11 +2143,7 @@ static void TruncateDoubleModUint32(MacroAssembler& masm,
     masm.jump(&done);
 
     masm.bind(&truncateABICall);
-    LiveRegisterSet save = liveVolatileRegs;
-    save.takeUnchecked(floatReg);
-    // Bug 1451976
-    save.takeUnchecked(floatReg.asSingle());
-    masm.PushRegsInMask(save);
+    masm.PushRegsInMask(liveVolatileRegs);
 
     using Fn = int32_t (*)(double);
     masm.setupUnalignedABICall(result);
@@ -2092,7 +2154,7 @@ static void TruncateDoubleModUint32(MacroAssembler& masm,
 
     LiveRegisterSet ignore;
     ignore.add(result);
-    masm.PopRegsInMaskIgnore(save, ignore);
+    masm.PopRegsInMaskIgnore(liveVolatileRegs, ignore);
 
     masm.bind(&done);
   }
@@ -2235,6 +2297,11 @@ static const JSClass* ClassFor(JSContext* cx, GuardClassKind kind) {
     case GuardClassKind::Map:
     case GuardClassKind::BoundFunction:
     case GuardClassKind::Date:
+    case GuardClassKind::Duration:
+    case GuardClassKind::PlainTime:
+    case GuardClassKind::PlainDateTime:
+    case GuardClassKind::Instant:
+    case GuardClassKind::ZonedDateTime:
     case GuardClassKind::WeakMap:
     case GuardClassKind::WeakSet:
       return ClassFor(kind);
@@ -2747,22 +2814,6 @@ bool CacheIRCompiler::emitGuardIsNotArrayBufferMaybeShared(ObjOperandId objId) {
   return true;
 }
 
-bool CacheIRCompiler::emitGuardIsTypedArray(ObjOperandId objId) {
-  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
-
-  Register obj = allocator.useRegister(masm, objId);
-  AutoScratchRegister scratch(allocator, masm);
-
-  FailurePath* failure;
-  if (!addFailurePath(&failure)) {
-    return false;
-  }
-
-  masm.loadObjClassUnsafe(obj, scratch);
-  masm.branchIfClassIsNotTypedArray(scratch, failure->label());
-  return true;
-}
-
 bool CacheIRCompiler::emitGuardIsNonResizableTypedArray(ObjOperandId objId) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
 
@@ -2958,8 +3009,7 @@ bool CacheIRCompiler::emitNumberParseIntResult(StringOperandId strId,
     masm.bind(&vmCall);
 
     callvm.prepare();
-    masm.Push(radix);
-    masm.Push(str);
+    masm.PushRegs(radix, str);
 
     using Fn = bool (*)(JSContext*, HandleString, int32_t, MutableHandleValue);
     callvm.call<Fn, js::NumberParseInt>();
@@ -3006,21 +3056,25 @@ bool CacheIRCompiler::emitDoubleParseIntResult(NumberOperandId numId) {
   return true;
 }
 
-bool CacheIRCompiler::emitStringToAtom(StringOperandId stringId) {
+bool CacheIRCompiler::emitStringToAtom(StringOperandId stringId,
+                                       StringOperandId resultId) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
   Register str = allocator.useRegister(masm, stringId);
-  AutoScratchRegister scratch(allocator, masm);
+  Register output = allocator.defineRegister(masm, resultId);
 
   FailurePath* failure;
   if (!addFailurePath(&failure)) {
     return false;
   }
 
-  Label done, vmCall;
-  masm.branchTest32(Assembler::NonZero, Address(str, JSString::offsetOfFlags()),
-                    Imm32(StringFlags::ATOM_BIT), &done);
+  Label done, notAtom, vmCall;
+  masm.branchTest32(Assembler::Zero, Address(str, JSString::offsetOfFlags()),
+                    Imm32(StringFlags::ATOM_BIT), &notAtom);
+  masm.movePtr(str, output);
+  masm.jump(&done);
 
-  masm.tryFastAtomize(str, scratch, str, &vmCall);
+  masm.bind(&notAtom);
+  masm.tryFastAtomize(str, output, output, &vmCall);
   masm.jump(&done);
 
   masm.bind(&vmCall);
@@ -3028,19 +3082,18 @@ bool CacheIRCompiler::emitStringToAtom(StringOperandId stringId) {
   masm.PushRegsInMask(save);
 
   using Fn = JSAtom* (*)(JSContext * cx, JSString * str);
-  masm.setupUnalignedABICall(scratch);
-  masm.loadJSContext(scratch);
-  masm.passABIArg(scratch);
+  masm.setupUnalignedABICall(output);
+  masm.loadJSContext(output);
+  masm.passABIArg(output);
   masm.passABIArg(str);
   masm.callWithABI<Fn, jit::AtomizeStringNoGC>();
-  masm.storeCallPointerResult(scratch);
+  masm.storeCallPointerResult(output);
 
   LiveRegisterSet ignore;
-  ignore.add(scratch);
+  ignore.add(output);
   masm.PopRegsInMaskIgnore(save, ignore);
 
-  masm.branchPtr(Assembler::Equal, scratch, Imm32(0), failure->label());
-  masm.movePtr(scratch.get(), str);
+  masm.branchTestPtr(Assembler::Zero, output, output, failure->label());
 
   masm.bind(&done);
   return true;
@@ -3462,13 +3515,11 @@ bool CacheIRCompiler::emitInt32MulResult(Int32OperandId lhsId,
     return false;
   }
 
-  Label maybeNegZero, done;
+  Label done;
   masm.mov(lhs, scratch);
   masm.branchMul32(Assembler::Overflow, rhs, scratch, failure->label());
-  masm.branchTest32(Assembler::Zero, scratch, scratch, &maybeNegZero);
-  masm.jump(&done);
+  masm.branchTest32(Assembler::NonZero, scratch, scratch, &done);
 
-  masm.bind(&maybeNegZero);
   masm.mov(lhs, scratch2);
   // Result is -0 if exactly one of lhs or rhs is negative.
   masm.or32(rhs, scratch2);
@@ -3668,7 +3719,7 @@ bool CacheIRCompiler::emitInt32URightShiftResult(Int32OperandId lhsId,
   masm.mov(lhs, scratch);
   masm.flexibleRshift32(rhs, scratch);
   if (forceDouble) {
-    ScratchDoubleScope fpscratch(masm);
+    AutoAvailableFloatRegister fpscratch(*this, FloatReg0);
     masm.convertUInt32ToDouble(scratch, fpscratch);
     masm.boxDouble(fpscratch, output.valueReg(), fpscratch);
   } else {
@@ -3801,8 +3852,7 @@ bool CacheIRCompiler::emitBigIntBinaryOperationShared(BigIntOperandId lhsId,
 
   callvm.prepare();
 
-  masm.Push(rhs);
-  masm.Push(lhs);
+  masm.PushRegs(rhs, lhs);
 
   callvm.call<Fn, fn>();
   return true;
@@ -4646,8 +4696,7 @@ bool CacheIRCompiler::emitBindFunctionResult(ObjOperandId targetId,
 
   masm.Push(ImmWord(0));  // nullptr for maybeBound
   masm.Push(Imm32(argc));
-  masm.Push(scratch);
-  masm.Push(target);
+  masm.PushRegs(scratch, target);
 
   using Fn = BoundFunctionObject* (*)(JSContext*, Handle<JSObject*>, Value*,
                                       uint32_t, Handle<BoundFunctionObject*>);
@@ -4684,8 +4733,7 @@ bool CacheIRCompiler::emitSpecializedBindFunctionResult(
 
   masm.Push(scratch2);
   masm.Push(Imm32(argc));
-  masm.Push(scratch1);
-  masm.Push(target);
+  masm.PushRegs(scratch1, target);
 
   using Fn = BoundFunctionObject* (*)(JSContext*, Handle<JSObject*>, Value*,
                                       uint32_t, Handle<BoundFunctionObject*>);
@@ -5013,8 +5061,7 @@ bool CacheIRCompiler::emitStringIncludesResult(StringOperandId strId,
   Register searchStr = allocator.useRegister(masm, searchStrId);
 
   callvm.prepare();
-  masm.Push(searchStr);
-  masm.Push(str);
+  masm.PushRegs(searchStr, str);
 
   using Fn = bool (*)(JSContext*, HandleString, HandleString, bool*);
   callvm.call<Fn, js::StringIncludes>();
@@ -5031,8 +5078,7 @@ bool CacheIRCompiler::emitStringIndexOfResult(StringOperandId strId,
   Register searchStr = allocator.useRegister(masm, searchStrId);
 
   callvm.prepare();
-  masm.Push(searchStr);
-  masm.Push(str);
+  masm.PushRegs(searchStr, str);
 
   using Fn = bool (*)(JSContext*, HandleString, HandleString, int32_t*);
   callvm.call<Fn, js::StringIndexOf>();
@@ -5049,8 +5095,7 @@ bool CacheIRCompiler::emitStringLastIndexOfResult(StringOperandId strId,
   Register searchStr = allocator.useRegister(masm, searchStrId);
 
   callvm.prepare();
-  masm.Push(searchStr);
-  masm.Push(str);
+  masm.PushRegs(searchStr, str);
 
   using Fn = bool (*)(JSContext*, HandleString, HandleString, int32_t*);
   callvm.call<Fn, js::StringLastIndexOf>();
@@ -5067,8 +5112,7 @@ bool CacheIRCompiler::emitStringStartsWithResult(StringOperandId strId,
   Register searchStr = allocator.useRegister(masm, searchStrId);
 
   callvm.prepare();
-  masm.Push(searchStr);
-  masm.Push(str);
+  masm.PushRegs(searchStr, str);
 
   using Fn = bool (*)(JSContext*, HandleString, HandleString, bool*);
   callvm.call<Fn, js::StringStartsWith>();
@@ -5085,8 +5129,7 @@ bool CacheIRCompiler::emitStringEndsWithResult(StringOperandId strId,
   Register searchStr = allocator.useRegister(masm, searchStrId);
 
   callvm.prepare();
-  masm.Push(searchStr);
-  masm.Push(str);
+  masm.PushRegs(searchStr, str);
 
   using Fn = bool (*)(JSContext*, HandleString, HandleString, bool*);
   callvm.call<Fn, js::StringEndsWith>();
@@ -5446,20 +5489,18 @@ bool CacheIRCompiler::emitGuardXrayNoExpando(ObjOperandId objId) {
   return true;
 }
 
-bool CacheIRCompiler::emitGuardNoAllocationMetadataBuilder(
-    uint32_t builderAddrOffset) {
+bool CacheIRCompiler::emitAssertNoAllocationMetadataBuilder(
+    uint32_t hasBuilderAddrOffset) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
   AutoScratchRegister scratch(allocator, masm);
 
-  FailurePath* failure;
-  if (!addFailurePath(&failure)) {
-    return false;
-  }
-
-  StubFieldOffset builderField(builderAddrOffset, StubField::Type::RawPointer);
-  emitLoadStubField(builderField, scratch);
-  masm.branchPtr(Assembler::NotEqual, Address(scratch, 0), ImmWord(0),
-                 failure->label());
+  Label ok;
+  StubFieldOffset hasBuilderField(hasBuilderAddrOffset,
+                                  StubField::Type::RawPointer);
+  emitLoadStubField(hasBuilderField, scratch);
+  masm.branch32(Assembler::Equal, Address(scratch, 0), Imm32(0), &ok);
+  masm.assumeUnreachable("Unexpected allocation metadata builder");
+  masm.bind(&ok);
 
   return true;
 }
@@ -6324,9 +6365,7 @@ bool CacheIRCompiler::emitTypedArraySetResult(ObjOperandId targetId,
   } else {
     callvm->prepare();
 
-    masm.Push(offset);
-    masm.Push(source);
-    masm.Push(target);
+    masm.PushRegs(offset, source, target);
 
     using Fn =
         bool (*)(JSContext* cx, TypedArrayObject*, TypedArrayObject*, intptr_t);
@@ -6349,9 +6388,7 @@ bool CacheIRCompiler::emitTypedArraySubarrayResult(
   Register end = allocator.useRegister(masm, endId);
 
   callvm.prepare();
-  masm.Push(end);
-  masm.Push(start);
-  masm.Push(obj);
+  masm.PushRegs(end, start, obj);
 
   using Fn = TypedArrayObject* (*)(JSContext*, Handle<TypedArrayObject*>,
                                    intptr_t, intptr_t);
@@ -6569,9 +6606,7 @@ bool CacheIRCompiler::emitNewArrayFromLengthResult(
   emitLoadStubField(siteField, scratch2);
 
   callvm.prepare();
-  masm.Push(scratch2);
-  masm.Push(length);
-  masm.Push(scratch);
+  masm.PushRegs(scratch2, length, scratch);
 
   using Fn = ArrayObject* (*)(JSContext*, Handle<ArrayObject*>, int32_t,
                               gc::AllocSite*);
@@ -6591,8 +6626,7 @@ bool CacheIRCompiler::emitNewTypedArrayFromLengthResult(
   emitLoadStubField(objectField, scratch);
 
   callvm.prepare();
-  masm.Push(length);
-  masm.Push(scratch);
+  masm.PushRegs(length, scratch);
 
   using Fn = TypedArrayObject* (*)(JSContext*, HandleObject, int32_t length);
   callvm.call<Fn, NewTypedArrayWithTemplateAndLength>();
@@ -6620,8 +6654,7 @@ bool CacheIRCompiler::emitNewTypedArrayFromArrayBufferResult(
   callvm.prepare();
   masm.Push(length);
   masm.Push(byteOffset);
-  masm.Push(buffer);
-  masm.Push(scratch);
+  masm.PushRegs(buffer, scratch);
 
   using Fn = TypedArrayObject* (*)(JSContext*, HandleObject, HandleObject,
                                    HandleValue, HandleValue);
@@ -6641,8 +6674,7 @@ bool CacheIRCompiler::emitNewTypedArrayFromArrayResult(
   emitLoadStubField(objectField, scratch);
 
   callvm.prepare();
-  masm.Push(array);
-  masm.Push(scratch);
+  masm.PushRegs(array, scratch);
 
   using Fn = TypedArrayObject* (*)(JSContext*, HandleObject, HandleObject);
   callvm.call<Fn, NewTypedArrayWithTemplateAndArray>();
@@ -7496,9 +7528,7 @@ bool CacheIRCompiler::emitPackedArraySliceResult(uint32_t templateObjectOffset,
   ImmPtr result(nullptr);
 
   masm.Push(result);
-  masm.Push(end);
-  masm.Push(begin);
-  masm.Push(array);
+  masm.PushRegs(end, begin, array);
 
   using Fn =
       JSObject* (*)(JSContext*, HandleObject, int32_t, int32_t, HandleObject);
@@ -7524,9 +7554,7 @@ bool CacheIRCompiler::emitArgumentsSliceResult(uint32_t templateObjectOffset,
   ImmPtr result(nullptr);
 
   masm.Push(result);
-  masm.Push(end);
-  masm.Push(begin);
-  masm.Push(args);
+  masm.PushRegs(end, begin, args);
 
   using Fn =
       JSObject* (*)(JSContext*, HandleObject, int32_t, int32_t, HandleObject);
@@ -7586,8 +7614,7 @@ bool CacheIRCompiler::emitArrayJoinResult(ObjOperandId objId,
 
     callvm.prepare();
 
-    masm.Push(sep);
-    masm.Push(obj);
+    masm.PushRegs(sep, obj);
 
     using Fn = JSString* (*)(JSContext*, HandleObject, HandleString);
     callvm.call<Fn, jit::ArrayJoin>();
@@ -8044,8 +8071,7 @@ bool CacheIRCompiler::emitLoadDataViewValueResult(
       // We need two extra registers. Reuse the obj/littleEndian registers.
       Register bigInt = obj;
       Register bigIntScratch = littleEndian;
-      masm.push(bigInt);
-      masm.push(bigIntScratch);
+      masm.pushRegs(bigInt, bigIntScratch);
       Label fail, done;
       LiveRegisterSet save = liveVolatileRegs();
       save.takeUnchecked(bigInt);
@@ -8055,15 +8081,13 @@ bool CacheIRCompiler::emitLoadDataViewValueResult(
       masm.jump(&done);
 
       masm.bind(&fail);
-      masm.pop(bigIntScratch);
-      masm.pop(bigInt);
+      masm.popRegs(bigIntScratch, bigInt);
       masm.jump(failure->label());
 
       masm.bind(&done);
       masm.initializeBigInt64(elementType, bigInt, outputReg64);
       masm.tagValue(JSVAL_TYPE_BIGINT, bigInt, output.valueReg());
-      masm.pop(bigIntScratch);
-      masm.pop(bigInt);
+      masm.popRegs(bigIntScratch, bigInt);
       break;
     }
     case Scalar::Uint8Clamped:
@@ -8650,8 +8674,7 @@ bool CacheIRCompiler::emitLoadValueTruthyResult(ValOperandId inputId) {
     ScratchTagScope tag(masm, value);
     masm.splitTagForTest(value, tag);
 
-    masm.branchTestUndefined(Assembler::Equal, tag, &ifFalse);
-    masm.branchTestNull(Assembler::Equal, tag, &ifFalse);
+    masm.branchTestNullOrUndefined(Assembler::Equal, tag, &ifFalse);
 
     Label notBoolean;
     masm.branchTestBoolean(Assembler::NotEqual, tag, &notBoolean);
@@ -9004,11 +9027,9 @@ bool CacheIRCompiler::emitCompareBigIntStringResult(JSOp op,
   // - |left <= right| is implemented as |right >= left|.
   // - |left > right| is implemented as |right < left|.
   if (op == JSOp::Le || op == JSOp::Gt) {
-    masm.Push(lhs);
-    masm.Push(rhs);
+    masm.PushRegs(lhs, rhs);
   } else {
-    masm.Push(rhs);
-    masm.Push(lhs);
+    masm.PushRegs(rhs, lhs);
   }
 
   using FnBigIntString =
@@ -9084,13 +9105,7 @@ bool CacheIRCompiler::emitCompareNullUndefinedResult(JSOp op, bool isUndefined,
     ScratchTagScope tag(masm, input);
     masm.splitTagForTest(input, tag);
 
-    if (isUndefined) {
-      masm.branchTestUndefined(Assembler::Equal, tag, &nullOrLikeUndefined);
-      masm.branchTestNull(Assembler::Equal, tag, &nullOrLikeUndefined);
-    } else {
-      masm.branchTestNull(Assembler::Equal, tag, &nullOrLikeUndefined);
-      masm.branchTestUndefined(Assembler::Equal, tag, &nullOrLikeUndefined);
-    }
+    masm.branchTestNullOrUndefined(Assembler::Equal, tag, &nullOrLikeUndefined);
     masm.branchTestObject(Assembler::NotEqual, tag, &notNullOrLikeUndefined);
 
     {
@@ -9277,12 +9292,13 @@ bool CacheIRCompiler::emitMegamorphicLoadSlotByValueResult(ObjOperandId objId,
     return false;
   }
 
-#ifdef JS_CODEGEN_X86
   masm.xorPtr(scratch2, scratch2);
-#else
-  Label cacheHit;
-  masm.emitMegamorphicCacheLookupByValue(
-      idVal, obj, scratch1, scratch3, scratch2, output.valueReg(), &cacheHit);
+#ifndef JS_CODEGEN_X86
+  Label cacheHit, atomizeMiss;
+  masm.loadAtomOrSymbolAndHash(idVal, scratch1, scratch3, &atomizeMiss);
+  masm.emitMegamorphicCacheLookupByValue(obj, scratch1, scratch3, scratch2,
+                                         output.valueReg(), &cacheHit);
+  masm.bind(&atomizeMiss);
 #endif
 
   masm.branchIfNonNativeObj(obj, scratch1, failure->label());
@@ -9349,12 +9365,14 @@ bool CacheIRCompiler::emitMegamorphicLoadSlotByValuePermissiveResult(
   AutoScratchRegister scratch3(allocator, masm);
 #endif
 
-#ifdef JS_CODEGEN_X86
   masm.xorPtr(scratch2, scratch2);
-#else
-  Label cacheHit;
-  masm.emitMegamorphicCacheLookupByValue(
-      idVal, obj, scratch1, scratch3, scratch2, output.valueReg(), &cacheHit);
+#ifndef JS_CODEGEN_X86
+  Label cacheHit, atomizeMiss;
+
+  masm.loadAtomOrSymbolAndHash(idVal, scratch1, scratch3, &atomizeMiss);
+  masm.emitMegamorphicCacheLookupByValue(obj, scratch1, scratch3, scratch2,
+                                         output.valueReg(), &cacheHit);
+  masm.bind(&atomizeMiss);
 #endif
 
   callvm.prepare();
@@ -9396,13 +9414,13 @@ bool CacheIRCompiler::emitMegamorphicHasPropResult(ObjOperandId objId,
     return false;
   }
 
-#ifndef JS_CODEGEN_X86
-  Label cacheHit, done;
-  masm.emitMegamorphicCacheLookupExists(idVal, obj, scratch1, scratch3,
-                                        scratch2, output.maybeReg(), &cacheHit,
-                                        hasOwn);
-#else
   masm.xorPtr(scratch2, scratch2);
+#ifndef JS_CODEGEN_X86
+  Label done, cacheHit, atomizeMiss;
+  masm.loadAtomOrSymbolAndHash(idVal, scratch1, scratch3, &atomizeMiss);
+  masm.emitMegamorphicCacheLookupExists(obj, scratch1, scratch3, scratch2,
+                                        output.maybeReg(), &cacheHit, hasOwn);
+  masm.bind(&atomizeMiss);
 #endif
 
   masm.branchIfNonNativeObj(obj, scratch1, failure->label());
@@ -9727,9 +9745,10 @@ bool CacheIRCompiler::emitMegamorphicLoadSlotResult(ObjOperandId objId,
 #else
   Label cacheHit;
   emitLoadStubField(id, idReg);
-  masm.emitMegamorphicCacheLookupByValue(idReg.get(), obj, scratch1, scratch2,
-                                         scratch3, output.valueReg(),
-                                         &cacheHit);
+  masm.movePtr(idReg.get(), scratch1);
+  masm.loadAtomHash(scratch1, scratch2, nullptr);
+  masm.emitMegamorphicCacheLookupByValue(obj, scratch1, scratch2, scratch3,
+                                         output.valueReg(), &cacheHit);
 #endif
 
   FailurePath* failure;
@@ -9790,7 +9809,6 @@ bool CacheIRCompiler::emitMegamorphicLoadSlotPermissiveResult(
   Register obj = allocator.useRegister(masm, objId);
   StubFieldOffset id(idOffset, StubField::Type::Id);
 
-  AutoScratchRegisterMaybeOutput idReg(allocator, masm, output);
   AutoScratchRegister scratch1(allocator, masm);
   AutoScratchRegister scratch2(allocator, masm);
   AutoScratchRegisterMaybeOutputType scratch3(allocator, masm, output);
@@ -9799,18 +9817,16 @@ bool CacheIRCompiler::emitMegamorphicLoadSlotPermissiveResult(
   masm.xorPtr(scratch3, scratch3);
 #else
   Label cacheHit;
-  emitLoadStubField(id, idReg);
-  masm.emitMegamorphicCacheLookupByValue(idReg.get(), obj, scratch1, scratch2,
-                                         scratch3, output.valueReg(),
-                                         &cacheHit);
+  emitLoadStubField(id, scratch1);
+  masm.loadAtomHash(scratch1, scratch2, nullptr);
+  masm.emitMegamorphicCacheLookupByValue(obj, scratch1, scratch2, scratch3,
+                                         output.valueReg(), &cacheHit);
 #endif
 
   callvm.prepare();
 
   emitLoadStubField(id, scratch2);
-  masm.Push(scratch3);
-  masm.Push(scratch2);
-  masm.Push(obj);
+  masm.PushRegs(scratch3, scratch2, obj);
 
   using Fn = bool (*)(JSContext*, HandleObject, HandleId,
                       MegamorphicCacheEntry*, MutableHandleValue);
@@ -9841,8 +9857,7 @@ bool CacheIRCompiler::emitMegamorphicStoreSlot(ObjOperandId objId,
   masm.Push(Imm32(strict));
   masm.Push(val);
   emitLoadStubField(id, scratch);
-  masm.Push(scratch);
-  masm.Push(obj);
+  masm.PushRegs(scratch, obj);
 
   using Fn = bool (*)(JSContext*, HandleObject, HandleId, HandleValue, bool);
   callvm.callNoResult<Fn, SetPropertyMegamorphic<false>>();
@@ -9946,25 +9961,29 @@ bool CacheIRCompiler::emitGuardWasmArg(ValOperandId argId,
   // Check that the argument can be converted to the Wasm type in Warp code
   // without bailing out.
   Label done;
-  switch (kind) {
-    case wasm::ValType::I32:
-    case wasm::ValType::F32:
-    case wasm::ValType::F64: {
-      // Argument must be number, bool, or undefined.
-      masm.branchTestNumber(Assembler::Equal, arg, &done);
-      masm.branchTestBoolean(Assembler::Equal, arg, &done);
-      masm.branchTestUndefined(Assembler::NotEqual, arg, failure->label());
-      break;
+  {
+    ScratchTagScope tag(masm, arg);
+    masm.splitTagForTest(arg, tag);
+    switch (kind) {
+      case wasm::ValType::I32:
+      case wasm::ValType::F32:
+      case wasm::ValType::F64: {
+        // Argument must be number, bool, or undefined.
+        masm.branchTestNumber(Assembler::Equal, tag, &done);
+        masm.branchTestBoolean(Assembler::Equal, tag, &done);
+        masm.branchTestUndefined(Assembler::NotEqual, tag, failure->label());
+        break;
+      }
+      case wasm::ValType::I64: {
+        // Argument must be bigint, bool, or string.
+        masm.branchTestBigInt(Assembler::Equal, tag, &done);
+        masm.branchTestBoolean(Assembler::Equal, tag, &done);
+        masm.branchTestString(Assembler::NotEqual, tag, failure->label());
+        break;
+      }
+      default:
+        MOZ_CRASH("Unexpected kind");
     }
-    case wasm::ValType::I64: {
-      // Argument must be bigint, bool, or string.
-      masm.branchTestBigInt(Assembler::Equal, arg, &done);
-      masm.branchTestBoolean(Assembler::Equal, arg, &done);
-      masm.branchTestString(Assembler::NotEqual, arg, failure->label());
-      break;
-    }
-    default:
-      MOZ_CRASH("Unexpected kind");
   }
   masm.bind(&done);
 
@@ -10211,8 +10230,7 @@ bool CacheIRCompiler::emitInt32ToStringWithBaseResult(Int32OperandId inputId,
   callvm.prepare();
 
   masm.Push(Imm32(lowerCase));
-  masm.Push(base);
-  masm.Push(input);
+  masm.PushRegs(base, input);
 
   using Fn = JSLinearString* (*)(JSContext*, int32_t, int32_t, bool);
   callvm.call<Fn, js::Int32ToStringWithBase<CanGC>>();
@@ -10333,8 +10351,7 @@ bool CacheIRCompiler::emitConcatStringsResult(StringOperandId lhsId,
     callvm.prepare();
 
     masm.Push(static_cast<js::jit::Imm32>(int32_t(js::gc::Heap::Default)));
-    masm.Push(rhs);
-    masm.Push(lhs);
+    masm.PushRegs(rhs, lhs);
 
     using Fn =
         JSString* (*)(JSContext*, HandleString, HandleString, js::gc::Heap);
@@ -10345,29 +10362,15 @@ bool CacheIRCompiler::emitConcatStringsResult(StringOperandId lhsId,
   return true;
 }
 
-bool CacheIRCompiler::emitCallIsSuspendedGeneratorResult(ValOperandId valId) {
+bool CacheIRCompiler::emitIsSuspendedGeneratorResult(ObjOperandId objId) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
   AutoOutputRegister output(*this);
   AutoScratchRegisterMaybeOutput scratch(allocator, masm, output);
-  AutoScratchRegister scratch2(allocator, masm);
-  ValueOperand input = allocator.useValueRegister(masm, valId);
+  Register obj = allocator.useRegister(masm, objId);
 
-  // Test if it's an object.
+  // Test if it's a suspended GeneratorObject.
   Label returnFalse, done;
-  masm.fallibleUnboxObject(input, scratch, &returnFalse);
-
-  // Test if it's a GeneratorObject.
-  masm.branchTestObjClass(Assembler::NotEqual, scratch,
-                          &GeneratorObject::class_, scratch2, scratch,
-                          &returnFalse);
-
-  // If the resumeIndex slot holds an int32 value < RESUME_INDEX_RUNNING,
-  // the generator is suspended.
-  Address addr(scratch, AbstractGeneratorObject::offsetOfResumeIndexSlot());
-  masm.fallibleUnboxInt32(addr, scratch, &returnFalse);
-  masm.branch32(Assembler::AboveOrEqual, scratch,
-                Imm32(AbstractGeneratorObject::RESUME_INDEX_RUNNING),
-                &returnFalse);
+  masm.branchIfNotSuspendedGenerator(obj, scratch, obj, &returnFalse);
 
   masm.moveValue(BooleanValue(true), output.valueReg());
   masm.jump(&done);
@@ -10472,8 +10475,7 @@ bool CacheIRCompiler::emitCallGetSparseElementResult(ObjOperandId objId,
   Register id = allocator.useRegister(masm, indexId);
 
   callvm.prepare();
-  masm.Push(id);
-  masm.Push(obj);
+  masm.PushRegs(id, obj);
 
   using Fn = bool (*)(JSContext* cx, Handle<NativeObject*> obj, int32_t int_id,
                       MutableHandleValue result);
@@ -10530,9 +10532,7 @@ bool CacheIRCompiler::emitCallSubstringKernelResult(StringOperandId strId,
   Register length = allocator.useRegister(masm, lengthId);
 
   callvm.prepare();
-  masm.Push(length);
-  masm.Push(begin);
-  masm.Push(str);
+  masm.PushRegs(length, begin, str);
 
   using Fn = JSString* (*)(JSContext * cx, HandleString str, int32_t begin,
                            int32_t len);
@@ -10552,9 +10552,7 @@ bool CacheIRCompiler::emitStringReplaceStringResult(
   Register replacement = allocator.useRegister(masm, replacementId);
 
   callvm.prepare();
-  masm.Push(replacement);
-  masm.Push(pattern);
-  masm.Push(str);
+  masm.PushRegs(replacement, pattern, str);
 
   using Fn =
       JSString* (*)(JSContext*, HandleString, HandleString, HandleString);
@@ -10573,8 +10571,7 @@ bool CacheIRCompiler::emitStringSplitStringResult(StringOperandId strId,
 
   callvm.prepare();
   masm.Push(Imm32(INT32_MAX));
-  masm.Push(separator);
-  masm.Push(str);
+  masm.PushRegs(separator, str);
 
   using Fn = ArrayObject* (*)(JSContext*, HandleString, HandleString, uint32_t);
   callvm.call<Fn, js::StringSplitString>();
@@ -10666,10 +10663,7 @@ bool CacheIRCompiler::emitAtomicsCompareExchangeResult(
   if (Scalar::isBigIntType(elementType)) {
     callvm->prepare();
 
-    masm.Push(replacement);
-    masm.Push(expected);
-    masm.Push(index);
-    masm.Push(obj);
+    masm.PushRegs(replacement, expected, index, obj);
 
     using Fn = BigInt* (*)(JSContext*, TypedArrayObject*, size_t, const BigInt*,
                            const BigInt*);
@@ -10698,7 +10692,7 @@ bool CacheIRCompiler::emitAtomicsCompareExchangeResult(
   if (elementType != Scalar::Uint32) {
     masm.tagValue(JSVAL_TYPE_INT32, scratch, output->valueReg());
   } else {
-    ScratchDoubleScope fpscratch(masm);
+    AutoAvailableFloatRegister fpscratch(*this, FloatReg0);
     masm.convertUInt32ToDouble(scratch, fpscratch);
     masm.boxDouble(fpscratch, output->valueReg(), fpscratch);
   }
@@ -10752,7 +10746,7 @@ bool CacheIRCompiler::emitAtomicsReadModifyWriteResult(
   if (elementType != Scalar::Uint32) {
     masm.tagValue(JSVAL_TYPE_INT32, scratch, output.valueReg());
   } else {
-    ScratchDoubleScope fpscratch(masm);
+    AutoAvailableFloatRegister fpscratch(*this, FloatReg0);
     masm.convertUInt32ToDouble(scratch, fpscratch);
     masm.boxDouble(fpscratch, output.valueReg(), fpscratch);
   }
@@ -10795,9 +10789,7 @@ bool CacheIRCompiler::emitAtomicsReadModifyWriteResult64(
 
   callvm.prepare();
 
-  masm.Push(value);
-  masm.Push(index);
-  masm.Push(obj);
+  masm.PushRegs(value, index, obj);
 
   callvm.call<AtomicsReadWriteModify64Fn, fn>();
   return true;
@@ -10931,8 +10923,7 @@ bool CacheIRCompiler::emitAtomicsLoadResult(ObjOperandId objId,
   if (Scalar::isBigIntType(elementType)) {
     callvm->prepare();
 
-    masm.Push(index);
-    masm.Push(obj);
+    masm.PushRegs(index, obj);
 
     using Fn = BigInt* (*)(JSContext*, TypedArrayObject*, size_t);
     callvm->call<Fn, jit::AtomicsLoad64>();
@@ -11068,8 +11059,7 @@ bool CacheIRCompiler::emitBigIntAsIntNResult(Int32OperandId bitsId,
   Register bigInt = allocator.useRegister(masm, bigIntId);
 
   callvm.prepare();
-  masm.Push(bits);
-  masm.Push(bigInt);
+  masm.PushRegs(bits, bigInt);
 
   using Fn = BigInt* (*)(JSContext*, HandleBigInt, int32_t);
   callvm.call<Fn, jit::BigIntAsIntN>();
@@ -11086,8 +11076,7 @@ bool CacheIRCompiler::emitBigIntAsUintNResult(Int32OperandId bitsId,
   Register bigInt = allocator.useRegister(masm, bigIntId);
 
   callvm.prepare();
-  masm.Push(bits);
-  masm.Push(bigInt);
+  masm.PushRegs(bits, bigInt);
 
   using Fn = BigInt* (*)(JSContext*, HandleBigInt, int32_t);
   callvm.call<Fn, jit::BigIntAsUintN>();
@@ -11700,7 +11689,6 @@ bool CacheIRCompiler::emitDateNow(NumberOperandId resultId) {
   AutoScratchFloatRegister scratchFloat(this);
 
   LiveRegisterSet volatileRegs = liveVolatileRegs();
-  volatileRegs.takeUnchecked(scratchFloat);
   masm.PushRegsInMask(volatileRegs);
 
   using Fn = double (*)(JSContext* cx);
@@ -11777,6 +11765,47 @@ bool CacheIRCompiler::emitNewDateObjectResult(uint32_t templateObjectOffset,
 
   using Fn = JSObject* (*)(JSContext*, double);
   callvm.call<Fn, jit::NewDateObject>();
+  return true;
+}
+
+bool CacheIRCompiler::emitUnpackTimeResult(ValOperandId packedValId,
+                                           uint32_t shiftImm,
+                                           uint32_t maskImm) {
+  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
+
+  AutoOutputRegister output(*this);
+  AutoScratchRegister unpackOut(allocator, masm);
+#ifdef JS_NUNBOX32
+  AutoScratchRegisterMaybeOutput temp(allocator, masm, output);
+#else
+  Register temp = InvalidReg;
+#endif
+  ValueOperand packedVal = allocator.useValueRegister(masm, packedValId);
+
+  masm.unpackTime(packedVal, unpackOut, temp, shiftImm, maskImm);
+
+  EmitStoreResult(masm, unpackOut, JSVAL_TYPE_INT32, output);
+
+  return true;
+}
+
+bool CacheIRCompiler::emitEpochMillisecondsResult(ObjOperandId objId,
+                                                  uint32_t secondsOffset,
+                                                  uint32_t nanosecondsOffset) {
+  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
+
+  AutoOutputRegister output(*this);
+  AutoScratchRegisterMaybeOutput temp(allocator, masm, output);
+  Register obj = allocator.useRegister(masm, objId);
+
+  AutoScratchFloatRegister floatScratch(this);
+
+  masm.unboxDouble(Address(obj, secondsOffset), floatScratch);
+  masm.unboxInt32(Address(obj, nanosecondsOffset), temp);
+
+  masm.epochMilliseconds(floatScratch, temp, floatScratch, temp);
+  masm.boxDouble(floatScratch, output.valueReg(), floatScratch);
+
   return true;
 }
 
@@ -11889,27 +11918,39 @@ bool CacheIRCompiler::emitGuardObjectFuseProperty(
         Imm32(0), &done);
   }
 
-  // Guard on the generation field.
-  StubFieldOffset expectedGeneration(expectedGenerationOffset,
-                                     StubField::Type::RawInt32);
-  emitLoadStubField(expectedGeneration, scratch2);
-  masm.branch32(Assembler::NotEqual,
-                Address(scratch1, ObjectFuse::offsetOfGeneration()), scratch2,
-                failure->label());
+  Address generation(scratch1, ObjectFuse::offsetOfGeneration());
+  Address stateBits(scratch1, ObjectFuse::offsetOfPropertyStateBits());
 
-  // Load the uint32_t from the properties array. After the generation check,
-  // the property must be marked either Constant or NotConstant so we don't have
-  // to bounds check the index.
-  StubFieldOffset propIndex(propIndexOffset, StubField::Type::RawInt32);
-  emitLoadStubField(propIndex, scratch2);
-  masm.loadPtr(Address(scratch1, ObjectFuse::offsetOfPropertyStateBits()),
-               scratch1);
-  masm.load32(BaseIndex(scratch1, scratch2, TimesFour), scratch1);
+  // Guard on the generation field, then load the uint32_t from the properties
+  // array and use the mask to guard the property is still marked Constant.
+  // After the generation check, the property must be marked either Constant or
+  // NotConstant so we don't have to bounds check the index.
+  if (stubFieldPolicy_ == StubFieldPolicy::Constant) {
+    uint32_t expectedGeneration = uint32StubField(expectedGenerationOffset);
+    uint32_t propIndex = uint32StubField(propIndexOffset);
+    uint32_t propMask = uint32StubField(propMaskOffset);
 
-  // Use the mask to guard the property is still marked Constant.
-  StubFieldOffset propMask(propMaskOffset, StubField::Type::RawInt32);
-  emitLoadStubField(propMask, scratch2);
-  masm.branchTest32(Assembler::NonZero, scratch1, scratch2, failure->label());
+    masm.branch32(Assembler::NotEqual, generation, Imm32(expectedGeneration),
+                  failure->label());
+    masm.loadPtr(stateBits, scratch1);
+    masm.load32(Address(scratch1, propIndex * sizeof(uint32_t)), scratch1);
+    masm.branchTest32(Assembler::NonZero, scratch1, Imm32(propMask),
+                      failure->label());
+  } else {
+    StubFieldOffset expectedGeneration(expectedGenerationOffset,
+                                       StubField::Type::RawInt32);
+    emitLoadStubField(expectedGeneration, scratch2);
+    masm.branch32(Assembler::NotEqual, generation, scratch2, failure->label());
+
+    StubFieldOffset propIndex(propIndexOffset, StubField::Type::RawInt32);
+    emitLoadStubField(propIndex, scratch2);
+    masm.loadPtr(stateBits, scratch1);
+    masm.load32(BaseIndex(scratch1, scratch2, TimesFour), scratch1);
+
+    StubFieldOffset propMask(propMaskOffset, StubField::Type::RawInt32);
+    emitLoadStubField(propMask, scratch2);
+    masm.branchTest32(Assembler::NonZero, scratch1, scratch2, failure->label());
+  }
 
   masm.bind(&done);
   return true;
@@ -12090,6 +12131,8 @@ bool CacheIRCompiler::emitFuzzilliHashResult(ValOperandId valId) {
   return true;
 }
 #endif
+
+bool CacheIRCompiler::emitPblReturn() { MOZ_CRASH("Unsupported pseudo-op"); }
 
 template <typename Fn, Fn fn>
 void CacheIRCompiler::callVM(MacroAssembler& masm) {

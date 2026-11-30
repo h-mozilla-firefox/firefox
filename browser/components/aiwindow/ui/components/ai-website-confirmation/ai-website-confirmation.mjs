@@ -4,14 +4,15 @@
 
 import { html, ifDefined } from "chrome://global/content/vendor/lit.all.mjs";
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/aiwindow/components/ai-website-select.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://global/content/elements/moz-button.mjs";
 
 const SELECTION_CHANGE_EVENT = "ai-website-confirmation:selection-change";
 const CLOSE_CONFIRMATION_EVENT = "ai-website-confirmation:close";
 const SUBMIT_CONFIRMATION_EVENT = "ai-website-confirmation:submit";
+const TOGGLE_ALL_EVENT = "ai-website-confirmation:toggle-all";
 
 /**
  * A container component for listing and managing multiple AI website selects
@@ -22,15 +23,31 @@ const SUBMIT_CONFIRMATION_EVENT = "ai-website-confirmation:submit";
  *   {string} iconSrc - URL for the tab favicon
  *   {string} url - URL of the tab
  *   {boolean} checked - Selection state of the tab
+ * @property {object} confirmActionL10n - Fluent IDs for confirm action button:
+ *   {string} disabled - L10n ID when button is disabled (no selection)
+ *   {string} enabled - L10n ID when button is enabled (has selection)
+ * @property {string} actionType - Type of action being performed ("close_tabs" or "group_tabs"), this is passed through in
+ * dispatched events for parent handling
+ * @property {string} tabGroupLabel - Label of the tab group being acted on, used for context in dispatched events
  */
 export class AIWebsiteConfirmation extends MozLitElement {
   static properties = {
     tabs: { type: Array },
+    confirmActionL10n: { type: Object },
+    actionType: { type: String },
+    tabGroupLabel: { type: String },
   };
 
   constructor() {
     super();
     this.tabs = [];
+    // Default to close tabs fluent strings
+    this.confirmActionL10n = {
+      disabled: "smart-window-confirm-close-tab",
+      enabled: "smart-window-confirm-close-tabs",
+    };
+    this.actionType = "";
+    this.tabGroupLabel = "";
   }
 
   /**
@@ -51,14 +68,30 @@ export class AIWebsiteConfirmation extends MozLitElement {
   }
 
   /**
+   * Whether every tab is checked. False for a card with no tabs, so the
+   * toggle button offers "Select all".
+   */
+  get #allTabsChecked() {
+    return !!this.tabs.length && this.tabs.every(tab => tab.checked);
+  }
+
+  /**
    * Handle Toggle All
    */
   handleToggleAll() {
-    if (this.tabs.every(tab => tab.checked)) {
-      this.deselectAll();
-    } else {
+    const allSelected = !this.#allTabsChecked;
+    if (allSelected) {
       this.selectAll();
+    } else {
+      this.deselectAll();
     }
+    this.dispatchEvent(
+      new CustomEvent(TOGGLE_ALL_EVENT, {
+        bubbles: true,
+        composed: true,
+        detail: { allSelected },
+      })
+    );
   }
 
   /**
@@ -93,6 +126,9 @@ export class AIWebsiteConfirmation extends MozLitElement {
     const closeEvent = new CustomEvent(CLOSE_CONFIRMATION_EVENT, {
       bubbles: true,
       composed: true,
+      detail: {
+        actionType: this.actionType,
+      },
     });
     this.dispatchEvent(closeEvent);
   }
@@ -110,6 +146,7 @@ export class AIWebsiteConfirmation extends MozLitElement {
       composed: true,
       detail: {
         selectedTabs,
+        tabGroupLabel: this.tabGroupLabel,
       },
     });
     this.dispatchEvent(closeEvent);
@@ -131,7 +168,7 @@ export class AIWebsiteConfirmation extends MozLitElement {
   }
 
   render() {
-    const allSelected = this.tabs.length && this.tabs.every(tab => tab.checked);
+    const allSelected = this.#allTabsChecked;
     const toggleButtonL10nId = allSelected
       ? "smart-window-confirm-deselect-all"
       : "smart-window-confirm-select-all";
@@ -139,8 +176,8 @@ export class AIWebsiteConfirmation extends MozLitElement {
     const selectedCount = this.tabs.filter(tab => tab.checked).length;
     const confirmButtonDisabled = selectedCount === 0;
     const confirmButtonL10nId = confirmButtonDisabled
-      ? "smart-window-confirm-close-tab"
-      : "smart-window-confirm-close-tabs";
+      ? this.confirmActionL10n.disabled
+      : this.confirmActionL10n.enabled;
 
     return html`
       <link
@@ -152,6 +189,7 @@ export class AIWebsiteConfirmation extends MozLitElement {
         class="close-button"
         iconSrc="chrome://global/skin/icons/close.svg"
         @click=${this.handleClose}
+        type="ghost icon"
         data-l10n-id="smart-window-close-confirm"
       >
       </moz-button>

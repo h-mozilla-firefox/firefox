@@ -49,7 +49,7 @@ using mozilla::LogLevel;
 static mozilla::LazyLogModule sLogger("satchel");
 
 NS_IMPL_CYCLE_COLLECTION(nsFormFillController, mController, mFocusedPopup,
-                         mLastListener, mFocusListeners)
+                         mLastListener, mFocusListeners, mFocusPendingPromise)
 
 NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(nsFormFillController)
   NS_INTERFACE_MAP_ENTRY_AMBIGUOUS(nsISupports, nsIFormFillController)
@@ -124,7 +124,7 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY
 void nsFormFillController::AttributeChanged(mozilla::dom::Element* aElement,
                                             int32_t aNameSpaceID,
                                             nsAtom* aAttribute, AttrModType,
-                                            const nsAttrValue* aOldValue) {
+                                            const nsAttrValue* /*aOldValue*/) {
   if ((aAttribute == nsGkAtoms::type || aAttribute == nsGkAtoms::readonly ||
        aAttribute == nsGkAtoms::autocomplete) &&
       aNameSpaceID == kNameSpaceID_None) {
@@ -202,12 +202,6 @@ void nsFormFillController::AttributeWillChange(mozilla::dom::Element*, int32_t,
                                                nsAtom*, AttrModType) {}
 
 void nsFormFillController::ParentChainChanged(nsIContent*) {}
-
-void nsFormFillController::ARIAAttributeDefaultWillChange(
-    mozilla::dom::Element*, nsAtom*, AttrModType) {}
-
-void nsFormFillController::ARIAAttributeDefaultChanged(mozilla::dom::Element*,
-                                                       nsAtom*, AttrModType) {}
 
 MOZ_CAN_RUN_SCRIPT_BOUNDARY
 void nsFormFillController::NodeWillBeDestroyed(nsINode* aNode) {
@@ -307,7 +301,7 @@ nsFormFillController::GetPopup(nsIAutoCompletePopup** aPopup) {
 }
 
 NS_IMETHODIMP
-nsFormFillController::GetPopupElement(Element** aPopup) {
+nsFormFillController::GetPopupElement(Element** /*aPopup*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
@@ -441,7 +435,7 @@ NS_IMETHODIMP nsFormFillController::SetTimeout(uint32_t aTimeout) {
 }
 
 NS_IMETHODIMP
-nsFormFillController::SetSearchParam(const nsAString& aSearchParam) {
+nsFormFillController::SetSearchParam(const nsAString& /*aSearchParam*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
@@ -470,7 +464,7 @@ nsFormFillController::GetSearchCount(uint32_t* aSearchCount) {
 }
 
 NS_IMETHODIMP
-nsFormFillController::GetSearchAt(uint32_t index, nsACString& _retval) {
+nsFormFillController::GetSearchAt(uint32_t /*index*/, nsACString& _retval) {
   MOZ_LOG(sLogger, LogLevel::Debug,
           ("GetSearchAt: form-fill-controller field"));
 
@@ -543,13 +537,13 @@ NS_IMETHODIMP
 nsFormFillController::OnSearchComplete() { return NS_OK; }
 
 NS_IMETHODIMP
-nsFormFillController::OnTextEntered(Event* aEvent) {
+nsFormFillController::OnTextEntered(Event* /*aEvent*/) {
   NS_ENSURE_TRUE(mControlledElement, NS_OK);
   return NS_OK;
 }
 
 NS_IMETHODIMP
-nsFormFillController::OnTextReverted(bool* _retval) {
+nsFormFillController::OnTextReverted(bool* /*_retval*/) {
   mPasswordPopupAutomaticallyOpened = false;
   return NS_OK;
 }
@@ -608,8 +602,8 @@ nsFormFillController::GetInvalidatePreviousResult(
 
 NS_IMETHODIMP
 nsFormFillController::StartSearch(const nsAString& aSearchString,
-                                  const nsAString& aSearchParam,
-                                  nsIAutoCompleteResult* aPreviousResult,
+                                  const nsAString& /*aSearchParam*/,
+                                  nsIAutoCompleteResult* /*aPreviousResult*/,
                                   nsIAutoCompleteObserver* aListener) {
   MOZ_LOG(sLogger, LogLevel::Debug, ("StartSearch for %p", mControlledElement));
 
@@ -706,7 +700,7 @@ nsFormFillController::OnSearchCompletion(nsIAutoCompleteResult* aResult) {
 
 NS_IMETHODIMP
 nsFormFillController::Observe(nsISupports* aSubject, const char* aTopic,
-                              const char16_t* aData) {
+                              const char16_t* /*aData*/) {
   if (!nsCRT::strcmp(aTopic, "chrome-event-target-created")) {
     if (RefPtr<EventTarget> eventTarget = do_QueryObject(aSubject)) {
       AttachListeners(eventTarget);
@@ -938,8 +932,8 @@ nsresult nsFormFillController::HandleFocus(Element* aElement) {
 
 void nsFormFillController::WaitForPromise(bool showPopup) {
   mFocusPendingPromise->AddCallbacksWithCycleCollectedArgs(
-      [showPopup](JSContext* aCx, JS::Handle<JS::Value> aValue,
-                  ErrorResult& aRv) MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+      [showPopup](JSContext* /*aCx*/, JS::Handle<JS::Value> /*aValue*/,
+                  ErrorResult& /*aRv*/) MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
         RefPtr<nsFormFillController> controller =
             nsFormFillController::GetSingleton();
         controller->mFocusPendingPromise = nullptr;
@@ -947,7 +941,8 @@ void nsFormFillController::WaitForPromise(bool showPopup) {
           controller->ShowPopup();
         }
       },
-      [](JSContext* aCx, JS::Handle<JS::Value> aValue, ErrorResult& aRv) {
+      [](JSContext* aCx, JS::Handle<JS::Value> /*aValue*/,
+         ErrorResult& /*aRv*/) {
         RefPtr<nsFormFillController> controller =
             nsFormFillController::GetSingleton();
         controller->mFocusPendingPromise = nullptr;
@@ -976,9 +971,28 @@ nsresult nsFormFillController::KeyDown(Event* aEvent) {
   bool cancel = false;
   bool unused = false;
 
+  // The popup owns a keyboard sub-selection on its secondary-action button
+  // (e.g. the edit button on a saved-login row). When the popup is open, let
+  // it consume Tab/Enter/Space so it is reachable for keyboard users.
+  auto isPopupOpen = [&]() -> bool {
+    bool open = false;
+    if (mFocusedPopup) {
+      mFocusedPopup->GetPopupOpen(&open);
+    }
+    return open;
+  };
+
   uint32_t k = keyEvent->KeyCode();
   switch (k) {
     case KeyboardEvent_Binding::DOM_VK_RETURN: {
+      bool activated = false;
+      if (isPopupOpen()) {
+        mFocusedPopup->MaybeActivateSecondaryAction(&activated);
+      }
+      if (activated) {
+        cancel = true;
+        break;
+      }
       nsCOMPtr<nsIAutoCompleteController> controller = mController;
       controller->HandleEnter(false, aEvent, &cancel);
       if (nsFocusManager::GetFocusedElementStatic() != mControlledElement) {
@@ -1053,6 +1067,15 @@ nsresult nsFormFillController::KeyDown(Event* aEvent) {
       break;
     }
     case KeyboardEvent_Binding::DOM_VK_ESCAPE: {
+      bool consumed = false;
+      if (isPopupOpen()) {
+        mFocusedPopup->MaybeLeaveSecondaryAction(&consumed);
+      }
+      if (consumed) {
+        aEvent->StopPropagation();
+        aEvent->PreventDefault();
+        return NS_OK;
+      }
       nsCOMPtr<nsIAutoCompleteController> controller = mController;
       controller->HandleEscape(&cancel);
       if (nsFocusManager::GetFocusedElementStatic() != mControlledElement) {
@@ -1061,9 +1084,28 @@ nsresult nsFormFillController::KeyDown(Event* aEvent) {
       break;
     }
     case KeyboardEvent_Binding::DOM_VK_TAB: {
+      bool consumed = false;
+      if (isPopupOpen()) {
+        mFocusedPopup->NavigateSecondaryAction(keyEvent->ShiftKey(), &consumed);
+      }
+      if (consumed) {
+        aEvent->StopPropagation();
+        aEvent->PreventDefault();
+        return NS_OK;
+      }
       nsCOMPtr<nsIAutoCompleteController> controller = mController;
       controller->HandleTab();
       cancel = false;
+      break;
+    }
+    case KeyboardEvent_Binding::DOM_VK_SPACE: {
+      bool activated = false;
+      if (isPopupOpen()) {
+        mFocusedPopup->MaybeActivateSecondaryAction(&activated);
+      }
+      if (activated) {
+        cancel = true;
+      }
       break;
     }
   }
@@ -1073,8 +1115,12 @@ nsresult nsFormFillController::KeyDown(Event* aEvent) {
     // Don't let the page see the RETURN event when the popup is open
     // (indicated by cancel=true) so sites don't manually submit forms
     // (e.g. via submit.click()) without the autocompleted value being filled.
+    // ESCAPE is withheld for the same reason: the key closed the popup, so a
+    // page dismissing its own dropdown on it would be acting on a key the user
+    // already spent.
     // Bug 286933 will fix this for other key events.
-    if (k == KeyboardEvent_Binding::DOM_VK_RETURN) {
+    if (k == KeyboardEvent_Binding::DOM_VK_RETURN ||
+        k == KeyboardEvent_Binding::DOM_VK_ESCAPE) {
       aEvent->StopPropagation();
     }
   }

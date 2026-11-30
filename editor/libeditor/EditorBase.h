@@ -17,7 +17,6 @@
 #include "mozilla/PendingStyles.h"       // for PendingStyle, PendingStyleCache
 #include "mozilla/RangeBoundary.h"       // for RawRangeBoundary, RangeBoundary
 #include "mozilla/SelectionState.h"      // for RangeUpdater, etc.
-#include "mozilla/StyleSheet.h"          // for StyleSheet
 #include "mozilla/TransactionManager.h"  // for TransactionManager
 #include "mozilla/WeakPtr.h"             // for WeakPtr
 #include "mozilla/dom/DataTransfer.h"    // for dom::DataTransfer
@@ -57,7 +56,6 @@ class nsISupports;
 class nsITransferable;
 class nsITransaction;
 class nsIWidget;
-class nsRange;
 
 namespace mozilla {
 class AlignStateAtSelection;
@@ -72,6 +70,7 @@ class PresShell;
 class TextComposition;
 class TextInputListener;
 class TextServicesDocument;
+struct LimitersAndCaretData;
 namespace dom {
 class AbstractRange;
 class DataTransfer;
@@ -80,6 +79,7 @@ class DragEvent;
 class Element;
 class EventTarget;
 class HTMLBRElement;
+class Range;
 }  // namespace dom
 
 namespace widget {
@@ -154,37 +154,6 @@ class EditorBase : public nsIEditor,
   [[nodiscard]] bool MaybeNodeRemovalsObservedByDevTools() const;
 
   /**
-   * MayHaveBeforeInputEventListenersForTelemetry() returns true when the
-   * window may have or have had one or more `beforeinput` event listeners.
-   * Note that this may return false even if there is a `beforeinput`.
-   * See nsPIDOMWindowInner::HasBeforeInputEventListenersForTelemetry()'s
-   * comment for the detail.
-   */
-  bool MayHaveBeforeInputEventListenersForTelemetry() const {
-    if (const nsPIDOMWindowInner* window = GetInnerWindow()) {
-      return window->HasBeforeInputEventListenersForTelemetry();
-    }
-    return false;
-  }
-
-  /**
-   * MutationObserverHasObservedNodeForTelemetry() returns true when a node in
-   * the window may have been observed by the web apps with a mutation observer
-   * (i.e., `MutationObserver.observe()` called by chrome script and addon's
-   * script does not make this returns true).
-   * Note that this may return false even if there is a node observed by
-   * a MutationObserver.  See
-   * nsPIDOMWindowInner::MutationObserverHasObservedNodeForTelemetry()'s comment
-   * for the detail.
-   */
-  bool MutationObserverHasObservedNodeForTelemetry() const {
-    if (const nsPIDOMWindowInner* window = GetInnerWindow()) {
-      return window->MutationObserverHasObservedNodeForTelemetry();
-    }
-    return false;
-  }
-
-  /**
    * This checks whether the call with aPrincipal should or should not be
    * treated as user input.
    */
@@ -216,6 +185,19 @@ class EditorBase : public nsIEditor,
   }
 
   /**
+   * Like GetSelection(), but returns null for non-normal selections that
+   * weren't created yet instead of creating them.
+   */
+  Selection* GetExistingSelection(SelectionType aSelectionType) const;
+
+  /**
+   * Get frame selection from SelectionRef(), but returns null
+   * for canvas-based EditContext, where we don't want to touch
+   * the DOM selection (since it may be in accessible content.)
+   */
+  nsFrameSelection* GetEditableFrameSelection() const;
+
+  /**
    * @return Ancestor limiter of normal selection
    */
   [[nodiscard]] nsIContent* GetSelectionAncestorLimiter() const {
@@ -232,6 +214,15 @@ class EditorBase : public nsIEditor,
       nsIClipboard::ClipboardType aClipboardType) const;
 
   /**
+   * Create a DataTransfer object whose data comes from aTransferable rather
+   * than from a clipboard.  Used when pasting a transferable which was handed
+   * to us directly, e.g. by the macOS Services mechanism, so that the paste
+   * event exposes the data being pasted instead of the clipboard contents.
+   */
+  already_AddRefed<DataTransfer> CreateDataTransferForPaste(
+      EventMessage aEventMessage, nsITransferable* aTransferable) const;
+
+  /**
    * Fast non-refcounting editor root element accessor
    */
   Element* GetRoot() const { return mRootElement; }
@@ -241,6 +232,13 @@ class EditorBase : public nsIEditor,
    * plaintext editors.
    */
   Element* GetExposedRoot() const;
+
+  /**
+   * Compute EditContext which this editor is currently attached to.
+   * While handling an edit action, use GetEditActionEditContext instead,
+   * in case the active EditContext changed since the edit action started.
+   */
+  virtual dom::EditContext* ComputeEditContext() const { return nullptr; }
 
   /**
    * Set or unset TextInputListener.  If setting non-nullptr when the editor
@@ -343,10 +341,14 @@ class EditorBase : public nsIEditor,
    * Return true if it's possible to undo/redo right now.
    */
   bool CanUndo() const {
-    return IsUndoRedoEnabled() && NumberOfUndoItems() > 0;
+    // We should always allow undo/redo for EditContext, since the
+    // history is managed by the web app.
+    return (IsUndoRedoEnabled() && NumberOfUndoItems() > 0) ||
+           ComputeEditContext();
   }
   bool CanRedo() const {
-    return IsUndoRedoEnabled() && NumberOfRedoItems() > 0;
+    return (IsUndoRedoEnabled() && NumberOfRedoItems() > 0) ||
+           ComputeEditContext();
   }
 
   /**
@@ -593,7 +595,10 @@ class EditorBase : public nsIEditor,
   [[nodiscard]] virtual Element* FindSelectionRoot(const nsINode& aNode) const;
 
   /**
-   * OnFocus() is called when we get a focus event.
+   * Called before `eFocus` event is dispatched into the DOM. Any state of the
+   * DOM which can be referred by web content's script should be initialized
+   * during this call because `focus` event should be fired after the focus move
+   * finished.
    *
    * @param aOriginalEventTargetNode    The original event target node of the
    *                                    focus event.
@@ -602,7 +607,18 @@ class EditorBase : public nsIEditor,
       const nsINode& aOriginalEventTargetNode);
 
   /**
-   * OnBlur() is called when we're blurred.
+   * Called when `eFocus` event propagation ends in the web content. The focused
+   * element may be redirected by a `focus` event listener so this editor may
+   * not have focus anymore when this is called.
+   */
+  MOZ_CAN_RUN_SCRIPT virtual void PostHandleFocusEvent(
+      const nsINode& aFocusEventTargetNode);
+
+  /**
+   * Called before `eBlur` event is dispatched into the DOM. Any state of the
+   * DOM which can be referred by web content's script should be finalized
+   * during this call because `blur` event should be fired after the blur
+   * finished.
    *
    * @param aEventTarget        The event target of the blur event.
    */
@@ -704,11 +720,6 @@ class EditorBase : public nsIEditor,
     Yes,
   };
 
-  enum class PreventSetSelection {
-    No,
-    Yes,
-  };
-
   /**
    * Replace text in aReplaceRange or all text in this editor with aString and
    * treat the change as inserting the string.
@@ -730,7 +741,7 @@ class EditorBase : public nsIEditor,
    *                            called by system.
    */
   MOZ_CAN_RUN_SCRIPT nsresult ReplaceTextAsAction(
-      const nsAString& aString, nsRange* aReplaceRange,
+      const nsAString& aString, dom::Range* aReplaceRange,
       AllowBeforeInputEventCancelable aAllowBeforeInputEventCancelable,
       PreventSetSelection aPreventSetSelection = PreventSetSelection::No,
       nsIPrincipal* aPrincipal = nullptr);
@@ -767,6 +778,27 @@ class EditorBase : public nsIEditor,
                 nsIPrincipal* aPrincipal = nullptr);
 
   /**
+   * PasteNoFormattingAsAction() pastes content in clipboard without any style
+   * information.
+   *
+   * @param aClipboardType      nsIClipboard::kGlobalClipboard or
+   *                            nsIClipboard::kSelectionClipboard.
+   * @param aDispatchPasteEvent Yes if this should dispatch ePaste event
+   *                            before pasting.  Otherwise, No.
+   * @param aDataTransfer       The object containing the data to use for the
+   *                            paste operation. May be nullptr, in which case
+   *                            this will just get the data from the clipboard.
+   * @param aPrincipal          Set subject principal if it may be called by
+   *                            JS.  If set to nullptr, will be treated as
+   *                            called by system.
+   */
+  MOZ_CAN_RUN_SCRIPT nsresult
+  PasteNoFormattingAsAction(nsIClipboard::ClipboardType aClipboardType,
+                            DispatchPasteEvent aDispatchPasteEvent,
+                            DataTransfer* aDataTransfer = nullptr,
+                            nsIPrincipal* aPrincipal = nullptr);
+
+  /**
    * Paste aTransferable at Selection.
    *
    * @param aTransferable       Must not be nullptr.
@@ -775,10 +807,16 @@ class EditorBase : public nsIEditor,
    * @param aPrincipal          Set subject principal if it may be called by
    *                            JS.  If set to nullptr, will be treated as
    *                            called by system.
+   * @param aDataTransfer       If set, used for the "paste" event and for
+   *                            inserting the content.  Otherwise, one is
+   *                            created from aTransferable.  Note that creating
+   *                            it consumes the input streams in aTransferable,
+   *                            so it must only be created once.
    */
   MOZ_CAN_RUN_SCRIPT nsresult PasteTransferableAsAction(
       nsITransferable* aTransferable, DispatchPasteEvent aDispatchPasteEvent,
-      nsIPrincipal* aPrincipal = nullptr);
+      nsIPrincipal* aPrincipal = nullptr,
+      DataTransfer* aDataTransfer = nullptr);
 
   /**
    * PasteAsQuotationAsAction() pastes content in clipboard as quotation.
@@ -828,7 +866,7 @@ class EditorBase : public nsIEditor,
     RefPtr<RangeItem> mSelectedRange;
 
     // Computing changed range while we're handling sub actions.
-    RefPtr<nsRange> mChangedRange;
+    RefPtr<dom::Range> mChangedRange;
 
     // XXX In strict speaking, mCachedPendingStyles isn't enough to cache
     //     inline styles because inline style can be specified with "style"
@@ -994,6 +1032,22 @@ class EditorBase : public nsIEditor,
       mSelectionCreatedByDoubleclick = aSelectionCreatedByDoubleclick;
     }
 
+    /**
+     * Set whether the selection was created by double-click on the innermost
+     * edit action which is dispatching `beforeinput` or `input`, if any.
+     */
+    void SetSelectionCreatedByDoubleclickOfEditActionDispatchingInputEvent(
+        bool aSelectionCreatedByDoubleclick) {
+      for (AutoEditActionDataSetter* editActionData = this; editActionData;
+           editActionData = editActionData->mParentData) {
+        if (editActionData->mDispatchingInputEvent) {
+          editActionData->SetSelectionCreatedByDoubleclick(
+              aSelectionCreatedByDoubleclick);
+          return;
+        }
+      }
+    }
+
     [[nodiscard]] bool SelectionCreatedByDoubleclick() const {
       return mSelectionCreatedByDoubleclick;
     }
@@ -1128,6 +1182,8 @@ class EditorBase : public nsIEditor,
       return *mSelection;
     }
 
+    LimitersAndCaretData SelectionLimitersAndCaretData() const;
+
     Text* GetCachedTextNode() const {
       MOZ_ASSERT(mEditorBase.IsTextEditor());
       return mTextNode;
@@ -1135,6 +1191,12 @@ class EditorBase : public nsIEditor,
 
     nsIPrincipal* GetPrincipal() const { return mPrincipal; }
     EditAction GetEditAction() const { return mEditAction; }
+
+    dom::EditContext* GetEditContext() const { return mEditContext; }
+    void UpdateEditContext();
+    bool EditContextHasBeenChanged() const {
+      return mEditContext != mEditorBase.ComputeEditContext();
+    }
 
     template <typename PT, typename CT>
     void SetSpellCheckRestartPoint(const EditorDOMPointBase<PT, CT>& aPoint) {
@@ -1468,6 +1530,9 @@ class EditorBase : public nsIEditor,
     // by TextEditor.
     EditorDOMPoint mSpellCheckRestartPoint;
 
+    // EditContext which this edit action is targeting.
+    RefPtr<dom::EditContext> mEditContext;
+
     // Different from mTopLevelEditSubAction, its data should be stored only
     // in the most ancestor AutoEditActionDataSetter instance since we don't
     // want to pay the copying cost and sync cost.
@@ -1597,6 +1662,7 @@ class EditorBase : public nsIEditor,
                SelectionType::eNormal);
     return mEditActionData->SelectionRef();
   }
+  LimitersAndCaretData SelectionLimitersAndCaretData() const;
 
   // Return the Text if and only if we're a TextEditor instance.  It's cached
   // while we're handling an edit action, so, this stores the latest value even
@@ -1619,6 +1685,16 @@ class EditorBase : public nsIEditor,
     return mEditActionData->GetPrincipal();
   }
 
+  dom::EditContext* GetEditActionEditContext() const {
+    MOZ_ASSERT(mEditActionData);
+    return mEditActionData->GetEditContext();
+  }
+
+  bool EditContextChangedSinceStartOfEditAction() const {
+    MOZ_ASSERT(mEditActionData);
+    return mEditActionData->EditContextHasBeenChanged();
+  }
+
   /**
    * GetEditAction() returns EditAction which is being handled.  If some
    * edit actions are nested, this returns the innermost edit action.
@@ -1626,6 +1702,14 @@ class EditorBase : public nsIEditor,
   EditAction GetEditAction() const {
     return mEditActionData ? mEditActionData->GetEditAction()
                            : EditAction::eNone;
+  }
+
+  /**
+   * Return true if the edit action being handled deletes a selection which
+   * was created by double-clicking a word.
+   */
+  [[nodiscard]] bool IsSelectionCreatedByDoubleclick() const {
+    return mEditActionData && mEditActionData->SelectionCreatedByDoubleclick();
   }
 
   /**
@@ -1828,12 +1912,12 @@ class EditorBase : public nsIEditor,
     SpecifiedPoint,
     ExistingTextNodeIfAvailable,
     ExistingTextNodeIfAvailableAndNotStart,
-    AlwaysCreateNewTextNode
+    AlwaysCreateNewTextNode,
   };
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT virtual Result<InsertTextResult, nsresult>
   InsertTextWithTransaction(const nsAString& aStringToInsert,
                             const EditorDOMPoint& aPointToInsert,
-                            InsertTextTo aInsertTextTo);
+                            InsertTextTo aInsertTextTo, InsertTextFor aPurpose);
 
   /**
    * Compute insertion point from aPoint and aInsertTextTo.
@@ -1847,7 +1931,7 @@ class EditorBase : public nsIEditor,
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<InsertTextResult, nsresult>
   InsertTextIntoTextNodeWithTransaction(
       const nsAString& aStringToInsert,
-      const EditorDOMPointInText& aPointToInsert);
+      const EditorDOMPointInText& aPointToInsert, InsertTextFor aPurpose);
 
   /**
    * SetTextNodeWithoutTransaction() is optimized path to set new value to
@@ -1990,23 +2074,23 @@ class EditorBase : public nsIEditor,
    */
   already_AddRefed<nsTextNode> CreateTextNode(const nsAString& aData) const;
 
+  class MOZ_STACK_CLASS AutoTextEditVerifier;
+
   /**
    * DoInsertText(), DoDeleteText(), DoReplaceText() and DoSetText() are
    * wrapper of `CharacterData::InsertData()`, `CharacterData::DeleteData()`,
    * `CharacterData::ReplaceData()` and `CharacterData::SetData()`.
    */
-  MOZ_CAN_RUN_SCRIPT void DoInsertText(dom::Text& aText, uint32_t aOffset,
-                                       const nsAString& aStringToInsert,
-                                       ErrorResult& aRv);
-  MOZ_CAN_RUN_SCRIPT void DoDeleteText(dom::Text& aText, uint32_t aOffset,
-                                       uint32_t aCount, ErrorResult& aRv);
-  MOZ_CAN_RUN_SCRIPT void DoReplaceText(dom::Text& aText, uint32_t aOffset,
-                                        uint32_t aCount,
-                                        const nsAString& aStringToInsert,
-                                        ErrorResult& aRv);
-  MOZ_CAN_RUN_SCRIPT void DoSetText(dom::Text& aText,
-                                    const nsAString& aStringToSet,
-                                    ErrorResult& aRv);
+  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult DoInsertText(
+      dom::Text& aText, uint32_t aOffset, const nsAString& aStringToInsert);
+  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult DoDeleteText(dom::Text& aText,
+                                                         uint32_t aOffset,
+                                                         uint32_t aCount);
+  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
+  DoReplaceText(dom::Text& aText, uint32_t aOffset, uint32_t aCount,
+                const nsAString& aStringToInsert);
+  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
+  DoSetText(dom::Text& aText, const nsAString& aStringToSet);
 
   /**
    * Delete text in the range in aTextNode.  Use
@@ -2074,6 +2158,15 @@ class EditorBase : public nsIEditor,
       const EditorDOMPointBase<PT, CT>& aPoint, ErrorResult& aRv) const {
     MOZ_ASSERT(IsEditActionDataAvailable());
     MOZ_ASSERT(!aRv.Failed());
+
+    if (IsHTMLEditor() && aPoint.IsSet() &&
+        aPoint.GetContainer()->IsInNativeAnonymousSubtree()) [[unlikely]] {
+      MOZ_ASSERT_UNREACHABLE(
+          "Fix the caller to stop collapsing selection into the native "
+          "anonymous subtree!");
+      aRv.Throw(NS_ERROR_FAILURE);
+      return;
+    }
 
     if (aPoint.GetInterlinePosition() != InterlinePosition::Undefined) {
       if (MOZ_UNLIKELY(NS_FAILED(SelectionRef().SetInterlinePosition(
@@ -2168,6 +2261,16 @@ class EditorBase : public nsIEditor,
     AutoCaretBidiLevelManager(const EditorBase& aEditorBase,
                               nsIEditor::EDirection aDirectionAndAmount,
                               const EditorDOMPointBase<PT, CT>& aPointAtCaret);
+    /**
+     * Initialize for use with EditContext.
+     * @param aEditorBase         The editor.
+     * @param aDirectionAndAmount The direction and amount to delete.
+     */
+    AutoCaretBidiLevelManager(const EditorBase& aEditorBase,
+                              nsIEditor::EDirection aDirectionAndAmount,
+                              const dom::EditContext& aEditContext) {
+      InitForEditContext(aEditorBase, aDirectionAndAmount, aEditContext);
+    }
 
     /**
      * Failed() returns true if the constructor failed to handle the bidi
@@ -2189,6 +2292,13 @@ class EditorBase : public nsIEditor,
     void MaybeUpdateCaretBidiLevel(const EditorBase& aEditorBase) const;
 
    private:
+    template <typename PT, typename CT>
+    void Init(const EditorBase& aEditorBase,
+              nsIEditor::EDirection aDirectionAndAmount,
+              const EditorDOMPointBase<PT, CT>& aPointAtCaret);
+    void InitForEditContext(const EditorBase& aEditorBase,
+                            nsIEditor::EDirection aDirectionAndAmount,
+                            const dom::EditContext&);
     Maybe<mozilla::intl::BidiEmbeddingLevel> mNewCaretBidiLevel;
     bool mFailed = false;
     bool mCanceled = false;
@@ -2718,7 +2828,7 @@ class EditorBase : public nsIEditor,
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CaretPoint, nsresult>
   DeleteRangeWithTransaction(nsIEditor::EDirection aDirectionAndAmount,
                              nsIEditor::EStripWrappers aStripWrappers,
-                             nsRange& aRangeToDelete);
+                             dom::Range& aRangeToDelete);
 
   /**
    * DeleteRangesWithTransaction() removes content in aRangesToDelete or content
@@ -2767,7 +2877,7 @@ class EditorBase : public nsIEditor,
    */
   already_AddRefed<DeleteContentTransactionBase>
   CreateTransactionForCollapsedRange(
-      const nsRange& aCollapsedRange,
+      const dom::Range& aCollapsedRange,
       HowToHandleCollapsedRange aHowToHandleCollapsedRange);
 
   /**
@@ -2860,8 +2970,8 @@ class EditorBase : public nsIEditor,
    * it's not canceled.
    */
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT virtual nsresult HandlePasteTransferable(
-      AutoEditActionDataSetter& aEditActionData,
-      nsITransferable& aTransferable) = 0;
+      AutoEditActionDataSetter& aEditActionData, nsITransferable& aTransferable,
+      DataTransfer* aDataTransfer) = 0;
 
  private:
   nsCOMPtr<nsISelectionController> mSelectionController;

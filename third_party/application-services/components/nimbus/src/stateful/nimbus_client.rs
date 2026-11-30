@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Debug;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -33,9 +33,14 @@ use crate::stateful::behavior::EventStore;
 use crate::stateful::client::{NimbusServerSettings, SettingsClient, create_client};
 use crate::stateful::dbcache::DatabaseCache;
 use crate::stateful::enrollment::{
-    get_experiment_participation, get_rollout_participation, opt_in_with_branch, opt_out,
-    reset_telemetry_identifiers, set_experiment_participation, set_rollout_participation,
-    unenroll_for_pref,
+    enroll_in_firefox_lab, get_experiment_participation, get_rollout_participation,
+    opt_in_with_branch, opt_out, reset_telemetry_identifiers, set_experiment_participation,
+    set_rollout_participation, unenroll_for_pref, unenroll_from_all_firefox_labs,
+    unenroll_from_firefox_lab,
+};
+use crate::stateful::firefox_labs::{
+    FirefoxLabsEnrollResult, FirefoxLabsEnrollStatus, FirefoxLabsMetadata,
+    FirefoxLabsUnenrollResult, FirefoxLabsUnenrollStatus,
 };
 use crate::stateful::gecko_prefs::{
     GeckoPref, GeckoPrefHandler, GeckoPrefState, GeckoPrefStore, OriginalGeckoPref, PrefBranch,
@@ -43,13 +48,12 @@ use crate::stateful::gecko_prefs::{
 };
 use crate::stateful::matcher::AppContext;
 use crate::stateful::persistence::{Database, StoreId, Writer};
-use crate::stateful::targeting::{RecordedContext, validate_event_queries};
+use crate::stateful::targeting::{RecordedContext, execute_event_queries, validate_event_queries};
 use crate::stateful::updating::{read_and_remove_pending_experiments, write_pending_experiments};
 use crate::strings::fmt_with_map;
-#[cfg(test)]
-use crate::tests::helpers::{TestGeckoPrefHandler, TestRecordedContext};
 use crate::{
-    AvailableExperiment, AvailableRandomizationUnits, EnrolledExperiment, EnrollmentStatus,
+    AvailableExperiment, AvailableRandomizationUnits, EnrolledExperiment, EnrollmentSlugs,
+    EnrollmentStatus,
 };
 use crate::{Experiment, ExperimentBranch, NimbusError, NimbusTargetingHelper, Result};
 
@@ -108,7 +112,7 @@ impl NimbusClient {
         coenrolling_feature_ids: Vec<String>,
         db_path: P,
         metrics_handler: Arc<dyn MetricsHandler>,
-        gecko_pref_handler: Option<Box<dyn GeckoPrefHandler>>,
+        gecko_pref_handler: Option<Arc<dyn GeckoPrefHandler>>,
         remote_settings_info: Option<NimbusServerSettings>,
     ) -> Result<Self> {
         let settings_client = Mutex::new(create_client(remote_settings_info)?);
@@ -123,7 +127,7 @@ impl NimbusClient {
 
         let mut prefs = None;
         if let Some(handler) = gecko_pref_handler {
-            prefs = Some(Arc::new(GeckoPrefStore::new(Arc::new(handler))));
+            prefs = Some(Arc::new(GeckoPrefStore::new(handler)));
         }
 
         info!(
@@ -195,7 +199,7 @@ impl NimbusClient {
                 Ok(v) => v,
                 Err(e) => return Err(NimbusError::JSONError("targeting_helper = nimbus::stateful::nimbus_client::NimbusClient::begin_initialize::serde_json::to_value".into(), e.to_string()))
             });
-            recorded_context.execute_queries(targeting_helper.as_ref())?;
+            execute_event_queries(&**recorded_context, targeting_helper.as_ref())?;
             state
                 .targeting_attributes
                 .set_recorded_context(recorded_context.to_json());
@@ -227,6 +231,7 @@ impl NimbusClient {
             writer,
             &coenrolling_ids,
             self.gecko_prefs.clone(),
+            true,
         )?;
         Ok(())
     }
@@ -281,15 +286,24 @@ impl NimbusClient {
         let db = self.db()?;
         let mut writer = db.write()?;
         let mut state = self.mutable_state.lock().unwrap();
-        set_experiment_participation(db, &mut writer, user_participating)?;
+        let was_participating = set_experiment_participation(db, &mut writer, user_participating)?;
 
-        let existing_experiments: Vec<Experiment> =
-            db.get_store(StoreId::Experiments).collect_all(&writer)?;
-        let events = self.evolve_experiments(db, &mut writer, &mut state, &existing_experiments)?;
-        let res = self.end_initialize(db, writer, &mut state);
-        self.record_enrollment_status_telemetry(&mut state)?;
-        res?;
-        Ok(events)
+        if was_participating != user_participating {
+            if !user_participating {
+                self.metrics_handler.record_studies_opt_out();
+            }
+
+            let existing_experiments: Vec<Experiment> =
+                db.get_store(StoreId::Experiments).collect_all(&writer)?;
+            let events =
+                self.evolve_experiments(db, &mut writer, &mut state, &existing_experiments)?;
+            let res = self.end_initialize(db, writer, &mut state);
+            self.record_enrollment_status_telemetry(&mut state)?;
+            res?;
+            Ok(events)
+        } else {
+            Ok(vec![])
+        }
     }
 
     pub fn set_rollout_participation(
@@ -299,15 +313,24 @@ impl NimbusClient {
         let db = self.db()?;
         let mut writer = db.write()?;
         let mut state = self.mutable_state.lock().unwrap();
-        set_rollout_participation(db, &mut writer, user_participating)?;
+        let was_participating = set_rollout_participation(db, &mut writer, user_participating)?;
 
-        let existing_experiments: Vec<Experiment> =
-            db.get_store(StoreId::Experiments).collect_all(&writer)?;
-        let events = self.evolve_experiments(db, &mut writer, &mut state, &existing_experiments)?;
-        let res = self.end_initialize(db, writer, &mut state);
-        self.record_enrollment_status_telemetry(&mut state)?;
-        res?;
-        Ok(events)
+        if was_participating != user_participating {
+            if !user_participating {
+                self.metrics_handler.record_rollouts_opt_out();
+            }
+
+            let existing_experiments: Vec<Experiment> =
+                db.get_store(StoreId::Experiments).collect_all(&writer)?;
+            let events =
+                self.evolve_experiments(db, &mut writer, &mut state, &existing_experiments)?;
+            let res = self.end_initialize(db, writer, &mut state);
+            self.record_enrollment_status_telemetry(&mut state)?;
+            res?;
+            Ok(events)
+        } else {
+            Ok(vec![])
+        }
     }
 
     pub fn get_active_experiments(&self) -> Result<Vec<EnrolledExperiment>> {
@@ -383,7 +406,7 @@ impl NimbusClient {
         Ok(())
     }
 
-    pub(crate) fn is_fetch_enabled(&self) -> Result<bool> {
+    pub fn is_fetch_enabled(&self) -> Result<bool> {
         let db = self.db()?;
         let reader = db.read()?;
         let enabled = db
@@ -846,7 +869,22 @@ impl NimbusClient {
             )?;
         }
 
-        writer.commit()?;
+        let coenrolling_ids = self
+            .coenrolling_feature_ids
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+
+        // Registering the Gecko original values does not require a Gecko update,
+        // but the cache does need to be refreshed.
+        self.database_cache.commit_and_update(
+            db,
+            writer,
+            &coenrolling_ids,
+            self.gecko_prefs.clone(),
+            false,
+        )?;
+
         Ok(())
     }
 
@@ -892,42 +930,6 @@ impl NimbusClient {
             }))
     }
 
-    #[cfg(test)]
-    pub fn get_recorded_context(&self) -> &&TestRecordedContext {
-        self.recorded_context
-            .clone()
-            .map(|ref recorded_context|
-                // SAFETY: The cast to TestRecordedContext is safe because the Rust instance is
-                // guaranteed to be a TestRecordedContext instance. TestRecordedContext is the only
-                // Rust-implemented version of RecordedContext, and, like this method,  is only
-                // used in tests.
-                unsafe {
-                    std::mem::transmute::<&&dyn RecordedContext, &&TestRecordedContext>(
-                        &&**recorded_context,
-                    )
-                })
-            .expect("failed to unwrap RecordedContext object")
-    }
-
-    #[cfg(test)]
-    pub fn get_gecko_pref_store(&self) -> Arc<Box<TestGeckoPrefHandler>> {
-        self.gecko_prefs.clone()
-            .clone()
-            .map(|ref pref_store|
-                // SAFETY: The cast to TestGeckoPrefHandler is safe because the Rust instance is
-                // guaranteed to be a TestGeckoPrefHandler instance. TestGeckoPrefHandler is the only
-                // Rust-implemented version of GeckoPrefHandler, and, like this method,  is only
-                // used in tests.
-                unsafe {
-                    std::mem::transmute::<Arc<Box<dyn GeckoPrefHandler>>, Arc<Box<TestGeckoPrefHandler>>>(
-                        pref_store.clone().handler.clone(),
-                    )
-                })
-            .expect("failed to unwrap GeckoPrefHandler object")
-    }
-}
-
-impl NimbusClient {
     pub fn set_install_time(&mut self, then: DateTime<Utc>) {
         let mut state = self.mutable_state.lock().unwrap();
         state.install_date = Some(then);
@@ -939,9 +941,7 @@ impl NimbusClient {
         state.update_date = Some(then);
         state.update_time_to_now(Utc::now());
     }
-}
 
-impl NimbusClient {
     /// This is only called from `get_feature_config_variables` which is itself is cached with
     /// thread safety in the FeatureHolder.kt and FeatureHolder.swift
     fn record_feature_activation_if_needed(&self, feature_id: &str) {
@@ -1020,6 +1020,83 @@ impl NimbusClient {
         self.metrics_handler.submit_targeting_context();
         Ok(())
     }
+
+    pub fn get_available_firefox_labs(&self) -> Result<Vec<FirefoxLabsMetadata>> {
+        let mut state = self.mutable_state.lock().unwrap();
+        state.update_time_to_now(Utc::now());
+
+        let targeting_helper = NimbusTargetingHelper::with_targeting_attributes(
+            &state.targeting_attributes,
+            self.event_store.clone(),
+            self.gecko_prefs.clone(),
+        );
+
+        self.database_cache.get_available_firefox_labs_metadata(
+            &state.available_randomization_units,
+            &targeting_helper,
+            &self.coenrolling_feature_ids,
+        )
+    }
+
+    pub fn enroll_in_firefox_lab(&self, slug: &str) -> Result<FirefoxLabsEnrollResult> {
+        let feature_conflict = self
+            .database_cache
+            .check_for_feature_conflict(slug, &self.coenrolling_feature_ids)?;
+
+        let db = self.db()?;
+        let mut writer = db.write()?;
+        let result = enroll_in_firefox_lab(db, &mut writer, slug, feature_conflict);
+        let mut state = self.mutable_state.lock().unwrap();
+        self.end_initialize(db, writer, &mut state)?;
+        result
+    }
+
+    pub fn unenroll_from_firefox_lab(&self, slug: &str) -> Result<FirefoxLabsUnenrollResult> {
+        let db = self.db()?;
+        let mut writer = db.write()?;
+        let result = unenroll_from_firefox_lab(db, &mut writer, slug, self.gecko_prefs.as_deref());
+        let mut state = self.mutable_state.lock().unwrap();
+        self.end_initialize(db, writer, &mut state)?;
+        result
+    }
+
+    pub fn unenroll_from_all_firefox_labs(&self) -> Result<Vec<EnrollmentChangeEvent>> {
+        let db = self.db()?;
+        let mut writer = db.write()?;
+        let result = unenroll_from_all_firefox_labs(db, &mut writer, self.gecko_prefs.as_deref());
+        let mut state = self.mutable_state.lock().unwrap();
+        self.end_initialize(db, writer, &mut state)?;
+        result
+    }
+
+    #[cfg(test)]
+    pub fn get_experiment_enrollment(&self, slug: &str) -> Result<Option<ExperimentEnrollment>> {
+        self.database_cache.get_experiment_enrollment(slug)
+    }
+}
+
+pub fn get_active_enrollments<P: AsRef<Path>>(db_path: &P) -> Result<Vec<EnrollmentSlugs>> {
+    let db = Database::open_single(db_path.as_ref(), StoreId::Enrollments)?;
+    let reader = db.read()?;
+    let enrollments: Vec<ExperimentEnrollment> = db.store.collect_all(&reader)?;
+
+    Ok(enrollments
+        .into_iter()
+        .filter_map(|enrollment| {
+            if let EnrollmentStatus::Enrolled {
+                branch: branch_slug,
+                ..
+            } = enrollment.status
+            {
+                Some(EnrollmentSlugs {
+                    slug: enrollment.slug,
+                    branch_slug,
+                })
+            } else {
+                None
+            }
+        })
+        .collect())
 }
 
 pub struct NimbusStringHelper {
@@ -1051,45 +1128,6 @@ impl NimbusStringHelper {
         }
     }
 }
-
-#[cfg(feature = "stateful-uniffi-bindings")]
-uniffi::custom_type!(JsonObject, String, {
-    remote,
-    try_lift: |val| {
-        let json: Value = serde_json::from_str(&val)?;
-
-        match json.as_object() {
-            Some(obj) => Ok(obj.clone()),
-            _ => Err(uniffi::deps::anyhow::anyhow!(
-                "Unexpected JSON-non-object in the bagging area"
-            )),
-        }
-    },
-    lower: |obj| serde_json::Value::Object(obj).to_string(),
-});
-
-#[cfg(feature = "stateful-uniffi-bindings")]
-uniffi::custom_type!(PrefValue, String, {
-    remote,
-    try_lift: |val| {
-        // Raw strings that are not valid JSON (e.g. pref values read directly from Gecko)
-        // should be treated as JSON string values.
-        let json: Value = match serde_json::from_str(&val) {
-            Ok(json) => json,
-            Err(_) => Value::String(val),
-        };
-        let is_valid_pref_type = json.is_string() || json.is_boolean()
-            || (json.is_number() && !json.is_f64()) || json.is_null();
-        if is_valid_pref_type {
-            Ok(json)
-        } else {
-            Err(anyhow::anyhow!(format!("Value {} is not a string, boolean, number, or null, or is a float", json)))
-        }
-    },
-    lower: |val| {
-        val.to_string()
-    }
-});
 
 #[cfg(feature = "stateful-uniffi-bindings")]
 uniffi::include_scaffolding!("nimbus");

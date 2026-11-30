@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { RootBiDiModule } from "chrome://remote/content/webdriver-bidi/modules/RootBiDiModule.sys.mjs";
+import { SessionDataCategory } from "chrome://remote/content/shared/messagehandler/sessiondata/SessionData.sys.mjs";
 
 const lazy = {};
 
@@ -13,6 +14,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
   ContextDescriptorType:
     "chrome://remote/content/shared/messagehandler/MessageHandler.sys.mjs",
   error: "chrome://remote/content/shared/webdriver/Errors.sys.mjs",
+  isBrowsingContextCompatible:
+    "chrome://remote/content/shared/BrowsingContextUtils.sys.mjs",
+  isPrivilegedContext:
+    "chrome://remote/content/shared/BrowsingContextUtils.sys.mjs",
   Log: "chrome://remote/content/shared/Log.sys.mjs",
   NavigableManager: "chrome://remote/content/shared/NavigableManager.sys.mjs",
   pprint: "chrome://remote/content/shared/Format.sys.mjs",
@@ -21,6 +26,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   setDownloadFolderOverrideForBrowsingContext:
     "chrome://remote/content/webdriver-bidi/modules/root/browser.sys.mjs",
   setLocaleOverrideForBrowsingContext:
+    "chrome://remote/content/webdriver-bidi/modules/root/emulation.sys.mjs",
+  setMediaFeaturesOverrideForBrowsingContext:
     "chrome://remote/content/webdriver-bidi/modules/root/emulation.sys.mjs",
   setNetworkConditionsForBrowsingContext:
     "chrome://remote/content/webdriver-bidi/modules/root/emulation.sys.mjs",
@@ -55,15 +62,17 @@ ChromeUtils.defineLazyGetter(lazy, "logger", () =>
 const NULL = Symbol("NULL");
 
 // Apply here only the configurations that will be initialized in the parent process,
-// except from `viewport-override` which is handled separately.
+// except from `device-pixel-ratio-override` and `viewport-override` which are
+// handled separately.
 const CONFIGURATIONS_TO_APPLY = [
-  "download-behavior-override",
-  "locale-override",
-  "network-conditions",
-  "screen-orientation-override",
-  "screen-settings-override",
-  "timezone-override",
-  "user-agent-override",
+  SessionDataCategory.DownloadBehaviorOverride,
+  SessionDataCategory.LocaleOverride,
+  SessionDataCategory.MediaFeaturesOverride,
+  SessionDataCategory.NetworkConditions,
+  SessionDataCategory.ScreenOrientationOverride,
+  SessionDataCategory.ScreenSettingsOverride,
+  SessionDataCategory.TimezoneOverride,
+  SessionDataCategory.UserAgentOverride,
 ];
 
 /**
@@ -95,11 +104,11 @@ class _ConfigurationModule extends RootBiDiModule {
         [lazy.ContextDescriptorType.UserContext]: null,
       };
 
-      // User agent override also supports a global setting.
-      // see https://www.w3.org/TR/webdriver-bidi/#command-emulation-setUserAgentOverride.
+      // Add storage for configurations which support a global override.
       if (
-        configuration === "user-agent-override" ||
-        configuration === "download-behavior-override"
+        configuration === SessionDataCategory.UserAgentOverride ||
+        configuration === SessionDataCategory.DownloadBehaviorOverride ||
+        configuration === SessionDataCategory.MediaFeaturesOverride
       ) {
         this.#configurationMap[configuration][lazy.ContextDescriptorType.All] =
           null;
@@ -126,26 +135,21 @@ class _ConfigurationModule extends RootBiDiModule {
 
       const sessionData = this.messageHandler.sessionData.getSessionData(
         "_configuration",
-        "viewport-override",
+        SessionDataCategory.ViewportOverride,
         {
           type: lazy.ContextDescriptorType.UserContext,
           id: userContextId === null ? 0 : parseInt(userContextId),
         }
       );
 
-      if (!sessionData.length) {
+      // setViewport replaces the previous item, so there is at most one item
+      // per user context. Its value is null if the viewport was reset.
+      const viewport = sessionData[0]?.value;
+      if (!viewport) {
         return;
       }
 
-      const lastViewportItem = sessionData.findLast(
-        item => item.value.viewport !== undefined
-      );
-
-      if (!lastViewportItem || !lastViewportItem.value.viewport) {
-        return;
-      }
-
-      const { height, width } = lastViewportItem.value.viewport;
+      const { height, width } = viewport;
       subject.style.setProperty("height", height + "px");
       subject.style.setProperty("width", width + "px");
 
@@ -215,15 +219,13 @@ class _ConfigurationModule extends RootBiDiModule {
     for (const { category, contextDescriptor, value } of sessionDataItems) {
       if (
         !CONFIGURATIONS_TO_APPLY.includes(category) &&
-        category !== "viewport-override"
+        category !== SessionDataCategory.DevicePixelRatioOverride
       ) {
         continue;
       }
 
-      if (category === "viewport-override") {
-        if (value.devicePixelRatio !== undefined) {
-          devicePixelRatioOverride = value.devicePixelRatio;
-        }
+      if (category === SessionDataCategory.DevicePixelRatioOverride) {
+        devicePixelRatioOverride = value;
       } else {
         configurationMap[category][contextDescriptor.type] = value;
       }
@@ -241,7 +243,7 @@ class _ConfigurationModule extends RootBiDiModule {
     // Now from these items we have to choose the one that would take precedence.
     // The order is the user context item supersedes the global one, and the browsing context supersedes the user context item.
     const downloadBehaviorOverride = this.#findCorrectConfigurationValue(
-      configurationMap["download-behavior-override"],
+      configurationMap[SessionDataCategory.DownloadBehaviorOverride],
       "object"
     );
     if (downloadBehaviorOverride !== null) {
@@ -252,7 +254,7 @@ class _ConfigurationModule extends RootBiDiModule {
     }
 
     const localeOverride = this.#findCorrectConfigurationValue(
-      configurationMap["locale-override"],
+      configurationMap[SessionDataCategory.LocaleOverride],
       "string"
     );
     if (localeOverride !== null) {
@@ -262,8 +264,19 @@ class _ConfigurationModule extends RootBiDiModule {
       });
     }
 
+    const mediaFeaturesOverride = this.#findCorrectConfigurationValue(
+      configurationMap[SessionDataCategory.MediaFeaturesOverride],
+      "object"
+    );
+    if (mediaFeaturesOverride !== null) {
+      lazy.setMediaFeaturesOverrideForBrowsingContext({
+        context: browsingContext,
+        value: mediaFeaturesOverride,
+      });
+    }
+
     const networkConditions = this.#findCorrectConfigurationValue(
-      configurationMap["network-conditions"],
+      configurationMap[SessionDataCategory.NetworkConditions],
       "object"
     );
     if (networkConditions !== null) {
@@ -274,7 +287,7 @@ class _ConfigurationModule extends RootBiDiModule {
     }
 
     const screenOrientationOverride = this.#findCorrectConfigurationValue(
-      configurationMap["screen-orientation-override"],
+      configurationMap[SessionDataCategory.ScreenOrientationOverride],
       "object"
     );
     if (screenOrientationOverride !== null) {
@@ -285,7 +298,7 @@ class _ConfigurationModule extends RootBiDiModule {
     }
 
     const screenSettingsOverride = this.#findCorrectConfigurationValue(
-      configurationMap["screen-settings-override"],
+      configurationMap[SessionDataCategory.ScreenSettingsOverride],
       "object"
     );
     if (screenSettingsOverride !== null) {
@@ -296,7 +309,7 @@ class _ConfigurationModule extends RootBiDiModule {
     }
 
     const timezoneOverride = this.#findCorrectConfigurationValue(
-      configurationMap["timezone-override"],
+      configurationMap[SessionDataCategory.TimezoneOverride],
       "string"
     );
     if (timezoneOverride !== null) {
@@ -307,7 +320,7 @@ class _ConfigurationModule extends RootBiDiModule {
     }
 
     const userAgentOverride = this.#findCorrectConfigurationValue(
-      configurationMap["user-agent-override"],
+      configurationMap[SessionDataCategory.UserAgentOverride],
       "string"
     );
     if (userAgentOverride !== null) {
@@ -332,6 +345,8 @@ class _ConfigurationModule extends RootBiDiModule {
    * @param {bool} options.async
    * @param {string} options.category
    * @param {Array<string>|null} options.contextIds
+   * @param {string} [options.moduleName="_configuration"]
+   *     The module name to use when writing session data.
    * @param {boolean} options.supportsGlobalConfiguration
    * @param {*} options.resetValue
    * @param {Array<string>|null} options.userContextIds
@@ -342,6 +357,7 @@ class _ConfigurationModule extends RootBiDiModule {
       async: isAsync,
       category,
       contextIds = NULL,
+      moduleName = "_configuration",
       resetValue,
       supportsGlobalConfiguration,
       userContextIds = NULL,
@@ -369,6 +385,7 @@ class _ConfigurationModule extends RootBiDiModule {
       category,
       hasContextConfiguration,
       hasGlobalConfiguration,
+      moduleName,
       navigables,
       resetValue,
       userContexts,
@@ -444,21 +461,23 @@ class _ConfigurationModule extends RootBiDiModule {
 
   #applyConfigurationForCategory(category, commandArgs) {
     switch (category) {
-      case "download-behavior-override":
+      case SessionDataCategory.DownloadBehaviorOverride:
         return lazy.setDownloadFolderOverrideForBrowsingContext(commandArgs);
-      case "geolocation-override":
+      case SessionDataCategory.GeolocationOverride:
         return this.#applyGeolocationOverride(commandArgs);
-      case "locale-override":
+      case SessionDataCategory.LocaleOverride:
         return this.#applyLocaleOverride(commandArgs);
-      case "network-conditions":
+      case SessionDataCategory.MediaFeaturesOverride:
+        return this.#applyMediaFeaturesOverride(commandArgs);
+      case SessionDataCategory.NetworkConditions:
         return lazy.setNetworkConditionsForBrowsingContext(commandArgs);
-      case "screen-orientation-override":
+      case SessionDataCategory.ScreenOrientationOverride:
         return lazy.setScreenOrientationOverrideForBrowsingContext(commandArgs);
-      case "screen-settings-override":
+      case SessionDataCategory.ScreenSettingsOverride:
         return lazy.setScreenSettingsOverrideForBrowsingContext(commandArgs);
-      case "timezone-override":
+      case SessionDataCategory.TimezoneOverride:
         return this.#applyTimezoneOverride(commandArgs);
-      case "user-agent-override":
+      case SessionDataCategory.UserAgentOverride:
         return lazy.setUserAgentOverrideForBrowsingContext(commandArgs);
       default:
         return undefined;
@@ -506,6 +525,40 @@ class _ConfigurationModule extends RootBiDiModule {
     });
   }
 
+  async #applyMediaFeaturesOverride(options) {
+    lazy.setMediaFeaturesOverrideForBrowsingContext(options);
+
+    // Flush ancestors first so descendants receive their embedder's color scheme.
+    for (const context of options.context.getAllBrowsingContextsInSubtree()) {
+      if (
+        context.isDiscarded ||
+        !lazy.isBrowsingContextCompatible(context) ||
+        lazy.isPrivilegedContext(context)
+      ) {
+        continue;
+      }
+
+      try {
+        await this.messageHandler.handleCommand({
+          moduleName: "emulation",
+          commandName: "_flushMediaFeatures",
+          destination: {
+            type: lazy.WindowGlobalMessageHandler.type,
+            id: context.id,
+          },
+          retryOnAbort: true,
+        });
+      } catch (e) {
+        if (
+          e.name !== "DiscardedBrowsingContextError" ||
+          !context.isDiscarded
+        ) {
+          throw e;
+        }
+      }
+    }
+  }
+
   async #applyTimezoneOverride(options) {
     const { context, value } = options;
 
@@ -533,6 +586,7 @@ class _ConfigurationModule extends RootBiDiModule {
       hasContextConfiguration,
       hasGlobalConfiguration,
       hasUserContextConfiguration,
+      moduleName,
       navigables,
       resetValue,
       userContexts,
@@ -545,7 +599,7 @@ class _ConfigurationModule extends RootBiDiModule {
       for (const userContext of userContexts) {
         sessionDataItems.push(
           ...this.messageHandler.sessionData.generateSessionDataItemUpdate(
-            "_configuration",
+            moduleName,
             category,
             {
               type: lazy.ContextDescriptorType.UserContext,
@@ -560,7 +614,7 @@ class _ConfigurationModule extends RootBiDiModule {
       for (const navigable of navigables) {
         sessionDataItems.push(
           ...this.messageHandler.sessionData.generateSessionDataItemUpdate(
-            "_configuration",
+            moduleName,
             category,
             {
               type: lazy.ContextDescriptorType.TopBrowsingContext,
@@ -574,7 +628,7 @@ class _ConfigurationModule extends RootBiDiModule {
     } else if (hasGlobalConfiguration) {
       sessionDataItems.push(
         ...this.messageHandler.sessionData.generateSessionDataItemUpdate(
-          "_configuration",
+          moduleName,
           category,
           {
             type: lazy.ContextDescriptorType.All,
@@ -654,14 +708,7 @@ class _ConfigurationModule extends RootBiDiModule {
           lazy.pprint`Expected elements of "userContexts" to be a string, got ${userContextId}`
         );
 
-        const internalId =
-          lazy.UserContextManager.getInternalIdById(userContextId);
-
-        if (internalId === null) {
-          throw new lazy.error.NoSuchUserContextError(
-            `User context with id: ${userContextId} doesn't exist`
-          );
-        }
+        const internalId = this._getUserContextInternalId(userContextId);
 
         userContexts.add(internalId);
 

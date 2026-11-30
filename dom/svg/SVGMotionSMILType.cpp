@@ -198,20 +198,7 @@ bool SVGMotionSMILType::IsEqual(const SMILValue& aLeft,
   const MotionSegmentArray& leftArr = ExtractMotionSegmentArray(aLeft);
   const MotionSegmentArray& rightArr = ExtractMotionSegmentArray(aRight);
 
-  // If array-lengths don't match, we're trivially non-equal.
-  if (leftArr.Length() != rightArr.Length()) {
-    return false;
-  }
-
-  // Array-lengths match -- check each array-entry for equality.
-  uint32_t length = leftArr.Length();  // == rightArr->Length(), if we get here
-  for (uint32_t i = 0; i < length; ++i) {
-    if (leftArr[i] != rightArr[i]) {
-      return false;
-    }
-  }
-
-  return true;  // If we get here, we found no differences.
+  return leftArr == rightArr;
 }
 
 // Helper method for Add & CreateMatrix
@@ -226,7 +213,10 @@ inline static void GetAngleAndPointAtDistance(
   } else {
     Point tangent;  // Unit vector tangent to the point we find.
     aPoint = aPath->ComputePointAtLength(aDistance, &tangent);
-    float tangentAngle = atan2(tangent.y, tangent.x);
+    // The tangent of a zero-length path is undefined, so rotate="auto" must not
+    // fall back to the angle of the position vector.
+    float tangentAngle =
+        aPath->ComputeLength() == 0.f ? 0.f : atan2(tangent.y, tangent.x);
     if (aRotateType == RotateType::Auto) {
       aRotateAngle = tangentAngle;
     } else {
@@ -328,23 +318,15 @@ nsresult SVGMotionSMILType::ComputeDistance(const SMILValue& aFrom,
     const PathPointParams& toParams = to.mU.mPathPointParams;
     MOZ_ASSERT(fromParams.mPath == toParams.mPath,
                "Interpolation endpoints should be from same path");
-    aDistance = std::fabs(toParams.mDistToPoint - fromParams.mDistToPoint);
+    aDistance = std::abs(toParams.mDistToPoint - fromParams.mDistToPoint);
   } else {
     const TranslationParams& fromParams = from.mU.mTranslationParams;
     const TranslationParams& toParams = to.mU.mTranslationParams;
-    float dX = toParams.mX - fromParams.mX;
-    float dY = toParams.mY - fromParams.mY;
-    aDistance = NS_hypot(dX, dY);
+    aDistance =
+        NS_hypot(toParams.mX - fromParams.mX, toParams.mY - fromParams.mY);
   }
 
   return NS_OK;
-}
-
-// Helper method for Interpolate()
-static inline float InterpolateFloat(const float& aStartFlt,
-                                     const float& aEndFlt,
-                                     const double& aUnitDistance) {
-  return aStartFlt + aUnitDistance * (aEndFlt - aStartFlt);
 }
 
 nsresult SVGMotionSMILType::Interpolate(const SMILValue& aStartVal,
@@ -407,7 +389,7 @@ nsresult SVGMotionSMILType::Interpolate(const SMILValue& aStartVal,
 
   // Get the interpolated distance along our path.
   float resultDist =
-      InterpolateFloat(startDist, endParams.mDistToPoint, aUnitDistance);
+      std::lerp(startDist, endParams.mDistToPoint, aUnitDistance);
 
   // Construct the intermediate result segment, and put it in our outparam.
   // AppendElement has guaranteed success here, since InitValue() allocates
@@ -422,20 +404,19 @@ nsresult SVGMotionSMILType::Interpolate(const SMILValue& aStartVal,
   const MotionSegmentArray& arr = ExtractMotionSegmentArray(aSMILVal);
 
   gfx::Matrix matrix;
-  uint32_t length = arr.Length();
-  for (uint32_t i = 0; i < length; i++) {
-    Point point;                              // initialized below
-    float rotateAngle = arr[i].mRotateAngle;  // might get updated below
-    if (arr[i].mSegmentType == SegmentType::Translation) {
-      point.x = arr[i].mU.mTranslationParams.mX;
-      point.y = arr[i].mU.mTranslationParams.mY;
-      MOZ_ASSERT(arr[i].mRotateType == RotateType::Explicit,
+  for (const auto& value : arr) {
+    Point point;                             // initialized below
+    float rotateAngle = value.mRotateAngle;  // might get updated below
+    if (value.mSegmentType == SegmentType::Translation) {
+      point.x = value.mU.mTranslationParams.mX;
+      point.y = value.mU.mTranslationParams.mY;
+      MOZ_ASSERT(value.mRotateType == RotateType::Explicit,
                  "'auto'/'auto-reverse' should have been converted to "
                  "explicit angles when we generated this translation");
     } else {
-      GetAngleAndPointAtDistance(arr[i].mU.mPathPointParams.mPath,
-                                 arr[i].mU.mPathPointParams.mDistToPoint,
-                                 arr[i].mRotateType, rotateAngle, point);
+      GetAngleAndPointAtDistance(value.mU.mPathPointParams.mPath,
+                                 value.mU.mPathPointParams.mDistToPoint,
+                                 value.mRotateType, rotateAngle, point);
     }
     matrix.PreTranslate(point.x, point.y);
     matrix.PreRotate(rotateAngle);

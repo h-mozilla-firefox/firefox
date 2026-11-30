@@ -66,8 +66,7 @@ this.pkcs11 = class extends ExtensionAPI {
         }
         if (
           manifestLib !== ctypes.libraryName("nssckbi") &&
-          manifestLib !== ctypes.libraryName("osclientcerts") &&
-          manifestLib !== ctypes.libraryName("ipcclientcerts")
+          manifestLib !== ctypes.libraryName("osclientcerts")
         ) {
           return hostInfo.manifest;
         }
@@ -164,19 +163,22 @@ this.pkcs11 = class extends ExtensionAPI {
           }
           let rv = [];
           for (let slot of module.slots) {
-            let token = slot.getToken();
             let slotobj = {
               name: slot.name,
               token: null,
             };
-            if (slot.status != 1 /* SLOT_NOT_PRESENT */) {
+            if (
+              slot.status != Ci.nsIPKCS11Slot.SLOT_DISABLED &&
+              slot.status != Ci.nsIPKCS11Slot.SLOT_NOT_PRESENT
+            ) {
+              let token = slot.getToken();
               slotobj.token = {
                 name: token.tokenName,
                 manufacturer: token.tokenManID,
                 HWVersion: token.tokenHWVersion,
                 FWVersion: token.tokenFWVersion,
                 serial: token.tokenSerialNumber,
-                isLoggedIn: token.isLoggedIn(),
+                isLoggedIn: token.isLoggedIn,
               };
             }
             rv.push(slotobj);

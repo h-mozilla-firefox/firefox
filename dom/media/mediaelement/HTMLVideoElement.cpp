@@ -6,6 +6,7 @@
 
 #include "mozilla/AppShutdown.h"
 #include "mozilla/AsyncEventDispatcher.h"
+#include "mozilla/dom/BrowserChild.h"
 #include "mozilla/dom/HTMLVideoElementBinding.h"
 #ifdef MOZ_WEBRTC
 #  include "mozilla/dom/RTCStatsReport.h"
@@ -23,6 +24,13 @@
 #include "mozilla/Preferences.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/dom/Performance.h"
+#include "mozilla/dom/PermissionsPolicyUtils.h"
+#include "mozilla/dom/PictureInPictureEvent.h"
+#include "mozilla/dom/PictureInPictureEventBinding.h"
+#include "mozilla/dom/PictureInPictureService.h"
+#include "mozilla/dom/PictureInPictureWindow.h"
+#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/TimeRanges.h"
 #include "mozilla/dom/VideoPlaybackQuality.h"
 #include "mozilla/dom/VideoStreamTrack.h"
@@ -41,12 +49,12 @@
 #include "prlock.h"
 
 extern mozilla::LazyLogModule gMediaElementLog;
-#define LOG(msg, ...)                        \
-  MOZ_LOG(gMediaElementLog, LogLevel::Debug, \
-          ("HTMLVideoElement=%p, " msg, this, ##__VA_ARGS__))
+#define LOG(msg, ...)                                                         \
+  MOZ_LOG_FMT(gMediaElementLog, LogLevel::Debug, "HTMLVideoElement={}, " msg, \
+              fmt::ptr(this), ##__VA_ARGS__)
 
 nsGenericHTMLElement* NS_NewHTMLVideoElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo,
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo,
     mozilla::dom::FromParser aFromParser) {
   RefPtr<mozilla::dom::NodeInfo> nodeInfo(aNodeInfo);
   auto* nim = nodeInfo->NodeInfoManager();
@@ -117,8 +125,8 @@ nsresult HTMLVideoElement::CopyInnerTo(Element* aDest) {
     // output buffers from a decoder while print preview is open.
     RefPtr<gfx::DataSourceSurface> dstSurface(CopyImage(images[0].mImage));
     if (!dstSurface) {
-      MOZ_LOG(gMediaElementLog, LogLevel::Error,
-              ("failed to copy video image"));
+      MOZ_LOG_FMT(gMediaElementLog, LogLevel::Error,
+                  "failed to copy video image");
       return rv;
     }
     RefPtr<layers::SourceSurfaceImage> dstImage =
@@ -141,6 +149,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(HTMLVideoElement)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mVisualCloneTarget)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mVisualCloneTargetPromise)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mVisualCloneSource)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mPictureInPictureWindow)
   tmp->mSecondaryVideoOutput = nullptr;
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END_INHERITED(HTMLMediaElement)
 
@@ -150,9 +159,10 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INHERITED(HTMLVideoElement,
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mVisualCloneTarget)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mVisualCloneTargetPromise)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mVisualCloneSource)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mPictureInPictureWindow)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
-HTMLVideoElement::HTMLVideoElement(already_AddRefed<NodeInfo>&& aNodeInfo)
+HTMLVideoElement::HTMLVideoElement(already_AddRefed<NodeInfo> aNodeInfo)
     : HTMLMediaElement(std::move(aNodeInfo)),
       mVideoWatchManager(this, AbstractThread::MainThread()) {
   DecoderDoctorLogger::LogConstruction(this);
@@ -163,13 +173,14 @@ HTMLVideoElement::~HTMLVideoElement() {
   DecoderDoctorLogger::LogDestruction(this);
 }
 
-void HTMLVideoElement::UpdateMediaSize(const nsIntSize& aSize) {
-  HTMLMediaElement::UpdateMediaSize(aSize);
+void HTMLVideoElement::UpdateMediaSize(const nsIntSize& aSize,
+                                       VideoRotation aRotation) {
+  HTMLMediaElement::UpdateMediaSize(aSize, aRotation);
   // If we have a clone target, we should update its size as well.
   if (mVisualCloneTarget) {
     Maybe<nsIntSize> newSize = Some(aSize);
     mVisualCloneTarget->Invalidate(ImageSizeChanged::Yes, newSize,
-                                   ForceInvalidate::Yes);
+                                   Some(aRotation), ForceInvalidate::Yes);
   }
 }
 
@@ -203,9 +214,10 @@ Maybe<CSSIntSize> HTMLVideoElement::GetVideoSize() const {
 
 void HTMLVideoElement::Invalidate(ImageSizeChanged aImageSizeChanged,
                                   const Maybe<nsIntSize>& aNewIntrinsicSize,
+                                  const Maybe<VideoRotation>& aNewRotation,
                                   ForceInvalidate aForceInvalidate) {
   HTMLMediaElement::Invalidate(aImageSizeChanged, aNewIntrinsicSize,
-                               aForceInvalidate);
+                               aNewRotation, aForceInvalidate);
   if (mVisualCloneTarget) {
     VideoFrameContainer* container =
         mVisualCloneTarget->GetVideoFrameContainer();
@@ -237,14 +249,30 @@ bool HTMLVideoElement::ParseAttribute(int32_t aNamespaceID, nsAtom* aAttribute,
                                           aMaybeScriptedPrincipal, aResult);
 }
 
+void HTMLVideoElement::AfterSetAttr(int32_t aNameSpaceID, nsAtom* aName,
+                                    const nsAttrValue* aValue,
+                                    const nsAttrValue* aOldValue,
+                                    nsIPrincipal* aMaybeScriptedPrincipal,
+                                    bool aNotify) {
+  if (aNameSpaceID == kNameSpaceID_None &&
+      aName == nsGkAtoms::disablepictureinpicture && aValue) {
+    if (OwnerDoc()->GetPictureInPictureElementInternal() == this) {
+      PictureInPictureService::DispatchExitPictureInPictureRunnable(
+          /* aPromise */ nullptr, this);
+    }
+  }
+
+  HTMLMediaElement::AfterSetAttr(aNameSpaceID, aName, aValue, aOldValue,
+                                 aMaybeScriptedPrincipal, aNotify);
+}
+
 void HTMLVideoElement::MapAttributesIntoRule(
     MappedDeclarationsBuilder& aBuilder) {
   MapImageSizeAttributesInto(aBuilder, MapAspectRatio::Yes);
   MapCommonAttributesInto(aBuilder);
 }
 
-NS_IMETHODIMP_(bool)
-HTMLVideoElement::IsAttributeMapped(const nsAtom* aAttribute) const {
+bool HTMLVideoElement::IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const {
   static const MappedAttributeEntry attributes[] = {
       {nsGkAtoms::width}, {nsGkAtoms::height}, {nullptr}};
 
@@ -260,8 +288,8 @@ nsMapRuleToAttributesFunc HTMLVideoElement::GetAttributeMappingFunction()
 }
 
 void HTMLVideoElement::UnbindFromTree(UnbindContext& aContext) {
-  if (mVisualCloneSource) {
-    mVisualCloneSource->EndCloningVisually();
+  if (const RefPtr<HTMLVideoElement> visualCloneSource = mVisualCloneSource) {
+    visualCloneSource->EndCloningVisually();
   } else if (mVisualCloneTarget) {
     AsyncEventDispatcher::RunDOMEventWhenSafe(
         *this, u"MozStopPictureInPicture"_ns, CanBubble::eNo,
@@ -288,7 +316,7 @@ bool HTMLVideoElement::IsInteractiveHTMLContent() const {
          HTMLMediaElement::IsInteractiveHTMLContent();
 }
 
-gfx::IntSize HTMLVideoElement::GetVideoIntrinsicDimensions() {
+gfx::IntSize HTMLVideoElement::GetVideoIntrinsicDimensions() const {
   const auto& sz = mMediaInfo.mVideo.mDisplay;
 
   // Prefer the size of the container as it's more up to date.
@@ -297,7 +325,7 @@ gfx::IntSize HTMLVideoElement::GetVideoIntrinsicDimensions() {
       .valueOr(sz);
 }
 
-uint32_t HTMLVideoElement::VideoWidth() {
+uint32_t HTMLVideoElement::VideoWidth() const {
   if (!HasVideo()) {
     return 0;
   }
@@ -309,7 +337,7 @@ uint32_t HTMLVideoElement::VideoWidth() {
   return size.width;
 }
 
-uint32_t HTMLVideoElement::VideoHeight() {
+uint32_t HTMLVideoElement::VideoHeight() const {
   if (!HasVideo()) {
     return 0;
   }
@@ -517,14 +545,9 @@ void HTMLVideoElement::ReleaseVideoWakeLockIfExists() {
 bool HTMLVideoElement::SetVisualCloneTarget(
     RefPtr<HTMLVideoElement> aVisualCloneTarget,
     RefPtr<Promise> aVisualCloneTargetPromise) {
-  MOZ_DIAGNOSTIC_ASSERT(
-      !aVisualCloneTarget || aVisualCloneTarget->IsInComposedDoc(),
-      "Can't set the clone target to a disconnected video "
-      "element.");
   MOZ_DIAGNOSTIC_ASSERT(!mVisualCloneSource,
                         "Can't clone a video element that is already a clone.");
-  if (!aVisualCloneTarget ||
-      (aVisualCloneTarget->IsInComposedDoc() && !mVisualCloneSource)) {
+  if (!aVisualCloneTarget || !mVisualCloneSource) {
     mVisualCloneTarget = std::move(aVisualCloneTarget);
     mVisualCloneTargetPromise = std::move(aVisualCloneTargetPromise);
     return true;
@@ -534,15 +557,10 @@ bool HTMLVideoElement::SetVisualCloneTarget(
 
 bool HTMLVideoElement::SetVisualCloneSource(
     RefPtr<HTMLVideoElement> aVisualCloneSource) {
-  MOZ_DIAGNOSTIC_ASSERT(
-      !aVisualCloneSource || aVisualCloneSource->IsInComposedDoc(),
-      "Can't set the clone source to a disconnected video "
-      "element.");
   MOZ_DIAGNOSTIC_ASSERT(!mVisualCloneTarget,
                         "Can't clone a video element that is already a "
                         "clone.");
-  if (!aVisualCloneSource ||
-      (aVisualCloneSource->IsInComposedDoc() && !mVisualCloneTarget)) {
+  if (!aVisualCloneSource || !mVisualCloneTarget) {
     mVisualCloneSource = std::move(aVisualCloneSource);
     return true;
   }
@@ -592,10 +610,10 @@ double HTMLVideoElement::TotalPlayTime() const {
       total += end - begin;
     }
 
-    if (mCurrentPlayRangeStart != -1.0) {
+    if (mCurrentPlayRangeStart) {
       double now = CurrentTime();
-      if (mCurrentPlayRangeStart != now) {
-        total += now - mCurrentPlayRangeStart;
+      if (mCurrentPlayRangeStart.value() != now) {
+        total += now - mCurrentPlayRangeStart.value();
       }
     }
   }
@@ -605,11 +623,9 @@ double HTMLVideoElement::TotalPlayTime() const {
 
 already_AddRefed<Promise> HTMLVideoElement::CloneElementVisually(
     HTMLVideoElement& aTargetVideo, ErrorResult& aRv) {
-  MOZ_ASSERT(IsInComposedDoc(),
-             "Can't clone a video that's not bound to a DOM tree.");
   MOZ_ASSERT(aTargetVideo.IsInComposedDoc(),
              "Can't clone to a video that's not bound to a DOM tree.");
-  if (!IsInComposedDoc() || !aTargetVideo.IsInComposedDoc()) {
+  if (!aTargetVideo.IsInComposedDoc()) {
     aRv.Throw(NS_ERROR_UNEXPECTED);
     return nullptr;
   }
@@ -651,7 +667,8 @@ already_AddRefed<Promise> HTMLVideoElement::CloneElementVisually(
   aTargetVideo.SetMediaInfo(mMediaInfo);
 
   if (IsInComposedDoc() && !StaticPrefs::media_cloneElementVisually_testing()) {
-    NotifyUAWidgetSetupOrChange();
+    const nsAutoScriptBlocker scriptBlocker;
+    AddScriptRunnerToNotifyUAWidgetSetupOrChange();
   }
 
   MaybeBeginCloningVisually();
@@ -711,9 +728,13 @@ void HTMLVideoElement::EndCloningVisually() {
 
   UpdateMediaControlAfterPictureInPictureModeChanged();
 
-  if (IsInComposedDoc() && !StaticPrefs::media_cloneElementVisually_testing()) {
-    NotifyUAWidgetSetupOrChange();
+  if (IsInComposedDoc() && OwnerDoc()->IsCurrentActiveDocument() &&
+      !StaticPrefs::media_cloneElementVisually_testing()) {
+    const nsAutoScriptBlocker scriptBlocker;
+    AddScriptRunnerToNotifyUAWidgetSetupOrChange();
   }
+
+  ClosePictureInPictureWindowAndFireEvent();
 }
 
 void HTMLVideoElement::OnSecondaryVideoContainerInstalled(
@@ -742,45 +763,50 @@ void HTMLVideoElement::OnSecondaryVideoOutputFirstFrameRendered() {
       mVisualCloneTarget->GetVideoFrameContainer());
 }
 
-void HTMLVideoElement::OnVisibilityChange(Visibility aNewVisibility) {
-  HTMLMediaElement::OnVisibilityChange(aNewVisibility);
-
+void HTMLVideoElement::UpdateAutoplayAfterVisibilityChange(bool aSync) {
   // See the alternative part after step 4, but we only pause/resume invisible
   // autoplay for non-audible video, which is different from the spec. This
   // behavior seems aiming to reduce the power consumption without interering
   // users, and Chrome and Safari also chose to do that only for non-audible
   // video, so we want to match them in order to reduce webcompat issue.
   // https://html.spec.whatwg.org/multipage/media.html#ready-states:eligible-for-autoplay-2
-  if (!HasAttr(nsGkAtoms::autoplay) || IsAudible()) {
+  if (!HasAttr(nsGkAtoms::autoplay) || IsAudible() ||
+      mVisibilityState == Visibility::Untracked) {
     return;
   }
-
-  if (aNewVisibility == Visibility::ApproximatelyVisible && mPaused &&
-      IsEligibleForAutoplay() && AllowedToPlay()) {
-    LOG("resume invisible paused autoplay video");
-    RunAutoplay();
+  const bool visible = mVisibilityState == Visibility::ApproximatelyVisible;
+  if (visible) {
+    if (!IsEligibleForAutoplay() || !AllowedToPlay()) {
+      return;
+    }
+    if (aSync) {
+      LOG("resume invisible paused autoplay video");
+      RunAutoplay();
+      return;
+    }
+  } else {
+    // Pip can keep playing even if invisible.
+    if (IsCloningElementVisually() || !mCanAutoplayFlag) {
+      return;
+    }
+    if (aSync) {
+      LOG("pause non-audible autoplay video when it's invisible");
+      PauseInternal();
+      mCanAutoplayFlag = true;
+      return;
+    }
   }
 
-  // We need to consider the Pip window as well, which won't reflect in the
-  // visibility event.
-  if ((aNewVisibility == Visibility::ApproximatelyNonVisible &&
-       !IsCloningElementVisually()) &&
-      mCanAutoplayFlag) {
-    // Defer pausing the element to avoid changing the element state during the
-    // style refresh.
-    NS_DispatchToMainThread(NS_NewRunnableFunction(
-        __func__, [self = RefPtr<HTMLMediaElement>(this), this] {
-          // https://html.spec.whatwg.org/multipage/media.html#ready-states:intersect-the-viewport-3
-          if (mVisibilityState != Visibility::ApproximatelyNonVisible ||
-              !mCanAutoplayFlag) {
-            return;
-          }
-          LOG("pause non-audible autoplay video when it's invisible");
-          PauseInternal();
-          mCanAutoplayFlag = true;
-        }));
-    return;
-  }
+  MOZ_ASSERT(!aSync);
+  NS_DispatchToMainThread(NewRunnableMethod<bool>(
+      "HTMLVideoElement::UpdateAutoplayAfterVisibilityChange", this,
+      &HTMLVideoElement::UpdateAutoplayAfterVisibilityChange,
+      /* aSync = */ true));
+}
+
+void HTMLVideoElement::OnVisibilityChange(Visibility aNewVisibility) {
+  HTMLMediaElement::OnVisibilityChange(aNewVisibility);
+  UpdateAutoplayAfterVisibilityChange(/* aSync = */ false);
 }
 
 void HTMLVideoElement::ResetState() {
@@ -973,6 +999,135 @@ void HTMLVideoElement::CancelVideoFrameCallback(uint32_t aHandle) {
   if (mVideoFrameRequestManager.Cancel(aHandle) && !HasPendingCallbacks()) {
     NotifyDecoderActivityChanges();
   }
+}
+
+void HTMLVideoElement::ClosePictureInPictureWindowAndFireEvent() {
+  // If this is not GetPictureInPictureElementInternal, then
+  // we did cloned this video using our native feature.
+  if (OwnerDoc()->GetPictureInPictureElementInternal() != this) {
+    return;
+  }
+
+  // TODO: address PIP spec. so that "Unset pictureInPictureElement" is done
+  // before firing event as this can trigger script to run.
+  // https://w3c.github.io/picture-in-picture/#exit-pip
+  // 4. Unset pictureInPictureElement.
+  OwnerDoc()->SetPictureInPictureElement(nullptr);
+  if (RefPtr<PictureInPictureWindow> pipWindow =
+          std::move(mPictureInPictureWindow)) {
+    pipWindow->Close();
+  }
+}
+
+// https://w3c.github.io/picture-in-picture/#dom-htmlvideoelement-requestpictureinpicture
+already_AddRefed<Promise> HTMLVideoElement::RequestPictureInPicture(
+    ErrorResult& aRv) {
+  PictureInPictureService::EnsureInit();
+  // 9. Let p be a new promise created in this’s relevant realm.
+  RefPtr<Promise> p = Promise::Create(GetRelevantGlobal(), aRv);
+  if (!p) {
+    return nullptr;
+  }
+
+  // 1. If Picture-in-Picture support is false, return a promise rejected with
+  // NotSupportedError DOMException.
+  if (!PictureInPictureWindow::PictureInPictureEnabled()) {
+    p->MaybeRejectWithNotSupportedError("Picture-In-Picture is not enabled");
+    return p.forget();
+  }
+
+  // 2. If this’s node document is not allowed to use the policy-controlled
+  // feature named "picture-in-picture", reject p with a SecurityError
+  // exception and return p.
+  if (!PermissionsPolicyUtils::IsFeatureAllowed(OwnerDoc(),
+                                                u"picture-in-picture"_ns)) {
+    p->MaybeRejectWithSecurityError(
+        "Permissions policy: picture-in-picture not allowed");
+    return p.forget();
+  }
+
+  // 3. If this’s readyState attribute is HAVE_NOTHING, reject p with an
+  // InvalidStateError exception and return p.
+  if (ReadyState() == HTMLMediaElement_Binding::HAVE_NOTHING) {
+    p->MaybeRejectWithInvalidStateError("Video readyState is HAVE_NOTHING");
+    return p.forget();
+  }
+
+  // 4. If this has no video track, reject p with an InvalidStateError
+  // exception and return p.
+  if (!HasVideo()) {
+    p->MaybeRejectWithInvalidStateError("Video element has no video track");
+    return p.forget();
+  }
+
+  // 5. If this’s disablePictureInPicture is true, the user agent MAY reject p
+  // with an InvalidStateError exception and return p.
+  if (DisablePictureInPicture()) {
+    p->MaybeRejectWithInvalidStateError(
+        "Picture-in-Picture is disabled on this video");
+    return p.forget();
+  }
+
+  // 6. If pictureInPictureElement is null:
+  // 6.1. If this’s relevant global object does not have a transient
+  // activation reject p with a NotAllowedError exception and return p.
+  // 6.2. Consume user activation given this’s relevant global object.
+  Document* doc = OwnerDoc();
+  const Element* pictureInPictureElement =
+      doc->GetPictureInPictureElementInternal();
+  if (!pictureInPictureElement &&
+      !doc->ConsumeTransientUserGestureActivation()) {
+    p->MaybeRejectWithNotAllowedError(
+        "Picture-in-Picture requires user activation");
+    return p.forget();
+  }
+
+  // 7. If this is pictureInPictureElement:
+  if (this == pictureInPictureElement) {
+    // 1. Return a promise resolved with with the Picture-in-Picture window
+    // associated with pictureInPictureElement.
+    auto pipWindow = mPictureInPictureWindow;
+    p->MaybeResolve(pipWindow);
+    return p.forget();
+  }
+
+  // 8. Let global be this’s relevant global object.
+  // 9. Return promise, and run the remaining steps in parallel:
+  NS_DispatchToMainThread(NS_NewRunnableFunction(
+      __func__, [promise = RefPtr{p},
+                 video = RefPtr{this}]() MOZ_CAN_RUN_SCRIPT_BOUNDARY {
+        PictureInPictureService::OpenPictureInPictureWindow(promise, video);
+      }));
+  return p.forget();
+}
+
+// Picture-in-Picture event handlers
+EventHandlerNonNull* HTMLVideoElement::GetOnenterpictureinpicture() {
+  return EventTarget::GetEventHandler(nsGkAtoms::onenterpictureinpicture);
+}
+
+void HTMLVideoElement::SetOnenterpictureinpicture(
+    EventHandlerNonNull* aCallback) {
+  EventTarget::SetEventHandler(nsGkAtoms::onenterpictureinpicture, aCallback);
+}
+
+EventHandlerNonNull* HTMLVideoElement::GetOnleavepictureinpicture() {
+  return EventTarget::GetEventHandler(nsGkAtoms::onleavepictureinpicture);
+}
+
+void HTMLVideoElement::SetOnleavepictureinpicture(
+    EventHandlerNonNull* aCallback) {
+  EventTarget::SetEventHandler(nsGkAtoms::onleavepictureinpicture, aCallback);
+}
+
+void HTMLVideoElement::SetAssociatedPictureInPictureWindow(
+    PictureInPictureWindow* aWindow) {
+  mPictureInPictureWindow = aWindow;
+}
+
+PictureInPictureWindow* HTMLVideoElement::GetAssociatedPictureInPictureWindow()
+    const {
+  return mPictureInPictureWindow;
 }
 
 }  // namespace mozilla::dom

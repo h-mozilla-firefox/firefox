@@ -279,6 +279,7 @@ impl<'a> BindingParser<'a> {
 }
 
 /// Configuration for the whole parser run.
+#[derive(Debug)]
 pub struct Options {
     /// Controls whether the parser should parse doc comments.
     pub parse_doc_comments: bool,
@@ -296,6 +297,7 @@ impl Options {
     }
 }
 
+#[derive(Debug)]
 pub struct Parser {
     rules: Vec<(Rule, usize)>,
     recursion_depth: u32,
@@ -494,6 +496,7 @@ impl Parser {
             (Token::Word("RAY_QUERY_INTERSECTION_AABB"), _) => {
                 literal_ray_intersection(crate::RayQueryIntersection::Aabb)
             }
+            (Token::String(s), _) => ast::Expression::String(s),
             (Token::Word(word), span) => {
                 let ident = self.template_elaborated_ident(word, span, lexer, ctx)?;
 
@@ -2158,12 +2161,12 @@ impl Parser {
                         }
 
                         match stage {
-                            ShaderStage::AnyHit | ShaderStage::ClosestHit | ShaderStage::Miss => {
-                                if incoming_payload.value.is_none() {
-                                    return Err(Box::new(Error::MissingIncomingPayload(
-                                        shader_stage_error_span,
-                                    )));
-                                }
+                            ShaderStage::AnyHit | ShaderStage::ClosestHit | ShaderStage::Miss
+                                if incoming_payload.value.is_none() =>
+                            {
+                                return Err(Box::new(Error::MissingIncomingPayload(
+                                    shader_stage_error_span,
+                                )));
                             }
                             _ => {}
                         }

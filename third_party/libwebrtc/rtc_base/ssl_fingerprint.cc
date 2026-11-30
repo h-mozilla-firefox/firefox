@@ -14,8 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <utility>
 
 #include "absl/algorithm/container.h"
 #include "absl/strings/string_view.h"
@@ -29,12 +31,7 @@
 
 namespace webrtc {
 
-SSLFingerprint* SSLFingerprint::Create(absl::string_view algorithm,
-                                       const SSLIdentity* identity) {
-  return CreateUnique(algorithm, *identity).release();
-}
-
-std::unique_ptr<SSLFingerprint> SSLFingerprint::CreateUnique(
+std::unique_ptr<SSLFingerprint> SSLFingerprint::Create(
     absl::string_view algorithm,
     const SSLIdentity& identity) {
   return Create(algorithm, identity.certificate());
@@ -51,13 +48,7 @@ std::unique_ptr<SSLFingerprint> SSLFingerprint::Create(
   return std::make_unique<SSLFingerprint>(algorithm, digest);
 }
 
-SSLFingerprint* SSLFingerprint::CreateFromRfc4572(
-    absl::string_view algorithm,
-    absl::string_view fingerprint) {
-  return CreateUniqueFromRfc4572(algorithm, fingerprint).release();
-}
-
-std::unique_ptr<SSLFingerprint> SSLFingerprint::CreateUniqueFromRfc4572(
+std::unique_ptr<SSLFingerprint> SSLFingerprint::CreateFromRfc4572(
     absl::string_view algorithm,
     absl::string_view fingerprint) {
   if (algorithm.empty() || !IsFips180DigestAlgorithm(algorithm))
@@ -66,15 +57,22 @@ std::unique_ptr<SSLFingerprint> SSLFingerprint::CreateUniqueFromRfc4572(
   if (fingerprint.empty())
     return nullptr;
 
-  char value[MessageDigest::kMaxSize];
-  size_t value_len =
-      hex_decode_with_delimiter(std::span<char>(value), fingerprint, ':');
-  if (!value_len)
+  uint8_t buffer[MessageDigest::kMaxSize];
+  std::span<uint8_t> value = HexDecodeWithDelimiter(buffer, fingerprint, ':');
+  if (value.empty()) {
     return nullptr;
+  }
 
-  return std::make_unique<SSLFingerprint>(
-      algorithm,
-      std::span<const uint8_t>(reinterpret_cast<uint8_t*>(value), value_len));
+  return std::make_unique<SSLFingerprint>(algorithm, value);
+}
+
+std::optional<SSLFingerprint> SSLFingerprint::CreateOptionalFromRfc4572(
+    absl::string_view algorithm,
+    absl::string_view fingerprint) {
+  if (auto parsed = CreateFromRfc4572(algorithm, fingerprint)) {
+    return std::move(*parsed);
+  }
+  return std::nullopt;
 }
 
 std::unique_ptr<SSLFingerprint> SSLFingerprint::CreateFromCertificate(
@@ -87,8 +85,8 @@ std::unique_ptr<SSLFingerprint> SSLFingerprint::CreateFromCertificate(
   }
 
   std::unique_ptr<SSLFingerprint> fingerprint =
-      CreateUnique(digest_alg, *cert.identity());
-  if (!fingerprint) {
+      Create(digest_alg, *cert.identity());
+  if (fingerprint == nullptr) {
     RTC_LOG(LS_ERROR) << "Failed to create identity fingerprint, alg="
                       << digest_alg;
   }
@@ -99,18 +97,12 @@ SSLFingerprint::SSLFingerprint(absl::string_view algorithm,
                                std::span<const uint8_t> digest_view)
     : algorithm(algorithm), digest(digest_view.data(), digest_view.size()) {}
 
-SSLFingerprint::SSLFingerprint(absl::string_view algorithm,
-                               const uint8_t* digest_in,
-                               size_t digest_len)
-    : SSLFingerprint(algorithm, std::span(digest_in, digest_len)) {}
-
 bool SSLFingerprint::operator==(const SSLFingerprint& other) const {
   return algorithm == other.algorithm && digest == other.digest;
 }
 
 std::string SSLFingerprint::GetRfc4572Fingerprint() const {
-  std::string fingerprint = hex_encode_with_delimiter(
-      absl::string_view(digest.data<char>(), digest.size()), ':');
+  std::string fingerprint = HexEncodeWithDelimiter(digest, ':');
   absl::c_transform(fingerprint, fingerprint.begin(), ::toupper);
   return fingerprint;
 }

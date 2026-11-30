@@ -102,6 +102,8 @@ const JSON_B64_URL = EXAMPLE_URL + "html_json-b64.html";
 const JSON_BASIC_URL = EXAMPLE_URL + "html_json-basic.html";
 const JSON_EMPTY_URL = EXAMPLE_URL + "html_json-empty.html";
 const JSON_XSSI_PROTECTION_URL = EXAMPLE_URL + "html_json-xssi-protection.html";
+const JSONL_URL = EXAMPLE_URL + "html_jsonl-test-page.html";
+const JSONL_POST_URL = EXAMPLE_URL + "html_jsonl-post-test-page.html";
 const FONTS_URL = EXAMPLE_URL + "html_fonts-test-page.html";
 const SORTING_URL = EXAMPLE_URL + "html_sorting-test-page.html";
 const FILTERING_URL = EXAMPLE_URL + "html_filter-test-page.html";
@@ -177,10 +179,6 @@ const SETTINGS_MENU_ITEMS = {
 // All tests are asynchronous.
 waitForExplicitFinish();
 
-const gEnableLogging = Services.prefs.getBoolPref("devtools.debugger.log");
-// To enable logging for try runs, just set the pref to true.
-Services.prefs.setBoolPref("devtools.debugger.log", false);
-
 // Uncomment this pref to dump all devtools emitted events to the console.
 // Services.prefs.setBoolPref("devtools.dump.emit", true);
 
@@ -220,6 +218,40 @@ registerCleanupFunction(() => {
   info("finish() was called, cleaning up...");
   Services.cookies.removeAll();
 });
+
+/**
+ * Scroll an element into view and click its center with real mouse events,
+ * as a user would.
+ *
+ * @param {Element} element
+ * @param {object} options
+ *        Passed to EventUtils.synthesizeMouseAtCenter, e.g. { button: 1 }.
+ */
+function clickInView(element, options = {}) {
+  // Centered, as sticky column headers would cover an element scrolled to the
+  // top edge.
+  element.scrollIntoView({ block: "center" });
+  EventUtils.synthesizeMouseAtCenter(
+    element,
+    options,
+    element.ownerDocument.defaultView
+  );
+}
+
+/**
+ * Select a request by clicking the file cell of its row, which has no mouse
+ * handler of its own. The cell is clicked rather than the file name, as a long
+ * file name overflows the cell and its center can be over another column or a
+ * column resizer.
+ *
+ * @param {Element} row
+ *        The .request-list-item element.
+ * @param {object} options
+ *        Passed to EventUtils.synthesizeMouseAtCenter, e.g. { button: 1 }.
+ */
+function clickOnRequestRow(row, options) {
+  clickInView(row.querySelector(".requests-list-file"), options);
+}
 
 async function disableCacheAndReload(toolbox, waitForLoad) {
   // Disable the cache for any toolbox that it is opened from this point on.
@@ -1152,10 +1184,7 @@ async function selectIndexAndWaitForSourceEditor(monitor, index) {
   );
   // Select the request first, as it may try to fetch whatever is the current request's
   // responseContent if we select the ResponseTab first.
-  EventUtils.sendMouseEvent(
-    { type: "mousedown" },
-    document.querySelectorAll(".request-list-item")[index]
-  );
+  clickOnRequestRow(document.querySelectorAll(".request-list-item")[index]);
   // We may already be on the ResponseTab, so only select it if needed.
   const editor = document.querySelector("#response-panel .cm-content");
   if (!editor) {
@@ -1174,11 +1203,11 @@ async function selectIndexAndWaitForSourceEditor(monitor, index) {
  * @param {number} count - Number of requests to be executed.
  */
 async function performRequests(monitor, tab, count) {
-  const wait = waitForNetworkEvents(monitor, count);
+  const onNetworkEvents = waitForNetworkEvents(monitor, count);
   await SpecialPowers.spawn(tab.linkedBrowser, [count], requestCount => {
     content.wrappedJSObject.performRequests(requestCount);
   });
-  await wait;
+  await onNetworkEvents;
 }
 
 function getCMEditor(monitor) {
@@ -1253,51 +1282,6 @@ function waitForRequestData(store, fields, id, index = 0) {
   });
 }
 
-// Telemetry
-
-/**
- * Helper for verifying telemetry event.
- *
- * @param Object expectedEvent object representing expected event data.
- * @param Object query fields specifying category, method and object
- *                     of the target telemetry event.
- */
-function checkTelemetryEvent(expectedEvent, query) {
-  const events = queryTelemetryEvents(query);
-  is(events.length, 1, "There was only 1 event logged");
-
-  const [event] = events;
-  Assert.greater(
-    Number(event.session_id),
-    0,
-    "There is a valid session_id in the logged event"
-  );
-
-  const f = e => JSON.stringify(e, null, 2);
-  is(
-    f(event),
-    f({
-      ...expectedEvent,
-      session_id: event.session_id,
-    }),
-    "The event has the expected data"
-  );
-}
-
-function queryTelemetryEvents(query) {
-  const ALL_CHANNELS = Ci.nsITelemetry.DATASET_ALL_CHANNELS;
-  const snapshot = Services.telemetry.snapshotEvents(ALL_CHANNELS, true);
-  const category = query.category || "devtools.main";
-  const object = query.object || "netmonitor";
-
-  const filtersChangedEvents = snapshot.parent.filter(
-    event =>
-      event[1] === category && event[2] === query.method && event[3] === object
-  );
-
-  // Return the `extra` field (which is event[5]e).
-  return filtersChangedEvents.map(event => event[5]);
-}
 /**
  * Check that the provided requests match the requests displayed in the netmonitor.
  *
@@ -1584,7 +1568,7 @@ function typeInNetmonitor(string, monitor) {
  */
 async function toggleUrlPreview(shouldExpand, monitor) {
   const { document } = monitor.panelWin;
-  const wait = waitUntil(() => {
+  const onUrlPreviewToggled = waitUntil(() => {
     const rowSize = document.querySelectorAll(
       "#headers-panel .url-preview tr.treeRow"
     ).length;
@@ -1597,7 +1581,7 @@ async function toggleUrlPreview(shouldExpand, monitor) {
     ),
     monitor
   );
-  return wait;
+  return onUrlPreviewToggled;
 }
 
 /**
@@ -1813,7 +1797,7 @@ function findRequestByInitiator(document, initiator) {
  *     The request item in the netmonitor table
  */
 async function triggerSaveResponseAs(monitor, request) {
-  EventUtils.sendMouseEvent({ type: "mousedown" }, request);
+  clickOnRequestRow(request);
   EventUtils.sendMouseEvent({ type: "contextmenu" }, request);
 
   info("Open the save dialog");

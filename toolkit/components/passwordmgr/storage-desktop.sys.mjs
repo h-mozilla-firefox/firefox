@@ -4,36 +4,68 @@
 
 import { LoginManagerStorage_json } from "resource://gre/modules/storage-json.sys.mjs";
 import { LoginManagerRustStorage } from "resource://gre/modules/storage-rust.sys.mjs";
-import { LoginManagerRustMirror } from "resource://gre/modules/LoginManagerRustMirror.sys.mjs";
+import { LoginStorageMigrator } from "resource://gre/modules/LoginStorageMigrator.sys.mjs";
 
-const lazy = {};
-ChromeUtils.defineESModuleGetters(lazy, {
-  LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
-});
+// The class name of the error that aborted initialization. XPCOM exceptions
+// all construct "Exception"; their `name` carries the result code instead.
+function errorKind(error) {
+  const name = error.constructor?.name;
+  return name == "Exception" ? error.name : (name ?? "Error");
+}
 
 export class LoginManagerStorage extends LoginManagerStorage_json {
   static #jsonStorage = null;
   static #rustStorage = null;
-  static #logger = lazy.LoginHelper.createLogger("LoginManagerStorage");
+  static #activeStore = null;
   static #initializationPromise = null;
 
-  static create(callback) {
-    if (this.#initializationPromise) {
-      this.#logger.log("json storage already initialized");
-    } else {
+  static create() {
+    if (!this.#initializationPromise) {
       this.#jsonStorage = new LoginManagerStorage_json();
       this.#rustStorage = new LoginManagerRustStorage();
 
+      const startedAt = ChromeUtils.now();
       this.#initializationPromise = this.#jsonStorage
         .initialize()
         .then(() => this.#rustStorage.initialize())
-        .then(() => {
-          new LoginManagerRustMirror(this.#jsonStorage, this.#rustStorage);
-        });
+        .then(async () => {
+          const store = await new LoginStorageMigrator(
+            this.#jsonStorage,
+            this.#rustStorage
+          ).run();
+          this.#activeStore = store;
+          this.#jsonStorage.isActive = store === this.#jsonStorage;
+          this.#rustStorage.isActive = store === this.#rustStorage;
+          return store;
+        })
+        .then(
+          store => {
+            this.#recordInitStatus(startedAt, store.backendName, null);
+            return store;
+          },
+          error => {
+            this.#recordInitStatus(startedAt, null, error);
+            throw error;
+          }
+        );
     }
 
-    this.#initializationPromise.then(() => callback?.());
+    return this.#initializationPromise;
+  }
 
-    return this.#jsonStorage;
+  static #recordInitStatus(startedAt, backend, error) {
+    const timings = this.#rustStorage.initTimings;
+    Glean.pwmgr.rustInitStatus.record({
+      init_rust_components_ms: timings?.initRustComponentsMs ?? null,
+      create_rust_store_ms: timings?.createRustStoreMs ?? null,
+      total_ms: Math.round(ChromeUtils.now() - startedAt),
+      backend,
+      result: error ? "error" : "ok",
+      error_kind: error ? errorKind(error) : null,
+    });
+  }
+
+  static getActiveStore() {
+    return this.#activeStore;
   }
 }

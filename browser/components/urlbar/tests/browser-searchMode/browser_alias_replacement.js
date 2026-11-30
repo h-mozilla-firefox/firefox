@@ -20,6 +20,9 @@ let defaultEngine, aliasEngine;
 
 add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
+    set: [["browser.urlbar.unifiedSearchButton.historyInSearchMode", false]],
+  });
+  await SpecialPowers.pushPrefEnv({
     set: [["browser.urlbar.scotchBonnet.enableOverride", false]],
   });
   defaultEngine = await SearchTestUtils.installOpenSearchEngine({
@@ -190,7 +193,7 @@ add_task(async function () {
   const selectedEngine = oneOffs.selectedButton.engine;
   await UrlbarTestUtils.assertSearchMode(window, {
     engineName: selectedEngine.name,
-    source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     entry: "oneoff",
     isPreview: true,
   });
@@ -206,7 +209,7 @@ add_task(async function () {
   );
   await UrlbarTestUtils.assertSearchMode(window, {
     engineName: selectedEngine.name,
-    source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     entry: "oneoff",
   });
 

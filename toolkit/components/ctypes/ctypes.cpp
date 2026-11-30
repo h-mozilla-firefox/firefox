@@ -45,8 +45,6 @@ NS_IMPL_ISUPPORTS(Module, nsIXPCScriptable)
 
 Module::Module() = default;
 
-Module::~Module() = default;
-
 #define XPC_MAP_CLASSNAME Module
 #define XPC_MAP_QUOTED_CLASSNAME "Module"
 #define XPC_MAP_FLAGS XPC_SCRIPTABLE_WANT_CALL
@@ -71,8 +69,8 @@ static bool InitCTypesClassAndSetCallbacks(JSContext* cx,
 }
 
 NS_IMETHODIMP
-Module::Call(nsIXPConnectWrappedNative* wrapper, JSContext* cx, JSObject* obj,
-             const JS::CallArgs& args, bool* retval) {
+Module::Call(nsIXPConnectWrappedNative* /*wrapper*/, JSContext* cx,
+             JSObject* /*obj*/, const JS::CallArgs& args, bool* retval) {
   if (!args.get(0).isObject()) {
     JS_ReportErrorASCII(cx, "Argument must be an object");
     return NS_ERROR_FAILURE;

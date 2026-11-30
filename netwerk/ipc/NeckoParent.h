@@ -6,9 +6,9 @@
 #define mozilla_net_NeckoParent_h
 
 #include "mozilla/BasePrincipal.h"
-#include "mozilla/net/PNeckoParent.h"
-#include "mozilla/net/NeckoCommon.h"
 #include "mozilla/MozPromise.h"
+#include "mozilla/net/NeckoCommon.h"
+#include "mozilla/net/PNeckoParent.h"
 #include "nsIAuthPrompt2.h"
 #include "nsIInterfaceRequestor.h"
 #include "nsNetUtil.h"
@@ -68,8 +68,6 @@ class NeckoParent : public PNeckoParent {
 
  protected:
   virtual ~NeckoParent() = default;
-
-  bool mSocketProcessBridgeInited;
 
   already_AddRefed<PHttpChannelParent> AllocPHttpChannelParent(
       PBrowserParent*, const SerializedLoadContext&,
@@ -154,6 +152,9 @@ class NeckoParent : public PNeckoParent {
       const nsIDNSService::DNSFlags& flags, const nsresult& reason);
   PWebSocketEventListenerParent* AllocPWebSocketEventListenerParent(
       const uint64_t& aInnerWindowID);
+  virtual mozilla::ipc::IPCResult RecvPWebSocketEventListenerConstructor(
+      PWebSocketEventListenerParent* aActor,
+      const uint64_t& aInnerWindowID) override;
   bool DeallocPWebSocketEventListenerParent(PWebSocketEventListenerParent*);
 
   mozilla::ipc::IPCResult RecvConnectBaseChannel(const uint32_t& channelId);
@@ -203,9 +204,11 @@ class NeckoParent : public PNeckoParent {
       nsIURI* aURI, const LoadInfoArgs& aLoadInfoArgs,
       GetMozNewTabWallpaperStreamResolver&& aResolve);
 
-  mozilla::ipc::IPCResult RecvInitSocketProcessBridge(
-      InitSocketProcessBridgeResolver&& aResolver);
-  mozilla::ipc::IPCResult RecvResetSocketProcessBridge();
+#ifdef MOZ_THUNDERBIRD
+  mozilla::ipc::IPCResult RecvGetMailMessageStream(
+      nsIURI* aURI, const LoadInfoArgs& aLoadInfoArgs,
+      GetMailMessageStreamResolver&& aResolve);
+#endif
 
   mozilla::ipc::IPCResult RecvEnsureHSTSData(
       EnsureHSTSDataResolver&& aResolver);

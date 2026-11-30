@@ -9,6 +9,17 @@
  * @typedef {import("../content/Utils.sys.mjs").ProgressAndStatusCallbackParams} ProgressAndStatusCallbackParams
  */
 
+const lazy = {};
+
+ChromeUtils.defineESModuleGetters(
+  lazy,
+  {
+    TextGenerationEngine:
+      "moz-src:///toolkit/components/ml/textgeneration/TextGenerationEngine.sys.mjs",
+  },
+  { global: "contextual" }
+);
+
 /**
  * @constant
  * @type {string}
@@ -22,10 +33,9 @@ export const DEFAULT_ENGINE_ID = "default-engine";
  */
 export const BACKENDS = Object.freeze({
   onnx: "onnx",
-  wllama: "wllama",
   onnxNative: "onnx-native",
   llamaCpp: "llama.cpp",
-  bestLlama: "best-llama",
+  bestOnnx: "best-onnx",
   openai: "openai",
   staticEmbeddings: "static-embeddings",
 });
@@ -35,7 +45,7 @@ export const BACKENDS = Object.freeze({
  * @type {Array<string>}
  * @description Backends using WASM.
  */
-export const WASM_BACKENDS = [BACKENDS.onnx, BACKENDS.wllama];
+export const WASM_BACKENDS = [BACKENDS.onnx];
 
 /**
  * @constant
@@ -137,7 +147,7 @@ export const DEFAULT_MODELS = Object.freeze({
  * The only exception is web extension, as the engine id is dynamically created with the extension id.
  */
 export const FEATURES = {
-  // see toolkit/components/pdfjs/content/PdfjsParent.sys.mjs
+  // see toolkit/components/pdfjs/content/PdfJsParent.sys.mjs
   "pdfjs-alt-text": {
     engineId: "pdfjs",
     fluentId: "mlmodel-pdfjs",
@@ -165,9 +175,29 @@ export const FEATURES = {
     engineId: "smart-tab-topic-engine",
     fluentId: "mlmodel-smart-tab-topic-engine",
   },
+  // Smart Window auto tab grouping: a separate topic-model slot so its naming
+  // model can be updated independently of the shared smart-tab-topic model.
+  // see browser/components/aiwindow/ui/modules/AutoTabGroupingSuggestions.sys.mjs
+  "smart-window-tab-topic": {
+    engineId: "smart-window-tab-topic-engine",
+    fluentId: "mlmodel-smart-tab-topic-engine",
+  },
   // see toolkit/components/formautofill/shared/FormAutofillML.sys.mjs
   "formfill-classification": {
     engineId: "formfill-classification-engine",
+    fluentId: "mlmodel-formfill-engine",
+  },
+  // Triple-encoder Approach 3: the field-type classifier is split into a stock
+  // feature-extraction encoder (produces per-field pooled embeddings) and a
+  // small ONNX fusion "head" (windowed embeddings -> field-type logits).
+  // Both engines are driven from
+  // toolkit/components/formautofill/shared/FormAutofillML.sys.mjs
+  "formfill-encoder": {
+    engineId: "formfill-encoder-engine",
+    fluentId: "mlmodel-formfill-engine",
+  },
+  "formfill-head": {
+    engineId: "formfill-head-engine",
     fluentId: "mlmodel-formfill-engine",
   },
   // see toolkit/components/ml/content/nlp/EmbeddingsGenerator.sys.mjs
@@ -183,11 +213,20 @@ export const FEATURES = {
   "smart-intent": {
     engineId: "smart-intent",
   },
+  "smart-intent-en-fr": {
+    engineId: "smart-intent-en-fr",
+  },
   chat: {
+    engineId: "smart-openai",
+  },
+  "smart-form-fill": {
     engineId: "smart-openai",
   },
   "title-generation": {
     engineId: "title-generation-engine",
+  },
+  "tab-group-naming": {
+    engineId: "smart-openai",
   },
   "conversation-suggestions-sidebar-starter": {
     engineId: "smart-openai",
@@ -195,11 +234,43 @@ export const FEATURES = {
   "conversation-suggestions-followup": {
     engineId: "smart-openai",
   },
+  "resume-activity-conversation-starter": {
+    engineId: "smart-openai",
+  },
   "memories-initial-generation-system": {
     engineId: "smart-openai-memories-generation",
   },
   "memories-message-classification-system": {
     engineId: "smart-openai-memories-usage",
+  },
+  "llm-telemetry": {
+    engineId: "llm-telemetry-engine",
+  },
+  //agents
+  "agent-monitor": {
+    engineId: "agent-monitor-engine",
+  },
+  // see browser/components/aiwindow/models/search/SearchAgent.sys.mjs
+  "search-answer-generation": {
+    engineId: "smart-openai",
+  },
+  // Exa /answers service.
+  // see browser/components/aiwindow/models/search/SearchWorkflow.sys.mjs
+  "search-answers": {
+    engineId: "smart-openai",
+  },
+  aitab: {
+    engineId: "aitab-engine",
+  },
+  "widget-generation": {
+    engineId: "smart-openai",
+  },
+  // see dom/media/webspeech/recognition/SpeechRecognition.cpp
+  "speech-recognition": {
+    engineId: "parakeet-gguf",
+    fluentId: "mlmodel-speech-recognition",
+    fileDisplayInfoModule:
+      "resource://gre/modules/SpeechRecognitionModelDisplayInfo.sys.mjs",
   },
 };
 
@@ -328,18 +399,6 @@ export const KVCacheQuantizationLevel = {
   F16: "f16",
   // Full precision  (32-bit floating point) (`'_f32'`)
   F32: "f32",
-};
-
-/**
- * Enum for the device used for inference.
- *
- * @readonly
- * @enum {string}
- */
-export const InferenceDevice = {
-  GPU: "gpu",
-  WASM: "wasm",
-  CPU: "cpu",
 };
 
 /**
@@ -508,9 +567,9 @@ export class PipelineOptions {
   runtimeFilename = null;
 
   /**
-   * Device used for inference
+   * Where a llama.cpp model loads, by device id or kind, @see HWInferencePlacement.
    *
-   * @type {InferenceDevice | null}
+   * @type {?HWInferencePlacement}
    */
   device = null;
 
@@ -556,14 +615,14 @@ export class PipelineOptions {
    *
    * @type {?number}
    */
-  numBatch = 1024;
+  numBatch = 2048;
 
   /**
    * Token batch size
    *
    * @type {?number}
    */
-  numUbatch = 1024;
+  numUbatch = 512;
 
   /**
    * Whether to use flash attention
@@ -651,6 +710,15 @@ export class PipelineOptions {
   extraHeaders = null;
 
   /**
+   * How many times an OpenAI-API-compatable backend retries a failed request
+   * before giving up. Null leaves the library default in place; set 0 when the
+   * caller does its own retrying.
+   *
+   * @type {?number}
+   */
+  maxRetries = null;
+
+  /**
    * Create a PipelineOptions instance.
    *
    * @param {object} options - The options for the pipeline. Must include mandatory fields.
@@ -677,7 +745,7 @@ export class PipelineOptions {
   /**
    * Private method to validate enum fields.
    *
-   * @param {string} field - The field being validated (e.g., 'dtype', 'device', 'executionPriority').
+   * @param {string} field - The field being validated (e.g., 'dtype', 'executionPriority').
    * @param {*} value - The value being checked against the enum.
    * @throws {Error} Throws an error if the value is not valid.
    * @private
@@ -685,7 +753,6 @@ export class PipelineOptions {
   #validateEnum(field, value) {
     const enums = {
       dtype: QuantizationLevel,
-      device: InferenceDevice,
       executionPriority: ExecutionPriority,
       logLevel: LogLevel,
       modelHub: ModelHub,
@@ -860,6 +927,7 @@ export class PipelineOptions {
       "serviceType",
       "purpose",
       "extraHeaders",
+      "maxRetries",
     ];
 
     if (options instanceof PipelineOptions) {
@@ -919,7 +987,6 @@ export class PipelineOptions {
         [
           "modelHub",
           "dtype",
-          "device",
           "executionPriority",
           "logLevel",
           "kvCacheDtype",
@@ -1009,6 +1076,7 @@ export class PipelineOptions {
       serviceType: this.serviceType,
       purpose: this.purpose,
       extraHeaders: this.extraHeaders,
+      maxRetries: this.maxRetries,
     };
   }
 
@@ -1073,9 +1141,38 @@ export class PipelineOptions {
       return keys1.every(key => isEqual(val1[key], val2[key]));
     };
 
-    return Object.keys(options).every(
-      key => skip.has(key) || isEqual(options[key], otherOptions[key])
-    );
+    return Object.keys(options).every(key => {
+      if (skip.has(key)) {
+        return true;
+      }
+      if (key === "backend") {
+        return PipelineOptions.#backendsCompatible(
+          options.backend,
+          otherOptions.backend
+        );
+      }
+      return isEqual(options[key], otherOptions[key]);
+    });
+  }
+
+  /**
+   * Whether two backend identifiers should be considered equivalent for
+   * engine reuse. "best-onnx" is a sentinel that resolves at engine-creation
+   * time to either "onnx" or "onnx-native"; a cached engine using either
+   * concrete backend should still satisfy a new "best-onnx" request.
+   */
+  static #backendsCompatible(a, b) {
+    if (a === b) {
+      return true;
+    }
+    const isOnnxConcrete = v => v === "onnx" || v === "onnx-native";
+    if (a === "best-onnx" && isOnnxConcrete(b)) {
+      return true;
+    }
+    if (b === "best-onnx" && isOnnxConcrete(a)) {
+      return true;
+    }
+    return false;
   }
 }
 
@@ -1084,6 +1181,13 @@ export class PipelineOptions {
  * Translations engine and the MLEngine component.
  */
 export class EngineProcess {
+  /**
+   * The cached native ONNX runtime availability request.
+   *
+   * @type {Promise<boolean> | null}
+   */
+  static #nativeOnnxRuntimeAvailabilityPromise = null;
+
   /**
    * Get a reference to all running "inference" processes.
    *
@@ -1125,6 +1229,69 @@ export class EngineProcess {
   }
 
   /**
+   * Resolves to true if the native ONNX runtime is available, otherwise false.
+   *
+   * @returns {Promise<boolean>}
+   */
+  static requestIsNativeOnnxRuntimeAvailable() {
+    if (!Services.prefs.getBoolPref("browser.ml.enable")) {
+      return Promise.resolve(false);
+    }
+
+    if (!EngineProcess.#nativeOnnxRuntimeAvailabilityPromise) {
+      EngineProcess.#nativeOnnxRuntimeAvailabilityPromise =
+        EngineProcess.#requestNativeOnnxRuntimeAvailability();
+    }
+
+    const availabilityPromise =
+      EngineProcess.#nativeOnnxRuntimeAvailabilityPromise;
+    return availabilityPromise.catch(() => {
+      if (
+        EngineProcess.#nativeOnnxRuntimeAvailabilityPromise ===
+        availabilityPromise
+      ) {
+        // We weren't able to determine the availability definitively,
+        // so we shouldn't block future retry attempts.
+        EngineProcess.#nativeOnnxRuntimeAvailabilityPromise = null;
+      }
+
+      return false;
+    });
+  }
+
+  /**
+   * Clears the cached native ONNX runtime availability for tests.
+   */
+  static resetNativeOnnxRuntimeAvailabilityForTests() {
+    if (!Cu.isInAutomation) {
+      throw new Error("This function is only available in automation.");
+    }
+    EngineProcess.#nativeOnnxRuntimeAvailabilityPromise = null;
+  }
+
+  /**
+   * Requests native ONNX runtime availability from the inference process.
+   *
+   * @returns {Promise<boolean>}
+   */
+  static async #requestNativeOnnxRuntimeAvailability() {
+    const keepAlive =
+      await ChromeUtils.ensureHeadlessContentProcess("inference");
+
+    if (!keepAlive?.domProcess?.canSend) {
+      keepAlive?.invalidateKeepAlive();
+      throw new Error("Could not start the MLEngine inference process.");
+    }
+
+    try {
+      const actor = keepAlive.domProcess.getActor("MLEngine");
+      return await actor.requestIsNativeOnnxRuntimeAvailable();
+    } finally {
+      keepAlive.invalidateKeepAlive();
+    }
+  }
+
+  /**
    * @returns {Promise<JSProcessActorParent>}
    */
   static async #getEngineActor({ actorName }) {
@@ -1137,6 +1304,13 @@ export class EngineProcess {
     }
 
     try {
+      // The inference engine starts system-principal ChromeWorker instances
+      // within the content process, so needs to be marked as having loaded that
+      // principal. Remove this when we stop using system workers for inference.
+      keepAlive.domProcess.aboutToLoadOrigin(
+        Services.scriptSecurityManager.getSystemPrincipal()
+      );
+
       const actor = keepAlive.domProcess.getActor(actorName);
 
       // keep track of the childID for the inference process, so we can observe its shutdowns.
@@ -1217,6 +1391,13 @@ export async function createEngine(
 ) {
   try {
     const pipelineOptions = new PipelineOptions(options);
+    if (lazy.TextGenerationEngine.shouldRoute(pipelineOptions)) {
+      return lazy.TextGenerationEngine.create(
+        pipelineOptions,
+        notificationsCallback,
+        abortSignal
+      );
+    }
     const engineParent = await EngineProcess.getMLEngineParent();
     return engineParent.getEngine({
       pipelineOptions,

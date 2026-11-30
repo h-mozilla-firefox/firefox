@@ -5,6 +5,7 @@
 import fnmatch
 import os
 import pickle
+import re
 import sys
 from abc import ABCMeta, abstractmethod
 from collections import defaultdict
@@ -12,6 +13,7 @@ from functools import cache
 
 import mozpack.path as mozpath
 from manifestparser import TestManifest, combine_fields
+from manifestparser.filters import chunk_by_runtime
 from mozbuild.base import MozbuildObject
 from mozbuild.testing import REFTEST_FLAVORS, TEST_MANIFESTS, install_test_files
 from mozpack.files import FileFinder
@@ -20,6 +22,8 @@ here = os.path.abspath(os.path.dirname(__file__))
 
 MOCHITEST_CHUNK_BY_DIR = 4
 MOCHITEST_TOTAL_CHUNKS = 5
+
+ROOT_TAGS_RE = re.compile(rb"^tags *:", re.MULTILINE)
 
 
 def WebglSuite(name):
@@ -107,6 +111,34 @@ TEST_SUITES = {
             "test-verify($|.*(-1|[^0-9])$)",
         ],
     },
+    "mochitest-browser-chrome-thunderbird": {
+        "aliases": ("bct",),
+        "build_flavor": "browser-chrome",
+        "mach_command": "mochitest",
+        "kwargs": {
+            "flavor": "browser-chrome",
+            "subsuite": "thunderbird",
+            "test_paths": None,
+        },
+        "task_regex": [
+            "mochitest-browser-chrome-thunderbird($|.*(-1|[^0-9])$)",
+            "test-verify($|.*(-1|[^0-9])$)",
+        ],
+    },
+    "mochitest-browser-chrome-thunderbird-a11y": {
+        "aliases": ("bct",),
+        "build_flavor": "browser-chrome",
+        "mach_command": "mochitest",
+        "kwargs": {
+            "flavor": "browser-chrome",
+            "subsuite": "thunderbird",
+            "test_paths": None,
+        },
+        "task_regex": [
+            "mochitest-browser-chrome-thunderbird-a11y($|.*(-1|[^0-9])$)",
+            "test-verify($|.*(-1|[^0-9])$)",
+        ],
+    },
     "mochitest-browser-screenshots": {
         "aliases": ("ss", "screenshots-chrome"),
         "build_flavor": "browser-chrome",
@@ -163,6 +195,19 @@ TEST_SUITES = {
             "test-verify($|.*(-1|[^0-9])$)",
         ],
     },
+    "mochitest-devtools-compat": {
+        "aliases": ("dtbc", "devtools-compat"),
+        "build_flavor": "browser-chrome",
+        "mach_command": "mochitest",
+        "kwargs": {
+            "flavor": "browser-chrome",
+            "subsuite": "devtools-compat",
+            "test_paths": None,
+        },
+        "task_regex": [
+            "devtools-compat($|.*(-1|[^0-9])$)",
+        ],
+    },
     "mochitest-browser-a11y": {
         "aliases": ("ba", "browser-a11y"),
         "build_flavor": "browser-chrome",
@@ -184,6 +229,20 @@ TEST_SUITES = {
         "kwargs": {"flavor": "plain", "subsuite": "media", "test_paths": None},
         "task_regex": [
             "mochitest-media($|.*(-1|[^0-9])$)",
+            "test-verify($|.*(-1|[^0-9])$)",
+        ],
+    },
+    "mochitest-speech-recognition": {
+        "aliases": ("msr", "speech-recognition"),
+        "build_flavor": "mochitest",
+        "mach_command": "mochitest",
+        "kwargs": {
+            "flavor": "plain",
+            "subsuite": "speech-recognition",
+            "test_paths": None,
+        },
+        "task_regex": [
+            "mochitest-speech-recognition($|.*(-1|[^0-9])$)",
             "test-verify($|.*(-1|[^0-9])$)",
         ],
     },
@@ -212,6 +271,20 @@ TEST_SUITES = {
         },
         "task_regex": [
             "mochitest-browser-translations($|.*(-1|[^0-9])$)",
+            "test-verify($|.*(-1|[^0-9])$)",
+        ],
+    },
+    "mochitest-browser-chrome-ml-models": {
+        "aliases": ("bc-ml", "browser-ml-models"),
+        "build_flavor": "browser-chrome",
+        "mach_command": "mochitest",
+        "kwargs": {
+            "flavor": "browser-chrome",
+            "subsuite": "ml-models",
+            "test_paths": None,
+        },
+        "task_regex": [
+            "mochitest-browser-chrome-ml-models($|.*(-1|[^0-9])$)",
             "test-verify($|.*(-1|[^0-9])$)",
         ],
     },
@@ -295,18 +368,13 @@ TEST_SUITES = {
             "test-verify-gpu($|.*(-1|[^0-9])$)",
         ],
     },
-    "robocop": {
-        "mach_command": "robocop",
-        "kwargs": {"test_paths": None},
-        "task_regex": ["robocop($|.*(-1|[^0-9])$)"],
-    },
     "web-platform-tests": {
         "aliases": ("wpt",),
         "mach_command": "web-platform-tests",
         "build_flavor": "web-platform-tests",
         "kwargs": {"subsuite": "testharness"},
         "task_regex": [
-            "web-platform-tests(?!-crashtest|-reftest|-wdspec|-print)"
+            "web-platform-tests(?!-crashtest|-reftest|-wdspec|-print|-aam)"
             "($|.*(-1|[^0-9])$)",
             "test-verify-wpt",
         ],
@@ -347,6 +415,16 @@ TEST_SUITES = {
         "kwargs": {"subsuite": "wdspec"},
         "task_regex": [
             "web-platform-tests-wdspec($|.*(-1|[^0-9])$)",
+            "test-verify-wpt",
+        ],
+    },
+    "web-platform-tests-aam": {
+        "aliases": ("wpt",),
+        "mach_command": "web-platform-tests",
+        "build_flavor": "web-platform-tests",
+        "kwargs": {"subsuite": "aamtest"},
+        "task_regex": [
+            "web-platform-tests-aam($|.*(-1|[^0-9])$)",
             "test-verify-wpt",
         ],
     },
@@ -471,7 +549,9 @@ _test_flavors = {
 _test_subsuites = {
     ("browser-chrome", "a11y"): "mochitest-browser-a11y",
     ("browser-chrome", "devtools"): "mochitest-devtools-chrome",
+    ("browser-chrome", "devtools-compat"): "mochitest-devtools-compat",
     ("browser-chrome", "media-bc"): "mochitest-browser-media",
+    ("browser-chrome", "ml-models"): "mochitest-browser-chrome-ml-models",
     ("browser-chrome", "remote"): "mochitest-remote",
     ("browser-chrome", "screenshots"): "mochitest-browser-screenshots",
     ("browser-chrome", "translations"): "mochitest-browser-translations",
@@ -480,7 +560,7 @@ _test_subsuites = {
     ("marionette", "unittest"): "marionette-unittest",
     ("mochitest", "gpu"): "mochitest-plain-gpu",
     ("mochitest", "media"): "mochitest-media",
-    ("mochitest", "robocop"): "robocop",
+    ("mochitest", "speech-recognition"): "mochitest-speech-recognition",
     ("mochitest", "webgl1-core"): "mochitest-webgl1-core",
     ("mochitest", "webgl1-ext"): "mochitest-webgl1-ext",
     ("mochitest", "webgl2-core"): "mochitest-webgl2-core",
@@ -492,6 +572,7 @@ _test_subsuites = {
     ("web-platform-tests", "print-reftest"): "web-platform-tests-print-reftest",
     ("web-platform-tests", "reftest"): "web-platform-tests-reftest",
     ("web-platform-tests", "wdspec"): "web-platform-tests-wdspec",
+    ("web-platform-tests", "aamtest"): "web-platform-tests-aam",
 }
 
 
@@ -532,6 +613,10 @@ def rewrite_test_base(test, new_base):
     test["here"] = mozpath.join(new_base, test["dir_relpath"])
     test["path"] = mozpath.join(new_base, test["file_relpath"])
     return test
+
+
+def _is_under(path, prefix):
+    return path == prefix or path.startswith(prefix.rstrip("/") + "/")
 
 
 class TestLoader(MozbuildObject, metaclass=ABCMeta):
@@ -626,7 +711,11 @@ class TestManifestLoader(TestLoader):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.finder = FileFinder(self.topsrcdir)
-        self.reader = self.mozbuild_reader(config_mode="empty")
+        # Checkouts in automation are clean, checking it again on sparse
+        # checkouts (e.g. in decision tasks) is slow.
+        self.reader = self.mozbuild_reader(
+            config_mode="empty", vcs_check_clean="MOZ_AUTOMATION" not in os.environ
+        )
         self.variables = {f"{k}_MANIFESTS": v[0] for k, v in TEST_MANIFESTS.items()}
         self.variables.update({f"{f.upper()}_MANIFESTS": f for f in REFTEST_FLAVORS})
 
@@ -649,6 +738,41 @@ class TestManifestLoader(TestLoader):
         for test in sorted(manifest.tests, key=lambda x: x.get("path")):
             test["manifest_relpath"] = test["manifest"][len(self.topsrcdir) + 1 :]
             yield test
+
+        # Sub-manifests with no file-based tests (e.g. those containing only
+        # data: URL tests, which ReftestManifest skips) would otherwise be
+        # invisible to the taskgraph manifest loader. Yield a placeholder so
+        # they still get scheduled.
+        manifests_with_tests = {t["manifest"] for t in manifest.tests}
+        for manifest_path, info in sorted(manifest.manifests.items()):
+            # Skip the top-level manifest: it is the task entry point and
+            # needs no placeholder.
+            if manifest_path == manifest.path:
+                continue
+            # has_test_lines excludes include-only manifests: manifest.sys.mjs
+            # skips include recursion when MOZHARNESS_TEST_PATHS is set, so
+            # they would run 0 tests if directly targeted. Their sub-manifests
+            # are already scheduled independently.
+            if manifest_path not in manifests_with_tests and info["has_test_lines"]:
+                relpath = manifest_path[len(self.topsrcdir) + 1 :]
+                placeholder = {
+                    "path": manifest_path,
+                    "here": os.path.dirname(manifest_path),
+                    "manifest": manifest_path,
+                    "manifest_relpath": relpath,
+                    "name": os.path.basename(manifest_path),
+                    "head": "",
+                    "support-files": "",
+                    "subsuite": "",
+                }
+                skip_if = (
+                    info["tests_skip_if"]
+                    if info["tests_skip_if"] is not None
+                    else info["include_skip_if"]
+                )
+                if skip_if:
+                    placeholder["skip-if"] = skip_if
+                yield placeholder
 
     def __call__(self):
         for path, name, key, value in self.reader.find_variables_from_ast(
@@ -703,7 +827,6 @@ class TestResolver(MozbuildObject):
         self._geckoview_junit_loaded = False
         self._tests_loaded = False
         self._wpt_loaded = False
-        self.meta_tags = {}
 
     def _reset_state(self):
         self._tests_by_path = defaultdict(list)
@@ -748,6 +871,42 @@ class TestResolver(MozbuildObject):
                     self._tests_by_manifest[test["manifest_relpath"]].append(relpath)
         return self._tests_by_manifest
 
+    @cache
+    def get_test_paths_by_manifest(self, suite, paths):
+        """Find the manifests of ``suite`` that contain tests under ``paths``.
+
+        Args:
+            suite (str): The suite to look at. Values are keys of `TEST_SUITES`.
+            paths (frozenset): Source directories or test files, relative to the
+                source root.
+
+        Returns:
+            A dict mapping each manifest holding at least one test under ``paths``
+            to the paths that should be run from it. A manifest maps to itself when
+            it lives under one of ``paths``, and to the requested paths when they
+            are narrower than the manifest (a single test file, or a subdirectory
+            of the manifest's directory).
+        """
+        suite_definition = TEST_SUITES[suite]
+        kwargs = {
+            "flavor": suite_definition["build_flavor"],
+            "subsuite": suite_definition.get("kwargs", {}).get("subsuite", "undefined"),
+        }
+
+        by_manifest = {}
+        for path in paths:
+            for test in self.resolve_tests(paths=[path], **kwargs):
+                manifest = chunk_by_runtime.get_manifest(test)
+                # Run the manifest itself when it is entirely under the requested
+                # path, and the requested path when it is the narrower of the two.
+                test_path = manifest if _is_under(manifest, path) else path
+                by_manifest.setdefault(manifest, set()).add(test_path)
+
+        return {
+            manifest: [manifest] if manifest in test_paths else sorted(test_paths)
+            for manifest, test_paths in by_manifest.items()
+        }
+
     @property
     def test_dirs(self):
         if not self._test_dirs:
@@ -770,19 +929,38 @@ class TestResolver(MozbuildObject):
 
         return tuple(paths)
 
+    @cache
     def _extract_tags_from_file(self, file_path):
+        """Return the root-level ``tags`` of a wptrunner metadata file.
 
-        tags = []
+        Only the few files with an unindented ``tags`` key are handed to
+        wptmanifest, as parsing all of them is too slow for the decision task.
+        """
         try:
-            with open(file_path, encoding="utf-8") as f:
-                for line in f:
-                    if "tags: [" in line:
-                        tags = line.split("[")[1].split("]")[0].split()
-                        break
+            with open(file_path, "rb") as f:
+                content = f.read()
         except OSError:
-            # File doesn't exist or isn't readable
-            pass
-        return tags
+            return ()
+
+        if not ROOT_TAGS_RE.search(content):
+            return ()
+
+        from wptrunner.wptmanifest.node import KeyValueNode, ListNode, ValueNode
+        from wptrunner.wptmanifest.parser import parse
+
+        try:
+            root = parse(content)
+        except Exception:
+            return ()
+        for node in root.children:
+            if not isinstance(node, KeyValueNode) or node.data != "tags":
+                continue
+            for value in node.children:
+                if isinstance(value, ListNode):
+                    return tuple(str(child.data) for child in value.children)
+                if isinstance(value, ValueNode):
+                    return (str(value.data),)
+        return ()
 
     def get_test_tags(self, test_tags, metadata_base, path):
 
@@ -796,12 +974,7 @@ class TestResolver(MozbuildObject):
             all_paths = dir_metadata_paths
 
         for file_path in all_paths:
-            if file_path in self.meta_tags:
-                test_tags.extend(self.meta_tags[file_path])
-            else:
-                tags = self._extract_tags_from_file(file_path)
-                self.meta_tags[file_path] = tags
-                test_tags.extend(tags)
+            test_tags.extend(self._extract_tags_from_file(file_path))
 
         return list(set(test_tags))
 
@@ -930,7 +1103,7 @@ class TestResolver(MozbuildObject):
                 candidate_paths |= {
                     t["file_relpath"]
                     for t in self.tests
-                    if mozpath.normpath(t[key]) == path
+                    if key in t and mozpath.normpath(t[key]) == path
                 }
                 continue
 
@@ -1392,7 +1565,7 @@ class TestResolver(MozbuildObject):
             # one or none are defined, but not both
             tests = list(self.resolve_tests(paths=[relpath]))
             if not tests:
-                tests = list(self.resolve_tests(tags=entry))
+                tests = list(self.resolve_tests(tags=[entry]))
             run_tests.extend(tests)
 
             if not tests:

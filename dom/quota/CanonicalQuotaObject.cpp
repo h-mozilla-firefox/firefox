@@ -4,6 +4,7 @@
 
 #include "CanonicalQuotaObject.h"
 
+#include "DirtyTrackingAutoLock.h"
 #include "GroupInfo.h"
 #include "GroupInfoPair.h"
 #include "OriginInfo.h"
@@ -16,6 +17,19 @@
 #include "mozilla/ipc/BackgroundParent.h"
 
 namespace mozilla::dom::quota {
+
+CanonicalQuotaObject::CanonicalQuotaObject(
+    const RefPtr<OriginInfo>& aOriginInfo, Client::Type aClientType,
+    const nsAString& aPath, int64_t aSize)
+    : QuotaObject(/* aIsRemote */ false),
+      mOriginInfo(aOriginInfo),
+      mPath(aPath),
+      mSize(aSize),
+      mClientType(aClientType),
+      mQuotaCheckDisabled(false),
+      mWritingDone(false) {
+  MOZ_COUNT_CTOR(CanonicalQuotaObject);
+}
 
 NS_IMETHODIMP_(MozExternalRefCountType) CanonicalQuotaObject::AddRef() {
   QuotaManager* quotaManager = QuotaManager::Get();
@@ -54,8 +68,8 @@ NS_IMETHODIMP_(MozExternalRefCountType) CanonicalQuotaObject::Release() {
       return mRefCnt;
     }
 
-    if (mOriginInfo) {
-      mOriginInfo->mCanonicalQuotaObjects.Remove(mPath);
+    if (auto originInfo = RefPtr<OriginInfo>{mOriginInfo}) {
+      originInfo->mCanonicalQuotaObjects.Remove(mPath);
     }
   }
 
@@ -67,9 +81,15 @@ bool CanonicalQuotaObject::MaybeUpdateSize(int64_t aSize, bool aTruncate) {
   QuotaManager* quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
-  MutexAutoLock lock(quotaManager->mQuotaMutex);
+  auto originInfo = RefPtr<OriginInfo>{mOriginInfo};
 
-  return LockedMaybeUpdateSize(aSize, aTruncate);
+  DirtyTrackingAutoLock lock(quotaManager->mQuotaMutex, std::move(originInfo));
+  if (!lock.IsValid()) {
+    mSize = aSize;
+    return true;
+  }
+
+  return LockedMaybeUpdateSize(aSize, aTruncate, lock);
 }
 
 bool CanonicalQuotaObject::IncreaseSize(int64_t aDelta) {
@@ -78,12 +98,19 @@ bool CanonicalQuotaObject::IncreaseSize(int64_t aDelta) {
   QuotaManager* quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
-  MutexAutoLock lock(quotaManager->mQuotaMutex);
+  auto originInfo = RefPtr<OriginInfo>{mOriginInfo};
+
+  DirtyTrackingAutoLock lock(quotaManager->mQuotaMutex, std::move(originInfo));
+  if (!lock.IsValid()) {
+    AssertNoOverflow(mSize, aDelta);
+    mSize = mSize + aDelta;
+    return true;
+  }
 
   AssertNoOverflow(mSize, aDelta);
   int64_t size = mSize + aDelta;
 
-  return LockedMaybeUpdateSize(size, /* aTruncate */ false);
+  return LockedMaybeUpdateSize(size, /* aTruncate */ false, lock);
 }
 
 void CanonicalQuotaObject::DisableQuotaCheck() {
@@ -104,16 +131,18 @@ void CanonicalQuotaObject::EnableQuotaCheck() {
   mQuotaCheckDisabled = false;
 }
 
-bool CanonicalQuotaObject::LockedMaybeUpdateSize(int64_t aSize, bool aTruncate)
-    MOZ_NO_THREAD_SAFETY_ANALYSIS {
+bool CanonicalQuotaObject::LockedMaybeUpdateSize(
+    int64_t aSize, bool aTruncate, DirtyTrackingAutoLock& aProofOfLock) {
   QuotaManager* quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
   quotaManager->mQuotaMutex.AssertCurrentThreadOwns();
 
-  if (mWritingDone == false && mOriginInfo) {
+  auto originInfo = RefPtr<OriginInfo>{mOriginInfo};
+
+  if (mWritingDone == false && originInfo) {
     mWritingDone = true;
-    StorageActivityService::SendActivity(mOriginInfo->mOrigin);
+    StorageActivityService::SendActivity(originInfo->mOrigin);
   }
 
   if (mQuotaCheckDisabled) {
@@ -124,18 +153,18 @@ bool CanonicalQuotaObject::LockedMaybeUpdateSize(int64_t aSize, bool aTruncate)
     return true;
   }
 
-  if (!mOriginInfo) {
+  if (!originInfo) {
     mSize = aSize;
     return true;
   }
 
-  DebugOnly<GroupInfo*> groupInfo = mOriginInfo->mGroupInfo;
+  DebugOnly<GroupInfo*> groupInfo = originInfo->mGroupInfo;
   MOZ_ASSERT(groupInfo);
 
   if (mSize > aSize) {
     if (aTruncate) {
       const int64_t delta = mSize - aSize;
-      mOriginInfo->LockedTruncateUsages(mClientType, delta);
+      originInfo->LockedTruncateUsages(mClientType, delta, aProofOfLock);
       mSize = aSize;
     }
     return true;
@@ -143,13 +172,13 @@ bool CanonicalQuotaObject::LockedMaybeUpdateSize(int64_t aSize, bool aTruncate)
 
   MOZ_ASSERT(mSize < aSize);
 
-  uint64_t delta = aSize - mSize;
+  const int64_t delta = aSize - mSize;
 
   // Temporary storage has no limit for origin usage (there's a group and the
   // global limit though).
 
   if (const auto& maybeReturnValue =
-          mOriginInfo->LockedUpdateUsages(mClientType, delta)) {
+          originInfo->LockedUpdateUsages(mClientType, delta, aProofOfLock)) {
     if (maybeReturnValue.value()) {
       mSize = aSize;  // No limit was breached and we are done.
     }
@@ -162,28 +191,32 @@ bool CanonicalQuotaObject::LockedMaybeUpdateSize(int64_t aSize, bool aTruncate)
   AutoTArray<RefPtr<OriginDirectoryLock>, 10> locks;
   uint64_t sizeToBeFreed;
 
-  if (::mozilla::ipc::IsOnBackgroundThread()) {
-    MutexAutoUnlock autoUnlock(quotaManager->mQuotaMutex);
+  // Make sure we don't pass an underflow number to CollectOriginsForEviction
+  const auto deltaToFree = QM_CLAMP_TO_ZERO(delta);
 
-    sizeToBeFreed = quotaManager->CollectOriginsForEviction(delta, locks);
+  if (::mozilla::ipc::IsOnBackgroundThread()) {
+    DirtyTrackingAutoLock::PauseLock pauseLock(aProofOfLock);
+
+    sizeToBeFreed = quotaManager->CollectOriginsForEviction(deltaToFree, locks);
   } else {
-    sizeToBeFreed = quotaManager->LockedCollectOriginsForEviction(delta, locks);
+    sizeToBeFreed =
+        quotaManager->LockedCollectOriginsForEviction(deltaToFree, locks);
   }
 
   if (!sizeToBeFreed) {
-    uint64_t usage = quotaManager->mTemporaryStorageUsage;
+    int64_t usage = quotaManager->mTemporaryStorageUsage;
 
-    MutexAutoUnlock autoUnlock(quotaManager->mQuotaMutex);
+    DirtyTrackingAutoLock::PauseLock pauseLock(aProofOfLock);
 
     NotifyStoragePressure(*quotaManager, usage);
 
     return false;
   }
 
-  NS_ASSERTION(sizeToBeFreed >= delta, "Huh?");
+  NS_ASSERTION(sizeToBeFreed >= deltaToFree, "Huh?");
 
   {
-    MutexAutoUnlock autoUnlock(quotaManager->mQuotaMutex);
+    DirtyTrackingAutoLock::PauseLock pauseLock(aProofOfLock);
 
     for (const auto& lock : locks) {
       quotaManager->DeleteOriginDirectory(lock->OriginMetadata());
@@ -192,11 +225,9 @@ bool CanonicalQuotaObject::LockedMaybeUpdateSize(int64_t aSize, bool aTruncate)
 
   // Relocked.
 
-  NS_ASSERTION(mOriginInfo, "How come?!");
-
   for (const auto& lock : locks) {
     MOZ_ASSERT(!(lock->GetPersistenceType() == groupInfo->mPersistenceType &&
-                 lock->Origin() == mOriginInfo->mOrigin),
+                 lock->Origin() == originInfo->mOrigin),
                "Deleted itself!");
 
     quotaManager->LockedRemoveQuotaForOrigin(lock->OriginMetadata());
@@ -205,15 +236,16 @@ bool CanonicalQuotaObject::LockedMaybeUpdateSize(int64_t aSize, bool aTruncate)
   // We unlocked and relocked several times so we need to recompute all the
   // essential variables and recheck the group limit.
 
-  AssertNoUnderflow(aSize, mSize);
-  const uint64_t increase = aSize - mSize;
+  const int64_t increase = aSize - mSize;
+  QM_ASSERT_NOT_NEGATIVE(increase);
 
-  if (!mOriginInfo->LockedUpdateUsagesForEviction(mClientType, increase)) {
+  if (!originInfo->LockedUpdateUsagesForEviction(mClientType, increase,
+                                                 aProofOfLock)) {
     // Unfortunately some other thread increased the group usage in the
     // meantime and we are not below the group limit anymore.
 
     // However, the origin eviction must be finalized in this case too.
-    MutexAutoUnlock autoUnlock(quotaManager->mQuotaMutex);
+    DirtyTrackingAutoLock::PauseLock pauseLock(aProofOfLock);
 
     quotaManager->FinalizeOriginEviction(std::move(locks));
     return false;
@@ -226,7 +258,7 @@ bool CanonicalQuotaObject::LockedMaybeUpdateSize(int64_t aSize, bool aTruncate)
 
   // Finally, release IO thread only objects and allow next synchronized
   // ops for the evicted origins.
-  MutexAutoUnlock autoUnlock(quotaManager->mQuotaMutex);
+  DirtyTrackingAutoLock::PauseLock pauseLock(aProofOfLock);
 
   quotaManager->FinalizeOriginEviction(std::move(locks));
 

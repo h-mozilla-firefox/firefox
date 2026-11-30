@@ -74,6 +74,9 @@ IncrementalProgress GCRuntime::compactPhase(SliceBudget& sliceBudget,
   // middle of relocating an arena, invalid JSScript pointers may be
   // accessed. Suppress all sampling until a finer-grained solution can be
   // found. See bug 1295775.
+  // This is the one site that actually relocates JSScripts, so it keeps the
+  // default ProfilerScriptAccess::Deny: ProfilingStackFrame::script() returns
+  // null here so the sampler never observes a script mid-relocation.
   AutoSuppressProfilerSampling suppressSampling(rt->mainContextFromOwnThread());
 
   ZoneList relocatedZones;
@@ -419,7 +422,7 @@ bool GCRuntime::relocateArenas(Zone* zone, Arena*& relocatedListOut,
                                SliceBudget& sliceBudget) {
   gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::COMPACT_MOVE);
 
-  MOZ_ASSERT(!zone->isPreservingCode());
+  MOZ_ASSERT(!zone->isAnyRealmPreservingCode());
   MOZ_ASSERT(canRelocateZone(zone));
 
   js::CancelOffThreadCompile(rt, JS::Zone::Compact);
@@ -453,12 +456,13 @@ MovingTracer::MovingTracer(JSRuntime* rt)
                         JS::WeakMapTraceAction::TraceKeysAndValues) {}
 
 template <typename T>
-inline void MovingTracer::onEdge(T** thingp, const char* name) {
+inline bool MovingTracer::onEdge(T** thingp, const char* name) {
   T* thing = *thingp;
   if (thing && IsForwarded(thing)) {
     MOZ_ASSERT(thing->runtimeFromAnyThread() == runtime());
     *thingp = Forwarded(thing);
   }
+  return true;
 }
 
 void GCRuntime::sweepZoneAfterCompacting(MovingTracer* trc, Zone* zone) {
@@ -783,7 +787,6 @@ void GCRuntime::updateZonePointersToRelocatedCells(Zone* zone) {
   MovingTracer trc(rt);
 
   zone->fixupAfterMovingGC();
-  zone->fixupScriptMapsAfterMovingGC(&trc);
 
   // Fixup compartment global pointers as these get accessed during marking.
   for (CompartmentsInZoneIter comp(zone); !comp.done(); comp.next()) {
@@ -821,8 +824,6 @@ void GCRuntime::updateRuntimePointersToRelocatedCells(AutoGCSession& session) {
 
   Zone::fixupAllCrossCompartmentWrappersAfterMovingGC(&trc);
 
-  rt->geckoProfiler().fixupStringsMapAfterMovingGC();
-
   // Mark roots to update them.
 
   traceRuntimeForMajorGC(&trc, session);
@@ -836,18 +837,13 @@ void GCRuntime::updateRuntimePointersToRelocatedCells(AutoGCSession& session) {
 
     // Mark all gray roots.
     traceEmbeddingGrayRoots(&trc);
-    Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-        &trc, Compartment::GrayEdges);
+    traceIncomingCrossCompartmentEdgesForZoneGC(&trc, GrayEdges);
   }
 
   // Sweep everything to fix up weak pointers.
   jit::JitRuntime::TraceWeakJitcodeGlobalTable(rt, &trc);
   for (JS::detail::WeakCacheBase* cache : weakCaches()) {
     cache->traceWeak(&trc, JS::detail::WeakCacheBase::DontLock);
-  }
-
-  if (rt->hasJitRuntime() && rt->jitRuntime()->hasInterpreterEntryMap()) {
-    rt->jitRuntime()->getInterpreterEntryMap()->updateScriptsAfterMovingGC();
   }
 
   // Type inference may put more blocks here to free.
@@ -896,7 +892,7 @@ void GCRuntime::clearRelocatedArenas(Arena* arenaList) {
     Zone* zone = arena->zone();
     zone->gcHeapSize.removeBytes(ArenaSize, updateRetainedSize, heapSize);
 
-    // There is no atom marking bitmap index to free.
+    // There is no atom reference bitmap index to free.
     MOZ_ASSERT(!zone->isAtomsZone());
 
     // Release the arena but don't return it to the chunk yet.

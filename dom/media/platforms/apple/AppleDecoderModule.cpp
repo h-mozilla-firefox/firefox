@@ -80,29 +80,22 @@ nsresult AppleDecoderModule::Startup() {
   return NS_OK;
 }
 
-already_AddRefed<MediaDataDecoder> AppleDecoderModule::CreateVideoDecoder(
-    const CreateDecoderParams& aParams) {
+RefPtr<PlatformDecoderModule::CreateDecoderPromise>
+AppleDecoderModule::AsyncCreateDecoder(const CreateDecoderParams& aParams) {
   if (Supports(SupportDecoderParams(aParams), nullptr /* diagnostics */)
           .isEmpty()) {
-    return nullptr;
+    return CreateDecoderPromiseFrom(nullptr, aParams);
   }
   RefPtr<MediaDataDecoder> decoder;
-  if (IsVideoSupported(aParams.VideoConfig(), aParams.mOptions)) {
+  if (aParams.IsAudio()) {
+    decoder = new AppleATDecoder(aParams.AudioConfig());
+  } else if (aParams.IsVideo() &&
+             IsVideoSupported(aParams.VideoConfig(), aParams.mOptions)) {
     decoder = new AppleVTDecoder(aParams.VideoConfig(), aParams.mImageContainer,
                                  aParams.mOptions, aParams.mKnowsCompositor,
                                  aParams.mTrackingId);
   }
-  return decoder.forget();
-}
-
-already_AddRefed<MediaDataDecoder> AppleDecoderModule::CreateAudioDecoder(
-    const CreateDecoderParams& aParams) {
-  if (Supports(SupportDecoderParams(aParams), nullptr /* diagnostics */)
-          .isEmpty()) {
-    return nullptr;
-  }
-  RefPtr<MediaDataDecoder> decoder = new AppleATDecoder(aParams.AudioConfig());
-  return decoder.forget();
+  return CreateDecoderPromiseFrom(decoder.forget(), aParams);
 }
 
 DecodeSupportSet AppleDecoderModule::SupportsMimeType(
@@ -122,10 +115,9 @@ DecodeSupportSet AppleDecoderModule::SupportsMimeType(
     }
   }
 
-  MOZ_LOG(sPDMLog, LogLevel::Debug,
-          ("Apple decoder %s requested type '%s'",
-           supportType.isEmpty() ? "rejects" : "supports",
-           PromiseFlatCString(aMimeType).get()));
+  MOZ_LOG_FMT(sPDMLog, LogLevel::Debug, "Apple decoder {} requested type '{}'",
+              supportType.isEmpty() ? "rejects" : "supports",
+              PromiseFlatCString(aMimeType).get());
   return supportType;
 }
 
@@ -275,15 +267,15 @@ bool AppleDecoderModule::CanCreateHWDecoder(const MediaCodec& aCodec) {
       new AppleVTDecoder(info, nullptr, {}, nullptr, Nothing());
   auto release = MakeScopeExit([&]() { decoder->Shutdown(); });
   if (NS_FAILED(decoder->InitializeSession())) {
-    MOZ_LOG(sPDMLog, LogLevel::Debug,
-            ("Failed to initializing VT HW decoder session"));
+    MOZ_LOG_FMT(sPDMLog, LogLevel::Debug,
+                "Failed to initializing VT HW decoder session");
     return false;
   }
   nsAutoCString failureReason;
   bool hwSupport = decoder->IsHardwareAccelerated(failureReason);
   if (!hwSupport) {
-    MOZ_LOG(sPDMLog, LogLevel::Debug,
-            ("VT decoder failed to use HW : '%s'", failureReason.get()));
+    MOZ_LOG_FMT(sPDMLog, LogLevel::Debug, "VT decoder failed to use HW : '{}'",
+                failureReason.get());
   }
   return hwSupport;
 }

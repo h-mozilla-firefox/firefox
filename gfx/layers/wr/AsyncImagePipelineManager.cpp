@@ -47,7 +47,7 @@ AsyncImagePipelineManager::AsyncImagePipelineManager(
     : mApi(aApi),
       mUseCompositorWnd(aUseCompositorWnd),
       mIdNamespace(mApi->GetNamespace()),
-      mUseTripleBuffering(mApi->GetUseTripleBuffering()),
+      mUseTripleBuffering(mApi->GetCapabilities().mUseTripleBuffering),
       mResourceId(0),
       mAsyncImageEpoch{0},
       mWillGenerateFrame(false),
@@ -88,13 +88,13 @@ wr::ExternalImageId AsyncImagePipelineManager::GetNextExternalImageId() {
 }
 
 void AsyncImagePipelineManager::SetWillGenerateFrame() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   mWillGenerateFrame = true;
 }
 
 bool AsyncImagePipelineManager::GetAndResetWillGenerateFrame() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   bool ret = mWillGenerateFrame;
   mWillGenerateFrame = false;
@@ -119,7 +119,7 @@ void AsyncImagePipelineManager::AddPipeline(const wr::PipelineId& aPipelineId,
           return;
         }
 
-        holder.Insert(MakeUnique<PipelineTexturesHolder>())->mWrBridge =
+        holder.Insert(std::make_unique<PipelineTexturesHolder>())->mWrBridge =
             aWrBridge;
       });
 }
@@ -168,8 +168,8 @@ void AsyncImagePipelineManager::AddAsyncImagePipeline(
   uint64_t id = wr::AsUint64(aPipelineId);
 
   MOZ_ASSERT(!mAsyncImagePipelines.Contains(id));
-  auto holder = MakeUnique<AsyncImagePipeline>(
-      aPipelineId, mApi->GetBackendType(), aImageHost);
+  auto holder = std::make_unique<AsyncImagePipeline>(
+      aPipelineId, mApi->GetCapabilities().mBackendType, aImageHost);
   mAsyncImagePipelines.InsertOrUpdate(id, std::move(holder));
   AddPipeline(aPipelineId, /* aWrBridge */ nullptr);
 }
@@ -191,7 +191,7 @@ void AsyncImagePipelineManager::RemoveAsyncImagePipeline(
   if (auto entry = mAsyncImagePipelines.Lookup(id)) {
     const auto& holder = entry.Data();
     wr::Epoch epoch = GetNextImageEpoch();
-    aTxn.ClearDisplayList(epoch, aPipelineId);
+    aTxn.ClearDisplayList(epoch, mIdNamespace, aPipelineId);
     for (wr::ImageKey key : holder->mKeys) {
       aTxn.DeleteImage(key);
     }
@@ -262,7 +262,7 @@ Maybe<TextureHost::ResourceUpdateOp> AsyncImagePipelineManager::UpdateImageKeys(
 
   // If we already had a texture and the format hasn't changed, better to reuse
   // the image keys than create new ones.
-  auto backend = aSceneBuilderTxn.GetBackendType();
+  auto backend = aSceneBuilderTxn.GetCapabilities().mBackendType;
 
   bool videoOverlayDisabled = false;
   RefPtr<wr::RenderTextureHostUsageInfo> usageInfo;
@@ -345,7 +345,13 @@ AsyncImagePipelineManager::UpdateWithoutExternalImage(
   }
 
   gfx::IntSize size = dSurf->GetSize();
-  wr::ImageDescriptor descriptor(size, map.mStride, dSurf->GetFormat());
+  auto format = wr::SurfaceFormatToImageFormat(dSurf->GetFormat());
+  if (NS_WARN_IF(!format)) {
+    dSurf->Unmap();
+    return Nothing();
+  }
+  wr::ImageDescriptor descriptor(size, map.mStride, *format,
+                                 wr::ToOpacityType(dSurf->GetFormat()));
 
   // Costly copy right here...
   wr::Vec<uint8_t> bytes;
@@ -446,7 +452,8 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
   }
 
   aPipeline->mIsChanged = false;
-  aPipeline->mDLBuilder.Begin();
+  // A single image at integral coordinates: no normalization to be exact about.
+  aPipeline->mDLBuilder.Begin(AppUnitsPerCSSPixel());
 
   float opacity = 1.0f;
   wr::StackingContextParams params;
@@ -460,24 +467,17 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
       float(aPipeline->mCurrentTexture->GetSize().width),
       float(aPipeline->mCurrentTexture->GetSize().height)};
   computedTransform.rotation = aPipeline->mRotation;
-  // We don't have a frame / per-frame key here, but we can use the pipeline id
-  // and the key kind to create a unique stable key.
-  computedTransform.key = wr::SpatialKey(
-      aPipelineId.mNamespace, aPipelineId.mHandle, wr::SpatialKeyKind::APZ);
-  params.computed_transform = &computedTransform;
 
-  Maybe<wr::WrSpatialId> referenceFrameId =
-      aPipeline->mDLBuilder.PushStackingContext(
-          params, wr::ToLayoutRect(aPipeline->mScBounds),
-          // This is fine to do unconditionally because we only push images
-          // here.
-          wr::RasterSpace::Screen());
+  wr::WrSpatialId referenceFrameId = aPipeline->mDLBuilder.DefineComputedFrame(
+      wr::ToLayoutPoint(aPipeline->mScBounds.TopLeft()), computedTransform);
+  aPipeline->mDLBuilder.PushStackingContext(
+      params,
+      // This is fine to do unconditionally because we only push images
+      // here.
+      wr::RasterSpace::Screen(), Some(referenceFrameId));
 
   Maybe<wr::SpaceAndClipChainHelper> spaceAndClipChainHelper;
-  if (referenceFrameId) {
-    spaceAndClipChainHelper.emplace(aPipeline->mDLBuilder,
-                                    referenceFrameId.ref());
-  }
+  spaceAndClipChainHelper.emplace(aPipeline->mDLBuilder, referenceFrameId);
 
   if (aPipeline->mCurrentTexture && !keys.IsEmpty()) {
     LayoutDeviceRect rect(0, 0, aPipeline->mCurrentTexture->GetSize().width,
@@ -494,7 +494,7 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
         flags +=
             TextureHost::PushDisplayItemFlag::EXTERNAL_COMPOSITING_DISABLED;
       }
-      if (mApi->SupportsExternalBufferTextures()) {
+      if (mApi->GetCapabilities().mSupportsExternalBufferTextures) {
         flags +=
             TextureHost::PushDisplayItemFlag::SUPPORTS_EXTERNAL_BUFFER_TEXTURES;
       }
@@ -511,12 +511,14 @@ void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
   }
 
   spaceAndClipChainHelper.reset();
-  aPipeline->mDLBuilder.PopStackingContext(referenceFrameId.isSome());
+  aPipeline->mDLBuilder.PopStackingContext();
 
   wr::BuiltDisplayList dl;
   aPipeline->mDLBuilder.End(dl);
-  aSceneBuilderTxn.SetDisplayList(aEpoch, aPipelineId, dl.dl_desc, dl.dl_items,
-                                  dl.dl_spatial_tree);
+
+  aSceneBuilderTxn.SetDisplayList(aEpoch, mIdNamespace, aPipelineId, dl.dl_desc,
+                                  dl.dl_items, dl.dl_spatial_tree,
+                                  dl.dl_interner_delta);
 }
 
 void AsyncImagePipelineManager::ApplyAsyncImageForPipeline(
@@ -603,13 +605,15 @@ void AsyncImagePipelineManager::SetEmptyDisplayList(
   auto& txn = pipeline->mImageHost->GetAsyncRef() ? aTxnForImageBridge : aTxn;
 
   wr::Epoch epoch = GetNextImageEpoch();
-  wr::DisplayListBuilder builder(aPipelineId, mApi->GetBackendType());
-  builder.Begin();
+  wr::DisplayListBuilder builder(aPipelineId,
+                                 mApi->GetCapabilities().mBackendType);
+  // As above: nothing here is normalized by a scroll offset.
+  builder.Begin(AppUnitsPerCSSPixel());
 
   wr::BuiltDisplayList dl;
   builder.End(dl);
-  txn.SetDisplayList(epoch, aPipelineId, dl.dl_desc, dl.dl_items,
-                     dl.dl_spatial_tree);
+  txn.SetDisplayList(epoch, mIdNamespace, aPipelineId, dl.dl_desc, dl.dl_items,
+                     dl.dl_spatial_tree, dl.dl_interner_delta);
 }
 
 void AsyncImagePipelineManager::HoldExternalImage(
@@ -629,7 +633,7 @@ void AsyncImagePipelineManager::HoldExternalImage(
   if (aTexture->NeedsDeferredDeletion()) {
     // Hold WebRenderTextureHost until rendering completed.
     holder->mTextureHostsUntilRenderCompleted.emplace_back(
-        MakeUnique<ForwardingTextureHost>(aEpoch, aTexture));
+        std::make_unique<ForwardingTextureHost>(aEpoch, aTexture));
   } else {
     // Hold WebRenderTextureHost until submitted for rendering.
     holder->mTextureHostsUntilRenderSubmitted.emplace_back(aEpoch, aTexture);
@@ -653,14 +657,14 @@ void AsyncImagePipelineManager::HoldExternalImage(
   }
 
   holder->mExternalImages.emplace_back(
-      MakeUnique<ForwardingExternalImage>(aEpoch, aImageId));
+      std::make_unique<ForwardingExternalImage>(aEpoch, aImageId));
 }
 
 void AsyncImagePipelineManager::NotifyPipelinesUpdated(
     RefPtr<const wr::WebRenderPipelineInfo> aInfo,
     wr::RenderedFrameId aLatestFrameId,
-    wr::RenderedFrameId aLastCompletedFrameId, RefPtr<Fence>&& aFence) {
-  MOZ_ASSERT(wr::RenderThread::IsInRenderThread());
+    wr::RenderedFrameId aLastCompletedFrameId, RefPtr<Fence>&& aReadFence) {
+  MOZ_RELEASE_ASSERT(wr::RenderThread::IsInRenderThread());
   MOZ_ASSERT(mLastCompletedFrameId <= aLastCompletedFrameId.mId);
   MOZ_ASSERT(aLatestFrameId.IsValid());
 
@@ -674,7 +678,7 @@ void AsyncImagePipelineManager::NotifyPipelinesUpdated(
     // Move the pending updates into the submitted ones.
     mRenderSubmittedUpdates.emplace_back(
         aLatestFrameId,
-        WebRenderPipelineInfoHolder(std::move(aInfo), std::move(aFence)));
+        WebRenderPipelineInfoHolder(std::move(aInfo), std::move(aReadFence)));
   }
 
   // Queue a runnable on the compositor thread to process the updates.
@@ -685,7 +689,7 @@ void AsyncImagePipelineManager::NotifyPipelinesUpdated(
 }
 
 void AsyncImagePipelineManager::ProcessPipelineUpdates() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
 
   if (mDestroyed) {
     return;
@@ -706,7 +710,7 @@ void AsyncImagePipelineManager::ProcessPipelineUpdates() {
     auto& holder = update.second;
     const auto& info = holder.mInfo->Raw();
 
-    mReadFence = std::move(holder.mFence);
+    mReadFence = std::move(holder.mReadFence);
 
     for (auto& epoch : info.epochs) {
       ProcessPipelineRendered(epoch.pipeline_id, epoch.epoch, update.first);
@@ -835,8 +839,8 @@ wr::Epoch AsyncImagePipelineManager::GetNextImageEpoch() {
 
 AsyncImagePipelineManager::WebRenderPipelineInfoHolder::
     WebRenderPipelineInfoHolder(RefPtr<const wr::WebRenderPipelineInfo>&& aInfo,
-                                RefPtr<Fence>&& aFence)
-    : mInfo(aInfo), mFence(std::move(aFence)) {}
+                                RefPtr<Fence>&& aReadFence)
+    : mInfo(aInfo), mReadFence(std::move(aReadFence)) {}
 
 AsyncImagePipelineManager::WebRenderPipelineInfoHolder::
     ~WebRenderPipelineInfoHolder() = default;

@@ -9,8 +9,9 @@ origin:
   description: "WebM demuxer"
   url: https://github.com/mozilla/nestegg
   license: ISC
-  release: 405fdae0802b9d6aa0c7937dbc660da197164980 (2026-04-22T20:20:19Z).
-  revision: 405fdae0802b9d6aa0c7937dbc660da197164980
+  license-file: LICENSE
+  release: 767aab25013acefbdcc6d68a2a7a2c9081303e3f (2026-09-16T20:07:02Z).
+  revision: 767aab25013acefbdcc6d68a2a7a2c9081303e3f
 
 vendoring:
   url: https://github.com/mozilla/nestegg

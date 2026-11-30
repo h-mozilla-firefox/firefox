@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
+#include <numeric>
 
 #include "DOMSVGPoint.h"
 #include "SVGAnimatedNumberList.h"
@@ -17,6 +19,7 @@
 #include "SVGLengthList.h"
 #include "SVGNumberList.h"
 #include "SVGPaintServerFrame.h"
+#include "TextDrawTarget.h"
 #include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "gfxFont.h"
@@ -31,7 +34,7 @@
 #include "mozilla/SVGObserverUtils.h"
 #include "mozilla/SVGOuterSVGFrame.h"
 #include "mozilla/SVGUtils.h"
-#include "mozilla/dom/DOMPointBinding.h"
+#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/dom/SVGGeometryElement.h"
 #include "mozilla/dom/SVGRect.h"
 #include "mozilla/dom/SVGTextContentElementBinding.h"
@@ -41,6 +44,8 @@
 #include "mozilla/dom/Text.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/PatternHelpers.h"
+#include "mozilla/layers/StackingContextHelper.h"
+#include "mozilla/webrender/WebRenderAPI.h"
 #include "nsBidiPresUtils.h"
 #include "nsBlockFrame.h"
 #include "nsCaret.h"
@@ -179,14 +184,14 @@ static nsIContent* GetFirstNonAAncestor(nsIContent* aContent) {
  *
  * [1] https://svgwg.org/svg2-draft/intro.html#TermTextContentElement
  */
-static bool IsTextContentElement(nsIContent* aContent) {
+static bool IsTextContentElement(const nsIContent* aContent) {
   if (aContent->IsSVGElement(nsGkAtoms::text)) {
-    nsIContent* parent = GetFirstNonAAncestor(aContent->GetParent());
+    const nsIContent* parent = GetFirstNonAAncestor(aContent->GetParent());
     return !parent || !IsTextContentElement(parent);
   }
 
   if (aContent->IsSVGElement(nsGkAtoms::textPath)) {
-    nsIContent* parent = GetFirstNonAAncestor(aContent->GetParent());
+    const nsIContent* parent = GetFirstNonAAncestor(aContent->GetParent());
     return parent && parent->IsSVGElement(nsGkAtoms::text);
   }
 
@@ -197,8 +202,8 @@ static bool IsTextContentElement(nsIContent* aContent) {
  * Returns whether the specified frame is an nsTextFrame that has some text
  * content.
  */
-static bool IsNonEmptyTextFrame(nsIFrame* aFrame) {
-  nsTextFrame* textFrame = do_QueryFrame(aFrame);
+static bool IsNonEmptyTextFrame(const nsIFrame* aFrame) {
+  const nsTextFrame* textFrame = do_QueryFrame(aFrame);
   if (!textFrame) {
     return false;
   }
@@ -245,7 +250,7 @@ static bool GetNonEmptyTextFrameAndNode(nsIFrame* aFrame,
  * glyph positioning attributes that can appear on SVG text
  * elements -- x, y, dx, dy or rotate.
  */
-static bool IsGlyphPositioningAttribute(nsAtom* aAttribute) {
+static bool IsGlyphPositioningAttribute(const nsAtom* aAttribute) {
   return aAttribute == nsGkAtoms::x || aAttribute == nsGkAtoms::y ||
          aAttribute == nsGkAtoms::dx || aAttribute == nsGkAtoms::dy ||
          aAttribute == nsGkAtoms::rotate;
@@ -294,7 +299,7 @@ static nscoord GetBaselinePosition(nsTextFrame* aFrame,
 
     case StyleDominantBaseline::TextBottom:
     case StyleDominantBaseline::Ideographic:
-      return writingMode.IsVerticalLR() ? 0 : ascent + descent;
+      return convertIfVerticalRL(ascent + descent);
 
     case StyleDominantBaseline::Central:
       return (ascent + descent) / 2.0;
@@ -1482,7 +1487,7 @@ class MOZ_STACK_CLASS TextFrameIterator {
    * Constructs a TextFrameIterator for the specified SVGTextFrame
    * with an optional frame content subtree to restrict iterated text frames to.
    */
-  TextFrameIterator(SVGTextFrame* aRoot, nsIContent* aSubtree)
+  TextFrameIterator(SVGTextFrame* aRoot, const nsIContent* aSubtree)
       : mRootFrame(aRoot), mCurrentFrame(aRoot) {
     Init(aRoot && aSubtree && aSubtree != aRoot->GetContent()
              ? aSubtree->GetPrimaryFrame()
@@ -2765,10 +2770,9 @@ void SVGTextDrawPathCallbacks::StrokeGeometry() {
         SVGElement::FromNode(mFrame->GetParent()->GetContent());
 
     // Apply any stroke-specific transform
-    gfxMatrix outerSVGToUser;
-    if (SVGUtils::GetNonScalingStrokeTransform(mFrame, &outerSVGToUser) &&
-        outerSVGToUser.Invert()) {
-      mContext.Multiply(outerSVGToUser);
+    if (Maybe<gfxMatrix> userToOuterSVG =
+            SVGUtils::GetNonScalingStrokeTransform(mFrame)) {
+      mContext.Multiply(userToOuterSVG->Inverse());
     }
 
     RefPtr<Path> path = mContext.GetPath();
@@ -2788,28 +2792,30 @@ void SVGTextDrawPathCallbacks::StrokeGeometry() {
 // ----------------------------------------------------------------------------
 // Display list item
 
-class DisplaySVGText final : public DisplaySVGItem {
- public:
-  DisplaySVGText(nsDisplayListBuilder* aBuilder, SVGTextFrame* aFrame)
-      : DisplaySVGItem(aBuilder, aFrame) {
-    MOZ_COUNT_CTOR(DisplaySVGText);
-  }
+bool DisplaySVGText::ShouldBeActive(
+    mozilla::wr::DisplayListBuilder& aBuilder,
+    mozilla::wr::IpcResourceUpdateQueue& aResources,
+    const mozilla::layers::StackingContextHelper& aSc,
+    mozilla::layers::RenderRootStateManager* aManager,
+    nsDisplayListBuilder* aDisplayListBuilder) {
+  auto* frame = static_cast<SVGTextFrame*>(mFrame);
+  return frame
+      ->CreateWebRenderCommands(aBuilder, aResources, aSc, aManager,
+                                aDisplayListBuilder, this, /*aDryRun=*/true)
+      .isOk();
+}
 
-  MOZ_COUNTED_DTOR_FINAL(DisplaySVGText)
-
-  NS_DISPLAY_DECL_NAME("DisplaySVGText", TYPE_SVG_TEXT)
-
-  nsDisplayItemGeometry* AllocateGeometry(
-      nsDisplayListBuilder* aBuilder) override {
-    return new nsDisplayItemGenericGeometry(this, aBuilder);
-  }
-
-  nsRect GetComponentAlphaBounds(
-      nsDisplayListBuilder* aBuilder) const override {
-    bool snap;
-    return GetBounds(aBuilder, &snap);
-  }
-};
+WebRenderCommandsResult DisplaySVGText::CreateWebRenderCommands(
+    mozilla::wr::DisplayListBuilder& aBuilder,
+    mozilla::wr::IpcResourceUpdateQueue& aResources,
+    const mozilla::layers::StackingContextHelper& aSc,
+    mozilla::layers::RenderRootStateManager* aManager,
+    nsDisplayListBuilder* aDisplayListBuilder) {
+  auto* frame = static_cast<SVGTextFrame*>(mFrame);
+  return frame->CreateWebRenderCommands(aBuilder, aResources, aSc, aManager,
+                                        aDisplayListBuilder, this,
+                                        /*aDryRun=*/false);
+}
 
 // ---------------------------------------------------------------------
 // nsQueryFrame methods
@@ -2825,8 +2831,7 @@ NS_QUERYFRAME_TAIL_INHERITING(SVGDisplayContainerFrame)
 
 nsIFrame* NS_NewSVGTextFrame(mozilla::PresShell* aPresShell,
                              mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGTextFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGTextFrame(aStyle, aPresShell->GetPresContext());
 }
 
 namespace mozilla {
@@ -2915,7 +2920,7 @@ void SVGTextFrame::ReflowSVGNonDisplayText() {
 
   // We had a style change, so we mark this frame as dirty so that the next
   // time it is painted, we reflow the anonymous block frame.
-  this->MarkSubtreeDirty();
+  MarkSubtreeDirty();
 
   // Finally, we need to actually reflow the anonymous block frame and update
   // mPositions, in case we are being reflowed immediately after a DOM
@@ -3075,9 +3080,16 @@ void SVGTextFrame::NotifySVGChanged(ChangeFlags aFlags) {
 
   bool needNewBounds = false;
   bool needGlyphMetricsUpdate = false;
-  if (aFlags.contains(ChangeFlag::CoordContextChanged) &&
-      HasAnyStateBits(NS_STATE_SVG_POSITIONING_MAY_USE_PERCENTAGES)) {
-    needGlyphMetricsUpdate = true;
+  if (aFlags.contains(ChangeFlag::CoordContextChanged)) {
+    if (HasAnyStateBits(NS_STATE_SVG_POSITIONING_MAY_USE_PERCENTAGES)) {
+      needGlyphMetricsUpdate = true;
+    }
+    if (SVGContentUtils::HasPercentageDependentStroke(
+            Style(), SVGContextPaint::GetContextPaint(GetContent())) ||
+        SVGIntegrationUtils::UsingEffectsForFrame(this)) {
+      // Stroke and effects may have percentage dependent units.
+      needNewBounds = true;
+    }
   }
 
   if (aFlags.contains(ChangeFlag::TransformChanged)) {
@@ -3226,9 +3238,9 @@ void SVGTextFrame::PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
   while (run.mFrame) {
     nsTextFrame* frame = run.mFrame;
 
-    auto contextPaint = MakeRefPtr<SVGContextPaintImpl>();
-    DrawMode drawMode = contextPaint->Init(&aDrawTarget, initialMatrix, frame,
-                                           outerContextPaint, aImgParams);
+    auto contextPaint = MakeRefPtr<SVGContextPaint>(
+        &aDrawTarget, initialMatrix, frame, outerContextPaint, aImgParams);
+    DrawMode drawMode = contextPaint->GetDrawMode();
     if (drawMode & DrawMode::GLYPH_STROKE) {
       ctxSR.EnsureSaved(&aContext);
       // This may change the gfxContext's transform (for non-scaling stroke),
@@ -3278,9 +3290,11 @@ void SVGTextFrame::PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
                                            frame, matrixForPaintServers,
                                            aImgParams, paintSVGGlyphs);
         params.callbacks = &callbacks;
-        frame->PaintText(params, startEdge, endEdge, nsPoint(), isSelected);
+        frame->PaintText(params, startEdge, endEdge, nsPoint(), isSelected,
+                         aImgParams);
       } else {
-        frame->PaintText(params, startEdge, endEdge, nsPoint(), isSelected);
+        frame->PaintText(params, startEdge, endEdge, nsPoint(), isSelected,
+                         aImgParams);
       }
     }
 
@@ -3293,6 +3307,224 @@ void SVGTextFrame::PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
 
     run = it.Next();
   }
+}
+
+WebRenderCommandsResult SVGTextFrame::CreateWebRenderCommands(
+    wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
+    const layers::StackingContextHelper& aSc,
+    layers::RenderRootStateManager* aManager,
+    nsDisplayListBuilder* aDisplayListBuilder, DisplaySVGText* aItem,
+    bool aDryRun) {
+  if (!StaticPrefs::gfx_webrender_svg_text()) {
+    return Err("WebRender SVG text is disabled");
+  }
+  if (!PrincipalChildList().FirstChild() || IsSubtreeDirty()) {
+    return Err("text is not laid out");
+  }
+  if (HasAnyStateBits(NS_FRAME_IS_NONDISPLAY | NS_STATE_SVG_CLIPPATH_CHILD)) {
+    return Err("non-display text");
+  }
+  const float epsilon = 0.0001;
+  if (std::abs(mLengthAdjustScaleFactor) < epsilon) {
+    return Err("zero length adjust scale");
+  }
+  if (GetWritingMode().IsVertical() &&
+      std::abs(mLengthAdjustScaleFactor - 1.0f) > epsilon) {
+    // lengthAdjust: spacingAndGlyphs scales only the inline axis, so the run
+    // transform is a non-uniform scale. Sideways vertical glyphs reach
+    // WebRender pre-transposed through the glyph flags, and WebRender applies
+    // the run transform after that transpose, which puts the scale on the
+    // glyph's cross axis.
+    return Err("length adjust scale on vertical text");
+  }
+
+  nsPresContext* presContext = PresContext();
+  const int32_t auPerDevPx = presContext->AppUnitsPerDevPixel();
+
+  // Same setup as PaintSVG: the text frames paint in device pixels, offset by
+  // the item's position relative to the reference frame.
+  nsPoint offset = aItem->ToReferenceFrame() - GetPosition();
+  gfxMatrix currentMatrix = gfxMatrix::Translation(
+      nsLayoutUtils::PointToGfxPoint(offset, auPerDevPx));
+
+  RefPtr<nsCaret> caret = presContext->PresShell()->GetActiveCaret();
+  nsIFrame* caretFrame = caret->GetPaintGeometry();
+
+  SVGContextPaint* outerContextPaint =
+      SVGContextPaint::GetContextPaint(GetContent());
+
+  // The font size WebRender rasterizes at is the CSS font size scaled by the
+  // run transform and by the stacking context's scale.
+  constexpr float kWebRenderFontSizeLimit = 320.0f;
+  const gfx::MatrixScales inheritedScale = aSc.GetInheritedScale();
+  const float scScale = std::max(inheritedScale.xScale, inheritedScale.yScale);
+
+  // First pass: static checks that do not depend on the fonts, so that the
+  // common failure cases do not pay for a text painting pass.
+  TextRenderedRunIterator checkIt(
+      this, TextRenderedRunIterator::RenderedRunFilter::VisibleFrames);
+  for (TextRenderedRun run = checkIt.Current(); run.mFrame;
+       run = checkIt.Next()) {
+    nsTextFrame* frame = run.mFrame;
+    const nsStyleSVG* style = frame->StyleSVG();
+
+    if (!style->mFill.kind.IsNone() && !style->mFill.kind.IsColor()) {
+      return Err("text fill is not a plain color");
+    }
+    bool paintSVGGlyphs;
+    if (ShouldRenderAsPath(frame, outerContextPaint, paintSVGGlyphs)) {
+      // ShouldRenderAsPath rejects translucent fills because Skia would
+      // double blend overlapping glyphs. WebRender text has the same behavior
+      // as HTML text with a translucent color, which is accepted here.
+      // Decorations are excluded: nsTextFrame paints them with the fill color
+      // but without fill-opacity.
+      bool onlyTranslucentFill =
+          StaticPrefs::gfx_webrender_svg_text_fill_opacity() &&
+          style->mFill.kind.IsColor() && !style->HasStroke() &&
+          !frame->StyleText()->HasTextShadow() &&
+          !frame->Style()->HasTextDecorationLines();
+      if (!onlyTranslucentFill) {
+        return Err("text is rendered as a path");
+      }
+    }
+    if (frame->StyleText()->HasTextShadow()) {
+      return Err("text-shadow is not supported");
+    }
+    if (frame->StyleText()->mTextRendering ==
+        StyleTextRendering::Geometricprecision) {
+      return Err("text-rendering: geometricPrecision is not supported");
+    }
+    if (frame == caretFrame) {
+      return Err("caret painting is not supported");
+    }
+    if (frame->IsSelected()) {
+      return Err("selected text is not supported");
+    }
+    // Opacity on <tspan> and other intermediate ancestors is applied by
+    // grouping in the blob path, which has no WebRender equivalent here.
+    for (nsIFrame* ancestor = frame->GetParent(); ancestor != this;
+         ancestor = ancestor->GetParent()) {
+      if (ancestor->StyleEffects()->mOpacity < 1.0f) {
+        return Err("opacity on an intermediate ancestor is not supported");
+      }
+    }
+
+    float fontSize = frame->StyleFont()->mFont.size.ToCSSPixels();
+    float devPxPerCSSPx = presContext->CSSToDevPixelScale().scale;
+    float runScale = std::max(1.0f, std::abs(run.mLengthAdjustScaleFactor));
+    if (fontSize * devPxPerCSSPx * runScale * scScale >
+        kWebRenderFontSizeLimit) {
+      return Err("font size exceeds the WebRender glyph rasterization limit");
+    }
+  }
+
+  // Everything from here on emits WebRender commands. They are recorded under
+  // a save point so that a failure reported by the text drawer, or a dry run,
+  // can discard them.
+  aBuilder.Save();
+  bool ok = true;
+
+  {
+    bool snap;
+    nsRect itemBounds = aItem->GetBounds(aDisplayListBuilder, &snap);
+    RefPtr<layout::TextDrawTarget> textDrawer = new layout::TextDrawTarget(
+        aBuilder, aResources, aSc, aManager, aItem, itemBounds,
+        /* aCallerDoesSaveRestore = */ true);
+    if (!textDrawer->IsValid()) {
+      aBuilder.Restore();
+      return Err("text draw target is invalid");
+    }
+    gfxContext context(textDrawer);
+    imgDrawingParams imgParams(aDisplayListBuilder->GetImageDecodeFlags());
+    const float inheritedOpacity = aBuilder.GetInheritedOpacity();
+
+    // initialMatrix maps device pixels back to CSS pixels for paint servers;
+    // only solid colors are accepted here so it only needs to be invertible.
+    gfxMatrix initialMatrix;
+
+    TextRenderedRunIterator it(
+        this, TextRenderedRunIterator::RenderedRunFilter::VisibleFrames);
+    for (TextRenderedRun run = it.Current(); run.mFrame && ok;
+         run = it.Next()) {
+      nsTextFrame* frame = run.mFrame;
+
+      auto contextPaint = MakeRefPtr<SVGContextPaint>(
+          textDrawer, initialMatrix, frame, outerContextPaint, imgParams);
+      DrawMode drawMode = contextPaint->GetDrawMode();
+      if (drawMode == DrawMode(0)) {
+        continue;
+      }
+      // GLYPH_STROKE can still be set here: it covers any stroke paint other
+      // than "none", including a stroke that paints nothing because its width
+      // or its opacity is zero. Those are the only strokes that get this far,
+      // since ShouldRenderAsPath sends the rest down the path rendering route
+      // which the checks above reject. nsTextFrame strokes glyphs only for
+      // -webkit-text-stroke, so an SVG stroke is ignored below, exactly as it
+      // is when the blob image path paints a zero width stroke.
+
+      nscoord startEdge, endEdge;
+      run.GetClipEdges(startEdge, endEdge);
+
+      gfxMatrix runTransform = run.GetTransformFromUserSpaceForPainting(
+                                   presContext, startEdge, endEdge) *
+                               currentMatrix;
+      if (runTransform.IsSingular()) {
+        continue;
+      }
+
+      // The text frame is painted at the origin of a reference frame that
+      // carries the run transform, so glyph positions reach WebRender
+      // untransformed and WebRender applies the scale and rotation.
+      wr::ReferenceFrameParams rfParams;
+      rfParams.transform =
+          wr::ToLayoutTransform(gfx::Matrix4x4::From2D(ToMatrix(runTransform)));
+      wr::StackingContextParams params;
+      params.clip =
+          wr::WrStackingContextClip::ClipChain(aBuilder.CurrentClipChainId());
+      params.prim_flags = aItem->BackfaceIsHidden()
+                              ? wr::PrimitiveFlags{0}
+                              : wr::PrimitiveFlags::IS_BACKFACE_VISIBLE;
+
+      LayoutDeviceRect runBounds =
+          LayoutDeviceRect::FromAppUnits(frame->InkOverflowRect(), auPerDevPx);
+      runBounds.Inflate(1);
+
+      wr::WrSpatialId spatialId = aBuilder.DefineReferenceFrame(
+          wr::ToLayoutPoint(LayoutDevicePoint()), rfParams);
+      aBuilder.PushStackingContext(params, wr::RasterSpace::Screen(),
+                                   Some(spatialId));
+      {
+        wr::SpaceAndClipChainHelper spaceHelper(aBuilder, spatialId);
+        textDrawer->SetBounds(runBounds);
+        context.SetMatrix(gfx::Matrix());
+
+        nsTextFrame::PaintTextParams textParams(&context);
+        textParams.framePt = Point();
+        textParams.dirtyRect = runBounds;
+        textParams.contextPaint = contextPaint;
+        textParams.state = nsTextFrame::PaintTextParams::PaintText;
+        frame->PaintText(textParams, startEdge, endEdge, nsPoint(),
+                         /* aIsSelected = */ false, imgParams,
+                         inheritedOpacity);
+        textDrawer->TerminateShadows();
+      }
+      aBuilder.PopStackingContext();
+    }
+
+    ok = !textDrawer->CheckHasUnsupportedFeatures();
+  }
+
+  if (!ok) {
+    aBuilder.Restore();
+    return Err("text drawer could not emit all glyph commands");
+  }
+  if (aDryRun) {
+    aBuilder.Restore();
+    return Ok();
+  }
+
+  aBuilder.ClearSave();
+  return Ok();
 }
 
 nsIFrame* SVGTextFrame::GetFrameForPoint(const gfxPoint& aPoint) {
@@ -3370,31 +3602,12 @@ void SVGTextFrame::ReflowSVG() {
   TextRenderedRunIterator it(
       this, TextRenderedRunIterator::RenderedRunFilter::AllFrames);
   for (TextRenderedRun run = it.Current(); run.mFrame; run = it.Next()) {
-    TextRenderedRun::GeometryFlags runFlags;
-    if (!run.mFrame->StyleSVG()->mFill.kind.IsNone()) {
-      runFlags += TextRenderedRun::GeometryFlag::IncludeFill;
-    }
-    if (SVGUtils::HasStroke(run.mFrame)) {
+    TextRenderedRun::GeometryFlags runFlags{
+        TextRenderedRun::GeometryFlag::IncludeFill};
+    if (!run.mFrame->StyleSVG()->mStroke.kind.IsNone()) {
       runFlags += TextRenderedRun::GeometryFlag::IncludeStroke;
     }
-    // Our "visual" overflow rect needs to be valid for building display lists
-    // for hit testing, which means that for certain values of 'pointer-events'
-    // it needs to include the geometry of the fill or stroke even when the
-    // fill/ stroke don't actually render (e.g. when stroke="none" or
-    // stroke-opacity="0"). GetGeometryHitTestFlags accounts for
-    // 'pointer-events'. The text-shadow is not part of the hit-test area.
-    SVGHitTestFlags hitTestFlags =
-        SVGUtils::GetGeometryHitTestFlags(run.mFrame);
-    if (hitTestFlags.contains(SVGHitTestFlag::Fill)) {
-      runFlags += TextRenderedRun::GeometryFlag::IncludeFill;
-    }
-    if (hitTestFlags.contains(SVGHitTestFlag::Stroke)) {
-      runFlags += TextRenderedRun::GeometryFlag::IncludeStroke;
-    }
-
-    if (!runFlags.isEmpty()) {
-      r.UnionEdges(run.GetUserSpaceRect(presContext, runFlags));
-    }
+    r.UnionEdges(run.GetUserSpaceRect(presContext, runFlags));
   }
 
   if (r.IsEmpty()) {
@@ -3474,11 +3687,19 @@ SVGBBox SVGTextFrame::GetBBoxContribution(const Matrix& aToBBoxUserspace,
     return bbox;
   }
 
+  return GetSubtreeBBox(nullptr, aToBBoxUserspace, aFlags);
+}
+
+SVGBBox SVGTextFrame::GetSubtreeBBox(const nsIFrame* aSubtree,
+                                     const Matrix& aToBBoxUserspace,
+                                     SVGBBoxFlags aFlags) {
   UpdateGlyphPositioning();
 
   nsPresContext* presContext = PresContext();
 
-  TextRenderedRunIterator it(this);
+  SVGBBox bbox;
+  TextRenderedRunIterator it(
+      this, TextRenderedRunIterator::RenderedRunFilter::AllFrames, aSubtree);
   for (TextRenderedRun run = it.Current(); run.mFrame; run = it.Next()) {
     TextRenderedRun::GeometryFlags flags =
         TextRenderedRunFlagsForBBoxContribution(run, aFlags);
@@ -3528,8 +3749,8 @@ static uint32_t GetTextContentLength(nsIContent* aContent) {
 }
 
 int32_t SVGTextFrame::ConvertTextElementCharIndexToAddressableIndex(
-    int32_t aIndex, nsIContent* aContent) {
-  CharIterator it(this, CharIterator::CharacterFilter::Original, aContent);
+    int32_t aIndex, dom::SVGTextContentElement* aElement) {
+  CharIterator it(this, CharIterator::CharacterFilter::Original, aElement);
   if (!it.AdvanceToSubtree()) {
     return -1;
   }
@@ -3555,7 +3776,7 @@ int32_t SVGTextFrame::ConvertTextElementCharIndexToAddressableIndex(
  * Implements the SVG DOM GetNumberOfChars method for the specified
  * text content element.
  */
-uint32_t SVGTextFrame::GetNumberOfChars(nsIContent* aContent) {
+uint32_t SVGTextFrame::GetNumberOfChars(dom::SVGTextContentElement* aElement) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -3566,7 +3787,7 @@ uint32_t SVGTextFrame::GetNumberOfChars(nsIContent* aContent) {
   UpdateGlyphPositioning();
 
   uint32_t n = 0;
-  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aContent);
+  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aElement);
   if (it.AdvanceToSubtree()) {
     while (!it.AtEnd() && it.IsWithinSubtree()) {
       n++;
@@ -3580,7 +3801,8 @@ uint32_t SVGTextFrame::GetNumberOfChars(nsIContent* aContent) {
  * Implements the SVG DOM GetComputedTextLength method for the specified
  * text child element.
  */
-float SVGTextFrame::GetComputedTextLength(nsIContent* aContent) {
+float SVGTextFrame::GetComputedTextLength(
+    dom::SVGTextContentElement* aElement) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -3598,9 +3820,10 @@ float SVGTextFrame::GetComputedTextLength(nsIContent* aContent) {
 
   nscoord length = 0;
   TextRenderedRunIterator it(
-      this, TextRenderedRunIterator::RenderedRunFilter::AllFrames, aContent);
+      this, TextRenderedRunIterator::RenderedRunFilter::AllFrames, aElement);
   for (TextRenderedRun run = it.Current(); run.mFrame; run = it.Next()) {
-    length += run.GetAdvanceWidth();
+    length +=
+        run.GetAdvanceWidth() / run.mFrame->Style()->EffectiveZoom().ToFloat();
   }
 
   return PresContext()->AppUnitsToGfxUnits(length) * cssPxPerDevPx *
@@ -3611,8 +3834,9 @@ float SVGTextFrame::GetComputedTextLength(nsIContent* aContent) {
  * Implements the SVG DOM SelectSubString method for the specified
  * text content element.
  */
-void SVGTextFrame::SelectSubString(nsIContent* aContent, uint32_t charnum,
-                                   uint32_t nchars, ErrorResult& aRv) {
+void SVGTextFrame::SelectSubString(dom::SVGTextContentElement* aElement,
+                                   uint32_t charnum, uint32_t nchars,
+                                   ErrorResult& aRv) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -3629,9 +3853,9 @@ void SVGTextFrame::SelectSubString(nsIContent* aContent, uint32_t charnum,
   // Ensure the destructor of CharIterator runs before calling HandleClick.
   {
     // Convert charnum/nchars from addressable characters relative to
-    // aContent to global character indices.
+    // aElement to global character indices.
     CharIterator chit(this, CharIterator::CharacterFilter::Addressable,
-                      aContent);
+                      aElement);
     if (!chit.AdvanceToSubtree() || !chit.Next(charnum) ||
         chit.IsAfterSubtree()) {
       aRv.ThrowIndexSizeError("Character index out of range");
@@ -3683,10 +3907,9 @@ bool SVGTextFrame::RequiresSlowFallbackForSubStringLength() {
  * Implements the SVG DOM GetSubStringLength method for the specified
  * text content element.
  */
-float SVGTextFrame::GetSubStringLengthFastPath(nsIContent* aContent,
-                                               uint32_t charnum,
-                                               uint32_t nchars,
-                                               ErrorResult& aRv) {
+float SVGTextFrame::GetSubStringLengthFastPath(
+    dom::SVGTextContentElement* aElement, uint32_t charnum, uint32_t nchars,
+    ErrorResult& aRv) {
   MOZ_ASSERT(!RequiresSlowFallbackForSubStringLength());
 
   // We only need our text correspondence to be up to date (no need to call
@@ -3694,8 +3917,8 @@ float SVGTextFrame::GetSubStringLengthFastPath(nsIContent* aContent,
   TextNodeCorrespondenceRecorder::RecordCorrespondence(this);
 
   // Convert charnum/nchars from addressable characters relative to
-  // aContent to global character indices.
-  CharIterator chit(this, CharIterator::CharacterFilter::Addressable, aContent,
+  // aElement to global character indices.
+  CharIterator chit(this, CharIterator::CharacterFilter::Addressable, aElement,
                     /* aPostReflow */ false);
   if (!chit.AdvanceToSubtree() || !chit.Next(charnum) ||
       chit.IsAfterSubtree()) {
@@ -3763,7 +3986,8 @@ float SVGTextFrame::GetSubStringLengthFastPath(nsIContent* aContent,
       Range range = ConvertOriginalToSkipped(it, offset, trimmedLength);
 
       // Accumulate the advance.
-      textLength += textRun->GetAdvanceWidth(range, &provider);
+      textLength += textRun->GetAdvanceWidth(range, &provider) /
+                    frame->Style()->EffectiveZoom().ToFloat();
     }
 
     // Advance, ready for next call:
@@ -3778,15 +4002,14 @@ float SVGTextFrame::GetSubStringLengthFastPath(nsIContent* aContent,
          mFontSizeScaleFactor;
 }
 
-float SVGTextFrame::GetSubStringLengthSlowFallback(nsIContent* aContent,
-                                                   uint32_t charnum,
-                                                   uint32_t nchars,
-                                                   ErrorResult& aRv) {
+float SVGTextFrame::GetSubStringLengthSlowFallback(
+    dom::SVGTextContentElement* aElement, uint32_t charnum, uint32_t nchars,
+    ErrorResult& aRv) {
   UpdateGlyphPositioning();
 
   // Convert charnum/nchars from addressable characters relative to
-  // aContent to global character indices.
-  CharIterator chit(this, CharIterator::CharacterFilter::Addressable, aContent);
+  // aElement to global character indices.
+  CharIterator chit(this, CharIterator::CharacterFilter::Addressable, aElement);
   if (!chit.AdvanceToSubtree() || !chit.Next(charnum) ||
       chit.IsAfterSubtree()) {
     aRv.ThrowIndexSizeError("Character index out of range");
@@ -3832,7 +4055,8 @@ float SVGTextFrame::GetSubStringLengthSlowFallback(nsIContent* aContent,
       Range range = ConvertOriginalToSkipped(it, offset, length);
 
       // Accumulate the advance.
-      textLength += textRun->GetAdvanceWidth(range, &provider);
+      textLength += textRun->GetAdvanceWidth(range, &provider) /
+                    run.mFrame->Style()->EffectiveZoom().ToFloat();
     }
 
     run = runIter.Next();
@@ -3850,8 +4074,8 @@ float SVGTextFrame::GetSubStringLengthSlowFallback(nsIContent* aContent,
  * Implements the SVG DOM GetCharNumAtPosition method for the specified
  * text content element.
  */
-int32_t SVGTextFrame::GetCharNumAtPosition(nsIContent* aContent,
-                                           const DOMPointInit& aPoint) {
+int32_t SVGTextFrame::GetCharNumAtPosition(dom::SVGTextContentElement* aElement,
+                                           const gfx::Point& aPoint) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -3863,12 +4087,12 @@ int32_t SVGTextFrame::GetCharNumAtPosition(nsIContent* aContent,
 
   nsPresContext* context = PresContext();
 
-  gfxPoint p(aPoint.mX, aPoint.mY);
+  gfxPoint p = ThebesPoint(aPoint) * dom::UserSpaceMetrics::GetZoom(aElement);
 
   int32_t result = -1;
 
   TextRenderedRunIterator it(
-      this, TextRenderedRunIterator::RenderedRunFilter::AllFrames, aContent);
+      this, TextRenderedRunIterator::RenderedRunFilter::AllFrames, aElement);
   for (TextRenderedRun run = it.Current(); run.mFrame; run = it.Next()) {
     // Hit test this rendered run.  Later runs will override earlier ones.
     int32_t index = run.GetCharNumAtPosition(context, p);
@@ -3881,7 +4105,7 @@ int32_t SVGTextFrame::GetCharNumAtPosition(nsIContent* aContent,
     return result;
   }
 
-  return ConvertTextElementCharIndexToAddressableIndex(result, aContent);
+  return ConvertTextElementCharIndexToAddressableIndex(result, aElement);
 }
 
 /**
@@ -3889,7 +4113,7 @@ int32_t SVGTextFrame::GetCharNumAtPosition(nsIContent* aContent,
  * text content element.
  */
 already_AddRefed<DOMSVGPoint> SVGTextFrame::GetStartPositionOfChar(
-    nsIContent* aContent, uint32_t aCharNum, ErrorResult& aRv) {
+    dom::SVGTextContentElement* aElement, uint32_t aCharNum, ErrorResult& aRv) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -3900,7 +4124,7 @@ already_AddRefed<DOMSVGPoint> SVGTextFrame::GetStartPositionOfChar(
 
   UpdateGlyphPositioning();
 
-  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aContent);
+  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aElement);
   if (!it.AdvanceToSubtree() || !it.Next(aCharNum) || it.IsAfterSubtree()) {
     aRv.ThrowIndexSizeError("Character index out of range");
     return nullptr;
@@ -3909,7 +4133,9 @@ already_AddRefed<DOMSVGPoint> SVGTextFrame::GetStartPositionOfChar(
   // We need to return the start position of the whole glyph.
   uint32_t startIndex = it.GlyphStartTextElementCharIndex();
 
-  return MakeAndAddRef<DOMSVGPoint>(ToPoint(mPositions[startIndex].mPosition));
+  return MakeAndAddRef<DOMSVGPoint>(
+      ToPoint(mPositions[startIndex].mPosition) /
+      it.GetTextFrame()->Style()->EffectiveZoom().ToFloat());
 }
 
 /**
@@ -3920,12 +4146,13 @@ already_AddRefed<DOMSVGPoint> SVGTextFrame::GetStartPositionOfChar(
  * aTextElementCharIndex that is restricted to aContent and is using
  * filter mode CharacterFilter::Addressable.
  */
-static gfxFloat GetGlyphAdvance(SVGTextFrame* aFrame, nsIContent* aContent,
+static gfxFloat GetGlyphAdvance(SVGTextFrame* aFrame,
+                                dom::SVGTextContentElement* aElement,
                                 uint32_t aTextElementCharIndex,
                                 CharIterator* aIterator) {
   MOZ_ASSERT(!aIterator || (aIterator->Filter() ==
                                 CharIterator::CharacterFilter::Addressable &&
-                            aIterator->GetSubtree() == aContent &&
+                            aIterator->GetSubtree() == aElement &&
                             aIterator->GlyphStartTextElementCharIndex() ==
                                 aTextElementCharIndex),
              "Invalid aIterator");
@@ -3934,9 +4161,9 @@ static gfxFloat GetGlyphAdvance(SVGTextFrame* aFrame, nsIContent* aContent,
   CharIterator* it = aIterator;
   if (!it) {
     newIterator.emplace(aFrame, CharIterator::CharacterFilter::Addressable,
-                        aContent);
+                        aElement);
     if (!newIterator->AdvanceToSubtree()) {
-      MOZ_ASSERT_UNREACHABLE("Invalid aContent");
+      MOZ_ASSERT_UNREACHABLE("Invalid aElement");
       return 0.0;
     }
     it = newIterator.ptr();
@@ -3973,7 +4200,7 @@ static gfxFloat GetGlyphAdvance(SVGTextFrame* aFrame, nsIContent* aContent,
  * text content element.
  */
 already_AddRefed<DOMSVGPoint> SVGTextFrame::GetEndPositionOfChar(
-    nsIContent* aContent, uint32_t aCharNum, ErrorResult& aRv) {
+    dom::SVGTextContentElement* aElement, uint32_t aCharNum, ErrorResult& aRv) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -3984,21 +4211,23 @@ already_AddRefed<DOMSVGPoint> SVGTextFrame::GetEndPositionOfChar(
 
   UpdateGlyphPositioning();
 
-  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aContent);
+  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aElement);
   if (!it.AdvanceToSubtree() || !it.Next(aCharNum) || it.IsAfterSubtree()) {
     aRv.ThrowIndexSizeError("Character index out of range");
     return nullptr;
   }
 
+  RefPtr<const gfxTextRun> textRun = it.TextRun();
+
   // We need to return the end position of the whole glyph.
   uint32_t startIndex = it.GlyphStartTextElementCharIndex();
+  float zoom = it.GetTextFrame()->Style()->EffectiveZoom().ToFloat();
 
   // Get the advance of the glyph.
   gfxFloat advance =
-      GetGlyphAdvance(this, aContent, startIndex,
+      GetGlyphAdvance(this, aElement, startIndex,
                       it.IsClusterAndLigatureGroupStart() ? &it : nullptr) /
       mFontSizeScaleFactor;
-  const gfxTextRun* textRun = it.TextRun();
   if (textRun->IsInlineReversed()) {
     advance = -advance;
   }
@@ -4009,16 +4238,15 @@ already_AddRefed<DOMSVGPoint> SVGTextFrame::GetEndPositionOfChar(
   Matrix m = Matrix::Rotation(mPositions[startIndex].mAngle) *
              Matrix::Translation(ToPoint(mPositions[startIndex].mPosition));
 
-  return MakeAndAddRef<DOMSVGPoint>(m.TransformPoint(p));
+  return MakeAndAddRef<DOMSVGPoint>(m.TransformPoint(p) / zoom);
 }
 
 /**
  * Implements the SVG DOM GetExtentOfChar method for the specified
  * text content element.
  */
-already_AddRefed<SVGRect> SVGTextFrame::GetExtentOfChar(nsIContent* aContent,
-                                                        uint32_t aCharNum,
-                                                        ErrorResult& aRv) {
+already_AddRefed<SVGRect> SVGTextFrame::GetExtentOfChar(
+    dom::SVGTextContentElement* aElement, uint32_t aCharNum, ErrorResult& aRv) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -4030,7 +4258,7 @@ already_AddRefed<SVGRect> SVGTextFrame::GetExtentOfChar(nsIContent* aContent,
   UpdateGlyphPositioning();
 
   // Search for the character whose addressable index is aCharNum.
-  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aContent);
+  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aElement);
   if (!it.AdvanceToSubtree() || !it.Next(aCharNum) || it.IsAfterSubtree()) {
     aRv.ThrowIndexSizeError("Character index out of range");
     return nullptr;
@@ -4042,11 +4270,11 @@ already_AddRefed<SVGRect> SVGTextFrame::GetExtentOfChar(nsIContent* aContent,
 
   nsTextFrame* textFrame = it.GetTextFrame();
   uint32_t startIndex = it.GlyphStartTextElementCharIndex();
-  const gfxTextRun* textRun = it.TextRun();
+  RefPtr<const gfxTextRun> textRun = it.TextRun();
 
   // Get the glyph advance.
   gfxFloat advance =
-      GetGlyphAdvance(this, aContent, startIndex,
+      GetGlyphAdvance(this, aElement, startIndex,
                       it.IsClusterAndLigatureGroupStart() ? &it : nullptr);
   gfxFloat x = textRun->IsInlineReversed() ? -advance : 0.0;
 
@@ -4078,16 +4306,17 @@ already_AddRefed<SVGRect> SVGTextFrame::GetExtentOfChar(nsIContent* aContent,
 
   // Transform the glyph's rect into user space.
   gfxRect r = m.TransformBounds(glyphRect);
+  r.Scale(1 / textFrame->Style()->EffectiveZoom().ToFloat());
 
-  return MakeAndAddRef<SVGRect>(aContent, ToRect(r));
+  return MakeAndAddRef<SVGRect>(aElement, ToRect(r));
 }
 
 /**
  * Implements the SVG DOM GetRotationOfChar method for the specified
  * text content element.
  */
-float SVGTextFrame::GetRotationOfChar(nsIContent* aContent, uint32_t aCharNum,
-                                      ErrorResult& aRv) {
+float SVGTextFrame::GetRotationOfChar(dom::SVGTextContentElement* aElement,
+                                      uint32_t aCharNum, ErrorResult& aRv) {
   nsIFrame* kid = PrincipalChildList().FirstChild();
   if (kid->IsSubtreeDirty()) {
     // We're never reflowed if we're under a non-SVG element that is
@@ -4098,7 +4327,7 @@ float SVGTextFrame::GetRotationOfChar(nsIContent* aContent, uint32_t aCharNum,
 
   UpdateGlyphPositioning();
 
-  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aContent);
+  CharIterator it(this, CharIterator::CharacterFilter::Addressable, aElement);
   if (!it.AdvanceToSubtree() || !it.Next(aCharNum) || it.IsAfterSubtree()) {
     aRv.ThrowIndexSizeError("Character index out of range");
     return 0;
@@ -4109,7 +4338,8 @@ float SVGTextFrame::GetRotationOfChar(nsIContent* aContent, uint32_t aCharNum,
   int32_t glyphOrientation =
       90 * (glyphRun.IsSidewaysRight() - glyphRun.IsSidewaysLeft());
 
-  return mPositions[it.TextElementCharIndex()].mAngle * 180.0 / M_PI +
+  return mPositions[it.TextElementCharIndex()].mAngle * 180.0 /
+             std::numbers::pi +
          glyphOrientation;
 }
 
@@ -4306,7 +4536,8 @@ bool SVGTextFrame::ResolvePositionsForNode(nsIContent* aContent,
       uint32_t i = 0, j = 0;
       while (i < rotate->Length() && j < count) {
         if (!mPositions[aIndex + j].mUnaddressable) {
-          mPositions[aIndex + j].mAngle = M_PI * (*rotate)[i] / 180.0;
+          mPositions[aIndex + j].mAngle =
+              std::numbers::pi * (*rotate)[i] / 180.0;
           i++;
         }
         j++;
@@ -4497,7 +4728,7 @@ static void ShiftAnchoredChunk(nsTArray<CharPosition>& aCharPositions,
       shift -= aVisIStartEdge;
       break;
     case TextAnchorSide::Middle:
-      shift -= (aVisIStartEdge + aVisIEndEdge) / 2;
+      shift -= std::midpoint(aVisIStartEdge, aVisIEndEdge);
       break;
     case TextAnchorSide::Right:
       shift -= aVisIEndEdge;
@@ -4755,7 +4986,7 @@ void SVGTextFrame::DoTextPathLayout() {
 
       MOZ_ASSERT(!mPositions[i].mClusterOrLigatureGroupMiddle);
 
-      const gfxTextRun* textRun = it.TextRun();
+      RefPtr<const gfxTextRun> textRun = it.TextRun();
       bool vertical = textRun->IsVertical();
 
       // Compute cumulative advances for each character of the cluster or
@@ -5150,8 +5381,8 @@ void SVGTextFrame::MaybeReflowAnonymousBlockChild() {
     return;
   }
 
-  NS_ASSERTION(!kid->HasAnyStateBits(NS_FRAME_IN_REFLOW),
-               "should not be in reflow when about to reflow again");
+  MOZ_ASSERT(!kid->HasAnyStateBits(NS_FRAME_IN_REFLOW),
+             "should not be in reflow when about to reflow again");
 
   if (IsSubtreeDirty()) {
     if (HasAnyStateBits(NS_FRAME_IS_DIRTY)) {
@@ -5431,6 +5662,9 @@ gfxRect SVGTextFrame::TransformFrameRectFromTextChild(
 
     // Scale it into frame user space.
     gfxRect rectInFrameUserSpace = AppUnitsToFloatCSSPixels(rectInTextFrame);
+
+    // Take into account any font size scaling
+    rectInFrameUserSpace.Scale(1.0 / mFontSizeScaleFactor);
 
     // Intersect it with the run.
     TextRenderedRun::GeometryFlags flags(

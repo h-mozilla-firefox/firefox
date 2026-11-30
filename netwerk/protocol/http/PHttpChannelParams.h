@@ -6,8 +6,9 @@
 #define mozilla_net_PHttpChannelParams_h
 
 #define ALLOW_LATE_NSHTTP_H_INCLUDE 1
-#include "base/basictypes.h"
+#include <algorithm>
 
+#include "base/basictypes.h"
 #include "ipc/EnumSerializer.h"
 #include "ipc/IPCMessageUtils.h"
 #include "ipc/IPCMessageUtilsSpecializations.h"
@@ -51,39 +52,13 @@ struct HttpVersionValidator {
 
 namespace IPC {
 
-template <>
-struct ParamTraits<mozilla::net::RequestHeaderTuple> {
-  typedef mozilla::net::RequestHeaderTuple paramType;
-
-  static void Write(MessageWriter* aWriter, const paramType& aParam) {
-    WriteParam(aWriter, aParam.mHeader);
-    WriteParam(aWriter, aParam.mValue);
-    WriteParam(aWriter, aParam.mMerge);
-    WriteParam(aWriter, aParam.mEmpty);
-  }
-
-  static bool Read(MessageReader* aReader, paramType* aResult) {
-    if (!ReadParam(aReader, &aResult->mHeader) ||
-        !ReadParam(aReader, &aResult->mValue) ||
-        !ReadParam(aReader, &aResult->mMerge) ||
-        !ReadParam(aReader, &aResult->mEmpty))
-      return false;
-
-    return true;
-  }
-};
+DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::net::RequestHeaderTuple, mHeader,
+                                  mValue, mMerge, mEmpty);
 
 template <>
 struct ParamTraits<mozilla::net::HttpVersion>
     : public EnumSerializer<mozilla::net::HttpVersion,
                             mozilla::net::HttpVersionValidator> {};
-
-template <>
-struct ParamTraits<mozilla::net::nsHttpRequestHead::ParsedMethodType>
-    : public ContiguousEnumSerializerInclusive<
-          mozilla::net::nsHttpRequestHead::ParsedMethodType,
-          mozilla::net::nsHttpRequestHead::kMethod_Custom,
-          mozilla::net::nsHttpRequestHead::kMethod_Trace> {};
 
 template <>
 struct ParamTraits<mozilla::net::nsHttpAtom> {
@@ -202,52 +177,26 @@ template <>
 struct ParamTraits<mozilla::net::nsHttpHeaderArray> {
   typedef mozilla::net::nsHttpHeaderArray paramType;
 
-  static void Write(MessageWriter* aWriter, const paramType& aParam) {
-    paramType& p = const_cast<paramType&>(aParam);
+  static bool IsSetCookie(const paramType::nsEntry& aEntry) {
+    return aEntry.header == mozilla::net::nsHttp::Set_Cookie;
+  }
 
-    WriteParam(aWriter, p.mHeaders);
+  // Writes in the same format as ParamTraits<nsTArray>, skipping Set-Cookie
+  // entries so they never reach another process.
+  static void Write(MessageWriter* aWriter, const paramType& aParam) {
+    const auto& headers = aParam.mHeaders;
+    auto stripped = std::count_if(headers.begin(), headers.end(), IsSetCookie);
+    aWriter->WriteUInt32(headers.Length() - stripped);
+    for (const auto& entry : headers) {
+      if (!IsSetCookie(entry)) {
+        WriteParam(aWriter, entry);
+      }
+    }
   }
 
   static bool Read(MessageReader* aReader, paramType* aResult) {
     if (!ReadParam(aReader, &aResult->mHeaders)) return false;
 
-    return true;
-  }
-};
-
-template <>
-struct ParamTraits<mozilla::net::nsHttpRequestHead> {
-  typedef mozilla::net::nsHttpRequestHead paramType;
-
-  static void Write(MessageWriter* aWriter,
-                    const paramType& aParam) MOZ_NO_THREAD_SAFETY_ANALYSIS {
-    aParam.Enter();
-    WriteParam(aWriter, aParam.mHeaders);
-    WriteParam(aWriter, aParam.mMethod);
-    WriteParam(aWriter, aParam.mVersion);
-    WriteParam(aWriter, aParam.mRequestURI);
-    WriteParam(aWriter, aParam.mPath);
-    WriteParam(aWriter, aParam.mOrigin);
-    WriteParam(aWriter, aParam.mParsedMethod);
-    WriteParam(aWriter, aParam.mHTTPS);
-    aParam.Exit();
-  }
-
-  static bool Read(MessageReader* aReader, paramType* aResult) {
-    aResult->Enter();
-    if (!ReadParam(aReader, &aResult->mHeaders) ||
-        !ReadParam(aReader, &aResult->mMethod) ||
-        !ReadParam(aReader, &aResult->mVersion) ||
-        !ReadParam(aReader, &aResult->mRequestURI) ||
-        !ReadParam(aReader, &aResult->mPath) ||
-        !ReadParam(aReader, &aResult->mOrigin) ||
-        !ReadParam(aReader, &aResult->mParsedMethod) ||
-        !ReadParam(aReader, &aResult->mHTTPS)) {
-      aResult->Exit();
-      return false;
-    }
-
-    aResult->Exit();
     return true;
   }
 };

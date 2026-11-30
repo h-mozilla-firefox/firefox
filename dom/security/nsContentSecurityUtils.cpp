@@ -6,6 +6,8 @@
 
 #include "nsContentSecurityUtils.h"
 
+#include <algorithm>
+
 #include "mozilla/Components.h"
 #include "mozilla/dom/PolicyContainer.h"
 #include "mozilla/dom/ScriptSettings.h"
@@ -17,6 +19,7 @@
 #include "nsIContentSecurityPolicy.h"
 #include "nsIHttpChannel.h"
 #include "nsIMultiPartChannel.h"
+#include "nsIScriptElement.h"
 #include "nsITransfer.h"
 #include "nsIURI.h"
 #include "nsNetUtil.h"
@@ -342,6 +345,20 @@ FilenameTypeAndDetails nsContentSecurityUtils::FilenameToFilenameType(
   static constexpr auto kExtensionRegex = u"extensions/(.+)@(.+)!(.+)$"_ns;
   static constexpr auto kSingleFileRegex = u"^[a-zA-Z0-9.?]+$"_ns;
 
+  static constexpr nsLiteralCString kUserChromePrefixes[] = {
+      "userscripts/"_ns,        "userchromejs/"_ns,
+      "user_chrome_files/"_ns,  "tabmix"_ns,
+      "searchwp/"_ns,           "custombuttons"_ns,
+      "tabgroups-resource/"_ns,
+  };
+
+  static constexpr nsLiteralCString kUserResourcePrefixes[] = {
+      "usl-ucjs/"_ns,
+      "sfm-ucjs/"_ns,
+      "cpmanager-legacy/"_ns,
+      "pwa/utils/"_ns,
+  };
+
   if (fileName.IsEmpty()) {
     return FilenameTypeAndDetails(kOther, Nothing());
   }
@@ -349,28 +366,33 @@ FilenameTypeAndDetails nsContentSecurityUtils::FilenameToFilenameType(
   // resource:// and chrome://
   // These don't contain any user (profile) paths.
   if (StringBeginsWith(fileName, "chrome://"_ns)) {
-    if (StringBeginsWith(fileName, "chrome://userscripts/"_ns) ||
-        StringBeginsWith(fileName, "chrome://userchromejs/"_ns) ||
-        StringBeginsWith(fileName, "chrome://user_chrome_files/"_ns) ||
-        StringBeginsWith(fileName, "chrome://tabmix"_ns) ||
-        StringBeginsWith(fileName, "chrome://searchwp/"_ns) ||
-        StringBeginsWith(fileName, "chrome://custombuttons"_ns) ||
-        StringBeginsWith(fileName, "chrome://tabgroups-resource/"_ns)) {
+    const auto path = Substring(fileName, 9);
+
+    if (std::any_of(std::begin(kUserChromePrefixes),
+                    std::end(kUserChromePrefixes), [&](const auto& prefix) {
+                      return StringBeginsWith(path, prefix);
+                    })) {
       return FilenameTypeAndDetails(kSuspectedUserChromeJS,
                                     Some(StripQueryRef(fileName)));
     }
+
     return FilenameTypeAndDetails(kChromeURI, Some(StripQueryRef(fileName)));
   }
+
   if (StringBeginsWith(fileName, "resource://"_ns)) {
-    if (StringBeginsWith(fileName, "resource://usl-ucjs/"_ns) ||
-        StringBeginsWith(fileName, "resource://sfm-ucjs/"_ns) ||
-        StringBeginsWith(fileName, "resource://cpmanager-legacy/"_ns) ||
-        StringBeginsWith(fileName, "resource://pwa/utils/"_ns)) {
+    const auto path = Substring(fileName, 11);
+
+    if (std::any_of(std::begin(kUserResourcePrefixes),
+                    std::end(kUserResourcePrefixes), [&](const auto& prefix) {
+                      return StringBeginsWith(path, prefix);
+                    })) {
       return FilenameTypeAndDetails(kSuspectedUserChromeJS,
                                     Some(StripQueryRef(fileName)));
     }
+
     return FilenameTypeAndDetails(kResourceURI, Some(StripQueryRef(fileName)));
   }
+
   if (StringBeginsWith(fileName, "moz-src://"_ns)) {
     return FilenameTypeAndDetails(kMozSrcURI, Some(StripQueryRef(fileName)));
   }
@@ -514,7 +536,7 @@ FilenameTypeAndDetails nsContentSecurityUtils::FilenameToFilenameType(
   return FilenameTypeAndDetails(kOther, Nothing());
 }
 
-#if defined(EARLY_BETA_OR_EARLIER)
+#ifdef NIGHTLY_BUILD
 // Crash String must be safe from a telemetry point of view.
 // This will be ensured when this function is used.
 void PossiblyCrash(const char* aPrefSuffix, const char* aUnsafeCrashString,
@@ -767,20 +789,20 @@ void nsContentSecurityUtils::NotifyEvalUsage(bool aIsSystemPrincipal,
                                              uint32_t aColumnNumber) {
   FilenameTypeAndDetails fileNameTypeAndDetails =
       FilenameToFilenameType(aFileName, false);
-  auto fileinfo = fileNameTypeAndDetails.second;
-  auto value = Some(fileNameTypeAndDetails.first);
+  auto fileinfo = std::move(fileNameTypeAndDetails.second);
+  auto value = Some(std::move(fileNameTypeAndDetails.first));
   if (aIsSystemPrincipal) {
     glean::security::EvalUsageSystemContextExtra extra = {
-        .fileinfo = fileinfo,
-        .value = value,
+        .fileinfo = std::move(fileinfo),
+        .value = std::move(value),
     };
-    glean::security::eval_usage_system_context.Record(Some(extra));
+    glean::security::eval_usage_system_context.Record(Some(std::move(extra)));
   } else {
     glean::security::EvalUsageParentProcessExtra extra = {
-        .fileinfo = fileinfo,
-        .value = value,
+        .fileinfo = std::move(fileinfo),
+        .value = std::move(value),
     };
-    glean::security::eval_usage_parent_process.Record(Some(extra));
+    glean::security::eval_usage_parent_process.Record(Some(std::move(extra)));
   }
 
   // Report an error to console
@@ -807,7 +829,7 @@ void nsContentSecurityUtils::NotifyEvalUsage(bool aIsSystemPrincipal,
   }
   nsAutoString message;
   NS_ConvertUTF8toUTF16 fileNameA(aFileName);
-  AutoTArray<nsString, 1> formatStrings = {fileNameA};
+  AutoTArray<nsString, 1> formatStrings = {std::move(fileNameA)};
   nsresult rv = bundle->FormatStringFromName("RestrictBrowserEvalUsage",
                                              formatStrings, message);
   if (NS_FAILED(rv)) {
@@ -1184,8 +1206,9 @@ nsString nsContentSecurityUtils::GetIsElementNonceableNonce(
   // element’s attribute list:
   if (nsCOMPtr<nsIScriptElement> script =
           do_QueryInterface(const_cast<Element*>(&aElement))) {
-    auto containsScriptOrStyle = [](const nsAString& aStr) {
-      return aStr.LowerCaseFindASCII("<script") != kNotFound ||
+    auto containsLinkScriptOrStyle = [](const nsAString& aStr) {
+      return aStr.LowerCaseFindASCII("<link") != kNotFound ||
+             aStr.LowerCaseFindASCII("<script") != kNotFound ||
              aStr.LowerCaseFindASCII("<style") != kNotFound;
     };
 
@@ -1193,21 +1216,21 @@ nsString nsContentSecurityUtils::GetIsElementNonceableNonce(
     uint32_t i = 0;
     while (BorrowedAttrInfo info = aElement.GetAttrInfoAt(i++)) {
       // Step 2.1. If attribute’s name contains an ASCII case-insensitive match
-      // for "<script" or "<style", return "Not Nonceable".
+      // for "<link", <script" or "<style", return "Not Nonceable".
       const nsAttrName* name = info.mName;
       if (nsAtom* prefix = name->GetPrefix()) {
-        if (containsScriptOrStyle(nsDependentAtomString(prefix))) {
+        if (containsLinkScriptOrStyle(nsDependentAtomString(prefix))) {
           return EmptyString();
         }
       }
-      if (containsScriptOrStyle(nsDependentAtomString(name->LocalName()))) {
+      if (containsLinkScriptOrStyle(nsDependentAtomString(name->LocalName()))) {
         return EmptyString();
       }
 
       // Step 2.2. If attribute’s value contains an ASCII case-insensitive match
-      // for "<script" or "<style", return "Not Nonceable".
+      // for "<link", "<script" or "<style", return "Not Nonceable".
       info.mValue->ToString(value);
-      if (containsScriptOrStyle(value)) {
+      if (containsLinkScriptOrStyle(value)) {
         return EmptyString();
       }
     }
@@ -1242,7 +1265,8 @@ nsString nsContentSecurityUtils::GetIsElementNonceableNonce(
 // style-src data:
 //  This is more or less the same as allowing arbitrary inline styles.
 static nsLiteralCString sStyleSrcDataAllowList[] = {
-    "about:preferences"_ns, "about:settings"_ns,
+    "about:preferences"_ns,
+    "about:settings"_ns,
     // STOP! Do not add anything to this list.
 };
 // style-src 'unsafe-inline'
@@ -1291,7 +1315,7 @@ static nsLiteralCString sStyleSrcUnsafeInlineAllowList[] = {
     "chrome://devtools/content/framework/toolbox-options.html"_ns,
     "chrome://devtools/content/framework/toolbox-window.xhtml"_ns,
     "chrome://devtools/content/inspector/index.xhtml"_ns,
-    "chrome://devtools/content/inspector/markup/markup.xhtml"_ns,
+    "chrome://devtools/content/inspector/markup/markup.html"_ns,
     "chrome://devtools/content/netmonitor/index.html"_ns,
     "chrome://devtools/content/memory/index.xhtml"_ns,
     "chrome://devtools/content/shared/sourceeditor/codemirror/cmiframe.html"_ns,
@@ -1299,7 +1323,6 @@ static nsLiteralCString sStyleSrcUnsafeInlineAllowList[] = {
     "chrome://formautofill/content/manageAddresses.xhtml"_ns,
     "chrome://formautofill/content/manageCreditCards.xhtml"_ns,
     "chrome://gfxsanity/content/sanityparent.html"_ns,
-    "chrome://gfxsanity/content/sanitytest.html"_ns,
     "chrome://global/content/commonDialog.xhtml"_ns,
     "chrome://global/content/resetProfileProgress.xhtml"_ns,
     "chrome://layoutdebug/content/layoutdebug.xhtml"_ns,
@@ -1319,6 +1342,7 @@ static nsLiteralCString sStyleSrcUnsafeInlineAllowList[] = {
     "chrome://pippki/content/downloadcert.xhtml"_ns,
     "chrome://pippki/content/editcacert.xhtml"_ns,
     "chrome://pippki/content/load_device.xhtml"_ns,
+    "chrome://pippki/content/resetpassword.xhtml"_ns,
     "chrome://pippki/content/setp12password.xhtml"_ns,
 };
 // img-src moz-remote-image:
@@ -1371,15 +1395,16 @@ static nsLiteralCString sImgSrcDataBlobAllowList[] = {
     "chrome://browser/content/sidebar/sidebar-bookmarks.html"_ns,
     "chrome://browser/content/sidebar/sidebar-customize.html"_ns,
     "chrome://browser/content/sidebar/sidebar-history.html"_ns,
+    "chrome://browser/content/sidebar/sidebar-opentabs.html"_ns,
     "chrome://browser/content/sidebar/sidebar-syncedtabs.html"_ns,
     "chrome://browser/content/spotlight.html"_ns,
-    "chrome://browser/content/syncedtabs/sidebar.xhtml"_ns,
+    "chrome://browser/content/syncedtabs/sidebar.html"_ns,
     "chrome://browser/content/webext-panels.xhtml"_ns,
     "chrome://devtools/content/application/index.html"_ns,
     "chrome://devtools/content/framework/browser-toolbox/window.html"_ns,
     "chrome://devtools/content/framework/toolbox-window.xhtml"_ns,
     "chrome://devtools/content/inspector/index.xhtml"_ns,
-    "chrome://devtools/content/inspector/markup/markup.xhtml"_ns,
+    "chrome://devtools/content/inspector/markup/markup.html"_ns,
     "chrome://devtools/content/netmonitor/index.html"_ns,
     "chrome://devtools/content/responsive/toolbar.xhtml"_ns,
     "chrome://devtools/content/shared/sourceeditor/codemirror/cmiframe.html"_ns,
@@ -1403,7 +1428,8 @@ static nsLiteralCString sImgSrcHttpsAllowList[] = {
 // img-src http:
 //  UNSAFE! Do not use.
 static nsLiteralCString sImgSrcHttpAllowList[] = {
-    "about:addons"_ns, "chrome://devtools/content/application/index.html"_ns,
+    "about:addons"_ns,
+    "chrome://devtools/content/application/index.html"_ns,
     "chrome://devtools/content/framework/browser-toolbox/window.html"_ns,
     "chrome://devtools/content/framework/toolbox-window.xhtml"_ns,
     // STOP! Do not add anything to this list.
@@ -1417,7 +1443,8 @@ static nsLiteralCString sImgSrcAddonsAllowList[] = {
 // img-src *
 //  UNSAFE! Allows loading everything.
 static nsLiteralCString sImgSrcWildcardAllowList[] = {
-    "about:reader"_ns, "chrome://browser/content/syncedtabs/sidebar.xhtml"_ns,
+    "about:reader"_ns,
+    "chrome://browser/content/syncedtabs/sidebar.html"_ns,
     // STOP! Do not add anything to this list.
 };
 // img-src https://example.org
@@ -1452,6 +1479,31 @@ static nsLiteralCString sConnectSrcAddonsAllowList[] = {
 // connect-src https://example.org
 //  Any https host source.
 static nsLiteralCString sConnectSrcHttpsHostAllowList[] = {"about:logging"_ns};
+// frame-src https://example.org
+//  Any https host source. Used by the New Tab crossword widget, which embeds a
+//  Merino-served bundle in a sandboxed iframe.
+static nsLiteralCString sFrameSrcHttpsHostAllowList[] = {
+    "about:home"_ns,
+    "about:newtab"_ns,
+};
+// frame-src https://*.example.org
+//  Wildcard host sources are normally forbidden. This is a narrow exception,
+//  agreed with the security team, so that New Tab framed widgets can load from
+//  any Merino-served subdomain. Only the exact sources in
+//  sFrameSrcWildcardHostSources are allowed, and only on these pages.
+static nsLiteralCString sFrameSrcWildcardHostAllowList[] = {
+    "about:home"_ns,
+    "about:newtab"_ns,
+};
+static nsLiteralString sFrameSrcWildcardHostSources[] = {
+    u"https://*.merino.nonprod.webservices.mozgcp.net"_ns,
+    u"https://*.merino.prod.webservices.mozgcp.net"_ns,
+};
+// frame-src moz-extension:
+static nsLiteralCString sFrameSrcMozExtensionAllowList[] = {
+    "about:home"_ns,
+    "about:newtab"_ns,
+};
 
 class DisallowingVisitor : public nsCSPSrcVisitor {
  public:
@@ -1703,6 +1755,42 @@ class ConnectSrcVisitor : public AllowBuiltinSrcVisitor {
   }
 };
 
+class FrameSrcVisitor : public AllowBuiltinSrcVisitor {
+ public:
+  FrameSrcVisitor(CSPDirective aDirective, nsACString& aURL)
+      : AllowBuiltinSrcVisitor(aDirective, aURL) {
+    MOZ_ASSERT(aDirective == CSPDirective::FRAME_SRC_DIRECTIVE);
+  }
+
+  bool visitSchemeSrc(const nsCSPSchemeSrc& src) override {
+    nsAutoString scheme;
+    src.getScheme(scheme);
+
+    if (scheme == u"moz-extension"_ns) {
+      if (CheckAllowList(Span(sFrameSrcMozExtensionAllowList))) {
+        return true;
+      }
+    }
+
+    return AllowBuiltinSrcVisitor::visitSchemeSrc(src);
+  }
+
+  bool visitHostSrc(const nsCSPHostSrc& src) override {
+    if (CheckAllowList(Span(sFrameSrcWildcardHostAllowList))) {
+      nsAutoString str;
+      src.toString(str);
+      for (const nsLiteralString& allowed : sFrameSrcWildcardHostSources) {
+        if (str.Equals(allowed)) {
+          return true;
+        }
+      }
+    }
+
+    return VisitHostSrcWithWildcardAndHttpsHostAllowLists(
+        src, nullptr, sFrameSrcHttpsHostAllowList);
+  }
+};
+
 class AddonSrcVisitor : public AllowBuiltinSrcVisitor {
  public:
   AddonSrcVisitor(CSPDirective aDirective, nsACString& aURL)
@@ -1801,8 +1889,6 @@ void nsContentSecurityUtils::AssertAboutPageHasCSP(Document* aDocument) {
       "about:blank"_ns,
       // about:srcdoc is a special about page -> no CSP
       "about:srcdoc"_ns,
-      // about:sync-log displays plain text only -> no CSP
-      "about:sync-log"_ns,
       // about:logo just displays the firefox logo -> no CSP
       "about:logo"_ns,
       // about:sync is a special mozilla-signed developer addon with low usage
@@ -1854,7 +1940,7 @@ void nsContentSecurityUtils::AssertAboutPageHasCSP(Document* aDocument) {
 
     nsTArray<nsString> directiveNames;
     policy->getDirectiveNames(directiveNames);
-    for (nsString dir : directiveNames) {
+    for (const nsString& dir : directiveNames) {
       MOZ_ASSERT(!dir.EqualsLiteral("script-src-elem") &&
                  !dir.EqualsLiteral("script-src-attr"));
     }
@@ -1862,9 +1948,23 @@ void nsContentSecurityUtils::AssertAboutPageHasCSP(Document* aDocument) {
     return;
   }
 
-  MOZ_ASSERT(policyCount == 1, "about: page should have exactly one CSP");
+  // All about: pages loaded with a system principal automatically get a
+  // baseline CSP applied to them.
+  bool hasBaselineCSP = aDocument->NodePrincipal()->IsSystemPrincipal() &&
+                        StaticPrefs::security_chrome_baseline_csp_enabled();
 
-  const nsCSPPolicy* policy = csp->GetPolicy(0);
+  if (policyCount != (hasBaselineCSP ? 2 : 1)) {
+    MOZ_CRASH_UNSAFE_PRINTF("Document (%s) does not have a custom CSP!",
+                            spec.get());
+  }
+
+  if (hasBaselineCSP) {
+    nsAutoString baselinePolicy;
+    csp->GetPolicy(0)->toString(baselinePolicy);
+    MOZ_ASSERT(baselinePolicy == kBaselineSystemCSP);
+  }
+
+  const nsCSPPolicy* policy = csp->GetPolicy(hasBaselineCSP ? 1 : 0);
   {
     AllowBuiltinSrcVisitor visitor(CSPDirective::DEFAULT_SRC_DIRECTIVE, spec);
     if (!visitor.visit(policy)) {
@@ -1886,15 +1986,16 @@ void nsContentSecurityUtils::AssertAboutPageHasCSP(Document* aDocument) {
   CHECK_DIR(IMG_SRC_DIRECTIVE, ImgSrcVisitor);
   CHECK_DIR(MEDIA_SRC_DIRECTIVE, MediaSrcVisitor);
   CHECK_DIR(CONNECT_SRC_DIRECTIVE, ConnectSrcVisitor);
+  CHECK_DIR(FRAME_SRC_DIRECTIVE, FrameSrcVisitor);
 
   // Make sure we have a checker for all the directives that are being used.
   nsTArray<nsString> directiveNames;
   policy->getDirectiveNames(directiveNames);
-  for (nsString dir : directiveNames) {
+  for (const nsString& dir : directiveNames) {
     if (dir.EqualsLiteral("default-src") || dir.EqualsLiteral("object-src") ||
         dir.EqualsLiteral("script-src") || dir.EqualsLiteral("style-src") ||
         dir.EqualsLiteral("img-src") || dir.EqualsLiteral("media-src") ||
-        dir.EqualsLiteral("connect-src")) {
+        dir.EqualsLiteral("connect-src") || dir.EqualsLiteral("frame-src")) {
       continue;
     }
 
@@ -1909,18 +2010,24 @@ void nsContentSecurityUtils::AssertAboutPageHasCSP(Document* aDocument) {
 
 /* static */
 void nsContentSecurityUtils::AssertChromePageHasCSP(Document* aDocument) {
+  // Thunderbird's CSP does not pass these checks
+#  ifndef MOZ_THUNDERBIRD
   nsCOMPtr<nsIURI> documentURI = aDocument->GetDocumentURI();
   if (!documentURI->SchemeIs("chrome")) {
     return;
   }
 
   // We load a lot of SVG images from chrome:.
-  if (aDocument->IsBeingUsedAsImage() || aDocument->IsLoadedAsData()) {
+  if (aDocument->IsResourceDoc() || aDocument->IsLoadedAsData()) {
     return;
   }
 
   nsAutoCString spec;
   documentURI->GetSpec(spec);
+
+  if (IsExemptedFromBaselineSystemCSP(spec)) {
+    return;
+  }
 
   nsCOMPtr<nsIContentSecurityPolicy> csp =
       PolicyContainer::GetCSP(aDocument->GetPolicyContainer());
@@ -1928,65 +2035,83 @@ void nsContentSecurityUtils::AssertChromePageHasCSP(Document* aDocument) {
   if (csp) {
     static_cast<nsCSPContext*>(csp.get())->GetPolicyCount(&count);
   }
-  if (count != 0) {
-    MOZ_ASSERT(count == 1, "chrome: pages should have exactly one CSP");
 
-    // Both of these have a known weaker policy that differs
-    // from all other chrome: pages.
-    if (StringBeginsWith(spec, "chrome://browser/content/browser.xhtml"_ns) ||
-        StringBeginsWith(spec,
-                         "chrome://browser/content/hiddenWindowMac.xhtml"_ns)) {
-      return;
-    }
+  bool hasBaselineCSP = StaticPrefs::security_chrome_baseline_csp_enabled();
 
-    // Thunderbird's CSP does not pass these checks.
-#  ifndef MOZ_THUNDERBIRD
-    const nsCSPPolicy* policy =
-        static_cast<nsCSPContext*>(csp.get())->GetPolicy(0);
-    {
-      AllowBuiltinSrcVisitor visitor(CSPDirective::DEFAULT_SRC_DIRECTIVE, spec);
-      if (!visitor.visit(policy)) {
-        MOZ_CRASH_UNSAFE_PRINTF(
-            "Document (%s) CSP does not have a default-src!", spec.get());
-      }
-    }
+  // All chrome: pages should have exactly two CSPs (baseline + custom)
+  if (count != (hasBaselineCSP ? 2 : 1)) {
+    MOZ_CRASH_UNSAFE_PRINTF("Document (%s) does not have a custom CSP!",
+                            spec.get());
+  }
 
-    CHECK_DIR(SCRIPT_SRC_DIRECTIVE, AllowBuiltinSrcVisitor);
-    // If the policy being checked does not have an explicit |script-src-attr|
-    // directive, nsCSPPolicy::visitDirectiveSrcs will fallback to using the
-    // |script-src| directive, but not default-src.
-    // This means we can't use DisallowingVisitor here, because the script-src
-    // fallback will usually contain at least a chrome: source.
-    // This is not a problem from a security perspective, because inline scripts
-    // are not loaded from an URL and thus still disallowed.
-    CHECK_DIR(SCRIPT_SRC_ATTR_DIRECTIVE, AllowBuiltinSrcVisitor);
-    CHECK_DIR(STYLE_SRC_DIRECTIVE, StyleSrcVisitor);
-    CHECK_DIR(IMG_SRC_DIRECTIVE, ImgSrcVisitor);
-    CHECK_DIR(MEDIA_SRC_DIRECTIVE, MediaSrcVisitor);
-    // For now we don't require chrome: pages to have a `object-src 'none'`
-    // directive.
-    CHECK_DIR(OBJECT_SRC_DIRECTIVE, DisallowingVisitor);
+  if (hasBaselineCSP) {
+    nsAutoString baselinePolicy;
+    static_cast<nsCSPContext*>(csp.get())->GetPolicy(0)->toString(
+        baselinePolicy);
+    MOZ_ASSERT(baselinePolicy == kBaselineSystemCSP);
+  }
 
-    nsTArray<nsString> directiveNames;
-    policy->getDirectiveNames(directiveNames);
-    for (nsString dir : directiveNames) {
-      if (dir.EqualsLiteral("default-src") || dir.EqualsLiteral("script-src") ||
-          dir.EqualsLiteral("script-src-attr") ||
-          dir.EqualsLiteral("style-src") || dir.EqualsLiteral("img-src") ||
-          dir.EqualsLiteral("media-src") || dir.EqualsLiteral("object-src")) {
-        continue;
-      }
-
-      MOZ_CRASH_UNSAFE_PRINTF(
-          "Document (%s) must not contain a CSP with the unchecked directive "
-          "%s",
-          spec.get(), NS_ConvertUTF16toUTF8(dir).get());
-    }
-#  endif
+  // Both of these have a known weaker policy that differs
+  // from all other chrome: pages.
+  if (StringBeginsWith(spec, "chrome://browser/content/browser.xhtml"_ns) ||
+      StringBeginsWith(spec,
+                       "chrome://browser/content/hiddenWindowMac.xhtml"_ns)) {
     return;
   }
 
-  if (xpc::IsInAutomation()) {
+  const nsCSPPolicy* policy =
+      static_cast<nsCSPContext*>(csp.get())->GetPolicy(hasBaselineCSP ? 1 : 0);
+  {
+    AllowBuiltinSrcVisitor visitor(CSPDirective::DEFAULT_SRC_DIRECTIVE, spec);
+    if (!visitor.visit(policy)) {
+      MOZ_CRASH_UNSAFE_PRINTF("Document (%s) CSP does not have a default-src!",
+                              spec.get());
+    }
+  }
+
+  CHECK_DIR(SCRIPT_SRC_DIRECTIVE, AllowBuiltinSrcVisitor);
+  // If the policy being checked does not have an explicit |script-src-attr|
+  // directive, nsCSPPolicy::visitDirectiveSrcs will fallback to using the
+  // |script-src| directive, but not default-src.
+  // This means we can't use DisallowingVisitor here, because the script-src
+  // fallback will usually contain at least a chrome: source.
+  // This is not a problem from a security perspective, because inline scripts
+  // are not loaded from an URL and thus still disallowed.
+  CHECK_DIR(SCRIPT_SRC_ATTR_DIRECTIVE, AllowBuiltinSrcVisitor);
+  CHECK_DIR(STYLE_SRC_DIRECTIVE, StyleSrcVisitor);
+  CHECK_DIR(IMG_SRC_DIRECTIVE, ImgSrcVisitor);
+  CHECK_DIR(MEDIA_SRC_DIRECTIVE, MediaSrcVisitor);
+  // For now we don't require chrome: pages to have a `object-src 'none'`
+  // directive.
+  CHECK_DIR(OBJECT_SRC_DIRECTIVE, DisallowingVisitor);
+
+  nsTArray<nsString> directiveNames;
+  policy->getDirectiveNames(directiveNames);
+  for (const nsString& dir : directiveNames) {
+    if (dir.EqualsLiteral("default-src") || dir.EqualsLiteral("script-src") ||
+        dir.EqualsLiteral("script-src-attr") ||
+        dir.EqualsLiteral("style-src") || dir.EqualsLiteral("img-src") ||
+        dir.EqualsLiteral("media-src") || dir.EqualsLiteral("object-src")) {
+      continue;
+    }
+
+    MOZ_CRASH_UNSAFE_PRINTF(
+        "Document (%s) must not contain a CSP with the unchecked directive "
+        "%s",
+        spec.get(), NS_ConvertUTF16toUTF8(dir).get());
+  }
+#  endif
+  return;
+}
+
+#  undef CHECK_DIR
+
+#endif
+
+/* static */
+bool nsContentSecurityUtils::IsExemptedFromBaselineSystemCSP(
+    nsACString& aSpec) {
+  if (xpc::IsInAutomation()) [[unlikely]] {
     // Test files
     static nsLiteralCString sAllowedTestPathsWithNoCSP[] = {
         "chrome://mochikit/"_ns,
@@ -1996,38 +2121,19 @@ void nsContentSecurityUtils::AssertChromePageHasCSP(Document* aDocument) {
     };
 
     for (const nsLiteralCString& entry : sAllowedTestPathsWithNoCSP) {
-      if (StringBeginsWith(spec, entry)) {
-        return;
+      if (StringBeginsWith(aSpec, entry)) {
+        return true;
       }
     }
   }
 
   // CSP for browser.xhtml has been disabled
-  if (spec.EqualsLiteral("chrome://browser/content/browser.xhtml") &&
-      !StaticPrefs::security_browser_xhtml_csp_enabled()) {
-    return;
+  if (!StaticPrefs::security_browser_xhtml_csp_enabled() &&
+      aSpec.EqualsLiteral("chrome://browser/content/browser.xhtml")) {
+    return true;
   }
 
-  MOZ_CRASH_UNSAFE_PRINTF("Document (%s) does not have a CSP!", spec.get());
-}
-
-#  undef CHECK_DIR
-
-#endif
-
-// Add a lock for the gVeryFirstUnexpectedJavascriptLoadFilename variable
-static StaticMutex gVeryFirstUnexpectedJavascriptLoadFilenameMutex;
-static StaticAutoPtr<nsCString> gVeryFirstUnexpectedJavascriptLoadFilename
-    MOZ_GUARDED_BY(gVeryFirstUnexpectedJavascriptLoadFilenameMutex);
-
-/* static */
-nsresult nsContentSecurityUtils::GetVeryFirstUnexpectedScriptFilename(
-    nsACString& aFilename) {
-  StaticMutexAutoLock lock(gVeryFirstUnexpectedJavascriptLoadFilenameMutex);
-  if (gVeryFirstUnexpectedJavascriptLoadFilename) {
-    aFilename = *gVeryFirstUnexpectedJavascriptLoadFilename;
-  }
-  return NS_OK;
+  return false;
 }
 
 /* static */
@@ -2055,8 +2161,7 @@ bool nsContentSecurityUtils::ValidateScriptFilename(JSContext* cx,
 
   DetectJsHacks();
 
-  if (!StaticPrefs::security_parent_unrestricted_js_loads_skip_jshacks() &&
-      MOZ_UNLIKELY(!sJSHacksChecked)) {
+  if (MOZ_UNLIKELY(!sJSHacksChecked)) {
     MOZ_LOG(
         sCSMLog, LogLevel::Debug,
         ("Allowing a javascript load of %s because "
@@ -2065,8 +2170,7 @@ bool nsContentSecurityUtils::ValidateScriptFilename(JSContext* cx,
     return true;
   }
 
-  if (!StaticPrefs::security_parent_unrestricted_js_loads_skip_jshacks() &&
-      MOZ_UNLIKELY(sJSHacksPresent)) {
+  if (MOZ_UNLIKELY(sJSHacksPresent)) {
     MOZ_LOG(sCSMLog, LogLevel::Debug,
             ("Allowing a javascript load of %s because "
              "some JS hacks may be present",
@@ -2103,11 +2207,6 @@ bool nsContentSecurityUtils::ValidateScriptFilename(JSContext* cx,
     // We will temporarily allow all jar URIs through for now
     return true;
   }
-  if (filename.Equals("about:sync-log"_ns)) {
-    // about:sync-log runs in the parent process and displays a directory
-    // listing. The listing has inline javascript that executes on load.
-    return true;
-  }
 
   if (StringBeginsWith(filename, "moz-extension://"_ns)) {
     nsCOMPtr<nsIURI> uri;
@@ -2136,42 +2235,24 @@ bool nsContentSecurityUtils::ValidateScriptFilename(JSContext* cx,
     }
   }
 
-  auto kAllowedFilenamesPrefix = {
-      // Until 371900 is fixed, we need to do something about about:downloads
-      // and this is the most reasonable. See 1727770
-      "about:downloads"_ns,
-      // We think this is the same problem as about:downloads
-      "about:preferences"_ns, "about:settings"_ns,
-      // Browser console will give a filename of 'debugger' See 1763943
-      // Sometimes it's 'debugger eager eval code', other times just 'debugger
-      // eval code'
-      "debugger"_ns};
-
-  for (auto allowedFilenamePrefix : kAllowedFilenamesPrefix) {
-    if (StringBeginsWith(filename, allowedFilenamePrefix)) {
-      return true;
-    }
+  // Browser console will give a filename of 'debugger' See 1763943
+  // Sometimes it's 'debugger eager eval code', other times just 'debugger
+  // eval code'
+  if (StringBeginsWith(filename, "debugger"_ns)) {
+    return true;
   }
 
-  FilenameTypeAndDetails fileNameTypeAndDetails =
-      FilenameToFilenameType(filename, true);
-  glean::security::JavascriptLoadParentProcessExtra extra = {
-      .fileinfo = fileNameTypeAndDetails.second,
-      .value = Some(fileNameTypeAndDetails.first)};
-
-  if (StaticPrefs::security_block_parent_unrestricted_js_loads_temporary()) {
-    // Log to MOZ_LOG
-    MOZ_LOG(sCSMLog, LogLevel::Error,
-            ("ValidateScriptFilename Failed, But Blocking: %s\n", aFilename));
-
-    extra.blocked = Some(true);
-    glean::security::javascript_load_parent_process.Record(Some(extra));
-
-    return false;
-  }
+  // Log to MOZ_LOG
   MOZ_LOG(sCSMLog, LogLevel::Error,
           ("ValidateScriptFilename Failed: %s\n", aFilename));
 
+  FilenameTypeAndDetails fileNameTypeAndDetails =
+      FilenameToFilenameType(filename, true);
+
+  glean::security::JavascriptLoadParentProcessExtra extra = {
+      .fileinfo = fileNameTypeAndDetails.second,
+      .value = Some(fileNameTypeAndDetails.first),
+  };
   glean::security::javascript_load_parent_process.Record(Some(extra));
 
 #if defined(DEBUG) || defined(FUZZING)
@@ -2183,33 +2264,6 @@ bool nsContentSecurityUtils::ValidateScriptFilename(JSContext* cx,
       "Blocking a script load %s from file %s");
   MOZ_CRASH_UNSAFE_PRINTF("%s", crashString.get());
 #endif
-
-  {
-    StaticMutexAutoLock lock(gVeryFirstUnexpectedJavascriptLoadFilenameMutex);
-    if (gVeryFirstUnexpectedJavascriptLoadFilename == nullptr) {
-      gVeryFirstUnexpectedJavascriptLoadFilename = new nsCString(aFilename);
-    }
-  }
-
-  if (NS_IsMainThread()) {
-    nsCOMPtr<nsIObserverService> observerService =
-        mozilla::services::GetObserverService();
-    if (observerService) {
-      observerService->NotifyObservers(nullptr, "UnexpectedJavaScriptLoad-Live",
-                                       NS_ConvertUTF8toUTF16(filename).get());
-    }
-  } else {
-    NS_DispatchToMainThread(
-        NS_NewRunnableFunction("NotifyObserversRunnable", [filename]() {
-          nsCOMPtr<nsIObserverService> observerService =
-              mozilla::services::GetObserverService();
-          if (observerService) {
-            observerService->NotifyObservers(
-                nullptr, "UnexpectedJavaScriptLoad-Live",
-                NS_ConvertUTF8toUTF16(filename).get());
-          }
-        }));
-  }
 
   return false;
 }

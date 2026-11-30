@@ -15,7 +15,11 @@ use std::{
     rc::Rc,
 };
 
-use neqo_common::{Buffer, Decoder, Encoder, hex, hex_with_len, qdebug, qinfo};
+use neqo_common::{
+    Buffer, Decoder, Encoder, expect_usize,
+    hex::{Hex, HexWithLen},
+    qdebug, qinfo, to_u64,
+};
 use nss::{random, randomize};
 use smallvec::{SmallVec, smallvec};
 
@@ -100,13 +104,14 @@ impl Deref for ConnectionId {
 
 impl Debug for ConnectionId {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "CID {}", hex_with_len(&self.cid))
+        f.write_str("CID ")?;
+        HexWithLen::fmt(f, &self.cid)
     }
 }
 
 impl Display for ConnectionId {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}", hex(&self.cid))
+        Hex::fmt(f, &self.cid)
     }
 }
 
@@ -123,13 +128,14 @@ pub struct ConnectionIdRef<'a> {
 
 impl Debug for ConnectionIdRef<'_> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "CID {}", hex_with_len(self.cid))
+        f.write_str("CID ")?;
+        HexWithLen::fmt(f, self.cid)
     }
 }
 
 impl Display for ConnectionIdRef<'_> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        write!(f, "{}", hex(self.cid))
+        Hex::fmt(f, self.cid)
     }
 }
 
@@ -451,6 +457,11 @@ pub struct ConnectionIdManager {
 impl ConnectionIdManager {
     pub const ACTIVE_LIMIT: usize = 8;
 
+    /// The maximum number of connection IDs that may be pending retirement.
+    /// RFC 9000, Section 5.1.2 recommends allowing for at least twice
+    /// `active_connection_id_limit`.
+    pub const MAX_RETIRE_QUEUE: usize = 2 * Self::ACTIVE_LIMIT;
+
     /// A special value.  See `ConnectionIdManager::add_odcid`.
     const SEQNO_ODCID: u64 = u64::MAX;
 
@@ -470,7 +481,7 @@ impl ConnectionIdManager {
             // it is first possible to send `NEW_CONNECTION_ID` is 2.  One is the client-generated
             // destination connection (stored with a sequence number of `HANDSHAKE_SEQNO`); the
             // other being the handshake value (seqno 0).  As a result, `NEW_CONNECTION_ID`
-            // won't be sent until until after the handshake completes, because this initial
+            // won't be sent until after the handshake completes, because this initial
             // value remains until the connection completes and transport parameters are handled.
             limit: 2,
             next_seqno: 1,
@@ -513,7 +524,14 @@ impl ConnectionIdManager {
         self.connection_ids.contains(cid)
     }
 
-    pub fn retire(&mut self, seqno: u64) {
+    pub fn retire(&mut self, seqno: u64) -> Res<()> {
+        // RFC 9000, Section 19.16: receipt of a RETIRE_CONNECTION_ID frame whose
+        // sequence number is greater than any we have issued (i.e. not below the
+        // next sequence number to be used) is a connection error.
+        if seqno >= self.next_seqno {
+            return Err(Error::ProtocolViolation);
+        }
+
         // TODO(mt) - consider keeping connection IDs around for a short while.
 
         let empty_cid = seqno == Self::SEQNO_EMPTY
@@ -528,6 +546,7 @@ impl ConnectionIdManager {
             self.connection_ids.retire(seqno);
             self.lost_new_connection_id.retain(|cid| cid.seqno != seqno);
         }
+        Ok(())
     }
 
     /// During the handshake, a server needs to regard the client's choice of destination
@@ -546,10 +565,8 @@ impl ConnectionIdManager {
 
     pub fn set_limit(&mut self, limit: u64) {
         debug_assert!(limit >= 2);
-        self.limit = min(
-            Self::ACTIVE_LIMIT,
-            usize::try_from(limit).unwrap_or(Self::ACTIVE_LIMIT),
-        );
+        // ACTIVE_LIMIT is usize and we use min, so this fits usize.
+        self.limit = expect_usize(min(to_u64(Self::ACTIVE_LIMIT), limit));
     }
 
     pub fn write_frames<B: Buffer>(
@@ -572,7 +589,7 @@ impl ConnectionIdManager {
 
         while let Some(entry) = self.lost_new_connection_id.pop() {
             if entry.write(builder, stats) {
-                tokens.push(recovery::Token::NewConnectionId(entry));
+                tokens.push(recovery::Token::NewConnectionId(Box::new(entry)));
             } else {
                 // This shouldn't happen often.
                 self.lost_new_connection_id.push(entry);
@@ -595,7 +612,9 @@ impl ConnectionIdManager {
                 // TODO: generate the stateless reset tokens from the connection ID and a key.
                 let entry = ConnectionIdEntry::new(seqno, cid, Srt::random());
                 entry.write(builder, stats);
-                tokens.push(recovery::Token::NewConnectionId(entry));
+                tokens.push(recovery::Token::NewConnectionId(Box::new(entry)));
+            } else {
+                break;
             }
         }
     }
@@ -613,15 +632,111 @@ impl ConnectionIdManager {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use neqo_common::Encoder;
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    use neqo_common::{Decoder, Encoder};
     use test_fixture::fixture_init;
 
     use crate::{
         Token as Srt,
-        cid::{ConnectionId, ConnectionIdEntry, ConnectionIdManager},
-        packet,
+        cid::{
+            ConnectionId, ConnectionIdDecoder, ConnectionIdEntry, ConnectionIdGenerator,
+            ConnectionIdManager, ConnectionIdRef,
+        },
+        packet, recovery,
         stats::FrameStats,
     };
+
+    #[derive(Default)]
+    struct ScriptedConnectionIdGenerator {
+        cids: VecDeque<Option<ConnectionId>>,
+    }
+
+    impl ConnectionIdDecoder for ScriptedConnectionIdGenerator {
+        fn decode_cid<'a>(&self, dec: &mut Decoder<'a>) -> Option<ConnectionIdRef<'a>> {
+            dec.decode(1).map(ConnectionIdRef::from)
+        }
+    }
+
+    impl ConnectionIdGenerator for ScriptedConnectionIdGenerator {
+        fn generate_cid(&mut self) -> Option<ConnectionId> {
+            // Fail promptly if a write retries after exhaustion instead of hanging the test.
+            let Some(cid) = self.cids.pop_front() else {
+                panic!("unexpected CID generation attempt");
+            };
+            cid
+        }
+
+        fn as_decoder(&self) -> &dyn ConnectionIdDecoder {
+            self
+        }
+    }
+
+    #[test]
+    fn cid_generator_exhaustion() {
+        fixture_init();
+        let generator = Rc::new(RefCell::new(ScriptedConnectionIdGenerator::default()));
+        let manager_generator = Rc::clone(&generator);
+        let mut manager = ConnectionIdManager::new(manager_generator, ConnectionId::from(&[0]));
+        manager.set_limit(3);
+        let enc = Encoder::with_capacity(1024);
+        let mut builder = packet::Builder::short(enc, false, Some(&[]), 1024);
+        let mut tokens = recovery::Tokens::new();
+        let mut stats = FrameStats::default();
+
+        // Exhaustion must leave the packet and CID state unchanged, including on later writes.
+        for _ in 0..2 {
+            generator.borrow_mut().cids.push_back(None);
+            let remaining = builder.remaining();
+            manager.write_frames(&mut builder, &mut tokens, &mut stats);
+            assert_eq!(builder.remaining(), remaining);
+            assert!(tokens.is_empty());
+            assert_eq!(stats.new_connection_id, 0);
+            assert_eq!(manager.connection_ids.len(), 1);
+            assert_eq!(manager.next_seqno, 1);
+        }
+
+        // A generator can provide more IDs on a later write, then run out partway through.
+        generator
+            .borrow_mut()
+            .cids
+            .extend([Some(ConnectionId::from(&[1])), None]);
+        manager.write_frames(&mut builder, &mut tokens, &mut stats);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(stats.new_connection_id, 1);
+        assert_eq!(manager.connection_ids.len(), 2);
+        assert_eq!(manager.next_seqno, 2);
+        assert!(manager.is_valid(ConnectionIdRef::from(&[1])));
+
+        // Previously issued IDs can still be retransmitted while generation is exhausted.
+        let recovery::Token::NewConnectionId(entry) = tokens.pop().unwrap() else {
+            panic!("expected a NEW_CONNECTION_ID recovery token");
+        };
+        manager.lost(&entry);
+        generator.borrow_mut().cids.push_back(None);
+        manager.write_frames(&mut builder, &mut tokens, &mut stats);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(stats.new_connection_id, 2);
+        assert_eq!(manager.connection_ids.len(), 2);
+        assert_eq!(manager.next_seqno, 2);
+        assert!(manager.lost_new_connection_id.is_empty());
+        let recovery::Token::NewConnectionId(retransmitted) = tokens.pop().unwrap() else {
+            panic!("expected a NEW_CONNECTION_ID recovery token");
+        };
+        assert_eq!(retransmitted, entry);
+
+        generator
+            .borrow_mut()
+            .cids
+            .push_back(Some(ConnectionId::from(&[2])));
+        manager.write_frames(&mut builder, &mut tokens, &mut stats);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(stats.new_connection_id, 3);
+        assert_eq!(manager.connection_ids.len(), 3);
+        assert_eq!(manager.next_seqno, 3);
+        assert!(manager.is_valid(ConnectionIdRef::from(&[2])));
+        assert!(generator.borrow().cids.is_empty());
+    }
 
     #[test]
     fn generate_initial_cid() {
@@ -686,7 +801,7 @@ mod tests {
     #[test]
     fn connection_id_ref_debug_format() {
         let bytes = [0xde, 0xad];
-        let cid_ref = crate::cid::ConnectionIdRef::from(&bytes[..]);
+        let cid_ref = ConnectionIdRef::from(&bytes[..]);
         assert_eq!(format!("{cid_ref:?}"), "CID [2]: dead");
     }
 

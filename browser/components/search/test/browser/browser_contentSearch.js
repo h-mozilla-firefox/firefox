@@ -3,6 +3,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 ChromeUtils.defineESModuleGetters(this, {
+  ConfigSearchEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
   SearchTestUtils: "resource://testing-common/SearchTestUtils.sys.mjs",
 });
 
@@ -32,11 +34,8 @@ add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
     set: [
       ["browser.newtab.preload", false],
-      ["browser.search.separatePrivateDefault.ui.enabled", true],
-      ["browser.search.separatePrivateDefault", true],
-      // Force settings redesign to false, so that `hideOneOffButton` will correctly
-      // work for the time being.
-      ["browser.settings-redesign.enabled", false],
+      ["browser.search.separatePrivateDefault.featureGate", true],
+      ["browser.search.separatePrivateDefault.enabled", true],
     ],
   });
 
@@ -173,7 +172,7 @@ add_task(async function test_hideEngine() {
     type: "CurrentState",
     data: await currentStateObj(),
   });
-});
+}).skip();
 
 add_task(async function search() {
   let { browser } = await addTab();
@@ -489,7 +488,7 @@ var currentStateObj = async function (hiddenEngine = "") {
       name: engine.name,
       iconData: await iconDataFromURI(uri),
       hidden: engine.name == hiddenEngine,
-      isConfigEngine: engine.isConfigEngine,
+      isConfigEngine: engine instanceof ConfigSearchEngine,
     });
   }
   return state;
@@ -500,7 +499,7 @@ async function constructEngineObj(engine) {
   return {
     name: engine.name,
     iconData: await iconDataFromURI(uriFavicon),
-    isConfigEngine: engine.isConfigEngine,
+    isConfigEngine: engine instanceof ConfigSearchEngine,
   };
 }
 

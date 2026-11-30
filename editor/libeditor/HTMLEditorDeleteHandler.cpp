@@ -27,12 +27,15 @@
 #include "mozilla/Logging.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/OwningNonNull.h"
+#include "mozilla/PresShell.h"
 #include "mozilla/SelectionState.h"
 #include "mozilla/StaticPrefs_editor.h"  // for StaticPrefs::editor_*
 #include "mozilla/dom/AncestorIterator.h"
+#include "mozilla/dom/EditContext.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/ElementInlines.h"  // for Element::IsContentEditablePlainTextOnly
 #include "mozilla/dom/HTMLBRElement.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/Selection.h"
 #include "nsAtom.h"
 #include "nsComputedDOMStyle.h"  // for nsComputedDOMStyle
@@ -43,11 +46,11 @@
 #include "nsGkAtoms.h"
 #include "nsIContent.h"
 #include "nsINode.h"
-#include "nsRange.h"
 #include "nsString.h"
 #include "nsStringFwd.h"
 #include "nsStyleConsts.h"  // for StyleWhiteSpace
 #include "nsTArray.h"
+#include "nsTextNode.h"
 
 // NOTE: This file was split from:
 //   https://searchfox.org/mozilla-central/rev/c409dd9235c133ab41eba635f906aa16e050c197/editor/libeditor/HTMLEditSubActionHandler.cpp
@@ -133,7 +136,7 @@ static bool NodeIsInvisibleOrLineBreakFollowedByBlockBoundary(
 
 bool HTMLEditor::AutoDeleteRangesHandler::
     CanFallbackToDeleteRangeWithTransaction(
-        const nsRange& aRangeToDelete) const {
+        const dom::Range& aRangeToDelete) const {
   return !IsHandlingRecursively() &&
          (!aRangeToDelete.Collapsed() ||
           EditorBase::HowToHandleCollapsedRangeFor(
@@ -169,7 +172,8 @@ HTMLEditor::AutoDeleteRangesHandler::FallbackToDeleteRangesWithTransaction(
   {
     AutoTrackDOMRange firstRangeTracker(aHTMLEditor.RangeUpdaterRef(),
                                         &aRangesToDelete.FirstRangeRef());
-    for (OwningNonNull<nsRange>& range : Reversed(aRangesToDelete.Ranges())) {
+    for (OwningNonNull<dom::Range>& range :
+         Reversed(aRangesToDelete.Ranges())) {
       if (MOZ_UNLIKELY(!range->IsPositioned() || range->Collapsed())) {
         continue;
       }
@@ -193,14 +197,15 @@ HTMLEditor::AutoDeleteRangesHandler::FallbackToDeleteRangesWithTransaction(
             range->SetStartAndEnd(rangeToDelete.StartRef().ToRawRangeBoundary(),
                                   rangeToDelete.EndRef().ToRawRangeBoundary());
         if (NS_FAILED(rv)) {
-          NS_WARNING("nsRange::SetStartAndEnd() failed");
+          NS_WARNING("Range::SetStartAndEnd() failed");
           return Err(rv);
         }
       }
     }
   }
-  aRangesToDelete.RemoveCollapsedRanges();
-  if (MOZ_UNLIKELY(aRangesToDelete.IsCollapsed())) {
+  aRangesToDelete.RemoveCollapsedRanges(
+      AutoClonedRangeArray::PreservePrimaryRangeIfAllRangesCollapsed::Yes);
+  if (aRangesToDelete.IsCollapsed()) [[unlikely]] {
     return CaretPoint(
         EditorDOMPoint(aRangesToDelete.FirstRangeRef()->StartRef()));
   }
@@ -243,7 +248,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteRangesWithTransaction(
     return NS_OK;
   }
 
-  for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+  for (const OwningNonNull<dom::Range>& range : aRangesToDelete.Ranges()) {
     if (range->Collapsed()) {
       continue;
     }
@@ -263,7 +268,7 @@ Result<EditActionResult, nsresult>
 HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::Run(
     HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
     nsIEditor::EStripWrappers aStripWrappers, const EditorDOMPoint& aCaretPoint,
-    nsRange& aRangeToDelete, const Element& aEditingHost) {
+    dom::Range& aRangeToDelete, const Element& aEditingHost) {
   switch (mMode) {
     case Mode::JoinCurrentBlock: {
       Result<EditActionResult, nsresult> result =
@@ -310,7 +315,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDelete(const HTMLEditor& aHTMLEditor,
                          nsIEditor::EDirection aDirectionAndAmount,
                          const EditorDOMPoint& aCaretPoint,
-                         nsRange& aRangeToDelete,
+                         dom::Range& aRangeToDelete,
                          const Element& aEditingHost) const {
   switch (mMode) {
     case Mode::JoinCurrentBlock: {
@@ -359,7 +364,7 @@ Result<EditActionResult, nsresult>
 HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::Run(
     HTMLEditor& aHTMLEditor, const LimitersAndCaretData& aLimitersAndCaretData,
     nsIEditor::EDirection aDirectionAndAmount,
-    nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
+    nsIEditor::EStripWrappers aStripWrappers, dom::Range& aRangeToDelete,
     AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
     const Element& aEditingHost) {
   switch (mMode) {
@@ -409,7 +414,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDelete(
         const HTMLEditor& aHTMLEditor,
         const AutoClonedSelectionRangeArray& aRangesToDelete,
-        nsIEditor::EDirection aDirectionAndAmount, nsRange& aRangeToDelete,
+        nsIEditor::EDirection aDirectionAndAmount, dom::Range& aRangeToDelete,
         AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
         const Element& aEditingHost) const {
   switch (mMode) {
@@ -461,7 +466,7 @@ nsresult HTMLEditor::ComputeTargetRanges(
     AutoClonedSelectionRangeArray& aRangesToDelete) const {
   MOZ_ASSERT(IsEditActionDataAvailable());
 
-  Element* editingHost = ComputeEditingHost();
+  RefPtr<Element> editingHost = ComputeEditingHost();
   if (!editingHost) {
     aRangesToDelete.RemoveAllRanges();
     return NS_ERROR_EDITOR_NO_EDITABLE_RANGE;
@@ -520,6 +525,99 @@ Result<EditActionResult, nsresult> HTMLEditor::HandleDeleteSelection(
   MOZ_ASSERT(IsEditActionDataAvailable());
   MOZ_ASSERT(aStripWrappers == nsIEditor::eStrip ||
              aStripWrappers == nsIEditor::eNoStrip);
+
+  if (RefPtr editContext = GetEditActionEditContext()) {
+    MOZ_ASSERT(
+        GetTopLevelEditSubAction() == EditSubAction::eDeleteSelectedContent,
+        "Should not reach here if deletion is for preparing to insert text.");
+    // https://github.com/w3c/edit-context/issues/88
+    uint32_t selectionStart =
+        std::min(editContext->SelectionStart(),
+                 static_cast<uint32_t>(editContext->TextLength()));
+    uint32_t selectionEnd =
+        std::min(editContext->SelectionEnd(),
+                 static_cast<uint32_t>(editContext->TextLength()));
+    if (selectionStart != selectionEnd) {
+      // Selection is not collapsed, so we just delete it
+      editContext->UpdateTextAndFireEvent(selectionStart, selectionEnd, u""_ns);
+      if (NS_WARN_IF(Destroyed())) {
+        return Err(NS_ERROR_EDITOR_DESTROYED);
+      }
+      if (EditContextChangedSinceStartOfEditAction()) {
+        // textupdate handler deactivated this EditContext
+        return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+      }
+      return EditActionResult::HandledResult();
+    }
+    RefPtr<PresShell> presShell = GetPresShell();
+    if (NS_WARN_IF(!presShell)) {
+      return Err(NS_ERROR_FAILURE);
+    }
+    // Do reflow now to ensure text frame is up to date.
+    presShell->FlushPendingNotifications(FlushType::Layout);
+    if (NS_WARN_IF(Destroyed())) {
+      return Err(NS_ERROR_EDITOR_DESTROYED);
+    }
+    if (EditContextChangedSinceStartOfEditAction()) {
+      // EditContext was deactivated by reflow
+      return Err(NS_ERROR_FAILURE);
+    }
+    RefPtr<nsTextNode> text = &editContext->TextNode();
+    if (NS_WARN_IF(!text->GetPrimaryFrame())) {
+      // If text node hasn't been framed yet, ExtendAnchorFocusRangeFor won't
+      // work.
+      return Err(NS_ERROR_FAILURE);
+    }
+    AutoDeleteRangesHandler deleteHandler;
+    EditorDOMPoint point;
+    point.Set(text, selectionStart);
+    LimitersAndCaretData limitersAndCaretData;
+    limitersAndCaretData.mAncestorLimiter = text->GetParentElement();
+    AutoClonedSelectionRangeArray rangeArray(point, limitersAndCaretData);
+    RefPtr<Element> textContainer = &editContext->TextContainer();
+    nsresult rv = deleteHandler.ComputeRangesToDelete(
+        *this, aDirectionAndAmount, rangeArray, *textContainer);
+    NS_ENSURE_SUCCESS(rv, Err(rv));
+    if (rangeArray.Ranges().IsEmpty()) {
+      // Deletion was cancelled by AutoCaretBidiLevelManager
+      return EditActionResult::HandledResult();
+    }
+    EditorDOMPoint deletionStart =
+        rangeArray.GetFirstRangeStartPoint<EditorDOMPoint>();
+    EditorDOMPoint deletionEnd =
+        rangeArray.GetFirstRangeEndPoint<EditorDOMPoint>();
+    MOZ_ASSERT(deletionStart.GetContainer() == text);
+    MOZ_ASSERT(deletionEnd.GetContainer() == text);
+    RefPtr<nsFrameSelection> frameSelection = GetEditableFrameSelection();
+    AutoCaretBidiLevelManager bidiLevelManager(*this, aDirectionAndAmount,
+                                               *editContext);
+    editContext->UpdateTextAndFireEvent(deletionStart.Offset(),
+                                        deletionEnd.Offset(), u""_ns);
+    if (NS_WARN_IF(Destroyed())) {
+      return Err(NS_ERROR_EDITOR_DESTROYED);
+    }
+    if (EditContextChangedSinceStartOfEditAction()) {
+      // textupdate handler deactivated this EditContext
+      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+    }
+
+    // Set caret association according to whether this is a forward or backward
+    // deletion, so that the caret moves to the position of the deleted text in
+    // BiDi cases.
+    // However, we don't want to do this if the textupdate handler
+    // changed the text next to the caret, since then this may not be a simple
+    // deletion.
+    if (frameSelection &&
+        !editContext->WasTextNextToCaretChangedByTextUpdateHandler()) {
+      bidiLevelManager.MaybeUpdateCaretBidiLevel(*this);
+      frameSelection->SetHint(DirectionIsBackspace(aDirectionAndAmount)
+                                  ? CaretAssociationHint::Before
+                                  : CaretAssociationHint::After);
+      // Otherwise DeleteSelectionAsSubAction will overwrite this.
+      TopLevelEditSubActionDataRef().mDidExplicitlySetInterLine = true;
+    }
+    return EditActionResult::HandledResult();
+  }
 
   if (MOZ_UNLIKELY(!SelectionRef().RangeCount())) {
     return Err(NS_ERROR_EDITOR_NO_EDITABLE_RANGE);
@@ -802,6 +900,13 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
 
+  // Don't modify Selection while computing the target ranges. Otherwise, only
+  // us would dispatch `selectionchange` event when the editing host is for
+  // EditContext.
+  SelectionChangeGuard guard;
+  const auto assertNoSelectionChange =
+      MakeScopeExit([&]() { MOZ_ASSERT(!guard.Changed(0)); });
+
   mOriginalDirectionAndAmount = aDirectionAndAmount;
   mOriginalStripWrappers = nsIEditor::eNoStrip;
 
@@ -936,17 +1041,12 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
           if (NS_WARN_IF(!newCaretPosition.IsSet())) {
             return NS_ERROR_FAILURE;
           }
-          AutoHideSelectionChanges blockSelectionListeners(
-              aHTMLEditor.SelectionRef());
-          nsresult rv = aHTMLEditor.CollapseSelectionTo(newCaretPosition);
-          if (MOZ_UNLIKELY(NS_FAILED(rv))) {
-            NS_WARNING("EditorBase::CollapseSelectionTo() failed");
+          nsresult rv = aRangesToDelete.Collapse(newCaretPosition);
+          if (NS_FAILED(rv)) {
+            NS_WARNING("AutoClonedSelectionRangeArray::Collapse() failed");
             return NS_ERROR_FAILURE;
           }
-          if (NS_WARN_IF(!aHTMLEditor.SelectionRef().RangeCount())) {
-            return NS_ERROR_UNEXPECTED;
-          }
-          aRangesToDelete.Initialize(aHTMLEditor.SelectionRef());
+          MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
           AutoDeleteRangesHandler anotherHandler(this);
           rv = anotherHandler.ComputeRangesToDelete(
               aHTMLEditor, aDirectionAndAmount, aRangesToDelete, aEditingHost);
@@ -954,17 +1054,6 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
               NS_SUCCEEDED(rv),
               "Recursive AutoDeleteRangesHandler::ComputeRangesToDelete() "
               "failed");
-
-          rv = aHTMLEditor.CollapseSelectionTo(caretPoint);
-          if (MOZ_UNLIKELY(rv == NS_ERROR_EDITOR_DESTROYED)) {
-            NS_WARNING(
-                "EditorBase::CollapseSelectionTo() caused destroying the "
-                "editor");
-            return NS_ERROR_EDITOR_DESTROYED;
-          }
-          NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                               "EditorBase::CollapseSelectionTo() failed to "
-                               "restore original selection, but ignored");
 
           MOZ_ASSERT(aRangesToDelete.Ranges().Length() == 1);
           // If the range is collapsed, there is no content which should
@@ -990,7 +1079,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
                     .ToRawRangeBoundary(),
                 aRangesToDelete.FirstRangeRef()->EndRef());
             NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                                 "nsRange::SetStartAndEnd() failed");
+                                 "Range::SetStartAndEnd() failed");
             return rv;
           }
           if (aRangesToDelete.GetFirstRangeEndPoint<EditorRawDOMPoint>()
@@ -1003,7 +1092,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
                     .PointAfterReachedContent<EditorRawDOMPoint>()
                     .ToRawRangeBoundary());
             NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                                 "nsRange::SetStartAndEnd() failed");
+                                 "Range::SetStartAndEnd() failed");
             return rv;
           }
           NS_WARNING("Was the invisible `<br>` element selected?");
@@ -1022,6 +1111,10 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
     }
   }
 
+  if (selectionWasCollapsed == SelectionWasCollapsed::No) {
+    aRangesToDelete.MaybeExtendAnchorFocusRangeToDeleteAdjacentWhiteSpace(
+        aHTMLEditor);
+  }
   nsresult rv = ComputeRangesToDeleteNonCollapsedRanges(
       aHTMLEditor, aDirectionAndAmount, aRangesToDelete, selectionWasCollapsed,
       aEditingHost);
@@ -1172,6 +1265,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
         NS_WARNING(
             "AutoDeleteRangesHandler::FallbackToDeleteRangesWithTransaction() "
             "failed");
+        return caretPointOrError.propagateErr();
       }
       nsresult rv = caretPointOrError.inspect().SuggestCaretPointTo(
           aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion,
@@ -1297,6 +1391,10 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
     }
   }
 
+  if (selectionWasCollapsed == SelectionWasCollapsed::No) {
+    aRangesToDelete.MaybeExtendAnchorFocusRangeToDeleteAdjacentWhiteSpace(
+        aHTMLEditor);
+  }
   Result<EditActionResult, nsresult> result = HandleDeleteNonCollapsedRanges(
       aHTMLEditor, aDirectionAndAmount, aStripWrappers, aRangesToDelete,
       selectionWasCollapsed, aEditingHost);
@@ -1360,12 +1458,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
 
   const auto MaybeComputeRangeBetweenCaretAndBlockBoundary =
       [&](const EditorRawDOMPoint& aAtBlockBoundary,
-          const OwningNonNull<nsRange>& aOutRange) MOZ_NEVER_INLINE_DEBUG {
-        nsFrameSelection* const frameSelection =
-            aHTMLEditor.SelectionRef().GetFrameSelection();
-        if (NS_WARN_IF(!frameSelection)) {
-          return NS_ERROR_NOT_AVAILABLE;
-        }
+          const OwningNonNull<dom::Range>& aOutRange) MOZ_NEVER_INLINE_DEBUG {
         // If the range is collapsed, we don't need to delete anything.
         if (aAtBlockBoundary == aWSRunScannerAtCaret.ScanStartRef()) {
           return NS_SUCCESS_DOM_NO_OPERATION;
@@ -1392,7 +1485,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
                 : EditorRawDOMRange(aWSRunScannerAtCaret.ScanStartRef(),
                                     aAtBlockBoundary);
         AutoClonedSelectionRangeArray rangesToDelete(
-            rangeToDelete, LimitersAndCaretData(*frameSelection));
+            rangeToDelete, aHTMLEditor.SelectionLimitersAndCaretData());
         nsresult rv = ComputeRangesToDeleteNonCollapsedRanges(
             aHTMLEditor, aDirectionAndAmount, rangesToDelete,
             SelectionWasCollapsed::Yes, aEditingHost);
@@ -1406,10 +1499,10 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
           return NS_SUCCESS_DOM_NO_OPERATION;
         }
         MOZ_ASSERT(rangesToDelete.Ranges().Length() == 1);
-        const RefPtr<nsRange> range = rangesToDelete.Ranges()[0];
+        const RefPtr<dom::Range> range = rangesToDelete.Ranges()[0];
         rv = aOutRange->SetStartAndEnd(range->StartRef(), range->EndRef());
         if (NS_FAILED(rv)) {
-          NS_WARNING("nsRange::SetStartAndEnd() failed");
+          NS_WARNING("Range::SetStartAndEnd() failed");
           return rv;
         }
         return NS_OK;
@@ -1421,7 +1514,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
     }
     MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
     bool handled = false;
-    for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+    for (const OwningNonNull<dom::Range>& range : aRangesToDelete.Ranges()) {
       MOZ_ASSERT(range->IsPositioned());
       AutoBlockElementsJoiner joiner(*this);
       if (!joiner.PrepareToDeleteAtOtherBlockBoundary(
@@ -1464,7 +1557,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
     MOZ_ASSERT(aScanFromCaretPointResult.ContentIsElement());
     MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
     bool handled = false;
-    for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+    for (const OwningNonNull<dom::Range>& range : aRangesToDelete.Ranges()) {
       AutoBlockElementsJoiner joiner(*this);
       if (!joiner.PrepareToDeleteAtCurrentBlockBoundary(
               aHTMLEditor, aDirectionAndAmount,
@@ -1594,11 +1687,6 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAroundCollapsedRanges(
       [&](const EditorRawDOMPoint& aAtBlockBoundary)
           MOZ_CAN_RUN_SCRIPT MOZ_NEVER_INLINE_DEBUG
       -> Result<EditActionResult, nsresult> {
-    nsFrameSelection* const frameSelection =
-        aHTMLEditor.SelectionRef().GetFrameSelection();
-    if (NS_WARN_IF(!frameSelection)) {
-      return Err(NS_ERROR_NOT_AVAILABLE);
-    }
     // If the range is collapsed, we don't need to delete anything.
     if (aAtBlockBoundary == aWSRunScannerAtCaret.ScanStartRef()) {
       return EditActionResult::IgnoredResult();
@@ -1625,7 +1713,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAroundCollapsedRanges(
             : EditorRawDOMRange(aWSRunScannerAtCaret.ScanStartRef(),
                                 aAtBlockBoundary);
     AutoClonedSelectionRangeArray rangesToDelete(
-        rangeToDelete, LimitersAndCaretData(*frameSelection));
+        rangeToDelete, aHTMLEditor.SelectionLimitersAndCaretData());
     Result<EditActionResult, nsresult> result = HandleDeleteNonCollapsedRanges(
         aHTMLEditor, aDirectionAndAmount, nsIEditor::eStrip, rangesToDelete,
         SelectionWasCollapsed::Yes, aEditingHost);
@@ -1641,7 +1729,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAroundCollapsedRanges(
     MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
     bool allRangesNotHandled = true;
     auto ret = EditActionResult::IgnoredResult();
-    for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+    for (const OwningNonNull<dom::Range>& range : aRangesToDelete.Ranges()) {
       AutoBlockElementsJoiner joiner(*this);
       if (!joiner.PrepareToDeleteAtOtherBlockBoundary(
               aHTMLEditor, aDirectionAndAmount,
@@ -1687,7 +1775,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAroundCollapsedRanges(
     MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
     bool allRangesNotHandled = true;
     auto ret = EditActionResult::IgnoredResult();
-    for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+    for (const OwningNonNull<dom::Range>& range : aRangesToDelete.Ranges()) {
       AutoBlockElementsJoiner joiner(*this);
       if (!joiner.PrepareToDeleteAtCurrentBlockBoundary(
               aHTMLEditor, aDirectionAndAmount,
@@ -1834,7 +1922,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteTextAroundCollapsedRanges(
     // ignored line break?
     return HTMLEditUtils::
         ScanInclusiveNextThingWithIgnoringUnnecessaryLineBreak(
-               rangeToDelete.EndRef(), PaddingForEmptyBlock::Significant,
+               rangeToDelete.EndRef(), TreatAsUnnecessaryLineBreak{},
                aEditingHost)
             .ReachedBlockBoundary();
   }();
@@ -1854,6 +1942,9 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteTextAroundCollapsedRanges(
         "HTMLEditor::DeleteTextAndNormalizeSurroundingWhiteSpaces() failed");
     return caretPointOrError;
   }
+  // Remember that we did a ranged delete for the benefit of
+  // OnEndHandlingTopLevelEditSubActionInternal().
+  aHTMLEditor.TopLevelEditSubActionDataRef().mDidDeleteNonCollapsedRange = true;
   if (!needsToPutPaddingBRForLastEmptyLine) {
     return caretPointOrError;
   }
@@ -2031,7 +2122,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAtomicContent(
 // static
 Result<bool, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     ExtendRangeToContainAncestorInlineElementsAtStart(
-        nsRange& aRangeToDelete, const Element& aEditingHost) {
+        dom::Range& aRangeToDelete, const Element& aEditingHost) {
   MOZ_ASSERT(aRangeToDelete.IsPositioned());
   MOZ_ASSERT(aRangeToDelete.GetCommonAncestorContainer(IgnoreErrors()));
   MOZ_ASSERT(aRangeToDelete.GetCommonAncestorContainer(IgnoreErrors())
@@ -2194,7 +2285,7 @@ nsIContent* HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 
 nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDeleteLineBreak(const HTMLEditor& aHTMLEditor,
-                                  nsRange& aRangeToDelete,
+                                  dom::Range& aRangeToDelete,
                                   const Element& aEditingHost,
                                   ComputeRangeFor aComputeRangeFor) const {
   // FIXME: Scan invisible leading white-spaces after the <br>.
@@ -2231,7 +2322,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
                                                     : mBRElement)
                                   .ToRawRangeBoundary(),
                               error);
-      NS_WARNING_ASSERTION(!error.Failed(), "nsRange::SetStart() failed");
+      NS_WARNING_ASSERTION(!error.Failed(), "Range::SetStart() failed");
       MOZ_ASSERT_IF(!error.Failed(), !aRangeToDelete.Collapsed());
       return error.StealNSResult();
     }
@@ -2239,7 +2330,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     aRangeToDelete.SelectNode(
         mostDistantInlineAncestor ? *mostDistantInlineAncestor : *mBRElement,
         error);
-    NS_WARNING_ASSERTION(!error.Failed(), "nsRange::SelectNode() failed");
+    NS_WARNING_ASSERTION(!error.Failed(), "Range::SelectNode() failed");
     return error.StealNSResult();
   }
 
@@ -2258,13 +2349,13 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       aRangeToDelete.SetStart(mPreformattedLineBreak.ToRawRangeBoundary(),
                               error);
       MOZ_ASSERT_IF(!error.Failed(), !aRangeToDelete.Collapsed());
-      NS_WARNING_ASSERTION(!error.Failed(), "nsRange::SetStart() failed");
+      NS_WARNING_ASSERTION(!error.Failed(), "Range::SetStart() failed");
       return error.StealNSResult();
     }
     nsresult rv = aRangeToDelete.SetStartAndEnd(
         mPreformattedLineBreak.ToRawRangeBoundary(),
         mPreformattedLineBreak.NextPoint().ToRawRangeBoundary());
-    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "nsRange::SetStartAndEnd() failed");
+    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Range::SetStartAndEnd() failed");
     return rv;
   }
 
@@ -2276,13 +2367,13 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
         EditorRawDOMPoint(mostDistantInlineAncestor).ToRawRangeBoundary(),
         error);
     MOZ_ASSERT_IF(!error.Failed(), !aRangeToDelete.Collapsed());
-    NS_WARNING_ASSERTION(!error.Failed(), "nsRange::SetStart() failed");
+    NS_WARNING_ASSERTION(!error.Failed(), "Range::SetStart() failed");
     return error.StealNSResult();
   }
 
   IgnoredErrorResult error;
   aRangeToDelete.SelectNode(*mostDistantInlineAncestor, error);
-  NS_WARNING_ASSERTION(!error.Failed(), "nsRange::SelectNode() failed");
+  NS_WARNING_ASSERTION(!error.Failed(), "Range::SelectNode() failed");
   return error.StealNSResult();
 }
 
@@ -2327,8 +2418,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     return EditorDOMPoint();
   }();
 
-  RefPtr<nsRange> rangeToDelete =
-      nsRange::Create(const_cast<Element*>(&aEditingHost));
+  RefPtr<dom::Range> rangeToDelete =
+      dom::Range::Create(const_cast<Element*>(&aEditingHost));
   MOZ_ASSERT(rangeToDelete);
   nsresult rv =
       ComputeRangeToDeleteLineBreak(aHTMLEditor, *rangeToDelete, aEditingHost,
@@ -2420,7 +2511,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   // compatibility with the other browsers.
   const WSScanResult nextThingOfCaretPoint =
       HTMLEditUtils::ScanInclusiveNextThingWithIgnoringUnnecessaryLineBreak(
-          newCaretPosition, PaddingForEmptyBlock::Significant, aEditingHost);
+          newCaretPosition, TreatAsUnnecessaryLineBreak{}, aEditingHost);
   if (nextThingOfCaretPoint.ReachedBlockBoundary()) {
     AutoTrackDOMPoint trackNewCaretPosition(aHTMLEditor.RangeUpdaterRef(),
                                             &newCaretPosition);
@@ -2454,7 +2545,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDeleteAtOtherBlockBoundary(
         const HTMLEditor& aHTMLEditor,
         nsIEditor::EDirection aDirectionAndAmount,
-        const EditorDOMPoint& aCaretPoint, nsRange& aRangeToDelete,
+        const EditorDOMPoint& aCaretPoint, dom::Range& aRangeToDelete,
         const Element& aEditingHost) const {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(aCaretPoint.IsSetAndValid());
@@ -2466,7 +2557,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     if (!mDeleteRangesHandlerConst.CanFallbackToDeleteRangeWithTransaction(
             aRangeToDelete)) {
       nsresult rv = aRangeToDelete.CollapseTo(aCaretPoint.ToRawRangeBoundary());
-      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "nsRange::CollapseTo() failed");
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Range::CollapseTo() failed");
       return rv;
     }
     nsresult rv = mDeleteRangesHandlerConst
@@ -2504,8 +2595,6 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     return NS_OK;
   }
 
-  AutoHideSelectionChanges hideSelectionChanges(aHTMLEditor.SelectionRef());
-
   // If it's ignored, it didn't modify the DOM tree.  In this case, user must
   // want to delete nearest leaf node in the other block element.
   // TODO: We need to consider this before calling ComputeRangesToDelete() for
@@ -2520,61 +2609,37 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       aRangeToDelete.EndRef() == newCaretPoint.ToRawRangeBoundary()) {
     return NS_OK;
   }
-  // TODO: Stop modifying the `Selection` for computing the target ranges.
-  nsresult rv = aHTMLEditor.CollapseSelectionTo(newCaretPoint);
-  if (MOZ_UNLIKELY(rv == NS_ERROR_EDITOR_DESTROYED)) {
-    NS_WARNING(
-        "EditorBase::CollapseSelectionTo() caused destroying the editor");
-    return NS_ERROR_EDITOR_DESTROYED;
+  AutoClonedSelectionRangeArray rangeArray(
+      newCaretPoint, aHTMLEditor.SelectionLimitersAndCaretData());
+  if (!rangeArray.GetAncestorLimiter()) {
+    rangeArray.SetAncestorLimiter(aHTMLEditor.FindSelectionRoot(aEditingHost));
   }
-  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                       "EditorBase::CollapseSelectionTo() failed");
+  AutoDeleteRangesHandler anotherHandler(mDeleteRangesHandlerConst);
+  nsresult rv = anotherHandler.ComputeRangesToDelete(
+      aHTMLEditor, aDirectionAndAmount, rangeArray, aEditingHost);
   if (NS_SUCCEEDED(rv)) {
-    AutoClonedSelectionRangeArray rangeArray(aHTMLEditor.SelectionRef());
-    if (!rangeArray.GetAncestorLimiter()) {
-      rangeArray.SetAncestorLimiter(
-          aHTMLEditor.FindSelectionRoot(aEditingHost));
-    }
-    AutoDeleteRangesHandler anotherHandler(mDeleteRangesHandlerConst);
-    rv = anotherHandler.ComputeRangesToDelete(aHTMLEditor, aDirectionAndAmount,
-                                              rangeArray, aEditingHost);
-    if (NS_SUCCEEDED(rv)) {
-      if (MOZ_LIKELY(!rangeArray.Ranges().IsEmpty())) {
-        MOZ_ASSERT(rangeArray.Ranges().Length() == 1);
-        aRangeToDelete.SetStartAndEnd(rangeArray.FirstRangeRef()->StartRef(),
-                                      rangeArray.FirstRangeRef()->EndRef());
-      } else {
-        NS_WARNING(
-            "Recursive AutoDeleteRangesHandler::ComputeRangesToDelete() "
-            "returned no range");
-        rv = NS_ERROR_FAILURE;
-      }
+    if (MOZ_LIKELY(!rangeArray.Ranges().IsEmpty())) {
+      MOZ_ASSERT(rangeArray.Ranges().Length() == 1);
+      aRangeToDelete.SetStartAndEnd(rangeArray.FirstRangeRef()->StartRef(),
+                                    rangeArray.FirstRangeRef()->EndRef());
     } else {
       NS_WARNING(
-          "Recursive AutoDeleteRangesHandler::ComputeRangesToDelete() failed");
+          "Recursive AutoDeleteRangesHandler::ComputeRangesToDelete() "
+          "returned no range");
+      rv = NS_ERROR_FAILURE;
     }
-  }
-  // Restore selection.
-  nsresult rvCollapsingSelectionTo =
-      aHTMLEditor.CollapseSelectionTo(aCaretPoint);
-  if (MOZ_UNLIKELY(rvCollapsingSelectionTo == NS_ERROR_EDITOR_DESTROYED)) {
+  } else {
     NS_WARNING(
-        "EditorBase::CollapseSelectionTo() caused destroying the editor");
-    return NS_ERROR_EDITOR_DESTROYED;
+        "Recursive AutoDeleteRangesHandler::ComputeRangesToDelete() failed");
   }
-  NS_WARNING_ASSERTION(
-      NS_SUCCEEDED(rvCollapsingSelectionTo),
-      "EditorBase::CollapseSelectionTo() failed to restore caret position");
-  return NS_SUCCEEDED(rv) && NS_SUCCEEDED(rvCollapsingSelectionTo)
-             ? NS_OK
-             : NS_ERROR_FAILURE;
+  return NS_SUCCEEDED(rv) ? NS_OK : NS_ERROR_FAILURE;
 }
 
 Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     AutoBlockElementsJoiner::HandleDeleteAtOtherBlockBoundary(
         HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
         nsIEditor::EStripWrappers aStripWrappers,
-        const EditorDOMPoint& aCaretPoint, nsRange& aRangeToDelete,
+        const EditorDOMPoint& aCaretPoint, dom::Range& aRangeToDelete,
         const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(aCaretPoint.IsSetAndValid());
@@ -2947,7 +3012,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDeleteAtCurrentBlockBoundary(
         const HTMLEditor& aHTMLEditor, const EditorDOMPoint& aCaretPoint,
-        nsRange& aRangeToDelete, const Element& aEditingHost) const {
+        dom::Range& aRangeToDelete, const Element& aEditingHost) const {
   MOZ_ASSERT(mLeftContent);
   MOZ_ASSERT(mRightContent);
 
@@ -2971,7 +3036,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
   // In this case, nothing will be deleted so that the affected range should
   // be collapsed.
   nsresult rv = aRangeToDelete.CollapseTo(aCaretPoint.ToRawRangeBoundary());
-  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "nsRange::CollapseTo() failed");
+  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Range::CollapseTo() failed");
   return rv;
 }
 
@@ -3178,7 +3243,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
     if (MOZ_UNLIKELY(NS_FAILED(aRangesToDelete.FirstRangeRef()->SetStartAndEnd(
             newRange.StartRef().ToRawRangeBoundary(),
             newRange.EndRef().ToRawRangeBoundary())))) {
-      NS_WARNING("nsRange::SetStartAndEnd() failed");
+      NS_WARNING("Range::SetStartAndEnd() failed");
       return NS_ERROR_FAILURE;
     }
     if (MOZ_UNLIKELY(
@@ -3201,7 +3266,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
           extendedRange.StartRef().ToRawRangeBoundary(),
           extendedRange.EndRef().ToRawRangeBoundary());
       if (NS_FAILED(rv)) {
-        NS_WARNING("nsRange::SetStartAndEnd() failed");
+        NS_WARNING("Range::SetStartAndEnd() failed");
         return NS_ERROR_FAILURE;
       }
     }
@@ -3235,7 +3300,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
     aDirectionAndAmount = nsIEditor::ePrevious;
   }
 
-  for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+  for (const OwningNonNull<dom::Range>& range : aRangesToDelete.Ranges()) {
     if (MOZ_UNLIKELY(range->Collapsed())) {
       continue;
     }
@@ -3289,7 +3354,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
     if (NS_FAILED(aRangesToDelete.FirstRangeRef()->SetStartAndEnd(
             newRange.StartRef().ToRawRangeBoundary(),
             newRange.EndRef().ToRawRangeBoundary()))) {
-      NS_WARNING("nsRange::SetStartAndEnd() failed");
+      NS_WARNING("Range::SetStartAndEnd() failed");
       return Err(NS_ERROR_FAILURE);
     }
     if (NS_WARN_IF(!aRangesToDelete.FirstRangeRef()->IsPositioned())) {
@@ -3310,7 +3375,8 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
     MOZ_ASSERT(aRangesToDelete.IsFirstRangeEditable(aEditingHost));
   }
 
-  // Remember that we did a ranged delete for the benefit of AfterEditInner().
+  // Remember that we did a ranged delete for the benefit of
+  // OnEndHandlingTopLevelEditSubActionInternal().
   aHTMLEditor.TopLevelEditSubActionDataRef().mDidDeleteNonCollapsedRange = true;
 
   // Figure out if the endpoints are in nodes that can be merged.  Adjust
@@ -3319,7 +3385,8 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
     {
       AutoTrackDOMRange firstRangeTracker(aHTMLEditor.RangeUpdaterRef(),
                                           &aRangesToDelete.FirstRangeRef());
-      for (OwningNonNull<nsRange>& range : Reversed(aRangesToDelete.Ranges())) {
+      for (OwningNonNull<dom::Range>& range :
+           Reversed(aRangesToDelete.Ranges())) {
         if (MOZ_UNLIKELY(!range->IsPositioned() || range->Collapsed())) {
           continue;
         }
@@ -3343,14 +3410,15 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
               rangeToDelete.StartRef().ToRawRangeBoundary(),
               rangeToDelete.EndRef().ToRawRangeBoundary());
           if (NS_FAILED(rv)) {
-            NS_WARNING("nsRange::SetStartAndEnd() failed");
+            NS_WARNING("Range::SetStartAndEnd() failed");
             return Err(rv);
           }
         }
       }
     }
-    aRangesToDelete.RemoveCollapsedRanges();
-    if (MOZ_UNLIKELY(aRangesToDelete.IsCollapsed())) {
+    aRangesToDelete.RemoveCollapsedRanges(
+        AutoClonedRangeArray::PreservePrimaryRangeIfAllRangesCollapsed::No);
+    if (aRangesToDelete.IsCollapsed()) [[unlikely]] {
       return EditActionResult::HandledResult();
     }
     if (NS_WARN_IF(!aRangesToDelete.FirstRangeRef()->IsPositioned()) ||
@@ -3465,7 +3533,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
 
   MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
   auto ret = EditActionResult::IgnoredResult();
-  for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+  for (const OwningNonNull<dom::Range>& range : aRangesToDelete.Ranges()) {
     if (MOZ_UNLIKELY(range->Collapsed())) {
       continue;
     }
@@ -3489,7 +3557,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
 
 bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     PrepareToDeleteNonCollapsedRange(const HTMLEditor& aHTMLEditor,
-                                     const nsRange& aRangeToDelete,
+                                     const dom::Range& aRangeToDelete,
                                      const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!aRangeToDelete.Collapsed());
@@ -3654,7 +3722,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDeleteContentInRange(
         const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount, nsRange& aRangeToDelete,
+        nsIEditor::EDirection aDirectionAndAmount, dom::Range& aRangeToDelete,
         const Element& aEditingHost) const {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!aRangeToDelete.Collapsed());
@@ -3691,7 +3759,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
         HTMLEditor& aHTMLEditor,
         const LimitersAndCaretData& aLimitersAndCaretData,
         nsIEditor::EDirection aDirectionAndAmount,
-        nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
+        nsIEditor::EStripWrappers aStripWrappers, dom::Range& aRangeToDelete,
         const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!aRangeToDelete.Collapsed());
@@ -3715,7 +3783,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
           *aRangeToDelete.GetStartContainer()->AsContent()->GetEditingHost(),
           BlockInlineCheck::UseComputedDisplayOutsideStyle));
 
-  const OwningNonNull<nsRange> rangeToDelete(aRangeToDelete);
+  const OwningNonNull<dom::Range> rangeToDelete(aRangeToDelete);
   Result<EditorDOMRange, nsresult> rangeToDeleteOrError =
       WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin(
           aHTMLEditor, EditorDOMRange(rangeToDelete));
@@ -3802,7 +3870,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToJoinBlockElementsInSameParent(
         const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount, nsRange& aRangeToDelete,
+        nsIEditor::EDirection aDirectionAndAmount, dom::Range& aRangeToDelete,
         const Element& aEditingHost) const {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!aRangeToDelete.Collapsed());
@@ -3831,7 +3899,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
         HTMLEditor& aHTMLEditor,
         const LimitersAndCaretData& aLimitersAndCaretData,
         nsIEditor::EDirection aDirectionAndAmount,
-        nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
+        nsIEditor::EStripWrappers aStripWrappers, dom::Range& aRangeToDelete,
         SelectionWasCollapsed aSelectionWasCollapsed,
         const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
@@ -3851,7 +3919,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       aSelectionWasCollapsed == SelectionWasCollapsed::Yes &&
       nsIEditor::DirectionIsBackspace(aDirectionAndAmount);
 
-  const OwningNonNull<nsRange> rangeToDelete(aRangeToDelete);
+  const OwningNonNull<dom::Range> rangeToDelete(aRangeToDelete);
 
   // If mLeftContent ends with an invisible line break, we should delete it
   // before joining the blocks because that will appear as a visible line break
@@ -3900,8 +3968,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     const WSScanResult nextThing =
         HTMLEditUtils::ScanInclusiveNextThingWithIgnoringUnnecessaryLineBreak(
             EditorRawDOMPoint(rangeToDelete->EndRef()),
-            PaddingForEmptyBlock::Unnecessary, aEditingHost,
-            mRightContent->AsElement());
+            TreatAsUnnecessaryLineBreak{LineBreakFor::PaddingForEmptyBlock},
+            aEditingHost, mRightContent->AsElement());
     if (nextThing.ReachedCurrentBlockBoundary()) {
       EditorRawDOMPoint atFollowingBlockBoundary =
           nextThing.PointAtReachedBlockBoundaryOrEditingHostBoundary<
@@ -3911,7 +3979,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
         rangeToDelete->SetEnd(atFollowingBlockBoundary.ToRawRangeBoundary(),
                               error);
         if (error.Failed()) [[unlikely]] {
-          NS_WARNING("nsRange::SetEnd() failed");
+          NS_WARNING("Range::SetEnd() failed");
           return Err(NS_ERROR_FAILURE);
         }
       }
@@ -4022,7 +4090,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 Result<bool, nsresult>
 HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDeleteNodesEntirelyInRangeButKeepTableStructure(
-        const HTMLEditor& aHTMLEditor, nsRange& aRange,
+        const HTMLEditor& aHTMLEditor, dom::Range& aRange,
         AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed)
         const {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
@@ -4106,7 +4174,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 
 Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     AutoBlockElementsJoiner::DeleteTextAtStartAndEndOfRange(
-        HTMLEditor& aHTMLEditor, nsRange& aRange, PutCaretTo aPutCaretTo) {
+        HTMLEditor& aHTMLEditor, dom::Range& aRange, PutCaretTo aPutCaretTo) {
   if (MOZ_UNLIKELY(aRange.Collapsed())) {
     return DeleteRangeResult::IgnoredResult();
   }
@@ -4327,7 +4395,7 @@ Result<Element*, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 
 void HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ExtendRangeToDeleteNonCollapsedRange(
-        const HTMLEditor& aHTMLEditor, nsRange& aRangeToDelete,
+        const HTMLEditor& aHTMLEditor, dom::Range& aRangeToDelete,
         const Element& aEditingHost, ComputeRangeFor aComputeRangeFor) const {
   MOZ_ASSERT_IF(aComputeRangeFor == ComputeRangeFor::GetTargetRanges,
                 aRangeToDelete.IsPositioned());
@@ -4447,7 +4515,7 @@ void HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
             EditorRawDOMPoint::AtEndOf(*commonAncestor).ToRawRangeBoundary(),
             error);
         NS_WARNING_ASSERTION(!error.Failed(),
-                             "nsRange::SetEnd() failed, but ignored");
+                             "Range::SetEnd() failed, but ignored");
         return;
       }
     }
@@ -4458,14 +4526,13 @@ void HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       EditorRawDOMPoint(inclusiveAncestorCurrentBlockOrError.inspect())
           .ToRawRangeBoundary(),
       error);
-  NS_WARNING_ASSERTION(!error.Failed(),
-                       "nsRange::SetEnd() failed, but ignored");
+  NS_WARNING_ASSERTION(!error.Failed(), "Range::SetEnd() failed, but ignored");
 }
 
 nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     ComputeRangeToDeleteNonCollapsedRange(
         const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount, nsRange& aRangeToDelete,
+        nsIEditor::EDirection aDirectionAndAmount, dom::Range& aRangeToDelete,
         AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
         const Element& aEditingHost) const {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
@@ -4530,7 +4597,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     AutoBlockElementsJoiner::HandleDeleteNonCollapsedRange(
         HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
+        nsIEditor::EStripWrappers aStripWrappers, dom::Range& aRangeToDelete,
         AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
         const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
@@ -4599,7 +4666,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       iter.AppendAllNodesToArray(arrayOfTopChildren);
     }
 
-    OwningNonNull<nsRange> rangeToDelete(aRangeToDelete);
+    OwningNonNull<dom::Range> rangeToDelete(aRangeToDelete);
     AutoTrackDOMRange trackRangeToDelete(aHTMLEditor.RangeUpdaterRef(),
                                          &rangeToDelete);
 
@@ -4694,7 +4761,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       return DeleteRangeResult::IgnoredResult();
     }
 
-    OwningNonNull<nsRange> rangeToDelete(aRangeToDelete);
+    OwningNonNull<dom::Range> rangeToDelete(aRangeToDelete);
     AutoTrackDOMRange trackRangeToDelete(aHTMLEditor.RangeUpdaterRef(),
                                          &rangeToDelete);
     AutoTrackDOMDeleteRangeResult trackDeleteContentResult(
@@ -5158,8 +5225,9 @@ HTMLEditor::AutoDeleteRangesHandler::DeleteParentBlocksWithTransactionIfEmpty(
   // Next, check there is visible contents after the point in current block.
   const WSScanResult nextVisibleThing =
       HTMLEditUtils::ScanInclusiveNextThingWithIgnoringUnnecessaryLineBreak(
-          aPoint, PaddingForEmptyBlock::Unnecessary, aEditingHost,
-          &aEditingHost);
+          aPoint,
+          TreatAsUnnecessaryLineBreak{LineBreakFor::PaddingForEmptyBlock},
+          aEditingHost, &aEditingHost);
   if (MOZ_UNLIKELY(nextVisibleThing.Failed())) {
     NS_WARNING(
         "HTMLEditUtils::ScanInclusiveNextThingWithIgnoringUnnecessaryLineBreak("
@@ -5229,7 +5297,7 @@ HTMLEditor::AutoDeleteRangesHandler::DeleteParentBlocksWithTransactionIfEmpty(
 nsresult
 HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
     const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    nsRange& aRangeToDelete, const Element& aEditingHost) const {
+    dom::Range& aRangeToDelete, const Element& aEditingHost) const {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
 
   const EditorBase::HowToHandleCollapsedRange howToHandleCollapsedRange =
@@ -5247,7 +5315,8 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
   }
 
   const auto ExtendRangeToSelectCharacterForward =
-      [](nsRange& aRange, const EditorRawDOMPointInText& aCaretPoint) -> void {
+      [](dom::Range& aRange,
+         const EditorRawDOMPointInText& aCaretPoint) -> void {
     const CharacterDataBuffer& characterDataBuffer =
         aCaretPoint.ContainerAs<Text>()->DataBuffer();
     if (!characterDataBuffer.GetLength()) {
@@ -5259,17 +5328,18 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
           aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset(),
           aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset() + 2);
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
-                           "nsRange::SetStartAndEnd() failed");
+                           "Range::SetStartAndEnd() failed");
       return;
     }
     DebugOnly<nsresult> rvIgnored = aRange.SetStartAndEnd(
         aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset(),
         aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset() + 1);
     NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
-                         "nsRange::SetStartAndEnd() failed");
+                         "Range::SetStartAndEnd() failed");
   };
   const auto ExtendRangeToSelectCharacterBackward =
-      [](nsRange& aRange, const EditorRawDOMPointInText& aCaretPoint) -> void {
+      [](dom::Range& aRange,
+         const EditorRawDOMPointInText& aCaretPoint) -> void {
     if (aCaretPoint.IsStartOfContainer()) {
       return;
     }
@@ -5284,14 +5354,14 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
           aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset() - 2,
           aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset());
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
-                           "nsRange::SetStartAndEnd() failed");
+                           "Range::SetStartAndEnd() failed");
       return;
     }
     DebugOnly<nsresult> rvIgnored = aRange.SetStartAndEnd(
         aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset() - 1,
         aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset());
     NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
-                         "nsRange::SetStartAndEnd() failed");
+                         "Range::SetStartAndEnd() failed");
   };
 
   // In the other cases, `EditorBase::CreateTransactionForCollapsedRange()`
@@ -5311,7 +5381,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
       IgnoredErrorResult ignoredError;
       aRangeToDelete.SelectNode(*previousEditableContent, ignoredError);
       NS_WARNING_ASSERTION(!ignoredError.Failed(),
-                           "nsRange::SelectNode() failed");
+                           "Range::SelectNode() failed");
       return NS_OK;
     }
 
@@ -5336,7 +5406,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
       IgnoredErrorResult ignoredError;
       aRangeToDelete.SelectNode(*nextEditableContent, ignoredError);
       NS_WARNING_ASSERTION(!ignoredError.Failed(),
-                           "nsRange::SelectNode() failed");
+                           "Range::SelectNode() failed");
       return NS_OK;
     }
 
@@ -5393,7 +5463,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
     IgnoredErrorResult ignoredError;
     aRangeToDelete.SelectNode(*editableContent, ignoredError);
     NS_WARNING_ASSERTION(!ignoredError.Failed(),
-                         "nsRange::SelectNode() failed, but ignored");
+                         "Range::SelectNode() failed, but ignored");
     return NS_OK;
   }
 
@@ -5469,11 +5539,11 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteTextAndTextNodesWithTransaction(
     return caretPointOrError;
   }
 
-  RefPtr<nsRange> range =
-      nsRange::Create(aStartPoint.ToRawRangeBoundary(),
-                      aEndPoint.ToRawRangeBoundary(), IgnoreErrors());
+  RefPtr<dom::Range> range =
+      dom::Range::Create(aStartPoint.ToRawRangeBoundary(),
+                         aEndPoint.ToRawRangeBoundary(), IgnoreErrors());
   if (!range) {
-    NS_WARNING("nsRange::Create() failed");
+    NS_WARNING("Range::Create() failed");
     return Err(NS_ERROR_FAILURE);
   }
 
@@ -5802,7 +5872,7 @@ Result<bool, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     AutoInclusiveAncestorBlockElementsJoiner::ComputeRangeToDelete(
         const HTMLEditor& aHTMLEditor, const EditorDOMPoint& aCaretPoint,
-        nsRange& aRangeToDelete, const Element& aEditingHost) const {
+        dom::Range& aRangeToDelete, const Element& aEditingHost) const {
   MOZ_ASSERT(mLeftBlockElement);
   MOZ_ASSERT(mRightBlockElement);
 
@@ -5811,7 +5881,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       return NS_OK;  // The ranges are not collapsed, keep them as-is.
     }
     nsresult rv = aRangeToDelete.CollapseTo(aCaretPoint.ToRawRangeBoundary());
-    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "nsRange::CollapseTo() failed");
+    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Range::CollapseTo() failed");
     return rv;
   }
 
@@ -6036,7 +6106,7 @@ HTMLEditor::AutoMoveOneLineHandler::CanMoveOrDeleteSomethingInLine(
     return Err(NS_ERROR_INVALID_ARG);
   }
 
-  RefPtr<nsRange> oneLineRange = AutoClonedRangeArray::
+  RefPtr<dom::Range> oneLineRange = AutoClonedRangeArray::
       CreateRangeWrappingStartAndEndLinesContainingBoundaries(
           aPointInHardLine, aPointInHardLine,
           EditSubAction::eMergeBlockContents,
@@ -7943,7 +8013,7 @@ HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
     for (;;) {
       const WSScanResult nextThingAfterEndBoundary =
           HTMLEditUtils::ScanInclusiveNextThingWithIgnoringUnnecessaryLineBreak(
-              rangeToDelete.EndRef(), PaddingForEmptyBlock::Significant,
+              rangeToDelete.EndRef(), TreatAsUnnecessaryLineBreak{},
               aEditingHost, closestBlockAncestorOrInlineEditingHost);
       if (nextThingAfterEndBoundary.ReachedLineBreak()) {
         break;

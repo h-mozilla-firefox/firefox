@@ -387,6 +387,106 @@ async function textToGoal(
 }
 
 /**
+ * Fusion "head" scoring pipeline.
+ *
+ * Modeled on `textToGoal` above (raw-tensor construction + direct session.run).
+ *
+ * @param {object} request - The input request to the pipeline.
+ * @param {Array} request.args - `args[0]` is a `number[][]` of shape [N, X].
+ * @param {object} model - The ONNX model (head). Loaded via AutoModel.
+ * @param {object} _tokenizer - (Unused; the head takes float features, not text.)
+ * @param {object} _processor - (Unused)
+ * @param {object} config - The engine configuration options.
+ * @param {object} _modelConfig - The model configuration options.
+ * @returns {Promise<object>} Inference result: { output: [{label, score}], metrics }.
+ */
+async function fusionHead(
+  request,
+  model,
+  _tokenizer,
+  _processor,
+  config,
+  _modelConfig
+) {
+  const metrics = {
+    preprocessingTime: 0,
+    inferenceTime: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+  };
+
+  const rows = request.args?.[0] ?? [];
+  if (!rows.length) {
+    return { output: [], metrics };
+  }
+
+  const numRows = rows.length;
+  const featureDim = rows[0].length;
+
+  // Flatten [N, X] -> Float32Array for a single batched head inference.
+  const startPre = ChromeUtils.now();
+  const flat = new Float32Array(numRows * featureDim);
+  for (let i = 0; i < numRows; i++) {
+    flat.set(rows[i], i * featureDim);
+  }
+  // Choose the Tensor implementation for the active backend, exactly like
+  // textToGoal does for its int64 inputs.
+  const tensorFactory =
+    config.backend === WASM_BACKEND ? transformers.Tensor : globalThis.Tensor;
+  const inputTensor = new tensorFactory("float32", flat, [numRows, featureDim]);
+  metrics.preprocessingTime += ChromeUtils.now() - startPre;
+
+  const startInfer = ChromeUtils.now();
+  const session = model.sessions.model;
+  // The head has a single float input; feed by its declared input name.
+  const inputName = session.inputNames[0];
+  const output = await session.run({ [inputName]: inputTensor });
+  metrics.inferenceTime += ChromeUtils.now() - startInfer;
+  ChromeUtils.addProfilerMarker(
+    "MLEngine:ONNX",
+    { startTime: startInfer },
+    `fusionHead`
+  );
+
+  // Head produces a single [N, numClasses] logits output.
+  const logitsTensor = output[session.outputNames[0]];
+  const logits = logitsTensor.data;
+  const numClasses = logitsTensor.dims[logitsTensor.dims.length - 1];
+
+  // id2label maps the argmax index to the field-type string. It lives on the
+  // loaded model's config for a standard classification model.
+  const id2label = model.config?.id2label ?? {};
+
+  const result = [];
+  for (let i = 0; i < numRows; i++) {
+    const base = i * numClasses;
+
+    // Softmax + argmax over this row's logits.
+    let maxLogit = -Infinity;
+    let argmax = 0;
+    for (let c = 0; c < numClasses; c++) {
+      const v = logits[base + c];
+      if (v > maxLogit) {
+        maxLogit = v;
+        argmax = c;
+      }
+    }
+    let sumExp = 0;
+    for (let c = 0; c < numClasses; c++) {
+      sumExp += Math.exp(logits[base + c] - maxLogit);
+    }
+    const score = 1 / sumExp; // exp(maxLogit - maxLogit) / sumExp
+
+    result.push({
+      label: id2label[argmax] ?? String(argmax),
+      score,
+    });
+  }
+
+  return { output: result, metrics };
+}
+
+/**
  * Configuration for engine. Each task has a configuration object that
  * gets merged at runtime with the options from PipelineOptions.
  *
@@ -428,6 +528,17 @@ const ENGINE_CONFIGURATION = {
     tokenizerId: "mozilla/iab-multitask-inference",
     tokenizerClass: "AutoTokenizer",
     pipelineFunction: textToGoal,
+  },
+  // Takes windowed float features (not text), so there is no tokenizer or processor.
+  // See fusionHead above.
+  "moz-formfill-head": {
+    modelId: null,
+    modelClass: "AutoModel",
+    tokenizerId: null,
+    tokenizerClass: null,
+    processorId: null,
+    processorClass: null,
+    pipelineFunction: fusionHead,
   },
 };
 
@@ -472,25 +583,6 @@ function isMultiThreadSupported() {
 }
 
 /**
- * Copied over from ONNX see https://github.com/microsoft/onnxruntime
- *
- * This is the code used by the lib to detect GPU support.
- *
- */
-async function checkGPUSupport() {
-  if (!navigator?.gpu) {
-    return false;
-  }
-
-  const adapter = await navigator.gpu.requestAdapter({
-    powerPreference: "high-performance",
-    forceFallbackAdapter: false,
-  });
-
-  return !!adapter;
-}
-
-/**
  * Represents a pipeline for processing machine learning tasks.
  */
 export class ONNXPipeline {
@@ -511,7 +603,7 @@ export class ONNXPipeline {
    *
    * @param {object} mlEngineWorker - Implements the Cache interface and used to get models
    * @param {object} config - The configuration options
-   * @param {*} errorFactory - error class passed by the backend factory.
+   * @param {any} errorFactory - error class passed by the backend factory.
    */
   constructor(mlEngineWorker, config, errorFactory) {
     this.#errorFactory = errorFactory;
@@ -564,10 +656,7 @@ export class ONNXPipeline {
           break;
       }
       lazy.console.debug("Transformers.js env", transformers.env);
-      if (config.device === "cpu") {
-        config.device = "wasm";
-      }
-      device = config.device || "wasm";
+      device = "wasm";
     } else {
       device = "cpu";
       session_options.intraOpNumThreads = config.numThreads;
@@ -683,7 +772,7 @@ export class ONNXPipeline {
    * @param {object} mlEngineWorker - Implements the Cache interface and used to get models
    * @param {ArrayBuffer} runtime - The runtime wasm file.
    * @param {PipelineOptions} options - The options for initialization.
-   * @param {*} errorFactory - error class passed by the backend factory.
+   * @param {any} errorFactory - error class passed by the backend factory.
    * @returns {Promise<Pipeline>} The initialized pipeline instance.
    */
   static async initialize(mlEngineWorker, runtime, options, errorFactory) {
@@ -754,13 +843,6 @@ export class ONNXPipeline {
    */
   async ensurePipelineIsReady() {
     if (!this.#isReady) {
-      if (this.#config.device === "gpu") {
-        if (!(await checkGPUSupport())) {
-          lazy.console.warn(
-            "GPU not supported. ONNX will fallback to CPU instead."
-          );
-        }
-      }
       // deactive console.warn, see https://bugzilla.mozilla.org/show_bug.cgi?id=1891003
       const originalWarn = console.warn;
       await this.#metricsSnapShot({ name: "ensurePipelineIsReadyStart" });
@@ -774,6 +856,7 @@ export class ONNXPipeline {
           lazy.console.debug("Initializing pipeline");
           try {
             this.#genericPipelineFunction = await this.#genericPipelineFunction;
+            this.#isReady = true;
           } catch (error) {
             lazy.console.debug("Error initializing pipeline", error);
             throw this.#errorFactory(error);

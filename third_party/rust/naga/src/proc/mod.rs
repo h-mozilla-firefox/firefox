@@ -14,7 +14,8 @@ mod type_methods;
 mod typifier;
 
 pub use constant_evaluator::{
-    ConstantEvaluator, ConstantEvaluatorError, ExpressionKind, ExpressionKindTracker,
+    check_bitfield_range, ConstantEvaluator, ConstantEvaluatorError, ExpressionKind,
+    ExpressionKindTracker,
 };
 pub use emitter::Emitter;
 pub use index::{BoundsCheckPolicies, BoundsCheckPolicy, IndexableLength, IndexableLengthError};
@@ -30,6 +31,48 @@ pub use type_methods::{
 pub use typifier::{compare_types, ResolveContext, ResolveError, TypeResolution};
 
 use crate::non_max_u32::NonMaxU32;
+
+/// Returns `true` if `predicate` returns `true` for any statement in `block`,
+/// including statements nested inside `Block`, `If`, `Loop` and `Switch`
+/// statements.
+///
+/// Does not traverse into the bodies of the functions called by `block`, so
+/// callers that care about a whole module must visit every function and entry
+/// point themselves.
+pub fn any_statement(
+    block: &crate::Block,
+    predicate: &mut impl FnMut(&crate::Statement) -> bool,
+) -> bool {
+    use crate::Statement as S;
+
+    for stmt in block.iter() {
+        if predicate(stmt) {
+            return true;
+        }
+        let nested = match *stmt {
+            S::Block(ref body) => any_statement(body, predicate),
+            S::If {
+                ref accept,
+                ref reject,
+                ..
+            } => any_statement(accept, predicate) || any_statement(reject, predicate),
+            S::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => any_statement(body, predicate) || any_statement(continuing, predicate),
+            S::Switch { ref cases, .. } => cases
+                .iter()
+                .any(|case| any_statement(&case.body, predicate)),
+            _ => false,
+        };
+        if nested {
+            return true;
+        }
+    }
+
+    false
+}
 
 impl From<super::StorageFormat> for super::Scalar {
     fn from(format: super::StorageFormat) -> Self {
@@ -391,10 +434,8 @@ impl crate::Function {
                 crate::Expression::Access { base, .. } => base,
                 crate::Expression::AccessIndex { base, .. } => base,
                 crate::Expression::GlobalVariable(handle) => return Some(handle),
-                crate::Expression::LocalVariable(_) => return None,
-                crate::Expression::FunctionArgument(_) => return None,
-                // There are no other expressions that produce pointer values.
-                _ => unreachable!(),
+                // Other expressions are not on this path to a global.
+                _ => return None,
             }
         }
     }
@@ -489,7 +530,7 @@ impl From<core::convert::Infallible> for ConstValueError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct GlobalCtx<'a> {
     pub types: &'a crate::UniqueArena<crate::Type>,
     pub constants: &'a crate::Arena<crate::Constant>,
@@ -686,24 +727,6 @@ pub fn flatten_compose<'arenas>(
         .flat_map(move |component| flatten_compose(component, is_vector, expressions))
         .flat_map(move |component| flatten_splat(component, is_vector, expressions))
         .take(size)
-}
-
-impl super::ShaderStage {
-    pub const fn compute_like(self) -> bool {
-        match self {
-            Self::Vertex | Self::Fragment => false,
-            Self::Compute | Self::Task | Self::Mesh => true,
-            Self::RayGeneration | Self::AnyHit | Self::ClosestHit | Self::Miss => false,
-        }
-    }
-
-    /// Mesh or task shader
-    pub const fn mesh_like(self) -> bool {
-        match self {
-            Self::Task | Self::Mesh => true,
-            _ => false,
-        }
-    }
 }
 
 #[test]
@@ -950,14 +973,24 @@ impl crate::Module {
                 }
             }
         }
-        if self
-            .global_variables
+
+        self.global_variables
             .iter()
             .any(|gv| gv.1.space == crate::AddressSpace::TaskPayload)
-        {
-            return true;
-        }
-        false
+    }
+
+    /// Returns `true` if any function or entry point in the module uses
+    /// [`Statement::DebugPrintf`].
+    ///
+    /// [`Statement::DebugPrintf`]: crate::Statement::DebugPrintf
+    pub fn uses_debug_printf(&self) -> bool {
+        let functions = self.functions.iter().map(|(_, f)| f);
+        let entry_points = self.entry_points.iter().map(|ep| &ep.function);
+        functions.chain(entry_points).any(|func| {
+            any_statement(&func.body, &mut |stmt| {
+                matches!(*stmt, crate::Statement::DebugPrintf { .. })
+            })
+        })
     }
 
     pub fn uses_ray_tracing(&self, ep_index: Option<usize>) -> RayTracingUses {
@@ -1004,7 +1037,7 @@ impl crate::Module {
     }
 }
 
-#[derive(Default, Copy, Clone)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct RayTracingUses {
     pub pipelines: bool,
     pub queries: bool,
@@ -1023,5 +1056,64 @@ impl crate::MeshOutputTopology {
 impl crate::AddressSpace {
     pub const fn is_workgroup_like(self) -> bool {
         matches!(self, Self::WorkGroup | Self::TaskPayload)
+    }
+}
+
+impl TryFrom<crate::ScalarKind> for nt::glsl::GlslScalarKind {
+    type Error = ();
+
+    fn try_from(value: crate::ScalarKind) -> Result<Self, Self::Error> {
+        Ok(match value {
+            crate::ScalarKind::Sint => nt::glsl::GlslScalarKind::Sint,
+            crate::ScalarKind::Uint => nt::glsl::GlslScalarKind::Uint,
+            crate::ScalarKind::Float => nt::glsl::GlslScalarKind::Float,
+            _ => return Err(()),
+        })
+    }
+}
+
+impl From<crate::VectorSize> for nt::glsl::GlslVectorSize {
+    fn from(val: crate::VectorSize) -> Self {
+        match val {
+            crate::VectorSize::Bi => nt::glsl::GlslVectorSize::Bi,
+            crate::VectorSize::Tri => nt::glsl::GlslVectorSize::Tri,
+            crate::VectorSize::Quad => nt::glsl::GlslVectorSize::Quad,
+        }
+    }
+}
+
+impl TryFrom<crate::Scalar> for nt::glsl::GlslScalar {
+    type Error = ();
+
+    fn try_from(value: crate::Scalar) -> Result<Self, Self::Error> {
+        Ok(nt::glsl::GlslScalar {
+            kind: value.kind.try_into()?,
+            width: value.width,
+        })
+    }
+}
+
+impl TryFrom<&crate::TypeInner> for nt::glsl::GlslUniformType {
+    type Error = ();
+    fn try_from(value: &crate::TypeInner) -> Result<Self, Self::Error> {
+        match *value {
+            crate::TypeInner::Scalar(scalar) => {
+                Ok(nt::glsl::GlslUniformType::Scalar(scalar.try_into()?))
+            }
+            crate::TypeInner::Vector { size, scalar } => Ok(nt::glsl::GlslUniformType::Vector {
+                size: size.into(),
+                scalar: scalar.try_into()?,
+            }),
+            crate::TypeInner::Matrix {
+                columns,
+                rows,
+                scalar,
+            } => Ok(nt::glsl::GlslUniformType::Matrix {
+                columns: columns.into(),
+                rows: rows.into(),
+                scalar: scalar.try_into()?,
+            }),
+            _ => Err(()),
+        }
     }
 }

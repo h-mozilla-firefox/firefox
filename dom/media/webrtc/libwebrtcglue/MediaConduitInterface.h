@@ -33,7 +33,7 @@
 #include "api/video/video_frame_buffer.h"
 #include "call/audio_receive_stream.h"
 #include "call/audio_send_stream.h"
-#include "call/call_basic_stats.h"
+#include "call/call.h"
 #include "call/video_receive_stream.h"
 #include "call/video_send_stream.h"
 #include "rtc_base/copy_on_write_buffer.h"
@@ -166,7 +166,7 @@ class MediaSessionConduit {
   virtual Maybe<RefPtr<AudioSessionConduit>> AsAudioSessionConduit() = 0;
   virtual Maybe<RefPtr<VideoSessionConduit>> AsVideoSessionConduit() = 0;
 
-  virtual Maybe<webrtc::CallBasicStats> GetCallStats() const = 0;
+  virtual Maybe<webrtc::Call::Stats> GetCallStats() const = 0;
 
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(MediaSessionConduit)
 
@@ -224,7 +224,7 @@ class MediaSessionConduit {
     uint32_t mLibwebrtcTimestampMs;
     uint32_t mSrc;
   };
-  mutable std::map<SourceKey, dom::RTCRtpSourceEntry, std::greater<SourceKey>>
+  mutable std::map<SourceKey, dom::RTCRtpSourceEntry, std::greater<>>
       mSourcesCache;
   // Accessed only on main thread. A flag saying whether mSourcesCache needs
   // updating. Ensures that get*Sources() appear stable from javascript
@@ -392,12 +392,16 @@ class VideoSessionConduit : public MediaSessionConduit {
 
   virtual Maybe<Ssrc> GetAssociatedLocalRtxSSRC(Ssrc aSsrc) const = 0;
 
+  virtual Maybe<Ssrc> GetAssociatedRemoteRtxSSRC() const = 0;
+
   virtual Maybe<gfx::IntSize> GetLastResolution() const = 0;
   virtual AbstractCanonical<Maybe<gfx::IntSize>>* CanonicalReceivingSize() = 0;
 
   virtual void RequestKeyFrame(FrameTransformerProxy* aProxy) = 0;
   virtual void GenerateKeyFrame(const Maybe<std::string>& aRid,
                                 FrameTransformerProxy* aProxy) = 0;
+  // Empty aRids requests a key frame on all layers.
+  virtual void GenerateKeyFrames(std::vector<std::string> aRids) = 0;
 
  protected:
   /* RTCP feedback settings, for unit testing purposes */

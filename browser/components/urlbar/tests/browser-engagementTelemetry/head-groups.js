@@ -306,6 +306,52 @@ async function doSuggestTest({ trigger, assert }) {
   await cleanupQuickSuggest();
 }
 
+async function doTemporalTest({ trigger, assert }) {
+  await doTest(async () => {
+    await SpecialPowers.pushPrefEnv({
+      set: [
+        ["browser.search.suggest.enabled", true],
+        ["browser.urlbar.suggest.searches", true],
+        ["browser.urlbar.suggest.topsites", false],
+      ],
+    });
+    let today = Temporal.Now.plainDateISO();
+    const cleanupQuickSuggest = await ensureQuickSuggestInit({
+      remoteSettingsRecords: [
+        {
+          type: "dynamic-suggestions",
+          suggestion_type: "temporal",
+          attachment: [
+            {
+              keywords: [""],
+              dismissal_key: "temporal",
+              data: {
+                group: "test-group",
+                title: "Test group",
+                type: "seasonal",
+                startDate: today.subtract({ days: 1 }).toString(),
+                endDate: today.add({ days: 1 }).toString(),
+                engines: [SearchService.defaultEngine.id],
+                query: "temporal",
+              },
+            },
+          ],
+        },
+      ],
+      prefs: [["temporal.featureGate", true]],
+    });
+
+    await openPopup("");
+    await selectRowByProvider("UrlbarProviderQuickSuggest");
+
+    await trigger();
+    await assert();
+
+    await cleanupQuickSuggest();
+    await SpecialPowers.popPrefEnv();
+  });
+}
+
 async function doAboutPageTest({ trigger, assert }) {
   await SpecialPowers.pushPrefEnv({
     set: [["browser.urlbar.maxRichResults", 3]],
@@ -347,7 +393,7 @@ async function doRestrictKeywordsTest({ trigger, assert }) {
     await openPopup("@");
 
     let totalResults = await UrlbarTestUtils.getResultCount(window);
-    let restrictSymbols = Object.values(UrlbarTokenizer.RESTRICT);
+    let restrictSymbols = Object.values(UrlbarShared.RESTRICT_TOKENS);
 
     for (let i = 0; i < totalResults; i++) {
       let details = await UrlbarTestUtils.getDetailsOfResultAt(window, i);
@@ -381,6 +427,7 @@ async function doSemanticHistoryTest({ trigger, assert }) {
         title: "Test Page",
         url: historyUrl,
         frecency: 100,
+        distance: 0.25,
       },
     ],
     async () => {

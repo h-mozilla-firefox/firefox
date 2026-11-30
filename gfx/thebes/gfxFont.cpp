@@ -4,62 +4,59 @@
 
 #include "gfxFont.h"
 
-#include "mozilla/DebugOnly.h"
-#include "mozilla/FontPropertyTypes.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/intl/Segmenter.h"
-#include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/SVGContextPaint.h"
-
-#include "mozilla/Logging.h"
-
-#include "nsITimer.h"
-
-#include "gfxGlyphExtents.h"
-#include "gfxPlatform.h"
-#include "gfxTextRun.h"
-#include "nsGkAtoms.h"
-
-#include "gfxTypes.h"
+#include "COLRFonts.h"
+#include "FontPaletteCache.h"
+#include "GreekCasing.h"
+#include "TextDrawTarget.h"
+#include "ThebesRLBox.h"
+#include "cairo.h"
+#include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "gfxFontMissingGlyphs.h"
+#include "gfxGlyphExtents.h"
 #include "gfxGraphiteShaper.h"
 #include "gfxHarfBuzzShaper.h"
+#include "gfxMathTable.h"
+#include "gfxPlatform.h"
+#include "gfxSVGGlyphs.h"
+#include "gfxTextRun.h"
+#include "gfxTypes.h"
 #include "gfxUserFontSet.h"
+#include "mozilla/AppUnits.h"
+#include "mozilla/DebugOnly.h"
+#include "mozilla/FontPropertyTypes.h"
+#include "mozilla/HashTable.h"
+#include "mozilla/Likely.h"
+#include "mozilla/Logging.h"
+#include "mozilla/Maybe.h"
+#include "mozilla/MemoryReporting.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/SVGContextPaint.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/Utf16.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/glean/GfxMetrics.h"
+#include "mozilla/intl/Segmenter.h"
 #include "nsCRT.h"
 #include "nsContentUtils.h"
+#include "nsGkAtoms.h"
+#include "nsITimer.h"
 #include "nsSpecialCasingData.h"
+#include "nsStyleConsts.h"
 #include "nsTextRunTransformations.h"
 #include "nsUGenCategory.h"
 #include "nsUnicodeProperties.h"
-#include "nsStyleConsts.h"
-#include "mozilla/AppUnits.h"
-#include "mozilla/HashTable.h"
-#include "mozilla/Likely.h"
-#include "mozilla/MemoryReporting.h"
-#include "mozilla/Preferences.h"
-#include "mozilla/Services.h"
-#include "mozilla/glean/GfxMetrics.h"
-#include "gfxMathTable.h"
-#include "gfxSVGGlyphs.h"
-#include "gfx2DGlue.h"
-#include "TextDrawTarget.h"
-#include "COLRFonts.h"
-
-#include "ThebesRLBox.h"
-
-#include "GreekCasing.h"
-
-#include "cairo.h"
 #ifdef XP_WIN
 #  include "cairo-win32.h"
 #  include "gfxWindowsPlatform.h"
 #endif
 
 #include <algorithm>
-#include <limits>
 #include <cmath>
+#include <limits>
+#include <numeric>
 
 using namespace mozilla;
 using namespace mozilla::gfx;
@@ -480,8 +477,8 @@ static void LookupAlternateValues(const gfxFontFeatureValueSet& aFeatureLookup,
       if (nn == 0 || nn > MAX_CVXX_VALUE) {
         continue;
       }
-      feature.mValue = values.Length() > 1 ? values[1] : 1;
-      feature.mTag = HB_TAG('c', 'v', ('0' + nn / 10), ('0' + nn % 10));
+      feature.value = values.Length() > 1 ? values[1] : 1;
+      feature.tag = HB_TAG('c', 'v', ('0' + nn / 10), ('0' + nn % 10));
       aFontFeatures.AppendElement(feature);
     }
     return;
@@ -493,12 +490,12 @@ static void LookupAlternateValues(const gfxFontFeatureValueSet& aFeatureLookup,
           aFamily, NS_FONT_VARIANT_ALTERNATES_STYLESET, ident.AsAtom());
 
       // styleset(1 2 7) ==> 'ss01' = 1, 'ss02' = 1, 'ss07' = 1
-      feature.mValue = 1;
+      feature.value = 1;
       for (uint32_t nn : values) {
         if (nn == 0 || nn > MAX_SSXX_VALUE) {
           continue;
         }
-        feature.mTag = HB_TAG('s', 's', ('0' + nn / 10), ('0' + nn % 10));
+        feature.tag = HB_TAG('s', 's', ('0' + nn / 10), ('0' + nn % 10));
         aFontFeatures.AppendElement(feature);
       }
     }
@@ -537,21 +534,21 @@ static void LookupAlternateValues(const gfxFontFeatureValueSet& aFeatureLookup,
   MOZ_ASSERT(values.Length() == 1,
              "too many values for font-specific font-variant-alternates");
 
-  feature.mValue = values[0];
+  feature.value = values[0];
   switch (aAlternates.tag) {
     case Tag::Swash:  // swsh, cswh
-      feature.mTag = HB_TAG('s', 'w', 's', 'h');
+      feature.tag = HB_TAG('s', 'w', 's', 'h');
       aFontFeatures.AppendElement(feature);
-      feature.mTag = HB_TAG('c', 's', 'w', 'h');
+      feature.tag = HB_TAG('c', 's', 'w', 'h');
       break;
     case Tag::Stylistic:  // salt
-      feature.mTag = HB_TAG('s', 'a', 'l', 't');
+      feature.tag = HB_TAG('s', 'a', 'l', 't');
       break;
     case Tag::Ornaments:  // ornm
-      feature.mTag = HB_TAG('o', 'r', 'n', 'm');
+      feature.tag = HB_TAG('o', 'r', 'n', 'm');
       break;
     case Tag::Annotation:  // nalt
-      feature.mTag = HB_TAG('n', 'a', 'l', 't');
+      feature.tag = HB_TAG('n', 'a', 'l', 't');
       break;
     default:
       MOZ_ASSERT_UNREACHABLE("how?");
@@ -571,8 +568,8 @@ void gfxFontShaper::MergeFontFeatures(
   // Bail immediately if nothing to do, which is the common case.
   if (styleRuleFeatures.IsEmpty() && aFontFeatures.IsEmpty() &&
       !aDisableLigatures &&
-      aStyle->variantCaps == NS_FONT_VARIANT_CAPS_NORMAL &&
-      aStyle->variantSubSuper == NS_FONT_VARIANT_POSITION_NORMAL &&
+      aStyle->variantCaps == StyleFontVariantCaps::Normal &&
+      aStyle->variantSubSuper == StyleFontVariantPosition::Normal &&
       aStyle->variantAlternates.IsEmpty()) {
     return;
   }
@@ -581,10 +578,10 @@ void gfxFontShaper::MergeFontFeatures(
 
   struct FeatureTagCmp {
     bool Equals(const gfxFontFeature& a, const gfxFontFeature& b) const {
-      return a.mTag == b.mTag;
+      return a.tag == b.tag;
     }
     bool LessThan(const gfxFontFeature& a, const gfxFontFeature& b) const {
-      return a.mTag < b.mTag;
+      return a.tag < b.tag;
     }
   } cmp;
 
@@ -593,7 +590,7 @@ void gfxFontShaper::MergeFontFeatures(
     if (index == nsTArray<gfxFontFeature>::NoIndex) {
       mergedFeatures.InsertElementSorted(aFeature, cmp);
     } else {
-      mergedFeatures[index].mValue = aFeature.mValue;
+      mergedFeatures[index].value = aFeature.value;
     }
   };
 
@@ -604,38 +601,37 @@ void gfxFontShaper::MergeFontFeatures(
 
   // font-variant-caps - handled here due to the need for fallback handling
   // petite caps cases can fallback to appropriate smallcaps
-  uint32_t variantCaps = aStyle->variantCaps;
-  switch (variantCaps) {
-    case NS_FONT_VARIANT_CAPS_NORMAL:
+  switch (aStyle->variantCaps) {
+    case StyleFontVariantCaps::Normal:
       break;
 
-    case NS_FONT_VARIANT_CAPS_ALL_SMALL_CAPS:
+    case StyleFontVariantCaps::AllSmallCaps:
       addOrReplace(gfxFontFeature{HB_TAG('c', '2', 's', 'c'), 1});
       // fall through to the small-caps case
       [[fallthrough]];
 
-    case NS_FONT_VARIANT_CAPS_SMALL_CAPS:
+    case StyleFontVariantCaps::SmallCaps:
       addOrReplace(gfxFontFeature{HB_TAG('s', 'm', 'c', 'p'), 1});
       break;
 
-    case NS_FONT_VARIANT_CAPS_ALL_PETITE_CAPS:
+    case StyleFontVariantCaps::AllPetiteCaps:
       addOrReplace(gfxFontFeature{aAddSmallCaps ? HB_TAG('c', '2', 's', 'c')
                                                 : HB_TAG('c', '2', 'p', 'c'),
                                   1});
       // fall through to the petite-caps case
       [[fallthrough]];
 
-    case NS_FONT_VARIANT_CAPS_PETITE_CAPS:
+    case StyleFontVariantCaps::PetiteCaps:
       addOrReplace(gfxFontFeature{aAddSmallCaps ? HB_TAG('s', 'm', 'c', 'p')
                                                 : HB_TAG('p', 'c', 'a', 'p'),
                                   1});
       break;
 
-    case NS_FONT_VARIANT_CAPS_TITLING_CAPS:
+    case StyleFontVariantCaps::TitlingCaps:
       addOrReplace(gfxFontFeature{HB_TAG('t', 'i', 't', 'l'), 1});
       break;
 
-    case NS_FONT_VARIANT_CAPS_UNICASE:
+    case StyleFontVariantCaps::Unicase:
       addOrReplace(gfxFontFeature{HB_TAG('u', 'n', 'i', 'c'), 1});
       break;
 
@@ -646,12 +642,12 @@ void gfxFontShaper::MergeFontFeatures(
 
   // font-variant-position - handled here due to the need for fallback
   switch (aStyle->variantSubSuper) {
-    case NS_FONT_VARIANT_POSITION_NORMAL:
+    case StyleFontVariantPosition::Normal:
       break;
-    case NS_FONT_VARIANT_POSITION_SUPER:
+    case StyleFontVariantPosition::Super:
       addOrReplace(gfxFontFeature{HB_TAG('s', 'u', 'p', 's'), 1});
       break;
-    case NS_FONT_VARIANT_POSITION_SUB:
+    case StyleFontVariantPosition::Sub:
       addOrReplace(gfxFontFeature{HB_TAG('s', 'u', 'b', 's'), 1});
       break;
     default:
@@ -670,7 +666,7 @@ void gfxFontShaper::MergeFontFeatures(
     }
 
     for (const gfxFontFeature& feature : featureList) {
-      addOrReplace(gfxFontFeature{feature.mTag, feature.mValue});
+      addOrReplace(gfxFontFeature{feature.tag, feature.value});
     }
   }
 
@@ -695,8 +691,8 @@ void gfxFontShaper::MergeFontFeatures(
       // features may be overridden by aDisableLigatures, while low-level
       // features specified directly as tags will come last and therefore
       // take precedence over everything else.
-      if (feature.mTag) {
-        addOrReplace(gfxFontFeature{feature.mTag, feature.mValue});
+      if (feature.tag) {
+        addOrReplace(gfxFontFeature{feature.tag, feature.value});
       } else if (aDisableLigatures) {
         // Handle ligature-disabling setting at the boundary between high-
         // and low-level features.
@@ -706,7 +702,7 @@ void gfxFontShaper::MergeFontFeatures(
   }
 
   for (const auto& f : mergedFeatures) {
-    aHandleFeature(f.mTag, f.mValue, aHandleFeatureData);
+    aHandleFeature(f.tag, f.value, aHandleFeatureData);
   }
 }
 
@@ -723,8 +719,8 @@ void gfxShapedText::SetupClusterBoundaries(uint32_t aOffset,
   // GraphemeClusterBreakIteratorUtf16 won't be able to tell us if the string
   // _begins_ with a cluster-extender, so we handle that here
   uint32_t ch = aString[0];
-  if (aLength > 1 && NS_IS_SURROGATE_PAIR(ch, aString[1])) {
-    ch = SURROGATE_TO_UCS4(ch, aString[1]);
+  if (aLength > 1 && mozilla::IsSurrogatePair(ch, aString[1])) {
+    ch = mozilla::SurrogateToUCS4(ch, aString[1]);
   }
   if (IsClusterExtender(ch)) {
     glyphs[0] = extendCluster;
@@ -799,12 +795,23 @@ void gfxShapedText::SetupClusterBoundaries(uint32_t aOffset,
   }
 }
 
+void gfxShapedText::ClearGlyphs() {
+  auto* cg = GetCharacterGlyphs();
+  const auto* end = cg + GetLength();
+  while (cg < end) {
+    cg->ClearGlyph();
+    ++cg;
+  }
+  mDetailedGlyphs = nullptr;
+}
+
 gfxShapedText::DetailedGlyph* gfxShapedText::AllocateDetailedGlyphs(
     uint32_t aIndex, uint32_t aCount) {
-  NS_ASSERTION(aIndex < GetLength(), "Index out of range");
+  MOZ_ASSERT(aIndex < GetLength(), "Index out of range");
+  MOZ_ASSERT(aCount <= CompressedGlyph::GLYPH_COUNT_MASK);
 
   if (!mDetailedGlyphs) {
-    mDetailedGlyphs = MakeUnique<DetailedGlyphStore>();
+    mDetailedGlyphs = std::make_unique<DetailedGlyphStore>();
   }
 
   return mDetailedGlyphs->Allocate(aIndex, aCount);
@@ -816,6 +823,13 @@ void gfxShapedText::SetDetailedGlyphs(uint32_t aIndex, uint32_t aGlyphCount,
 
   MOZ_ASSERT(aIndex > 0 || g.IsLigatureGroupStart(),
              "First character can't be a ligature continuation!");
+
+  // Clamp the (potentially font-controlled) glyph count to the 16-bit field
+  // in CompressedGlyph, so that it cannot overflow into the flag bits.
+  // Any additional items in aGlyphs will be discarded. No real-world use case
+  // should need >64K component glyphs to represent a single character.
+  aGlyphCount =
+      std::min<uint32_t>(aGlyphCount, CompressedGlyph::GLYPH_COUNT_MASK);
 
   if (aGlyphCount > 0) {
     DetailedGlyph* details = AllocateDetailedGlyphs(aIndex, aGlyphCount);
@@ -912,14 +926,11 @@ void gfxShapedText::ApplyTrackingToClusters(gfxFloat aTrackingAdjustment,
       }
     } else {
       // complex glyphs ==> add offset at cluster/ligature boundaries
-      uint32_t detailedLength = glyphData->GetGlyphCount();
-      if (detailedLength) {
-        DetailedGlyph* details = GetDetailedGlyphs(i);
-        if (!details) {
-          continue;
-        }
+      uint32_t glyphCount = glyphData->GetGlyphCount();
+      if (glyphCount) {
+        auto* details = GetDetailedGlyphs(i, glyphCount);
         auto& advance = IsRightToLeft() ? details[0].mAdvance
-                                        : details[detailedLength - 1].mAdvance;
+                                        : details[glyphCount - 1].mAdvance;
         if (advance > 0) {
           advance = std::max(0, advance + appUnitAdjustment);
         }
@@ -1001,7 +1012,7 @@ gfxFont::gfxFont(const RefPtr<UnscaledFont>& aUnscaledFont,
       mAdjustedSize(-1.0),       // negative to indicate "not yet initialized"
       mFUnitsConvFactor(-1.0f),  // negative to indicate "not yet initialized"
       mAntialiasOption(anAAOption),
-      mIsValid(true),
+      mIsValid(false),  // set to true once metrics initialization is successful
       mApplySyntheticBold(false),
       mKerningEnabled(false),
       mMathInitialized(false) {
@@ -1020,10 +1031,6 @@ gfxFont::gfxFont(const RefPtr<UnscaledFont>& aUnscaledFont,
   }
 
   mKerningSet = HasFeatureSet(HB_TAG('k', 'e', 'r', 'n'), mKerningEnabled);
-
-  // Ensure the gfxFontEntry's unitsPerEm and extents fields are initialized,
-  // so that GetFontExtents can use them without risk of races.
-  (void)mFontEntry->UnitsPerEm();
 }
 
 gfxFont::~gfxFont() {
@@ -1047,6 +1054,124 @@ gfxFont::~gfxFont() {
       key->ForgetFont();
     }
   }
+}
+
+void gfxFont::InitMetrics() {
+  // Apply any size-adjust from the font enty to the given size; this may be
+  // re-adjusted below if font-size-adjust is in effect.
+  mAdjustedSize = GetAdjustedSize();
+
+  uint32_t upem = mFontEntry->UnitsPerEm();
+  const bool nonSfntResource = upem == gfxFontEntry::kInvalidUPEM;
+  if (nonSfntResource) {
+    // Not an 'sfnt' resource? mFUnitsConvFactor will not be used here;
+    // platform backend may update this if it needs it.
+    mFUnitsConvFactor = 0.0;
+  } else if (upem < gfxFontEntry::kMinUPEM || upem > gfxFontEntry::kMaxUPEM) {
+    // See http://www.microsoft.com/typography/otspec/head.htm
+#ifdef DEBUG
+    char warnBuf[1024];
+    SprintfLiteral(warnBuf,
+                   "Bad font metrics for: %s (invalid unitsPerEm value)",
+                   mFontEntry->Name().get());
+    NS_WARNING(warnBuf);
+#endif
+    return;
+  } else {
+    mFUnitsConvFactor = mAdjustedSize / upem;
+  }
+
+#if MOZ_FONTATIONS
+  if (!nonSfntResource && InitMetricsFromSkrifa()) {
+    mIsValid = true;
+  }
+#endif
+
+  if (!mIsValid && InitMetricsFromPlatform()) {
+    mIsValid = true;
+  }
+
+  if (!mIsValid) {
+    return;
+  }
+
+  if (FontSizeAdjust::Tag(mStyle.sizeAdjustBasis) !=
+          FontSizeAdjust::Tag::None &&
+      mStyle.sizeAdjust >= 0.0 && GetAdjustedSize() > 0.0) {
+    // apply font-size-adjust, and recalculate metrics
+    gfxFloat aspect;
+    switch (FontSizeAdjust::Tag(mStyle.sizeAdjustBasis)) {
+      default:
+        MOZ_ASSERT_UNREACHABLE("unhandled sizeAdjustBasis?");
+        aspect = 0.0;
+        break;
+      case FontSizeAdjust::Tag::ExHeight:
+        aspect = mMetrics.xHeight / mAdjustedSize;
+        break;
+      case FontSizeAdjust::Tag::CapHeight:
+        aspect = mMetrics.capHeight / mAdjustedSize;
+        break;
+      case FontSizeAdjust::Tag::ChWidth:
+        aspect =
+            mMetrics.zeroWidth < 0.0 ? 0.5 : mMetrics.zeroWidth / mAdjustedSize;
+        break;
+      case FontSizeAdjust::Tag::IcWidth:
+      case FontSizeAdjust::Tag::IcHeight: {
+        bool vertical = FontSizeAdjust::Tag(mStyle.sizeAdjustBasis) ==
+                        FontSizeAdjust::Tag::IcHeight;
+        gfxFloat advance = GetCharAdvance(kWaterIdeograph, vertical);
+        aspect = advance > 0.0 ? advance / mAdjustedSize : 1.0;
+        break;
+      }
+    }
+    if (aspect > 0.0) {
+      // If we created a shaper already (to measure glyphs), discard it so we
+      // get a new one for the adjusted scaling.
+      delete mHarfBuzzShaper.exchange(nullptr);
+      mAdjustedSize = mStyle.GetAdjustedSize(aspect);
+      mFUnitsConvFactor = mAdjustedSize / upem;
+      memset(&mMetrics, 0, sizeof(mMetrics));
+      mIsValid = false;
+#if MOZ_FONTATIONS
+      if (!nonSfntResource && InitMetricsFromSkrifa()) {
+        mIsValid = true;
+      }
+#endif
+      if (!mIsValid && InitMetricsFromPlatform()) {
+        mIsValid = true;
+      }
+      if (!mIsValid) {
+        // this shouldn't happen, as we succeeded earlier before applying
+        // the size-adjust factor! But check anyway, for paranoia's sake.
+        return;
+      }
+    }
+  }
+
+  // Once we reach here, we've got basic metrics and set mIsValid = TRUE;
+  // there should be no further points of actual failure in InitMetrics().
+  // (If one is introduced, be sure to reset mIsValid to FALSE!)
+
+  mMetrics.emHeight = mAdjustedSize;
+
+  CalculateDerivedMetrics();
+  SanitizeMetrics(mFontEntry->mIsBadUnderlineFont);
+
+  if (ApplySyntheticBold()) {
+    auto delta = GetSyntheticBoldOffset();
+    mMetrics.spaceWidth += delta;
+    mMetrics.aveCharWidth += delta;
+    mMetrics.maxAdvance += delta;
+    if (mMetrics.zeroWidth > 0) {
+      mMetrics.zeroWidth += delta;
+    }
+    if (mMetrics.ideographicWidth > 0) {
+      mMetrics.ideographicWidth += delta;
+    }
+  }
+
+  // Give the platform subclass a chance to make any final adjustments.
+  FinishInitFontMetrics();
 }
 
 // Work out whether cairo will snap inter-glyph spacing to pixels.
@@ -1595,7 +1720,8 @@ bool gfxFont::SupportsFeature(Script aScript, uint32_t aFeatureTag) {
   return GetFontEntry()->SupportsOpenTypeFeature(aScript, aFeatureTag);
 }
 
-bool gfxFont::SupportsVariantCaps(Script aScript, uint32_t aVariantCaps,
+bool gfxFont::SupportsVariantCaps(Script aScript,
+                                  StyleFontVariantCaps aVariantCaps,
                                   bool& aFallbackToSmallCaps,
                                   bool& aSyntheticLowerToSmallCaps,
                                   bool& aSyntheticUpperToSmallCaps) {
@@ -1604,13 +1730,13 @@ bool gfxFont::SupportsVariantCaps(Script aScript, uint32_t aVariantCaps,
   aSyntheticLowerToSmallCaps = false;
   aSyntheticUpperToSmallCaps = false;
   switch (aVariantCaps) {
-    case NS_FONT_VARIANT_CAPS_SMALL_CAPS:
+    case StyleFontVariantCaps::SmallCaps:
       ok = SupportsFeature(aScript, HB_TAG('s', 'm', 'c', 'p'));
       if (!ok) {
         aSyntheticLowerToSmallCaps = true;
       }
       break;
-    case NS_FONT_VARIANT_CAPS_ALL_SMALL_CAPS:
+    case StyleFontVariantCaps::AllSmallCaps:
       ok = SupportsFeature(aScript, HB_TAG('s', 'm', 'c', 'p')) &&
            SupportsFeature(aScript, HB_TAG('c', '2', 's', 'c'));
       if (!ok) {
@@ -1618,7 +1744,7 @@ bool gfxFont::SupportsVariantCaps(Script aScript, uint32_t aVariantCaps,
         aSyntheticUpperToSmallCaps = true;
       }
       break;
-    case NS_FONT_VARIANT_CAPS_PETITE_CAPS:
+    case StyleFontVariantCaps::PetiteCaps:
       ok = SupportsFeature(aScript, HB_TAG('p', 'c', 'a', 'p'));
       if (!ok) {
         ok = SupportsFeature(aScript, HB_TAG('s', 'm', 'c', 'p'));
@@ -1628,7 +1754,7 @@ bool gfxFont::SupportsVariantCaps(Script aScript, uint32_t aVariantCaps,
         aSyntheticLowerToSmallCaps = true;
       }
       break;
-    case NS_FONT_VARIANT_CAPS_ALL_PETITE_CAPS:
+    case StyleFontVariantCaps::AllPetiteCaps:
       ok = SupportsFeature(aScript, HB_TAG('p', 'c', 'a', 'p')) &&
            SupportsFeature(aScript, HB_TAG('c', '2', 'p', 'c'));
       if (!ok) {
@@ -1655,7 +1781,7 @@ bool gfxFont::SupportsVariantCaps(Script aScript, uint32_t aVariantCaps,
   return ok;
 }
 
-bool gfxFont::SupportsSubSuperscript(uint32_t aSubSuperscript,
+bool gfxFont::SupportsSubSuperscript(StyleFontVariantPosition aSubSuperscript,
                                      const uint8_t* aString, uint32_t aLength,
                                      Script aRunScript) {
   NS_ConvertASCIItoUTF16 unicodeString(reinterpret_cast<const char*>(aString),
@@ -1664,14 +1790,14 @@ bool gfxFont::SupportsSubSuperscript(uint32_t aSubSuperscript,
                                 aRunScript);
 }
 
-bool gfxFont::SupportsSubSuperscript(uint32_t aSubSuperscript,
+bool gfxFont::SupportsSubSuperscript(StyleFontVariantPosition aSubSuperscript,
                                      const char16_t* aString, uint32_t aLength,
                                      Script aRunScript) {
-  NS_ASSERTION(aSubSuperscript == NS_FONT_VARIANT_POSITION_SUPER ||
-                   aSubSuperscript == NS_FONT_VARIANT_POSITION_SUB,
+  NS_ASSERTION(aSubSuperscript == StyleFontVariantPosition::Super ||
+                   aSubSuperscript == StyleFontVariantPosition::Sub,
                "unknown value of font-variant-position");
 
-  uint32_t feature = aSubSuperscript == NS_FONT_VARIANT_POSITION_SUPER
+  uint32_t feature = aSubSuperscript == StyleFontVariantPosition::Super
                          ? HB_TAG('s', 'u', 'p', 's')
                          : HB_TAG('s', 'u', 'b', 's');
 
@@ -1700,9 +1826,9 @@ bool gfxFont::SupportsSubSuperscript(uint32_t aSubSuperscript,
   for (uint32_t i = 0; i < aLength; i++) {
     uint32_t ch = aString[i];
 
-    if (i + 1 < aLength && NS_IS_SURROGATE_PAIR(ch, aString[i + 1])) {
+    if (i + 1 < aLength && mozilla::IsSurrogatePair(ch, aString[i + 1])) {
       i++;
-      ch = SURROGATE_TO_UCS4(ch, aString[i]);
+      ch = mozilla::SurrogateToUCS4(ch, aString[i]);
     }
 
     hb_codepoint_t gid = shaper->GetNominalGlyph(ch);
@@ -1757,9 +1883,9 @@ bool gfxFont::HasFeatureSet(uint32_t aFeature, bool& aFeatureOn) {
   count = fontFeatures.Length();
   for (i = 0; i < count; i++) {
     const gfxFontFeature& feature = fontFeatures.ElementAt(i);
-    if (feature.mTag == aFeature) {
+    if (feature.tag == aFeature) {
       featureSet = true;
-      aFeatureOn = (feature.mValue != 0);
+      aFeatureOn = (feature.value != 0);
     }
   }
 
@@ -1768,9 +1894,9 @@ bool gfxFont::HasFeatureSet(uint32_t aFeature, bool& aFeatureOn) {
   count = styleFeatures.Length();
   for (i = 0; i < count; i++) {
     const gfxFontFeature& feature = styleFeatures.ElementAt(i);
-    if (feature.mTag == aFeature) {
+    if (feature.tag == aFeature) {
       featureSet = true;
-      aFeatureOn = (feature.mValue != 0);
+      aFeatureOn = (feature.value != 0);
     }
   }
 
@@ -1779,8 +1905,7 @@ bool gfxFont::HasFeatureSet(uint32_t aFeature, bool& aFeatureOn) {
 
 already_AddRefed<mozilla::gfx::ScaledFont> gfxFont::GetScaledFont(
     mozilla::gfx::DrawTarget* aDrawTarget) {
-  mozilla::gfx::PaletteCache dummy;
-  TextRunDrawParams params(dummy);
+  TextRunDrawParams params(nullptr);
   return GetScaledFont(params);
 }
 
@@ -1823,13 +1948,18 @@ class GlyphBufferAzure {
 
  public:
   GlyphBufferAzure(const TextRunDrawParams& aRunParams,
-                   const FontDrawParams& aFontParams)
+                   const FontDrawParams& aFontParams,
+                   imgDrawingParams& aImgParams)
       : mRunParams(aRunParams),
         mFontParams(aFontParams),
+        mImgParams(aImgParams),
         mBuffer(*mAutoBuffer.addr()),
         mBufSize(AUTO_BUFFER_SIZE),
         mCapacity(0),
-        mNumGlyphs(0) {}
+        mNumGlyphs(0),
+        mNextClusterStart(0),
+        mNextClusterEnd(0),
+        mBufferedClustersEnd(0) {}
 
   ~GlyphBufferAzure() {
     if (mNumGlyphs > 0) {
@@ -1881,17 +2011,31 @@ class GlyphBufferAzure {
     Glyph* glyph = mBuffer + mNumGlyphs++;
     glyph->mIndex = aGlyphID;
     glyph->mPosition = aPt;
+    if (mRunParams.sourceText) {
+      mBufferedClusters.AppendElement(mNextClusterStart);
+      mBufferedClustersEnd = mNextClusterEnd;
+    }
+  }
+
+  // Record that the glyphs about to be output via OutputGlyph came from the
+  // source text between byte offsets aStart and aEnd in
+  // mRunParams.sourceText. Only meaningful if mRunParams.sourceText is set.
+  void SetNextCluster(uint32_t aStart, uint32_t aEnd) {
+    mNextClusterStart = aStart;
+    mNextClusterEnd = aEnd;
   }
 
   void Flush() {
     if (mNumGlyphs > 0) {
       FlushGlyphs();
       mNumGlyphs = 0;
+      mBufferedClusters.ClearAndRetainStorage();
     }
   }
 
   const TextRunDrawParams& mRunParams;
   const FontDrawParams& mFontParams;
+  imgDrawingParams& mImgParams;
 
  private:
   static DrawMode GetStrokeMode(DrawMode aMode) {
@@ -1903,6 +2047,19 @@ class GlyphBufferAzure {
     gfx::GlyphBuffer buf;
     buf.mGlyphs = mBuffer;
     buf.mNumGlyphs = mNumGlyphs;
+    if (mRunParams.sourceText) {
+      // Pass only the source text for the buffered glyphs, rebasing their
+      // cluster offsets accordingly, since we might be flushing part way
+      // through the run.
+      MOZ_ASSERT(mBufferedClusters.Length() == mNumGlyphs);
+      uint32_t start = mBufferedClusters[0];
+      for (uint32_t& cluster : mBufferedClusters) {
+        cluster -= start;
+      }
+      buf.mText = mRunParams.sourceText->BeginReading() + start;
+      buf.mTextLength = mBufferedClustersEnd - start;
+      buf.mClusters = mBufferedClusters.Elements();
+    }
 
     const gfxContext::AzureState& state = mRunParams.context->CurrentState();
 
@@ -1919,10 +2076,9 @@ class GlyphBufferAzure {
 
         RefPtr<gfxPattern> fillPattern;
         if (mFontParams.contextPaint) {
-          imgDrawingParams imgParams;
-          fillPattern = mFontParams.contextPaint->GetFillPattern(
-              mRunParams.context->GetDrawTarget(),
-              mRunParams.context->CurrentMatrixDouble(), imgParams);
+          fillPattern = mFontParams.contextPaint->GetPattern(
+              SVGContextPaint::Tag::Fill, mRunParams.context->GetDrawTarget(),
+              mRunParams.context->CurrentMatrixDouble(), mImgParams);
         }
         if (!fillPattern) {
           if (state.pattern) {
@@ -2031,6 +2187,19 @@ class GlyphBufferAzure {
   uint32_t mCapacity;   // amount of buffer size reserved
   uint32_t mNumGlyphs;  // number of glyphs actually present in the buffer
 
+  // One entry per glyph in mBuffer, specifying the byte offset in
+  // mRunParams.sourceText where that glyph's source text starts. Only
+  // populated if mRunParams.sourceText is set; see gfx::GlyphBuffer.
+  nsTArray<uint32_t> mBufferedClusters;
+  // The byte offsets in mRunParams.sourceText where the source text for the
+  // glyphs output by the next OutputGlyph calls starts and ends; see
+  // SetNextCluster.
+  uint32_t mNextClusterStart;
+  uint32_t mNextClusterEnd;
+  // The byte offset in mRunParams.sourceText where the source text for the
+  // last glyph in mBuffer ends.
+  uint32_t mBufferedClustersEnd;
+
 #undef AUTO_BUFFER_SIZE
 };
 
@@ -2084,9 +2253,26 @@ bool gfxFont::DrawGlyphs(const gfxShapedText* aShapedText,
   uint32_t capacityMult = 1 + aBuffer.mFontParams.extraStrikes;
   aBuffer.AddCapacity(aCount, capacityMult);
 
+  const uint32_t* charToByte = aBuffer.mRunParams.sourceCharToByte;
+  // The index of the first character after the current cluster, which is the
+  // next character that has glyphs of its own.
+  uint32_t clusterEnd = 0;
+
   bool emittedGlyphs = false;
 
   for (uint32_t i = 0; i < aCount; ++i, ++glyphData) {
+    if (charToByte && i >= clusterEnd) {
+      // Map the source text of this character and any following characters
+      // without glyphs of their own (e.g. those consumed by a ligature) to the
+      // glyphs for this character.
+      clusterEnd = i + 1;
+      while (clusterEnd < aCount &&
+             !glyphData[clusterEnd - i].IsSimpleGlyph() &&
+             glyphData[clusterEnd - i].GetGlyphCount() == 0) {
+        ++clusterEnd;
+      }
+      aBuffer.SetNextCluster(charToByte[i], charToByte[clusterEnd]);
+    }
     if (glyphData->IsSimpleGlyph()) {
       float advance =
           glyphData->GetSimpleAdvance() * aBuffer.mFontParams.advanceDirection;
@@ -2104,7 +2290,7 @@ bool gfxFont::DrawGlyphs(const gfxShapedText* aShapedText,
         // Add extra buffer capacity to allow for multiple-glyph entry.
         aBuffer.AddCapacity(glyphCount - 1, capacityMult);
         const gfxShapedText::DetailedGlyph* details =
-            aShapedText->GetDetailedGlyphs(aOffset + i);
+            aShapedText->GetDetailedGlyphs(aOffset + i, glyphCount);
         MOZ_ASSERT(details, "missing DetailedGlyph!");
         for (uint32_t j = 0; j < glyphCount; ++j, ++details) {
           float advance =
@@ -2127,6 +2313,16 @@ bool gfxFont::DrawGlyphs(const gfxShapedText* aShapedText,
           }
           if (!aBuffer.mRunParams.isRTL) {
             inlineCoord += advance;
+          }
+          if (S == SpacingT::HasSpacing) {
+            // Account for letter-spacing between "SS" glyphs of an uppercased
+            // es-zet, or glyphs arising from a ligature like U+FB01.
+            if (glyphData->ApplyLetterSpacingBetweenDetailedGlyphs() &&
+                j < glyphCount - 1) {
+              float space = aBuffer.mRunParams.letterSpacing;
+              space *= aBuffer.mFontParams.advanceDirection;
+              inlineCoord += space;
+            }
           }
         }
       }
@@ -2201,8 +2397,8 @@ void gfxFont::DrawOneGlyph(uint32_t aGlyphID, const gfx::Point& aPt,
           runParams.drawMode != DrawMode::GLYPH_PATH,
           "Rendering SVG glyph despite request for glyph path");
       if (RenderSVGGlyph(runParams.context, textDrawer, devPt, aGlyphID,
-                         fontParams.contextPaint, runParams.callbacks,
-                         *aEmittedGlyphs)) {
+                         fontParams.contextPaint, aBuffer.mImgParams,
+                         runParams.callbacks, *aEmittedGlyphs)) {
         return;
       }
     }
@@ -2295,10 +2491,11 @@ bool gfxFont::DrawMissingGlyph(const TextRunDrawParams& aRunParams,
 // This method is mostly parallel to DrawGlyphs.
 void gfxFont::DrawEmphasisMarks(const gfxTextRun* aShapedText, gfx::Point* aPt,
                                 uint32_t aOffset, uint32_t aCount,
-                                const EmphasisMarkDrawParams& aParams) {
+                                const EmphasisMarkDrawParams& aParams,
+                                imgDrawingParams& aImgParams) {
   float& inlineCoord = aParams.isVertical ? aPt->y.value : aPt->x.value;
   gfxTextRun::Range markRange(aParams.mark);
-  gfxTextRun::DrawParams params(aParams.context, aParams.paletteCache);
+  gfxTextRun::DrawParams params(aParams.context, aParams.paletteValueSet);
 
   float clusterStart = -std::numeric_limits<float>::infinity();
   bool shouldDrawEmphasisMark = false;
@@ -2316,11 +2513,11 @@ void gfxFont::DrawEmphasisMarks(const gfxTextRun* aShapedText, gfx::Point* aPt,
     inlineCoord += aParams.direction * aShapedText->GetAdvanceForGlyph(idx);
     if (shouldDrawEmphasisMark &&
         (i + 1 == aCount || aShapedText->IsClusterStart(idx + 1))) {
-      float clusterAdvance = inlineCoord - clusterStart;
+      gfxFloat clusterAdvance = inlineCoord - clusterStart;
       // Move the coord backward to get the needed start point.
-      float delta = (clusterAdvance + aParams.advance) / 2;
+      float delta = std::midpoint(clusterAdvance, aParams.advance);
       inlineCoord -= delta;
-      aParams.mark->Draw(markRange, *aPt, params);
+      aParams.mark->Draw(markRange, *aPt, params, aImgParams);
       inlineCoord += delta;
       shouldDrawEmphasisMark = false;
     }
@@ -2332,6 +2529,7 @@ void gfxFont::DrawEmphasisMarks(const gfxTextRun* aShapedText, gfx::Point* aPt,
 
 void gfxFont::Draw(const gfxTextRun* aTextRun, uint32_t aStart, uint32_t aEnd,
                    gfx::Point* aPt, TextRunDrawParams& aRunParams,
+                   imgDrawingParams& aImgParams,
                    gfx::ShapedTextFlags aOrientation) {
   NS_ASSERTION(aRunParams.drawMode == DrawMode::GLYPH_PATH ||
                    !(int(aRunParams.drawMode) & int(DrawMode::GLYPH_PATH)),
@@ -2365,8 +2563,8 @@ void gfxFont::Draw(const gfxTextRun* aTextRun, uint32_t aStart, uint32_t aEnd,
     fontParams.currentColor = aRunParams.context->GetDeviceColor(ctxColor)
                                   ? sRGBColor::FromABGR(ctxColor.ToABGR())
                                   : sRGBColor::OpaqueBlack();
-    fontParams.palette = aRunParams.paletteCache.GetPaletteFor(
-        GetFontEntry(), aRunParams.fontPalette);
+    fontParams.palette = GetFontEntry()->GetPalette(aRunParams.fontPalette,
+                                                    aRunParams.paletteValueSet);
   }
 
   if (textDrawer) {
@@ -2466,13 +2664,10 @@ void gfxFont::Draw(const gfxTextRun* aTextRun, uint32_t aStart, uint32_t aEnd,
     // centered. So in this case, we need to adjust the position so that
     // the rotated horizontal text (which uses an alphabetic baseline) will
     // look OK when juxtaposed with upright glyphs (rendered on a centered
-    // vertical baseline). The adjustment here is somewhat ad hoc; we
-    // should eventually look for baseline tables[1] in the fonts and use
-    // those if available.
-    // [1] See http://www.microsoft.com/typography/otspec/base.htm
+    // vertical baseline).
     if (aTextRun->UseCenterBaseline()) {
-      const Metrics& metrics = GetMetrics(nsFontMetrics::eHorizontal);
-      float baseAdj = (metrics.emAscent - metrics.emDescent) / 2;
+      float baseAdj = (GetBaseline(kAlphabetic, nsFontMetrics::eHorizontal) -
+                       GetBaseline(kAlphabetic, nsFontMetrics::eVertical));
       baseline += baseAdj * aTextRun->GetAppUnitsPerDevUnit() * baselineDir;
     }
   } else if (textDrawer &&
@@ -2504,10 +2699,8 @@ void gfxFont::Draw(const gfxTextRun* aTextRun, uint32_t aStart, uint32_t aEnd,
     // If no pattern is specified for fill, use the current pattern
     NS_ASSERTION((int(aRunParams.drawMode) & int(DrawMode::GLYPH_STROKE)) == 0,
                  "no pattern supplied for stroking text");
-    RefPtr<gfxPattern> fillPattern = aRunParams.context->GetPattern();
-    contextPaint = new SimpleTextContextPaint(
-        fillPattern, nullptr, aRunParams.context->CurrentMatrixDouble());
-    fontParams.contextPaint = contextPaint.get();
+    contextPaint = MakeRefPtr<SVGContextPaint>(aRunParams.context);
+    fontParams.contextPaint = contextPaint;
   }
 
   // Synthetic-bold strikes are each offset one device pixel in run direction
@@ -2602,7 +2795,7 @@ void gfxFont::Draw(const gfxTextRun* aTextRun, uint32_t aStart, uint32_t aEnd,
     // to output glyphs to the buffer, depending on complexity needed
     // for the type of font, and whether added inter-glyph spacing
     // is specified.
-    GlyphBufferAzure buffer(aRunParams, fontParams);
+    GlyphBufferAzure buffer(aRunParams, fontParams, aImgParams);
     if (fontParams.haveSVGGlyphs || fontParams.haveColorGlyphs ||
         fontParams.extraStrikes ||
         (fontParams.obliqueSkew != 0.0f && fontParams.isVerticalFont &&
@@ -2651,7 +2844,8 @@ void gfxFont::Draw(const gfxTextRun* aTextRun, uint32_t aStart, uint32_t aEnd,
 bool gfxFont::RenderSVGGlyph(gfxContext* aContext,
                              layout::TextDrawTarget* aTextDrawer,
                              gfx::Point aPoint, uint32_t aGlyphId,
-                             SVGContextPaint* aContextPaint) const {
+                             SVGContextPaint* aContextPaint,
+                             imgDrawingParams& aImgParams) const {
   if (!GetFontEntry()->HasSVGGlyph(aGlyphId)) {
     return false;
   }
@@ -2673,7 +2867,7 @@ bool gfxFont::RenderSVGGlyph(gfxContext* aContext,
 
   aContextPaint->InitStrokeGeometry(aContext, devUnitsPerSVGUnit);
 
-  GetFontEntry()->RenderSVGGlyph(aContext, aGlyphId, aContextPaint);
+  GetFontEntry()->RenderSVGGlyph(aContext, aGlyphId, aContextPaint, aImgParams);
   aContext->NewPath();
   return true;
 }
@@ -2682,13 +2876,15 @@ bool gfxFont::RenderSVGGlyph(gfxContext* aContext,
                              layout::TextDrawTarget* aTextDrawer,
                              gfx::Point aPoint, uint32_t aGlyphId,
                              SVGContextPaint* aContextPaint,
+                             imgDrawingParams& aImgParams,
                              gfxTextRunDrawCallbacks* aCallbacks,
                              bool& aEmittedGlyphs) const {
   if (aCallbacks && aEmittedGlyphs) {
     aCallbacks->NotifyGlyphPathEmitted();
     aEmittedGlyphs = false;
   }
-  return RenderSVGGlyph(aContext, aTextDrawer, aPoint, aGlyphId, aContextPaint);
+  return RenderSVGGlyph(aContext, aTextDrawer, aPoint, aGlyphId, aContextPaint,
+                        aImgParams);
 }
 
 bool gfxFont::RenderColorGlyph(DrawTarget* aDrawTarget, gfxContext* aContext,
@@ -2735,7 +2931,7 @@ bool gfxFont::RenderColorGlyph(DrawTarget* aDrawTarget, gfxContext* aContext,
       aDrawTarget->GetBackendType() != BackendType::WEBRENDER_TEXT) {
     AutoWriteLock lock(mLock);
     if (!mColorGlyphCache && useCache) {
-      mColorGlyphCache = MakeUnique<ColorGlyphCache>();
+      mColorGlyphCache = std::make_unique<ColorGlyphCache>();
     }
 
     Rect bounds;
@@ -2933,9 +3129,10 @@ bool gfxFont::IsSpaceGlyphInvisible(DrawTarget* aRefDrawTarget,
 bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
                             uint32_t aEnd, BoundingBoxType aBoundingBoxType,
                             DrawTarget* aRefDrawTarget, Spacing* aSpacing,
-                            gfxGlyphExtents* aExtents, bool aIsRTL,
-                            bool aNeedsGlyphExtents, RunMetrics& aMetrics,
-                            gfxFloat* aAdvanceMin, gfxFloat* aAdvanceMax) {
+                            nscoord aLetterSpacing, gfxGlyphExtents* aExtents,
+                            bool aIsRTL, bool aNeedsGlyphExtents,
+                            RunMetrics& aMetrics, gfxFloat* aAdvanceMin,
+                            gfxFloat* aAdvanceMax) {
   const gfxTextRun::CompressedGlyph* charGlyphs =
       aTextRun->GetCharacterGlyphs();
   uint32_t spaceGlyph = GetSpaceGlyph();
@@ -2979,8 +3176,9 @@ bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
             aExtents->GetContainedGlyphWidthAppUnitsLocked(glyphIndex);
         if (extentsWidth != gfxGlyphExtents::INVALID_WIDTH &&
             aBoundingBoxType == LOOSE_INK_EXTENTS) {
-          UnionRange(x, aAdvanceMin, aAdvanceMax);
-          UnionRange(x + extentsWidth, aAdvanceMin, aAdvanceMax);
+          double glyphStart = aIsRTL ? x + advance - extentsWidth : x;
+          UnionRange(glyphStart, aAdvanceMin, aAdvanceMax);
+          UnionRange(glyphStart + extentsWidth, aAdvanceMin, aAdvanceMax);
         } else {
           gfxRect glyphRect;
           if (!aExtents->GetTightGlyphExtentsAppUnitsLocked(
@@ -3003,7 +3201,7 @@ bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
       uint32_t glyphCount = glyphData->GetGlyphCount();
       if (glyphCount > 0) {
         const gfxTextRun::DetailedGlyph* details =
-            aTextRun->GetDetailedGlyphs(i);
+            aTextRun->GetDetailedGlyphs(i, glyphCount);
         NS_ASSERTION(details != nullptr,
                      "detailedGlyph record should not be missing!");
         uint32_t j;
@@ -3031,6 +3229,10 @@ bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
           glyphRect.MoveByY(details->mOffset.y);
           aMetrics.mBoundingBox = aMetrics.mBoundingBox.Union(glyphRect);
           x += advance;
+          if (glyphData->ApplyLetterSpacingBetweenDetailedGlyphs() &&
+              j < glyphCount - 1) {
+            x += aLetterSpacing;
+          }
         }
       }
     }
@@ -3047,7 +3249,8 @@ bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
 bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
                             uint32_t aEnd, BoundingBoxType aBoundingBoxType,
                             DrawTarget* aRefDrawTarget, Spacing* aSpacing,
-                            bool aIsRTL, RunMetrics& aMetrics) {
+                            nscoord aLetterSpacing, bool aIsRTL,
+                            RunMetrics& aMetrics) {
   const gfxTextRun::CompressedGlyph* charGlyphs =
       aTextRun->GetCharacterGlyphs();
   double x = 0;
@@ -3073,7 +3276,7 @@ bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
       uint32_t glyphCount = glyphData->GetGlyphCount();
       if (glyphCount > 0) {
         const gfxTextRun::DetailedGlyph* details =
-            aTextRun->GetDetailedGlyphs(i);
+            aTextRun->GetDetailedGlyphs(i, glyphCount);
         NS_ASSERTION(details != nullptr,
                      "detailedGlyph record should not be missing!");
         uint32_t j;
@@ -3093,6 +3296,10 @@ bool gfxFont::MeasureGlyphs(const gfxTextRun* aTextRun, uint32_t aStart,
           glyphRect.MoveByY(details->mOffset.y);
           aMetrics.mBoundingBox = aMetrics.mBoundingBox.Union(glyphRect);
           x += advance;
+          if (glyphData->ApplyLetterSpacingBetweenDetailedGlyphs() &&
+              j < glyphCount - 1) {
+            x += aLetterSpacing;
+          }
         }
       }
     }
@@ -3113,7 +3320,7 @@ gfxFont::RunMetrics gfxFont::Measure(const gfxTextRun* aTextRun,
                                      uint32_t aStart, uint32_t aEnd,
                                      BoundingBoxType aBoundingBoxType,
                                      DrawTarget* aRefDrawTarget,
-                                     Spacing* aSpacing,
+                                     Spacing* aSpacing, nscoord aLetterSpacing,
                                      gfx::ShapedTextFlags aOrientation) {
   // If aBoundingBoxType is TIGHT_HINTED_OUTLINE_EXTENTS
   // and the underlying cairo font may be antialiased,
@@ -3136,7 +3343,7 @@ gfxFont::RunMetrics gfxFont::Measure(const gfxTextRun* aTextRun,
     if (nonAA) {
       return nonAA->Measure(aTextRun, aStart, aEnd,
                             TIGHT_HINTED_OUTLINE_EXTENTS, aRefDrawTarget,
-                            aSpacing, aOrientation);
+                            aSpacing, aLetterSpacing, aOrientation);
     }
   }
 
@@ -3157,10 +3364,9 @@ gfxFont::RunMetrics gfxFont::Measure(const gfxTextRun* aTextRun,
     // based on the alphabetic baseline. So we compute a baseline offset
     // that will be applied to ascent/descent values and glyph rects
     // to effectively shift them relative to the baseline.
-    // XXX Eventually we should probably use the BASE table, if present.
-    // But it usually isn't, so we need an ad hoc adjustment for now.
-    baselineOffset =
-        appUnitsPerDevUnit * (fontMetrics.emAscent - fontMetrics.emDescent) / 2;
+    float baseAdj = (GetBaseline(kAlphabetic, nsFontMetrics::eHorizontal) -
+                     GetBaseline(kAlphabetic, nsFontMetrics::eVertical));
+    baselineOffset = appUnitsPerDevUnit * baseAdj;
   }
 
   RunMetrics metrics;
@@ -3188,13 +3394,14 @@ gfxFont::RunMetrics gfxFont::Measure(const gfxTextRun* aTextRun,
 
   bool allGlyphsInvisible;
   if (extents) {
-    allGlyphsInvisible = MeasureGlyphs(
-        aTextRun, aStart, aEnd, aBoundingBoxType, aRefDrawTarget, aSpacing,
-        extents, isRTL, needsGlyphExtents, metrics, &advanceMin, &advanceMax);
+    allGlyphsInvisible =
+        MeasureGlyphs(aTextRun, aStart, aEnd, aBoundingBoxType, aRefDrawTarget,
+                      aSpacing, aLetterSpacing, extents, isRTL,
+                      needsGlyphExtents, metrics, &advanceMin, &advanceMax);
   } else {
     allGlyphsInvisible =
         MeasureGlyphs(aTextRun, aStart, aEnd, aBoundingBoxType, aRefDrawTarget,
-                      aSpacing, isRTL, metrics);
+                      aSpacing, aLetterSpacing, isRTL, metrics);
   }
 
   if (allGlyphsInvisible) {
@@ -3305,8 +3512,8 @@ static uint8_t IsBoundarySpace(uint8_t aChar, uint8_t aNextChar) {
 
 template <typename T, typename Func>
 bool gfxFont::ProcessShapedWordInternal(
-    const T* aText, uint32_t aLength, uint32_t aHash, Script aRunScript,
-    nsAtom* aLanguage, bool aVertical, int32_t aAppUnitsPerDevUnit,
+    const T* aText, uint8_t aLength, uint32_t aHash, Script aRunScript,
+    nsAtom* aLanguage, bool aVertical, uint16_t aAppUnitsPerDevUnit,
     gfx::ShapedTextFlags aFlags, RoundingFlags aRounding,
     gfxTextPerfMetrics* aTextPerf GFX_MAYBE_UNUSED, Func aCallback) {
   WordCacheKey key(aText, aLength, aHash, aRunScript, aLanguage,
@@ -3349,8 +3556,9 @@ bool gfxFont::ProcessShapedWordInternal(
     // We're going to cache the new shaped word, so lock for writing now.
     AutoWriteLock lock(mLock);
     if (!mWordCache) {
-      mWordCache = MakeUnique<HashMap<WordCacheKey, UniquePtr<gfxShapedWord>,
-                                      WordCacheKey::HashPolicy>>();
+      mWordCache =
+          std::make_unique<HashMap<WordCacheKey, UniquePtr<gfxShapedWord>,
+                                   WordCacheKey::HashPolicy>>();
     }
 
     // Update key so that it references the text stored in the newShapedWord,
@@ -3427,14 +3635,14 @@ bool gfxFont::WordCacheKey::HashPolicy::match(const Key& aKey,
 }
 
 bool gfxFont::ProcessSingleSpaceShapedWord(
-    bool aVertical, int32_t aAppUnitsPerDevUnit, gfx::ShapedTextFlags aFlags,
+    bool aVertical, uint16_t aAppUnitsPerDevUnit, gfx::ShapedTextFlags aFlags,
     RoundingFlags aRounding,
     const std::function<void(gfxShapedWord*)>& aCallback) {
   static const uint8_t space = ' ';
   return ProcessShapedWordInternal(
-      &space, 1, gfxShapedWord::HashMix(0, ' '), Script::LATIN,
-      /* aLanguage = */ nullptr, aVertical, aAppUnitsPerDevUnit, aFlags,
-      aRounding, nullptr, aCallback);
+      &space, 1, gfxShapedWord::HashMix(gfxShapedWord::sHashInitialValue, ' '),
+      Script::LATIN, /* aLanguage = */ nullptr, aVertical, aAppUnitsPerDevUnit,
+      aFlags, aRounding, nullptr, aCallback);
 }
 
 bool gfxFont::ShapeText(const uint8_t* aText, uint32_t aOffset,
@@ -3567,7 +3775,7 @@ bool gfxFont::ShapeFragmentWithoutWordCache(const T* aText, uint32_t aOffset,
           // if we didn't find any cluster start while backtracking,
           // just check that we're not in the middle of a surrogate
           // pair; back up by one code unit if we are.
-          if (NS_IS_SURROGATE_PAIR(aText[fragLen - 1], aText[fragLen])) {
+          if (mozilla::IsSurrogatePair(aText[fragLen - 1], aText[fragLen])) {
             --fragLen;
           }
         }
@@ -3701,8 +3909,10 @@ bool gfxFont::SplitAndInitTextRun(
   }
 #endif
 
-  uint32_t wordCacheCharLimit =
-      gfxPlatform::GetPlatform()->WordCacheCharLimit();
+  // TODO: Is there really a good reason to have this tied to a pref?
+  const uint32_t wordCacheCharLimit =
+      std::min(gfxPlatform::GetPlatform()->WordCacheCharLimit(),
+               static_cast<uint32_t>(std::numeric_limits<uint8_t>::max()));
 
   bool vertical = aOrientation == ShapedTextFlags::TEXT_ORIENT_VERTICAL_UPRIGHT;
 
@@ -3739,9 +3949,9 @@ bool gfxFont::SplitAndInitTextRun(
   }
 
   uint32_t wordStart = 0;
-  uint32_t hash = 0;
+  uint32_t hash = gfxShapedWord::sHashInitialValue;
   bool wordIs8Bit = true;
-  int32_t appUnitsPerDevUnit = aTextRun->GetAppUnitsPerDevUnit();
+  uint16_t appUnitsPerDevUnit = aTextRun->GetAppUnitsPerDevUnit();
 
   T nextCh = aString[0];
   for (uint32_t i = 0; i <= aRunLength; ++i) {
@@ -3785,9 +3995,10 @@ bool gfxFont::SplitAndInitTextRun(
           wordFlags |= gfx::ShapedTextFlags::TEXT_IS_8BIT;
         }
       }
+      MOZ_ASSERT(length <= std::numeric_limits<uint8_t>::max());
       bool processed = ProcessShapedWordInternal(
-          aString + wordStart, length, hash, aRunScript, aLanguage, vertical,
-          appUnitsPerDevUnit, wordFlags, rounding, tp,
+          aString + wordStart, static_cast<uint8_t>(length), hash, aRunScript,
+          aLanguage, vertical, appUnitsPerDevUnit, wordFlags, rounding, tp,
           [&](gfxShapedWord* aShapedWord) {
             aTextRun->CopyGlyphDataFrom(aShapedWord, aRunStart + wordStart);
           });
@@ -3810,8 +4021,9 @@ bool gfxFont::SplitAndInitTextRun(
         DebugOnly<char16_t> boundary16 = boundary;
         NS_ASSERTION(boundary16 < 256, "unexpected boundary!");
         bool processed = ProcessShapedWordInternal(
-            &boundary, 1, gfxShapedWord::HashMix(0, boundary), aRunScript,
-            aLanguage, vertical, appUnitsPerDevUnit,
+            &boundary, 1,
+            gfxShapedWord::HashMix(gfxShapedWord::sHashInitialValue, boundary),
+            aRunScript, aLanguage, vertical, appUnitsPerDevUnit,
             flags | gfx::ShapedTextFlags::TEXT_IS_8BIT, rounding, tp,
             [&](gfxShapedWord* aShapedWord) {
               aTextRun->CopyGlyphDataFrom(aShapedWord, aRunStart + i);
@@ -3823,7 +4035,7 @@ bool gfxFont::SplitAndInitTextRun(
           return false;
         }
       }
-      hash = 0;
+      hash = gfxShapedWord::sHashInitialValue;
       wordStart = i + 1;
       wordIs8Bit = true;
       continue;
@@ -3855,7 +4067,7 @@ bool gfxFont::SplitAndInitTextRun(
       }
     }
 
-    hash = 0;
+    hash = gfxShapedWord::sHashInitialValue;
     wordStart = i + 1;
     wordIs8Bit = true;
   }
@@ -3904,8 +4116,8 @@ bool gfxFont::InitFakeSmallCapsRun(
     // character will need.
     if (i < aLength) {
       uint32_t ch = aText[i];
-      if (i < aLength - 1 && NS_IS_SURROGATE_PAIR(ch, aText[i + 1])) {
-        ch = SURROGATE_TO_UCS4(ch, aText[i + 1]);
+      if (i < aLength - 1 && mozilla::IsSurrogatePair(ch, aText[i + 1])) {
+        ch = mozilla::SurrogateToUCS4(ch, aText[i + 1]);
         extraCodeUnits = 1;
       }
       // Characters that aren't the start of a cluster are ignored here.
@@ -3972,10 +4184,14 @@ bool gfxFont::InitFakeSmallCapsRun(
           const auto globalTransform = StyleTextTransform::UPPERCASE;
           // No mask needed; we're doing case conversion, not password-hiding.
           const char16_t maskChar = 0;
+          bool useCapitalEsZet =
+              StaticPrefs::
+                  layout_css_text_transform_uppercase_eszett_enabled() &&
+              HasCharacter(0x1e9e);
           bool mergeNeeded = nsCaseTransformTextRunFactory::TransformString(
               origString, convertedString, Some(globalTransform), maskChar,
-              /* aCaseTransformsOnly = */ false, aLanguage, charsToMergeArray,
-              deletedCharsArray);
+              /* aCaseTransformsOnly = */ false, useCapitalEsZet, aLanguage,
+              charsToMergeArray, deletedCharsArray);
 
           // Check whether the font supports the uppercased characters needed;
           // if not, we're not going to be able to simulate small-caps.
@@ -3983,13 +4199,13 @@ bool gfxFont::InitFakeSmallCapsRun(
           char16_t highSurrogate = 0;
           for (const char16_t* cp = convertedString.BeginReading();
                cp != convertedString.EndReading(); ++cp) {
-            if (NS_IS_HIGH_SURROGATE(*cp)) {
+            if (mozilla::IsHighSurrogate(*cp)) {
               highSurrogate = *cp;
               continue;
             }
             uint32_t ch = *cp;
-            if (NS_IS_LOW_SURROGATE(*cp) && highSurrogate) {
-              ch = SURROGATE_TO_UCS4(highSurrogate, *cp);
+            if (mozilla::IsLowSurrogate(*cp) && highSurrogate) {
+              ch = mozilla::SurrogateToUCS4(highSurrogate, *cp);
             }
             highSurrogate = 0;
             if (!f->HasCharacter(ch)) {
@@ -4080,7 +4296,7 @@ bool gfxFont::InitFakeSmallCapsRun(
 already_AddRefed<gfxFont> gfxFont::GetSmallCapsFont() const {
   gfxFontStyle style(*GetStyle());
   style.size *= SMALL_CAPS_SCALE_FACTOR;
-  style.variantCaps = NS_FONT_VARIANT_CAPS_NORMAL;
+  style.variantCaps = StyleFontVariantCaps::Normal;
   gfxFontEntry* fe = GetFontEntry();
   return fe->FindOrMakeFont(&style, mUnicodeRangeMap);
 }
@@ -4178,20 +4394,13 @@ void gfxFont::SetupGlyphExtents(DrawTarget* aDrawTarget, uint32_t aGlyphID,
                         bounds.height * d2a));
 }
 
-// Try to initialize font metrics by reading sfnt tables directly;
-// set mIsValid=TRUE and return TRUE on success.
-// Return FALSE if the gfxFontEntry subclass does not
-// implement GetFontTable(), or for non-sfnt fonts where tables are
-// not available.
-// If this returns TRUE without setting the mIsValid flag, then we -did-
-// apparently find an sfnt, but it was too broken to be used.
-bool gfxFont::InitMetricsFromSfntTables(Metrics& aMetrics) {
-  mIsValid = false;  // font is NOT valid in case of early return
-
+// Try to initialize font metrics by reading sfnt tables directly/via harfbuzz
+// APIs, returning TRUE on success.
+// Return FALSE if the gfxFontEntry subclass does not implement GetFontTable(),
+// or for non-sfnt fonts where tables are not available.
+bool gfxFont::InitMetricsFromSfntTables() {
   const uint32_t kHheaTableTag = TRUETYPE_TAG('h', 'h', 'e', 'a');
   const uint32_t kOS_2TableTag = TRUETYPE_TAG('O', 'S', '/', '2');
-
-  uint32_t len;
 
   if (mFUnitsConvFactor < 0.0) {
     // If the conversion factor from FUnits is not yet set,
@@ -4208,6 +4417,7 @@ bool gfxFont::InitMetricsFromSfntTables(Metrics& aMetrics) {
   if (!hheaTable) {
     return false;  // no 'hhea' table -> not an sfnt
   }
+  uint32_t len;
   const MetricsHeader* hhea =
       reinterpret_cast<const MetricsHeader*>(hb_blob_get_data(hheaTable, &len));
   if (len < sizeof(MetricsHeader)) {
@@ -4215,8 +4425,8 @@ bool gfxFont::InitMetricsFromSfntTables(Metrics& aMetrics) {
   }
 
 #define SET_UNSIGNED(field, src) \
-  aMetrics.field = uint16_t(src) * mFUnitsConvFactor
-#define SET_SIGNED(field, src) aMetrics.field = int16_t(src) * mFUnitsConvFactor
+  mMetrics.field = uint16_t(src) * mFUnitsConvFactor
+#define SET_SIGNED(field, src) mMetrics.field = int16_t(src) * mFUnitsConvFactor
 
   SET_UNSIGNED(maxAdvance, hhea->advanceWidthMax);
 
@@ -4242,139 +4452,254 @@ bool gfxFont::InitMetricsFromSfntTables(Metrics& aMetrics) {
 
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_HORIZONTAL_ASCENDER,
                                  &position)) {
-    aMetrics.maxAscent = FixedToFloat(position);
+    mMetrics.maxAscent = FixedToFloat(position);
   }
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_HORIZONTAL_DESCENDER,
                                  &position)) {
-    aMetrics.maxDescent = -FixedToFloat(position);
+    mMetrics.maxDescent = -FixedToFloat(position);
   }
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_HORIZONTAL_LINE_GAP,
                                  &position)) {
-    aMetrics.externalLeading = FixedToFloat(position);
+    mMetrics.externalLeading = FixedToFloat(position);
   }
 
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_UNDERLINE_OFFSET,
                                  &position)) {
-    aMetrics.underlineOffset = FixedToFloat(position);
+    mMetrics.underlineOffset = FixedToFloat(position);
   }
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_UNDERLINE_SIZE,
                                  &position)) {
-    aMetrics.underlineSize = FixedToFloat(position);
+    mMetrics.underlineSize = FixedToFloat(position);
   }
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_STRIKEOUT_OFFSET,
                                  &position)) {
-    aMetrics.strikeoutOffset = FixedToFloat(position);
+    mMetrics.strikeoutOffset = FixedToFloat(position);
   }
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_STRIKEOUT_SIZE,
                                  &position)) {
-    aMetrics.strikeoutSize = FixedToFloat(position);
+    mMetrics.strikeoutSize = FixedToFloat(position);
   }
 
   // Although sxHeight and sCapHeight are signed fields, we consider
   // zero/negative values to be erroneous and just ignore them.
+  // Fall back to measuring extents of 'x' and 'H' if the metrics are missing.
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_X_HEIGHT,
                                  &position) &&
       position > 0) {
-    aMetrics.xHeight = FixedToFloat(position);
+    mMetrics.xHeight = FixedToFloat(position);
+  } else {
+    hb_codepoint_t glyph;
+    if (hb_font_get_nominal_glyph(hbFont, 'x', &glyph)) {
+      hb_glyph_extents_t extents;
+      if (hb_font_get_glyph_extents(hbFont, glyph, &extents)) {
+        mMetrics.xHeight = FixedToFloat(extents.y_bearing);
+      }
+    }
   }
   if (hb_ot_metrics_get_position(hbFont, HB_OT_METRICS_TAG_CAP_HEIGHT,
                                  &position) &&
       position > 0) {
-    aMetrics.capHeight = FixedToFloat(position);
+    mMetrics.capHeight = FixedToFloat(position);
+  } else {
+    hb_codepoint_t glyph;
+    if (hb_font_get_nominal_glyph(hbFont, 'H', &glyph)) {
+      hb_glyph_extents_t extents;
+      if (hb_font_get_glyph_extents(hbFont, glyph, &extents)) {
+        mMetrics.capHeight = FixedToFloat(extents.y_bearing);
+      }
+    }
   }
-  hb_font_destroy(hbFont);
 
-  mIsValid = true;
+  auto measureAdvance = [&](char16_t aChar) -> Maybe<gfxFloat> {
+    hb_codepoint_t glyph;
+    if (hb_font_get_nominal_glyph(hbFont, aChar, &glyph)) {
+      return Some(FixedToFloat(hb_font_get_glyph_h_advance(hbFont, glyph)));
+    }
+    return Nothing();
+  };
+
+  mMetrics.zeroWidth = measureAdvance('0').valueOr(-1.0);
+  mMetrics.ideographicWidth = measureAdvance(kWaterIdeograph).valueOr(-1.0);
+  mMetrics.spaceWidth = measureAdvance(' ').valueOr(mMetrics.aveCharWidth);
+
+  hb_codepoint_t glyph;
+  if (hb_font_get_nominal_glyph(hbFont, ' ', &glyph)) {
+    mSpaceGlyph = glyph;
+  }
+
+  hb_font_destroy(hbFont);
 
   return true;
 }
+
+#if MOZ_FONTATIONS
+bool gfxFont::InitMetricsFromSkrifa() {
+  const auto* skf = mFontEntry->GetSkrifaFont();
+  if (!skf) {
+    return false;
+  }
+
+  SkrifaLocation* location = skrifa_font_resolve_variations_to_location(
+      skf, &mStyle.variationSettings);
+  SkrifaMetrics metrics;
+  skrifa_font_get_metrics(skf, GetAdjustedSize(), location, &metrics);
+
+  // Metrics that are always returned from the Skrifa font.
+  mFUnitsConvFactor = metrics.scale_factor;
+  mMetrics.maxAdvance = metrics.max_advance;
+  mMetrics.aveCharWidth = metrics.ave_char_width;
+  mMetrics.maxAscent = metrics.max_ascent;
+  mMetrics.maxDescent = -metrics.max_descent;  // note inverted sign!
+  mMetrics.externalLeading = metrics.external_leading;
+
+  // These will be zero if unavailable; SanitizeMetrics will adjust them to
+  // reasonable defaults if necessary.
+  mMetrics.underlineOffset = metrics.underline_offset;
+  mMetrics.underlineSize = metrics.underline_size;
+  mMetrics.strikeoutOffset = metrics.strikeout_offset;
+  mMetrics.strikeoutSize = metrics.strikeout_size;
+
+  // Metrics that are derived from measuring specific glyph widths:
+  SkrifaGlyphMetrics* skmtx =
+      skrifa_font_create_glyph_metrics(skf, GetAdjustedSize(), location);
+  auto measureAdvance = [=](char16_t aCh, float aMissing) -> float {
+    uint32_t gid = skrifa_font_map_char_to_glyph(skf, aCh);
+    return gid ? skrifa_metrics_get_glyph_advance(skmtx, gid) : aMissing;
+  };
+  mMetrics.spaceWidth = measureAdvance(' ', 0.0);
+  // Negative values indicate the relevant character is not supported.
+  mMetrics.zeroWidth = measureAdvance('0', -1.0);
+  mMetrics.ideographicWidth = measureAdvance(kWaterIdeograph, -1.0);
+
+  // If aveCharWidth was non-positive, try measuring 'x' instead; fall back to
+  // maxAdvance if unavailable.
+  if (mMetrics.aveCharWidth <= 0.0) {
+    mMetrics.aveCharWidth = measureAdvance('x', mMetrics.maxAdvance);
+  }
+
+  // Metrics with glyph-measurement-based fallbacks:
+  auto measureHeight = [=](char16_t aCh) -> Maybe<float> {
+    if (uint32_t gid = skrifa_font_map_char_to_glyph(skf, aCh)) {
+      gfx::Rect bbox;
+      if (skrifa_metrics_get_glyph_bounds(skmtx, gid, &bbox)) {
+        return Some(bbox.YMost());
+      }
+    }
+    return Nothing();
+  };
+  // If it's a variable font but lacks the 'MVAR' table, prefer to get x-height
+  // and cap-height by glyph measurement, because the OS/2 table entries may
+  // only reflect the default instance, not the actual variation being used.
+  bool preferGlyphMeasurements =
+      mFontEntry->HasVariations() &&
+      !mFontEntry->HasFontTable(TRUETYPE_TAG('M', 'V', 'A', 'R'));
+  if (preferGlyphMeasurements) {
+    mMetrics.xHeight = measureHeight('x').valueOr(metrics.x_height);
+    mMetrics.capHeight = measureHeight('H').valueOr(metrics.cap_height);
+  } else {
+    mMetrics.xHeight = metrics.x_height > 0.0 ? metrics.x_height
+                                              : measureHeight('x').valueOr(0.0);
+    mMetrics.capHeight = metrics.cap_height > 0.0
+                             ? metrics.cap_height
+                             : measureHeight('H').valueOr(0.0);
+  }
+
+  skrifa_glyph_metrics_delete(skmtx);
+  skrifa_location_delete(location);
+
+  mSpaceGlyph = skrifa_font_map_char_to_glyph(skf, ' ');
+
+  return true;
+}
+#endif
 
 static double RoundToNearestMultiple(double aValue, double aFraction) {
   return floor(aValue / aFraction + 0.5) * aFraction;
 }
 
-void gfxFont::CalculateDerivedMetrics(Metrics& aMetrics) {
-  aMetrics.maxAscent =
-      ceil(RoundToNearestMultiple(aMetrics.maxAscent, 1 / 1024.0));
-  aMetrics.maxDescent =
-      ceil(RoundToNearestMultiple(aMetrics.maxDescent, 1 / 1024.0));
+void gfxFont::CalculateDerivedMetrics() {
+  mMetrics.maxAscent =
+      ceil(RoundToNearestMultiple(mMetrics.maxAscent, 1 / 1024.0));
+  mMetrics.maxDescent =
+      ceil(RoundToNearestMultiple(mMetrics.maxDescent, 1 / 1024.0));
 
-  if (aMetrics.xHeight <= 0) {
+  if (mMetrics.xHeight <= 0) {
     // only happens if we couldn't find either font metrics
     // or a char to measure;
     // pick an arbitrary value that's better than zero
-    aMetrics.xHeight = aMetrics.maxAscent * DEFAULT_XHEIGHT_FACTOR;
+    mMetrics.xHeight = mMetrics.maxAscent * DEFAULT_XHEIGHT_FACTOR;
   }
 
   // If we have a font that doesn't provide a capHeight value, use maxAscent
   // as a reasonable fallback.
-  if (aMetrics.capHeight <= 0) {
-    aMetrics.capHeight = aMetrics.maxAscent;
+  if (mMetrics.capHeight <= 0) {
+    mMetrics.capHeight = mMetrics.maxAscent;
   }
 
-  aMetrics.maxHeight = aMetrics.maxAscent + aMetrics.maxDescent;
-  aMetrics.internalLeading =
-      std::max(0.0, aMetrics.maxHeight - aMetrics.emHeight);
+  mMetrics.maxHeight = mMetrics.maxAscent + mMetrics.maxDescent;
+  mMetrics.internalLeading =
+      std::max(0.0, mMetrics.maxHeight - mMetrics.emHeight);
 
-  aMetrics.emAscent =
-      aMetrics.maxAscent * aMetrics.emHeight / aMetrics.maxHeight;
-  aMetrics.emDescent = aMetrics.emHeight - aMetrics.emAscent;
+  mMetrics.emAscent =
+      mMetrics.maxAscent * mMetrics.emHeight / mMetrics.maxHeight;
+  mMetrics.emDescent = mMetrics.emHeight - mMetrics.emAscent;
 
   if (GetFontEntry()->IsFixedPitch()) {
     // Some Quartz fonts are fixed pitch, but there's some glyph with a bigger
     // advance than the average character width... this forces
     // those fonts to be recognized like fixed pitch fonts by layout.
-    aMetrics.maxAdvance = aMetrics.aveCharWidth;
+    mMetrics.maxAdvance = mMetrics.aveCharWidth;
   }
 
-  if (!aMetrics.strikeoutOffset) {
-    aMetrics.strikeoutOffset = aMetrics.xHeight * 0.5;
+  if (!mMetrics.strikeoutOffset) {
+    mMetrics.strikeoutOffset = mMetrics.xHeight * 0.5;
   }
-  if (!aMetrics.strikeoutSize) {
-    aMetrics.strikeoutSize = aMetrics.underlineSize;
+  if (!mMetrics.strikeoutSize) {
+    mMetrics.strikeoutSize = mMetrics.underlineSize;
   }
 }
 
-void gfxFont::SanitizeMetrics(gfxFont::Metrics* aMetrics,
-                              bool aIsBadUnderlineFont) {
+void gfxFont::SanitizeMetrics(bool aIsBadUnderlineFont) {
   // Even if this font size is zero, this font is created with non-zero size.
   // However, for layout and others, we should return the metrics of zero size
   // font.
   if (mStyle.AdjustedSizeMustBeZero()) {
-    memset(aMetrics, 0, sizeof(gfxFont::Metrics));
+    memset(&mMetrics, 0, sizeof(mMetrics));
     return;
   }
 
   // If the font entry has ascent/descent/lineGap-override values,
   // replace the metrics from the font with the overrides.
+  // Note that it is possible for internalLeading to end up negative here.
   gfxFloat adjustedSize = GetAdjustedSize();
   if (mFontEntry->mAscentOverride >= 0.0) {
-    aMetrics->maxAscent = mFontEntry->mAscentOverride * adjustedSize;
-    aMetrics->maxHeight = aMetrics->maxAscent + aMetrics->maxDescent;
-    aMetrics->internalLeading =
-        std::max(0.0, aMetrics->maxHeight - aMetrics->emHeight);
+    mMetrics.maxAscent = mFontEntry->mAscentOverride * adjustedSize;
+    mMetrics.maxHeight = mMetrics.maxAscent + mMetrics.maxDescent;
+    mMetrics.internalLeading = mMetrics.maxHeight - mMetrics.emHeight;
+    mHasMetricsOverride = true;
   }
   if (mFontEntry->mDescentOverride >= 0.0) {
-    aMetrics->maxDescent = mFontEntry->mDescentOverride * adjustedSize;
-    aMetrics->maxHeight = aMetrics->maxAscent + aMetrics->maxDescent;
-    aMetrics->internalLeading =
-        std::max(0.0, aMetrics->maxHeight - aMetrics->emHeight);
+    mMetrics.maxDescent = mFontEntry->mDescentOverride * adjustedSize;
+    mMetrics.maxHeight = mMetrics.maxAscent + mMetrics.maxDescent;
+    mMetrics.internalLeading = mMetrics.maxHeight - mMetrics.emHeight;
+    mHasMetricsOverride = true;
   }
   if (mFontEntry->mLineGapOverride >= 0.0) {
-    aMetrics->externalLeading = mFontEntry->mLineGapOverride * adjustedSize;
+    mMetrics.externalLeading = mFontEntry->mLineGapOverride * adjustedSize;
+    mHasMetricsOverride = true;
   }
 
-  aMetrics->underlineSize = std::max(1.0, aMetrics->underlineSize);
-  aMetrics->strikeoutSize = std::max(1.0, aMetrics->strikeoutSize);
+  mMetrics.underlineSize = std::max(1.0, mMetrics.underlineSize);
+  mMetrics.strikeoutSize = std::max(1.0, mMetrics.strikeoutSize);
 
-  aMetrics->underlineOffset = std::min(aMetrics->underlineOffset, -1.0);
+  mMetrics.underlineOffset = std::min(mMetrics.underlineOffset, -1.0);
 
-  if (aMetrics->maxAscent < 1.0) {
+  if (mMetrics.maxAscent < 1.0) {
     // We cannot draw strikeout line and overline in the ascent...
-    aMetrics->underlineSize = 0;
-    aMetrics->underlineOffset = 0;
-    aMetrics->strikeoutSize = 0;
-    aMetrics->strikeoutOffset = 0;
+    mMetrics.underlineSize = 0;
+    mMetrics.underlineOffset = 0;
+    mMetrics.strikeoutSize = 0;
+    mMetrics.strikeoutOffset = 0;
     return;
   }
 
@@ -4391,47 +4716,55 @@ void gfxFont::SanitizeMetrics(gfxFont::Metrics* aMetrics,
     // First, we need 2 pixels between baseline and underline at least. Because
     // many CJK characters put their glyphs on the baseline, so, 1 pixel is too
     // close for CJK characters.
-    aMetrics->underlineOffset = std::min(aMetrics->underlineOffset, -2.0);
+    mMetrics.underlineOffset = std::min(mMetrics.underlineOffset, -2.0);
 
     // Next, we put the underline to bottom of below of the descent space.
-    if (aMetrics->internalLeading + aMetrics->externalLeading >
-        aMetrics->underlineSize) {
-      aMetrics->underlineOffset =
-          std::min(aMetrics->underlineOffset, -aMetrics->emDescent);
+    if (mMetrics.internalLeading + mMetrics.externalLeading >
+        mMetrics.underlineSize) {
+      mMetrics.underlineOffset =
+          std::min(mMetrics.underlineOffset, -mMetrics.emDescent);
     } else {
-      aMetrics->underlineOffset =
-          std::min(aMetrics->underlineOffset,
-                   aMetrics->underlineSize - aMetrics->emDescent);
+      mMetrics.underlineOffset =
+          std::min(mMetrics.underlineOffset,
+                   mMetrics.underlineSize - mMetrics.emDescent);
     }
   }
   // If underline positioned is too far from the text, descent position is
   // preferred so that underline will stay within the boundary.
-  else if (aMetrics->underlineSize - aMetrics->underlineOffset >
-           aMetrics->maxDescent) {
-    if (aMetrics->underlineSize > aMetrics->maxDescent)
-      aMetrics->underlineSize = std::max(aMetrics->maxDescent, 1.0);
+  else if (mMetrics.underlineSize - mMetrics.underlineOffset >
+           mMetrics.maxDescent) {
+    if (mMetrics.underlineSize > mMetrics.maxDescent)
+      mMetrics.underlineSize = std::max(mMetrics.maxDescent, 1.0);
     // The max underlineOffset is 1px (the min underlineSize is 1px, and min
     // maxDescent is 0px.)
-    aMetrics->underlineOffset = aMetrics->underlineSize - aMetrics->maxDescent;
+    mMetrics.underlineOffset = mMetrics.underlineSize - mMetrics.maxDescent;
   }
 
   // If strikeout line is overflowed from the ascent, the line should be resized
   // and moved for that being in the ascent space. Note that the strikeoutOffset
   // is *middle* of the strikeout line position.
-  gfxFloat halfOfStrikeoutSize = floor(aMetrics->strikeoutSize / 2.0 + 0.5);
-  if (halfOfStrikeoutSize + aMetrics->strikeoutOffset > aMetrics->maxAscent) {
-    if (aMetrics->strikeoutSize > aMetrics->maxAscent) {
-      aMetrics->strikeoutSize = std::max(aMetrics->maxAscent, 1.0);
-      halfOfStrikeoutSize = floor(aMetrics->strikeoutSize / 2.0 + 0.5);
+  gfxFloat halfOfStrikeoutSize = floor(mMetrics.strikeoutSize / 2.0 + 0.5);
+  if (halfOfStrikeoutSize + mMetrics.strikeoutOffset > mMetrics.maxAscent) {
+    if (mMetrics.strikeoutSize > mMetrics.maxAscent) {
+      mMetrics.strikeoutSize = std::max(mMetrics.maxAscent, 1.0);
+      halfOfStrikeoutSize = floor(mMetrics.strikeoutSize / 2.0 + 0.5);
     }
-    gfxFloat ascent = floor(aMetrics->maxAscent + 0.5);
-    aMetrics->strikeoutOffset = std::max(halfOfStrikeoutSize, ascent / 2.0);
+    gfxFloat ascent = floor(mMetrics.maxAscent + 0.5);
+    mMetrics.strikeoutOffset = std::max(halfOfStrikeoutSize, ascent / 2.0);
   }
 
   // If overline is larger than the ascent, the line should be resized.
-  if (aMetrics->underlineSize > aMetrics->maxAscent) {
-    aMetrics->underlineSize = aMetrics->maxAscent;
+  if (mMetrics.underlineSize > mMetrics.maxAscent) {
+    mMetrics.underlineSize = mMetrics.maxAscent;
   }
+}
+
+static gfxFloat SynthesizeVerticalMetricFromHorizontalMetric(
+    const gfxFont::Metrics& aHMetrics, const gfxFont::Metrics& aVMetrics,
+    gfxFloat aHValue) {
+  gfxFloat hAbsolute = aHValue + aHMetrics.maxDescent;
+  gfxFloat vAbsolute = hAbsolute / aHMetrics.maxHeight * aVMetrics.maxHeight;
+  return vAbsolute - aVMetrics.maxDescent;
 }
 
 gfxFloat gfxFont::GetBaseline(const Baseline& aBaseline,
@@ -4442,19 +4775,42 @@ gfxFloat gfxFont::GetBaseline(const Baseline& aBaseline,
 
   gfxFloat value = baseline;
   if (std::isnan(value)) {
-    // Use harfbuzz to try to read the font's baseline metrics. For
-    // missing baselines, harfbuzz will synthesize fallbacks according
-    // to the CSS Inline Layout Module Level 3 specification.
-    hb_font_t* hbFont = gfxHarfBuzzShaper::CreateHBFont(this);
-    hb_direction_t hbDir = aOrientation == nsFontMetrics::eHorizontal
-                               ? HB_DIRECTION_LTR
-                               : HB_DIRECTION_TTB;
-    hb_position_t position;
-    hb_ot_layout_get_baseline_with_fallback(
-        hbFont, tag, hbDir, HB_OT_TAG_DEFAULT_SCRIPT,
-        HB_OT_TAG_DEFAULT_LANGUAGE, &position);
-    hb_font_destroy(hbFont);
-    value = position / 65536.0;
+    // Some fonts have vertical baseline metrics that are poorly behaved,
+    // so instead synthesize the baselines from the horizontal orientation.
+    const Metrics& horizMetrics = GetMetrics(nsFontMetrics::eHorizontal);
+    if (aOrientation == nsFontMetrics::eVertical &&
+        horizMetrics.maxHeight != 0) {
+      const Metrics& vertMetrics = GetMetrics(nsFontMetrics::eVertical);
+      gfxFloat horizBaseline =
+          GetBaseline(aBaseline, nsFontMetrics::eHorizontal);
+      value = SynthesizeVerticalMetricFromHorizontalMetric(
+          horizMetrics, vertMetrics, horizBaseline);
+    } else {
+      // Use harfbuzz to try to read the font's baseline metrics. For
+      // missing baselines, harfbuzz will synthesize fallbacks according
+      // to the CSS Inline Layout Module Level 3 specification.
+      hb_font_t* hbFont;
+      bool createdFont = false;
+      if (gfxHarfBuzzShaper* shaper = GetHarfBuzzShaper()) {
+        hbFont = shaper->GetHBFont();
+      } else {
+        NS_WARNING("failed to get shaper, font extents may be inaccurate");
+        hbFont = gfxHarfBuzzShaper::CreateHBFont(this);
+        createdFont = true;
+      }
+      hb_direction_t hbDir = aOrientation == nsFontMetrics::eHorizontal
+                                 ? HB_DIRECTION_LTR
+                                 : HB_DIRECTION_TTB;
+      hb_position_t position;
+      hb_ot_layout_get_baseline_with_fallback(
+          hbFont, tag, hbDir, HB_OT_TAG_DEFAULT_SCRIPT,
+          HB_OT_TAG_DEFAULT_LANGUAGE, &position);
+      if (createdFont) {
+        hb_font_destroy(hbFont);
+      }
+      value = position / 65536.0;
+    }
+
     [[maybe_unused]] gfxFloat oldValue = baseline.exchange(value);
     MOZ_ASSERT(std::isnan(oldValue) || oldValue == value,
                "computed baseline mismatch");
@@ -4480,7 +4836,7 @@ void gfxFont::CreateVerticalMetrics() {
   uint32_t len;
 
   auto* metrics = new Metrics();
-  ::memset(metrics, 0, sizeof(Metrics));
+  const Metrics& horizMetrics = GetHorizontalMetrics();
 
   // Some basic defaults, in case the font lacks any real metrics tables.
   // TODO: consider what rounding (if any) we should apply to these.
@@ -4598,7 +4954,6 @@ void gfxFont::CreateVerticalMetrics() {
   // horizontal metrics as well, to help consistency of CSS line-height.
   if (!metrics->aveCharWidth ||
       metrics->externalLeading == UNINITIALIZED_LEADING) {
-    const Metrics& horizMetrics = GetHorizontalMetrics();
     if (!metrics->aveCharWidth) {
       metrics->aveCharWidth = horizMetrics.maxAscent + horizMetrics.maxDescent;
     }
@@ -4644,12 +4999,26 @@ void gfxFont::CreateVerticalMetrics() {
 
   // Somewhat arbitrary values for now, subject to future refinement...
   metrics->spaceWidth = metrics->aveCharWidth;
-  metrics->xHeight = metrics->emHeight / 2;
-  metrics->capHeight = metrics->maxAscent;
 
-  metrics->maxHeight = metrics->maxAscent + metrics->maxDescent;
-  metrics->internalLeading =
-      std::max(0.0, metrics->maxHeight - metrics->emHeight);
+  // Synthesize the internal leading of the vertical font from the horizontal
+  // metrics, and distribute evenly to both the vertical ascent and descent.
+  if (horizMetrics.emHeight != 0) {
+    metrics->internalLeading = horizMetrics.internalLeading /
+                               horizMetrics.emHeight * metrics->emHeight;
+    metrics->maxAscent += metrics->internalLeading / 2;
+    metrics->maxDescent += metrics->internalLeading / 2;
+    metrics->maxHeight = metrics->maxAscent + metrics->maxDescent;
+  } else {
+    metrics->maxHeight = metrics->maxAscent + metrics->maxDescent;
+    metrics->internalLeading =
+        std::max(0.0, metrics->maxHeight - metrics->emHeight);
+  }
+
+  // Synthesize the x-height and cap-height from the horizontal metrics.
+  metrics->xHeight = SynthesizeVerticalMetricFromHorizontalMetric(
+      horizMetrics, *metrics, horizMetrics.xHeight);
+  metrics->capHeight = SynthesizeVerticalMetricFromHorizontalMetric(
+      horizMetrics, *metrics, horizMetrics.capHeight);
 
   if (metrics->zeroWidth < 0.0) {
     metrics->zeroWidth = metrics->aveCharWidth;
@@ -4729,7 +5098,8 @@ void gfxFont::AddSizeOfIncludingThis(MallocSizeOf aMallocSizeOf,
 void gfxFont::AddGlyphChangeObserver(GlyphChangeObserver* aObserver) {
   AutoWriteLock lock(mLock);
   if (!mGlyphChangeObservers) {
-    mGlyphChangeObservers = MakeUnique<nsTHashSet<GlyphChangeObserver*>>();
+    mGlyphChangeObservers =
+        std::make_unique<nsTHashSet<GlyphChangeObserver*>>();
   }
   mGlyphChangeObservers->Insert(aObserver);
 }
@@ -4750,10 +5120,10 @@ gfxFontStyle::gfxFontStyle()
       baselineOffset(0.0f),
       languageOverride{0},
       weight(FontWeight::NORMAL),
-      stretch(FontStretch::NORMAL),
+      width(FontWidth::NORMAL),
       style(FontSlantStyle::NORMAL),
-      variantCaps(NS_FONT_VARIANT_CAPS_NORMAL),
-      variantSubSuper(NS_FONT_VARIANT_POSITION_NORMAL),
+      variantCaps(StyleFontVariantCaps::Normal),
+      variantSubSuper(StyleFontVariantPosition::Normal),
       sizeAdjustBasis(uint8_t(FontSizeAdjust::Tag::None)),
       systemFont(false),
       printerFont(false),
@@ -4768,26 +5138,23 @@ gfxFontStyle::gfxFontStyle()
       noFallbackVariantFeatures(true) {
 }
 
-gfxFontStyle::gfxFontStyle(FontSlantStyle aStyle, FontWeight aWeight,
-                           FontStretch aStretch, gfxFloat aSize,
-                           const FontSizeAdjust& aSizeAdjust, bool aSystemFont,
-                           bool aPrinterFont,
+gfxFontStyle::gfxFontStyle(
+    FontSlantStyle aStyle, FontWeight aWeight, FontWidth aWidth, gfxFloat aSize,
+    const FontSizeAdjust& aSizeAdjust, bool aSystemFont, bool aPrinterFont,
 #ifdef XP_WIN
-                           bool aAllowForceGDIClassic,
+    bool aAllowForceGDIClassic,
 #endif
-                           bool aAllowWeightSynthesis,
-                           StyleFontSynthesisStyle aStyleSynthesis,
-                           bool aAllowSmallCapsSynthesis,
-                           bool aUsePositionSynthesis,
-                           StyleFontLanguageOverride aLanguageOverride)
+    bool aAllowWeightSynthesis, StyleFontSynthesisStyle aStyleSynthesis,
+    bool aAllowSmallCapsSynthesis, bool aUsePositionSynthesis,
+    StyleFontLanguageOverride aLanguageOverride)
     : size(aSize),
       baselineOffset(0.0f),
       languageOverride(aLanguageOverride),
       weight(aWeight),
-      stretch(aStretch),
+      width(aWidth),
       style(aStyle),
-      variantCaps(NS_FONT_VARIANT_CAPS_NORMAL),
-      variantSubSuper(NS_FONT_VARIANT_POSITION_NORMAL),
+      variantCaps(StyleFontVariantCaps::Normal),
+      variantSubSuper(StyleFontVariantPosition::Normal),
       systemFont(aSystemFont),
       printerFont(aPrinterFont),
 #ifdef XP_WIN
@@ -4850,17 +5217,17 @@ PLDHashNumber gfxFontStyle::Hash() const {
                       : mozilla::HashBytes(variationSettings.Elements(),
                                            variationSettings.Length() *
                                                sizeof(gfxFontVariation));
-  return mozilla::AddToHash(hash, systemFont, style.Raw(), stretch.Raw(),
+  return mozilla::AddToHash(hash, systemFont, style.Raw(), width.Raw(),
                             weight.Raw(), size, int32_t(sizeAdjust * 1000.0f));
 }
 
 void gfxFontStyle::AdjustForSubSuperscript(int32_t aAppUnitsPerDevPixel) {
-  MOZ_ASSERT(
-      variantSubSuper != NS_FONT_VARIANT_POSITION_NORMAL && baselineOffset == 0,
-      "can't adjust this style for sub/superscript");
+  MOZ_ASSERT(variantSubSuper != StyleFontVariantPosition::Normal &&
+                 baselineOffset == 0,
+             "can't adjust this style for sub/superscript");
 
   // calculate the baseline offset (before changing the size)
-  if (variantSubSuper == NS_FONT_VARIANT_POSITION_SUPER) {
+  if (variantSubSuper == StyleFontVariantPosition::Super) {
     baselineOffset = size * -NS_FONT_SUPERSCRIPT_OFFSET_RATIO;
   } else {
     baselineOffset = size * NS_FONT_SUBSCRIPT_OFFSET_RATIO;
@@ -4880,7 +5247,7 @@ void gfxFontStyle::AdjustForSubSuperscript(int32_t aAppUnitsPerDevPixel) {
   }
 
   // clear the variant field
-  variantSubSuper = NS_FONT_VARIANT_POSITION_NORMAL;
+  variantSubSuper = StyleFontVariantPosition::Normal;
 }
 
 bool gfxFont::TryGetMathTable() {

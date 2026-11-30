@@ -9,7 +9,7 @@
 pub mod agent;
 mod agentio;
 mod auth;
-mod cert;
+pub mod cert;
 pub mod constants;
 mod ech;
 #[macro_use]
@@ -19,6 +19,8 @@ mod err;
 #[macro_use]
 mod exp;
 pub mod ext;
+#[cfg(all(not(feature = "disable-encryption"), feature = "blapi"))]
+pub(crate) mod freebl;
 pub mod hkdf;
 pub mod hp;
 
@@ -38,14 +40,13 @@ mod ssl;
 pub mod time;
 
 use std::{
-    env,
     ffi::CString,
     path::{Path, PathBuf},
     ptr::null,
+    sync::OnceLock,
 };
 
 use log::error;
-use once_cell::sync::OnceCell;
 
 #[cfg(windows)]
 #[expect(unused_imports, reason = "Force Advapi32 linkage")]
@@ -54,7 +55,7 @@ mod _link_anchor {
 }
 
 pub use self::{
-    aead::RecordProtection,
+    aead::{Mode, RecordProtection, RecordProtectionOps},
     agent::{
         Agent, AllowZeroRtt, Client, HandshakeState, Record, RecordList, ResumptionToken,
         SecretAgent, SecretAgentInfo, SecretAgentPreInfo, Server, ZeroRttCheckResult,
@@ -75,8 +76,7 @@ pub use self::{
     util::*,
 };
 
-mod min_version;
-use min_version::MINIMUM_NSS_VERSION;
+const MINIMUM_NSS_VERSION: &str = env!("NSS_MIN_VERSION");
 
 pub mod nss_prelude {
     #![allow(
@@ -114,7 +114,7 @@ impl Drop for NssLoaded {
     }
 }
 
-static INITIALIZED: OnceCell<Res<NssLoaded>> = OnceCell::new();
+static INITIALIZED: OnceLock<Res<NssLoaded>> = OnceLock::new();
 
 fn version_check() -> Res<()> {
     let min_ver = CString::new(MINIMUM_NSS_VERSION)?;
@@ -140,6 +140,9 @@ fn init_once(db: Option<PathBuf>) -> Res<NssLoaded> {
     // Set time zero.
     time::init();
     version_check()?;
+    #[cfg(all(not(feature = "disable-encryption"), feature = "blapi"))]
+    freebl::init()?;
+
     if unsafe { nss::NSS_IsInitialized() != 0 } {
         return Ok(NssLoaded::External);
     }
@@ -195,9 +198,6 @@ pub fn init() -> Res<()> {
 ///
 /// If NSS cannot be initialized.
 pub fn init_db<P: Into<PathBuf>>(dir: P) -> Res<()> {
-    // Allow overriding the NSS database path with an environment variable.
-    let dir =
-        env::var("NSS_DB_PATH").unwrap_or(dir.into().to_str().ok_or(Error::Internal)?.to_string());
     let res = INITIALIZED.get_or_init(|| init_once(Some(dir.into())));
     res.as_ref().map(|_| ()).map_err(Clone::clone)
 }

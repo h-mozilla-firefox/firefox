@@ -13,8 +13,8 @@
 #include "ImageTypes.h"
 #include "imgINotificationObserver.h"
 #include "imgLoader.h"
-#include "mozilla/dom/Document.h"
 #include "mozilla/dom/DocGroup.h"  // for DocGroup
+#include "mozilla/dom/Document.h"
 #include "nsCRTGlue.h"
 #include "nsError.h"
 
@@ -380,10 +380,12 @@ imgRequestProxy::GetName(nsACString& aName) {
 }
 
 NS_IMETHODIMP
-imgRequestProxy::IsPending(bool* _retval) { return NS_ERROR_NOT_IMPLEMENTED; }
+imgRequestProxy::IsPending(bool* /*_retval*/) {
+  return NS_ERROR_NOT_IMPLEMENTED;
+}
 
 NS_IMETHODIMP
-imgRequestProxy::GetStatus(nsresult* aStatus) {
+imgRequestProxy::GetStatus(nsresult* /*aStatus*/) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
@@ -873,17 +875,8 @@ imgRequestProxy::GetImagePrincipal(nsIPrincipal** aPrincipal) {
 
 NS_IMETHODIMP
 imgRequestProxy::GetHadCrossOriginRedirects(bool* aHadCrossOriginRedirects) {
-  *aHadCrossOriginRedirects = false;
-
-  nsCOMPtr<nsITimedChannel> timedChannel = TimedChannel();
-  if (timedChannel) {
-    bool allRedirectsSameOrigin = false;
-    *aHadCrossOriginRedirects =
-        NS_SUCCEEDED(
-            timedChannel->GetAllRedirectsSameOrigin(&allRedirectsSameOrigin)) &&
-        !allRedirectsSameOrigin;
-  }
-
+  *aHadCrossOriginRedirects =
+      GetOwner() ? GetOwner()->HadCrossOriginRedirects() : false;
   return NS_OK;
 }
 
@@ -1232,7 +1225,7 @@ imgRequestProxyStatic::imgRequestProxyStatic(mozilla::image::Image* aImage,
     : mImagePrincipal(aImagePrincipal),
       mTriggeringPrincipal(aTriggeringPrincipal),
       mHadCrossOriginRedirects(aHadCrossOriginRedirects) {
-  mBehaviour = mozilla::MakeUnique<StaticBehaviour>(aImage);
+  mBehaviour = std::make_unique<StaticBehaviour>(aImage);
 }
 
 NS_IMETHODIMP

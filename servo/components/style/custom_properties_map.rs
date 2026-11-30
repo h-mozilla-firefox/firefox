@@ -4,13 +4,12 @@
 
 //! The structure that contains the custom properties of a given element.
 
-use crate::custom_properties::{Name, SubstitutionFunctionKind};
+use crate::custom_properties::Name;
 use crate::properties_and_values::value::ComputedValue as ComputedRegisteredValue;
 use crate::selector_map::PrecomputedHasher;
-use indexmap::{Equivalent, IndexMap};
-use rustc_hash::FxBuildHasher;
+use indexmap::IndexMap;
 use servo_arc::Arc;
-use std::hash::{BuildHasherDefault, Hash};
+use std::hash::BuildHasherDefault;
 use std::sync::LazyLock;
 
 /// A map for a set of custom properties, which implements copy-on-write behavior on insertion with
@@ -84,6 +83,23 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
+#[inline]
+fn can_deduplicate_values(
+    a: Option<&ComputedRegisteredValue>,
+    b: Option<&ComputedRegisteredValue>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            // TODO(emilio): Seems we should compare `url_data` as well? It doesn't seem to matter
+            // much in practice since url values would be already-computed against the right base
+            // URI here, I think...
+            a == b && a.attr_tainted == b.attr_tainted
+        },
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl PartialEq for Inner {
     fn eq(&self, other: &Self) -> bool {
         if self.len != other.len {
@@ -96,13 +112,24 @@ impl PartialEq for Inner {
         // This is a performance trade-off, on the assumption that if the ordering is different,
         // there's likely a different value as well, but might over-invalidate.
         //
-        // Doing the slow thing (checking all the keys) shows up a lot in profiles, see
-        // bug 1926423.
+        // Doing the slow thing (checking all the keys) shows up a lot in profiles, see bug 1926423.
         //
         // Note that self.own_properties != other.own_properties is not the same, as by default
         // IndexMap comparison is not order-aware.
-        if self.own_properties.as_slice() != other.own_properties.as_slice() {
-            return false;
+        //
+        // Note also that for this comparison we do care about e.g. attribute-tainting being
+        // different.
+        {
+            let own = self.own_properties.as_slice();
+            let other = other.own_properties.as_slice();
+            if own.len() != other.len() {
+                return false;
+            }
+            for ((own_k, own_v), (other_k, other_v)) in own.iter().zip(other.iter()) {
+                if own_k != other_k || !can_deduplicate_values(own_v.as_ref(), other_v.as_ref()) {
+                    return false;
+                }
+            }
         }
         self.parent == other.parent
     }
@@ -134,7 +161,7 @@ impl Inner {
 
     fn insert(&mut self, name: &Name, value: Option<ComputedRegisteredValue>) {
         let new = self.own_properties.insert(name.clone(), value).is_none();
-        if new && self.parent.as_ref().map_or(true, |p| p.get(name).is_none()) {
+        if new && self.parent.as_ref().is_none_or(|p| p.get(name).is_none()) {
             self.len += 1;
         }
     }
@@ -217,61 +244,5 @@ impl CustomPropertiesMap {
     /// Return iterator to go through all properties.
     pub fn iter(&self) -> Iter<'_> {
         self.0.iter()
-    }
-}
-
-/// An `IndexMap` containing both custom properties and attributes.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AllSubstitutionFunctions(IndexMap<Key, ComputedRegisteredValue, FxBuildHasher>);
-
-#[derive(Clone, Debug, Hash, Eq, PartialEq)]
-struct Key(Name, SubstitutionFunctionKind);
-
-#[derive(Clone, Debug, Hash, Eq, PartialEq)]
-struct KeyRef<'a>(&'a Name, SubstitutionFunctionKind);
-
-impl<'a> Equivalent<Key> for KeyRef<'a> {
-    fn equivalent(&self, key: &Key) -> bool {
-        *self.0 == key.0 && self.1 == key.1
-    }
-}
-
-impl AllSubstitutionFunctions {
-    /// Returns whether the map has zero properties and attributes in it.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns a custom property or attribute value by name.
-    #[inline(always)]
-    pub fn get(
-        &self,
-        name: &Name,
-        kind: SubstitutionFunctionKind,
-    ) -> Option<&ComputedRegisteredValue> {
-        debug_assert_ne!(kind, SubstitutionFunctionKind::Env);
-        self.0.get(&KeyRef(name, kind))
-    }
-
-    /// Inserts an element into the map.
-    #[inline(always)]
-    pub fn insert(
-        &mut self,
-        name: &Name,
-        kind: SubstitutionFunctionKind,
-        value: ComputedRegisteredValue,
-    ) {
-        debug_assert_ne!(kind, SubstitutionFunctionKind::Env);
-        let k = Key(name.clone(), kind);
-        self.0.insert(k, value);
-    }
-
-    /// Returns iterator to go through all substitution functions in insertion order.
-    #[inline(always)]
-    pub fn iter(
-        &self,
-    ) -> impl Iterator<Item = (&Name, SubstitutionFunctionKind, &ComputedRegisteredValue)> {
-        self.0.iter().map(|(k, v)| (&k.0, k.1, v))
     }
 }

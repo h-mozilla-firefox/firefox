@@ -33,6 +33,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   parseURLPattern:
     "chrome://remote/content/shared/webdriver/URLPattern.sys.mjs",
   pprint: "chrome://remote/content/shared/Format.sys.mjs",
+  SessionDataCategory:
+    "chrome://remote/content/shared/messagehandler/sessiondata/SessionData.sys.mjs",
   SessionDataMethod:
     "chrome://remote/content/shared/messagehandler/sessiondata/SessionData.sys.mjs",
   truncate: "chrome://remote/content/shared/Format.sys.mjs",
@@ -540,6 +542,9 @@ class NetworkModule extends RootBiDiModule {
    *
    * @throws {InvalidArgumentError}
    *     Raised if an argument is of an invalid type or value.
+   * @throws {UnsupportedOperationError}
+   *     Raised if neither "contexts" nor "userContexts" are provided in a
+   *     session restricted to a single user context.
    */
   async addDataCollector(options = {}) {
     const {
@@ -590,6 +595,16 @@ class NetworkModule extends RootBiDiModule {
       );
     }
 
+    if (
+      contextIds === null &&
+      userContextIds === null &&
+      this._isSessionRestricted
+    ) {
+      throw new lazy.error.UnsupportedOperationError(
+        `Adding a data collector without "contexts" or "userContexts" is not supported in a session restricted to a single user context`
+      );
+    }
+
     const navigables = new Set();
     const userContexts = new Set();
     if (contextIds !== null) {
@@ -626,14 +641,7 @@ class NetworkModule extends RootBiDiModule {
           lazy.pprint`Expected elements of "userContexts" to be a string, got ${userContextId}`
         );
 
-        const internalId =
-          lazy.UserContextManager.getInternalIdById(userContextId);
-
-        if (internalId === null) {
-          throw new lazy.error.NoSuchUserContextError(
-            `User context with id: ${userContextId} doesn't exist`
-          );
-        }
+        this._assertUserContextId(userContextId);
 
         userContexts.add(userContextId);
       }
@@ -1736,14 +1744,7 @@ class NetworkModule extends RootBiDiModule {
           lazy.pprint`Expected elements of "userContexts" to be a string, got ${userContextId}`
         );
 
-        const internalId =
-          lazy.UserContextManager.getInternalIdById(userContextId);
-
-        if (internalId === null) {
-          throw new lazy.error.NoSuchUserContextError(
-            `User context with id: ${userContextId} doesn't exist`
-          );
-        }
+        this._assertUserContextId(userContextId);
 
         userContexts.add(userContextId);
       }
@@ -2888,6 +2889,7 @@ class NetworkModule extends RootBiDiModule {
     const navigation = request.navigationId;
     let contextId = null;
     let topContextId = null;
+    let userContextId = null;
     if (request.contextId) {
       // Retrieve the top browsing context id for this network event.
       contextId = request.contextId;
@@ -2896,6 +2898,8 @@ class NetworkModule extends RootBiDiModule {
       topContextId = lazy.NavigableManager.getIdForBrowsingContext(
         browsingContext.top
       );
+      userContextId =
+        lazy.UserContextManager.getIdByBrowsingContext(browsingContext);
     }
 
     const intercepts = this.#getNetworkIntercepts(event, request, topContextId);
@@ -2909,6 +2913,7 @@ class NetworkModule extends RootBiDiModule {
       redirectCount,
       request: requestData,
       timestamp,
+      userContext: userContextId,
     };
 
     if (isBlocked) {
@@ -3063,7 +3068,7 @@ class NetworkModule extends RootBiDiModule {
     }
 
     const sessionDataItem = {
-      category: "response-collector",
+      category: lazy.SessionDataCategory.ResponseCollector,
       method,
       moduleName: "network",
       values: [collectorId],
@@ -3181,6 +3186,10 @@ class NetworkModule extends RootBiDiModule {
       this.#hasNetworkConditionsOffline = true;
       this.#networkListener.startListening();
     }
+  }
+
+  static get supportedCommandsInRestrictedSession() {
+    return ["addDataCollector", "getData", "removeDataCollector"];
   }
 
   static get supportedEvents() {

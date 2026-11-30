@@ -5,7 +5,7 @@
 loader: taskgraph.loader.transform:loader
 
 transforms:
-    - gecko_taskgraph.transforms.test_apk:transforms
+    - taskgraph.transforms.task_context
     - gecko_taskgraph.transforms.ui_test_apk:transforms
     # While not a build, the build optimization works well for these tasks.
     - gecko_taskgraph.transforms.build_schedules:transforms
@@ -14,6 +14,7 @@ transforms:
 
 kind-dependencies:
     - toolchain
+    - build-apk
     - signing-apk
 
 task-defaults:
@@ -22,6 +23,18 @@ task-defaults:
         build_platform: android
         build-type: debug
         retrigger: true
+    app-name: "{app-name}"
+    task-context:
+        from-parameters:
+            level: level
+        substitution-fields:
+            - routes
+            - scopes
+            - extra.notify
+            - worker.env.GOOGLE_PROJECT
+            - treeherder.platform
+            - run.secrets
+            - app-name
     worker-type: b-linux-medium
     worker:
         docker-image: {in-tree: android-ui-tests}
@@ -29,7 +42,7 @@ task-defaults:
         env:
             GOOGLE_APPLICATION_CREDENTIALS: '.firebase_token.json'
             GOOGLE_PROJECT:
-                by-shipping-product:
+                by-app-name:
                     fenix: moz-fenix
                     focus: moz-focus-android
                     default: ''
@@ -42,17 +55,18 @@ task-defaults:
         kind: test
         tier: 2
         platform:
-            by-shipping-product:
+            by-app-name:
                 fenix: fenix-android-all/opt
                 focus: focus-android-all/opt
                 default: ''
     run:
+        clone-with: hg
         using: run-commands
         dummy-secrets:
             - content: "faketoken"
               path: .adjust_token
         secrets:
-            by-shipping-product:
+            by-app-name:
                 fenix:
                     - name: project/gecko/level-any/firefox-android/fenix/firebase
                       key: firebaseToken
@@ -87,7 +101,9 @@ tasks:
     focus-arm-debug:
         attributes:
             build-type: focus-debug-firebase
-            shipping-product: focus
+        task-context:
+            from-object:
+                app-name: focus
         description: 'Focus UI tests with firebase'
         dependencies:
             signed-apk-debug-apk: signing-apk-focus-debug
@@ -100,7 +116,7 @@ tasks:
                 - artifact: target.noarch.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
+            test-backstop: null
         flank-config: focus/arm64-v8a.yml
         treeherder:
             symbol: focus-debug(ui-test-arm)
@@ -108,7 +124,9 @@ tasks:
     focus-arm-nightly:
         attributes:
             build-type: focus-nightly-firebase
-            shipping-product: focus
+        task-context:
+            from-object:
+                app-name: focus
         description: 'UI tests on Nightly with firebase'
         dependencies:
             signed-apk-debug-apk: signing-apk-focus-nightly-firebase
@@ -121,8 +139,8 @@ tasks:
                 - artifact: target.noarch.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
-        run-on-projects: [trunk]
+            test-backstop: null
+        run-on-projects: [autoland-only]
         flank-config: focus/arm-start-test.yml
         treeherder:
             symbol: focus-nightly(ui-test-arm-nightly)
@@ -130,7 +148,9 @@ tasks:
     focus-arm-beta:
         attributes:
             build-type: focus-beta-firebase
-            shipping-product: focus
+        task-context:
+            from-object:
+                app-name: focus
         description: 'UI tests on Beta with firebase'
         dependencies:
             signed-apk-debug-apk: signing-apk-focus-beta-firebase
@@ -143,16 +163,68 @@ tasks:
                 - artifact: target.noarch.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
+            test-backstop: null
         run-on-projects: [release]
         flank-config: focus/arm-beta.yml
         treeherder:
             symbol: focus-beta(ui-test-arm-beta)
 
+    focus-arm-beta-signoff:
+        attributes:
+            build-type: focus-beta-firebase
+            release-type: beta
+        task-context:
+            from-object:
+                app-name: focus
+        shipping-product: firefox-android
+        shipping-phase: promote
+        run-on-projects: []
+        description: UI test suite for Focus beta release sign-off
+        dependencies:
+            signed-apk-debug-apk: signing-apk-focus-beta-firebase
+            signed-apk-android-test: signing-apk-focus-android-test-beta
+        fetches:
+            signed-apk-debug-apk:
+                - artifact: target.arm64-v8a.apk
+                  extract: false
+            signed-apk-android-test:
+                - artifact: target.noarch.apk
+                  extract: false
+        flank-config: focus/arm64-v8a.yml
+        treeherder:
+            symbol: focus-beta(ui-test-signoff)
+
+    focus-arm-release-signoff:
+        attributes:
+            build-type: focus-beta-firebase
+            release-type: release
+        task-context:
+            from-object:
+                app-name: focus
+        shipping-product: firefox-android
+        shipping-phase: promote
+        run-on-projects: []
+        description: UI test suite for Focus release sign-off
+        dependencies:
+            signed-apk-debug-apk: signing-apk-focus-beta-firebase
+            signed-apk-android-test: signing-apk-focus-android-test-beta
+        fetches:
+            signed-apk-debug-apk:
+                - artifact: target.arm64-v8a.apk
+                  extract: false
+            signed-apk-android-test:
+                - artifact: target.noarch.apk
+                  extract: false
+        flank-config: focus/arm64-v8a.yml
+        treeherder:
+            symbol: focus-release(ui-test-signoff)
+
     fenix-arm-debug:
         attributes:
             build-type: fenix-debug-firebase
-            shipping-product: fenix
+        task-context:
+            from-object:
+                app-name: fenix
         description: Test Fenix
         dependencies:
             signed-apk-debug-apk: signing-apk-fenix-debug
@@ -165,38 +237,17 @@ tasks:
                 - artifact: target.noarch.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
+            test-backstop: null
         flank-config: fenix/arm64-v8a.yml
         treeherder:
             symbol: fenix-debug(ui-test-arm)
 
-    fenix-detect-leaks-arm-debug:
-        attributes:
-            build-type: fenix-debug-firebase
-            shipping-product: fenix
-        description: Run Fenix tests with memory leak detection enabled
-        dependencies:
-            signed-apk-debug-apk: signing-apk-fenix-debug
-            signed-apk-android-test: signing-apk-fenix-android-test-debug
-        fetches:
-            signed-apk-debug-apk:
-                - artifact: target.arm64-v8a.apk
-                  extract: false
-            signed-apk-android-test:
-                - artifact: target.noarch.apk
-                  extract: false
-        optimization:
-            skip-unless-backstop: null
-        run-on-projects: [trunk]
-        flank-config: fenix/arm64-v8a-detect-leaks.yml
-        artifact-type: memory_leaks
-        treeherder:
-            symbol: fenix-debug(detect-leaks-arm)
-
     fenix-arm-beta:
         attributes:
             build-type: fenix-beta-firebase
-            shipping-product: fenix
+        task-context:
+            from-object:
+                app-name: fenix
         description: Test Fenix
         dependencies:
             signed-apk-debug-apk: signing-apk-fenix-beta-firebase
@@ -209,20 +260,26 @@ tasks:
                 - artifact: target.noarch.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
+            test-backstop: null
         run-on-projects: [release]
         flank-config: fenix/arm-beta.yml
         treeherder:
             symbol: fenix-beta(ui-test-arm-beta)
 
-    fenix-arm-nightly:
+    fenix-arm-beta-signoff:
         attributes:
-            build-type: fenix-nightly-firebase
-            shipping-product: fenix
-        description: Test Fenix
+            build-type: fenix-beta-firebase
+            release-type: beta
+        task-context:
+            from-object:
+                app-name: fenix
+        shipping-product: firefox-android
+        shipping-phase: promote
+        run-on-projects: []
+        description: TAE UI test suite for Fenix beta release sign-off
         dependencies:
-            signed-apk-debug-apk: signing-apk-fenix-nightly-firebase
-            signed-apk-android-test: signing-apk-fenix-android-test-nightly
+            signed-apk-debug-apk: signing-apk-fenix-beta-firebase
+            signed-apk-android-test: signing-apk-fenix-android-test-beta
         fetches:
             signed-apk-debug-apk:
                 - artifact: target.arm64-v8a.apk
@@ -230,10 +287,61 @@ tasks:
             signed-apk-android-test:
                 - artifact: target.noarch.apk
                   extract: false
+        flank-config: fenix/arm-tae-tests.yml
+        treeherder:
+            symbol: fenix-beta(ui-test-signoff)
+
+    fenix-arm-release-signoff:
+        attributes:
+            build-type: fenix-beta-firebase
+            release-type: release
+        task-context:
+            from-object:
+                app-name: fenix
+        shipping-product: firefox-android
+        shipping-phase: promote
+        run-on-projects: []
+        description: TAE UI test suite for Fenix release sign-off
+        dependencies:
+            signed-apk-debug-apk: signing-apk-fenix-beta-firebase
+            signed-apk-android-test: signing-apk-fenix-android-test-beta
+        fetches:
+            signed-apk-debug-apk:
+                - artifact: target.arm64-v8a.apk
+                  extract: false
+            signed-apk-android-test:
+                - artifact: target.noarch.apk
+                  extract: false
+        flank-config: fenix/arm-tae-tests.yml
+        treeherder:
+            symbol: fenix-release(ui-test-signoff)
+
+    fenix-arm-nightly:
+        attributes:
+            build-type: fenix-nightly-firebase
+        task-context:
+            from-object:
+                app-name: fenix
+        description: Test Fenix
+        dependencies:
+            build-apk: build-apk-fenix-nightly-firebase
+            signed-apk-debug-apk: signing-apk-fenix-nightly-firebase
+            signed-apk-android-test: signing-apk-fenix-android-test-nightly
+        fetches:
+            build-apk:
+                - artifact: mapping.txt
+                  extract: false
+            signed-apk-debug-apk:
+                - artifact: target.arm64-v8a.apk
+                  extract: false
+            signed-apk-android-test:
+                - artifact: target.noarch.apk
+                  extract: false
         optimization:
-            skip-unless-backstop: null
-        run-on-projects: [trunk]
-        flank-config: fenix/arm-start-test.yml
+            test-backstop: null
+        run-on-projects: [mozilla-central-only]
+        flank-config: fenix/arm-nightly-full.yml
+        mapping: true
         treeherder:
             symbol: fenix-nightly(ui-test-arm-nightly)
 
@@ -241,7 +349,9 @@ tasks:
         attributes:
             build-type: fenix-legacy
             legacy: true
-            shipping-product: fenix
+        task-context:
+            from-object:
+                app-name: fenix
         description: Run select UI tests on legacy Android devices and API levels
         dependencies:
             signed-apk-debug-apk: signing-apk-fenix-debug
@@ -254,7 +364,7 @@ tasks:
                 - artifact: target.noarch.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
+            test-backstop: null
         flank-config: fenix/arm-legacy-api-tests.yml
         treeherder:
             symbol: fenix-debug(legacy-arm)
@@ -262,7 +372,9 @@ tasks:
     fenix-robo-arm-debug:
         attributes:
             build-type: fenix-robo
-            shipping-product: fenix
+        task-context:
+            from-object:
+                app-name: fenix
         description: Run Robo test on ARM devices
         dependencies:
             signed-apk-debug-apk: signing-apk-fenix-debug
@@ -271,17 +383,19 @@ tasks:
                 - artifact: target.arm64-v8a.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
+            test-backstop: null
         flank-config: fenix/arm-robo-test.yml
         no-test-apk: true
         treeherder:
             symbol: fenix-debug(robo-arm)
 
-    fenix-experimental-arm-debug:
+    fenix-tae-arm-debug:
         attributes:
             build-type: fenix-debug-firebase
-            shipping-product: fenix
-        description: Run Fenix tests using experimental POM design
+        task-context:
+            from-object:
+                app-name: fenix
+        description: Run TAE (test automation efficiency) user journey tests on ARM devices
         dependencies:
             signed-apk-debug-apk: signing-apk-fenix-debug
             signed-apk-android-test: signing-apk-fenix-android-test-debug
@@ -293,16 +407,91 @@ tasks:
                 - artifact: target.noarch.apk
                   extract: false
         optimization:
-            skip-unless-backstop: null
-        run-on-projects: [trunk]
-        flank-config: fenix/arm-experimental-api-tests.yml
+            test-backstop: null
+        run-on-projects: [trunk, mozilla-beta, mozilla-release]
+        flank-config: fenix/arm-tae-tests.yml
+        artifact-type: memory_leaks
         treeherder:
-            symbol: fenix-debug(experimental-arm)
+            symbol: fenix-debug(tae-arm)
+
+    fenix-tae-behavior-arm-debug:
+        attributes:
+            build-type: fenix-debug-firebase
+        task-context:
+            from-object:
+                app-name: fenix
+        description: Run TAE (test automation efficiency) behavior factory tests on ARM devices
+        dependencies:
+            signed-apk-debug-apk: signing-apk-fenix-debug
+            signed-apk-android-test: signing-apk-fenix-android-test-debug
+        fetches:
+            signed-apk-debug-apk:
+                - artifact: target.arm64-v8a.apk
+                  extract: false
+            signed-apk-android-test:
+                - artifact: target.noarch.apk
+                  extract: false
+        optimization:
+            test-backstop: null
+        run-on-projects: [trunk]
+        flank-config: fenix/arm-tae-behavior-tests.yml
+        treeherder:
+            symbol: fenix-debug(tae-behavior-arm)
+
+    fenix-tae-interaction-arm-debug:
+        attributes:
+            build-type: fenix-debug-firebase
+        task-context:
+            from-object:
+                app-name: fenix
+        description: Run TAE (test automation efficiency) interaction factory tests on ARM devices
+        dependencies:
+            signed-apk-debug-apk: signing-apk-fenix-debug
+            signed-apk-android-test: signing-apk-fenix-android-test-debug
+        fetches:
+            signed-apk-debug-apk:
+                - artifact: target.arm64-v8a.apk
+                  extract: false
+            signed-apk-android-test:
+                - artifact: target.noarch.apk
+                  extract: false
+        optimization:
+            test-backstop: null
+        run-on-projects: [trunk]
+        flank-config: fenix/arm-tae-interaction-tests.yml
+        treeherder:
+            symbol: fenix-debug(tae-interaction-arm)
+
+    fenix-tae-reachability-arm-debug:
+        attributes:
+            build-type: fenix-debug-firebase
+        task-context:
+            from-object:
+                app-name: fenix
+        description: Run TAE (test automation efficiency) reachability factory tests on ARM devices
+        dependencies:
+            signed-apk-debug-apk: signing-apk-fenix-debug
+            signed-apk-android-test: signing-apk-fenix-android-test-debug
+        fetches:
+            signed-apk-debug-apk:
+                - artifact: target.arm64-v8a.apk
+                  extract: false
+            signed-apk-android-test:
+                - artifact: target.noarch.apk
+                  extract: false
+        optimization:
+            test-backstop: null
+        run-on-projects: [trunk]
+        flank-config: fenix/arm-tae-reachability-tests.yml
+        treeherder:
+            symbol: fenix-debug(tae-reachability-arm)
 
     fenix-arm-debug-smoke:
         attributes:
             build-type: fenix-debug-firebase
-            shipping-product: fenix
+        task-context:
+            from-object:
+                app-name: fenix
         description: Run smoke tests on ARM devices
         dependencies:
             signed-apk-debug-apk: signing-apk-fenix-debug

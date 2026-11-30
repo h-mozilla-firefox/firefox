@@ -240,8 +240,7 @@ already_AddRefed<TrackMetadataBase> OpusTrackEncoder::GetMetadata() {
   vendor.AppendASCII(opus_get_version_string());
 
   nsTArray<nsCString> comments;
-  comments.AppendElement(
-      nsLiteralCString("ENCODER=Mozilla" MOZ_APP_UA_VERSION));
+  comments.AppendElement(nsLiteralCString("ENCODER=Mozilla" MOZILLA_UAVERSION));
 
   SerializeOpusCommentHeader(vendor, comments, &meta->mCommentHeader);
 
@@ -405,7 +404,7 @@ nsresult OpusTrackEncoder::Encode(AudioSegment* aSegment) {
     frameData->SetLength(result >= 0 ? result : 0);
 
     if (result < 0) {
-      LOG("[Opus] Fail to encode data! Result: %s.", opus_strerror(result));
+      LOG("[Opus] Fail to encode data! Result: {}.", opus_strerror(result));
     }
     if (isFinalPacket) {
       if (mResampler) {
@@ -424,7 +423,7 @@ nsresult OpusTrackEncoder::Encode(AudioSegment* aSegment) {
         std::move(frameData)));
 
     mNumOutputFrames += NumOutputFramesPerPacket();
-    LOG("[Opus] mOutputTimeStamp %.3f.",
+    LOG("[Opus] mOutputTimeStamp {:.3f}.",
         media::TimeUnit(mNumOutputFrames, mOutputSampleRate).ToSeconds());
 
     if (isFinalPacket) {

@@ -10,7 +10,7 @@
 namespace mozilla {
 struct CallbackThreadRegistrySingleton {
   CallbackThreadRegistrySingleton()
-      : mRegistry(MakeUnique<CallbackThreadRegistry>()) {
+      : mRegistry(std::make_unique<CallbackThreadRegistry>()) {
     NS_DispatchToMainThread(
         NS_NewRunnableFunction(__func__, [registry = &mRegistry] {
           const auto phase = ShutdownPhase::XPCOMShutdownFinal;
@@ -21,9 +21,6 @@ struct CallbackThreadRegistrySingleton {
 
   UniquePtr<CallbackThreadRegistry> mRegistry;
 };
-
-CallbackThreadRegistry::CallbackThreadRegistry()
-    : mThreadIds("CallbackThreadRegistry::mThreadIds") {}
 
 /* static */
 CallbackThreadRegistry* CallbackThreadRegistry::Get() {

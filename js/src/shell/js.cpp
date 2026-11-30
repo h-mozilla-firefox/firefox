@@ -65,6 +65,7 @@
 #include "jsapi.h"
 #include "jsfriendapi.h"
 #include "jstypes.h"
+
 #include "fmt/format.h"
 #ifndef JS_WITHOUT_NSPR
 #  include "prerror.h"
@@ -157,6 +158,7 @@
 #include "js/WasmModule.h"    // JS::WasmModule
 #include "js/Wrapper.h"
 #include "proxy/DeadObjectProxy.h"  // js::IsDeadProxyObject
+#include "shell/DebugSession.h"
 #include "shell/jsoptparse.h"
 #include "shell/jsshell.h"
 #include "shell/OSObject.h"
@@ -407,6 +409,24 @@ static void ParseLoggerOptions(mozilla::Range<const char> mixedCaseOpts) {
 
   ToLower(mixedCaseOpts.begin().get(), logOpts.get(), len);
   logOpts.get()[len] = '\0';
+
+  // "help" lists every JS_LOG module and exits.
+  if (strstr(logOpts.get(), "help")) {
+    fputs(
+        "JS_LOG modules.\n"
+        "\n"
+        "Set via MOZ_LOG=<name>:<level>,<name>:<level>,... where level is\n"
+        "1..5 (1=Error, 2=Warning, 3=Info, 4=Debug, 5=Verbose). The level may\n"
+        "be omitted, in which case Debug is used.\n"
+        "\n"
+        "Example: MOZ_LOG=IonScripts:5,LICM:5\n"
+        "\n",
+        stderr);
+#define EMIT(X, HELP) fprintf(stderr, "  %-28s %s\n", #X, HELP);
+    FOR_EACH_JS_LOG_MODULE(EMIT)
+#undef EMIT
+    exit(0);
+  }
 
   // This is a really permissive parser, but will suffice!
   for (auto& logger : logModules) {
@@ -831,10 +851,11 @@ already_AddRefed<JS::Stencil> OffThreadJob::stealStencil(JSContext* cx) {
   return stencil_.forget();
 }
 
-struct ShellCompartmentPrivate {
-  GCPtr<ArrayObject*> blackRoot;
-  GCPtr<ArrayObject*> grayRoot;
-};
+static bool IsDebugSessionHostCompartment(JS::Compartment* comp) {
+  auto* priv =
+      static_cast<ShellCompartmentPrivate*>(JS_GetCompartmentPrivate(comp));
+  return priv && priv->isDebugSessionHost;
+}
 
 struct MOZ_STACK_CLASS EnvironmentPreparer
     : public js::ScriptEnvironmentPreparer {
@@ -855,7 +876,6 @@ bool shell::offthreadBaselineCompilation = false;
 bool shell::offthreadIonCompilation = false;
 JS::DelazificationOption shell::defaultDelazificationMode =
     JS::DelazificationOption::OnDemandOnly;
-bool shell::enableAsmJS = false;
 bool shell::enableWasm = false;
 bool shell::enableSharedMemory = SHARED_MEMORY_DEFAULT;
 bool shell::enableWasmBaseline = false;
@@ -897,11 +917,12 @@ enum class ShellGlobalKind {
   WindowProxy,
 };
 
-static void SetStandardRealmOptions(JSContext* cx, JS::RealmOptions& options);
-static JSObject* NewGlobalObject(
-    JSContext* cx, JS::RealmOptions& options, JSPrincipals* principals,
-    ShellGlobalKind kind, bool immutablePrototype,
-    JS::HandleObject existingWindowProxy = nullptr);
+static JSObject* NewStringInterruptCallbackGlobal(JSContext* cx);
+static JSObject* NewGlobalObject(JSContext* cx, JS::RealmOptions& options,
+                                 JSPrincipals* principals, ShellGlobalKind kind,
+                                 bool immutablePrototype,
+                                 JS::HandleObject existingWindowProxy = nullptr,
+                                 bool securityWrappers = false);
 
 /*
  * A toy WindowProxy class for the shell. This is intended for testing code
@@ -928,6 +949,29 @@ JSObject* NewShellWindowProxy(JSContext* cx, JS::HandleObject global) {
   MOZ_ASSERT_IF(obj, js::IsWindowProxy(obj));
   return obj;
 }
+
+static const js::CrossCompartmentSecurityWrapper ShellSecurityWrapper(0);
+
+// A wrap callback that matches the behavior of the browser which reuses an
+// existing wrapper object via Wrapper::Renew when one is supplied. This allows
+// exercising Wrapper::Renew.
+static JSObject* ShellWrapObjectCallback(JSContext* cx,
+                                         JS::HandleObject existing,
+                                         JS::HandleObject obj) {
+  MOZ_ASSERT(!obj->is<js::WrapperObject>() || js::IsWindowProxy(obj));
+  auto* priv = static_cast<ShellCompartmentPrivate*>(
+      JS_GetCompartmentPrivate(cx->compartment()));
+  const js::Wrapper* handler = (priv && priv->useSecurityWrappers)
+                                   ? &ShellSecurityWrapper
+                                   : &js::CrossCompartmentWrapper::singleton;
+  if (existing) {
+    return js::Wrapper::Renew(existing, obj, handler);
+  }
+  return js::Wrapper::New(cx, obj, handler);
+}
+
+static const JSWrapObjectCallbacks ShellWrapObjectCallbacks = {
+    ShellWrapObjectCallback, nullptr};
 
 /*
  * A toy principals type for the shell.
@@ -1034,7 +1078,8 @@ ShellContext::ShellContext(JSContext* cx, IsWorkerEnum isWorker_)
       errFilePtr(nullptr),
       outFilePtr(nullptr),
       offThreadMonitor(mutexid::ShellOffThreadState),
-      taskCallbacks(cx) {}
+      taskCallbacks(cx),
+      debugSessionHost(cx) {}
 
 ShellContext* js::shell::GetShellContext(JSContext* cx) {
   ShellContext* sc = static_cast<ShellContext*>(JS_GetContextPrivate(cx));
@@ -1052,7 +1097,7 @@ static void TraceRootArrays(JSTracer* trc, gc::MarkColor color) {
         continue;
       }
 
-      GCPtr<ArrayObject*>& array =
+      HeapPtr<ArrayObject*>& array =
           (color == gc::MarkColor::Black) ? priv->blackRoot : priv->grayRoot;
       TraceEdge(trc, &array, "shell root array");
 
@@ -1198,12 +1243,13 @@ static bool ShellInterruptCallback(JSContext* cx) {
       // long-running code (eg ArrayJoinKernel) with the expectation that the
       // interrupt handler will not reach into the interrupted realm and modify
       // the contents of the array. As a compromise, when fuzzing, we instead
-      // require a string argument, and evaluate that string in a fresh global.
-      // This prevents the interrupt handler from directly mutating the
-      // interrupted code, but still allows it to do interesting things (get a
-      // backtrace, trigger a GC, etc). Clever ways of circumventing this
-      // sandbox are only interesting to the extent that they correspond with
-      // things that happen in real interrupt handlers in the browser.
+      // require a string argument, and evaluate that string in a fresh global
+      // with a reduced set of shell functions. This prevents the interrupt
+      // handler from directly mutating the interrupted code, but still allows
+      // it to do interesting things (get a backtrace, trigger a GC, etc).
+      // Clever ways of circumventing this sandbox are only interesting to the
+      // extent that they correspond with things that happen in real interrupt
+      // handlers in the browser.
 
       RootedString str(cx, sc->interruptFunc.toString());
 
@@ -1212,20 +1258,7 @@ static bool ShellInterruptCallback(JSContext* cx) {
         are.emplace(cx);
       }
 
-      // Disable the Debugger API in the new global and hide this global from
-      // onNewGlobal hooks, to prevent interrupt callbacks from accessing other
-      // globals with --fuzzing-safe.
-      bool wasDebuggerDisabled = sc->disableDebuggerForNewGlobal;
-      sc->disableDebuggerForNewGlobal = true;
-      auto restore = MakeScopeExit(
-          [&]() { sc->disableDebuggerForNewGlobal = wasDebuggerDisabled; });
-
-      JS::RealmOptions options;
-      SetStandardRealmOptions(cx, options);
-
-      RootedObject glob(cx, NewGlobalObject(cx, options, nullptr,
-                                            ShellGlobalKind::WindowProxy,
-                                            /* immutablePrototype = */ true));
+      RootedObject glob(cx, NewStringInterruptCallbackGlobal(cx));
       if (!glob) {
         return false;
       }
@@ -1534,20 +1567,19 @@ static bool GlobalOfFirstJobInQueue(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  auto& genericJob = cx->microTaskQueues->microTaskQueue.front();
-  JS::JSMicroTask* job = JS::ToUnwrappedJSMicroTask(genericJob);
-  if (!job) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_DEAD_OBJECT);
+  const JS::MicroTask& job =
+      cx->microTaskQueues->microTaskQueue.front().toMicroTask();
 
-    return false;
-  }
-
-  RootedObject global(cx, JS::GetExecutionGlobalFromJSMicroTask(job));
+  RootedObject global(cx, job.asJS().executionGlobal());
   if (!global) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_DEAD_OBJECT);
     return false;
   }
   MOZ_ASSERT(global);
+  if (IsDebugSessionHostCompartment(JS::GetCompartment(global))) {
+    JS_ReportErrorASCII(cx, "The job belongs to an internal global");
+    return false;
+  }
   if (!cx->compartment()->wrap(cx, &global)) {
     return false;
   }
@@ -1614,6 +1646,11 @@ static void ForwardingPromiseRejectionTrackerCallback(
     JSContext* cx, bool mutedErrors, JS::HandleObject promise,
     JS::PromiseRejectionHandlingState state, void* data) {
   AutoReportException are(cx);
+
+  // Don't expose promises of the debug session host.
+  if (IsDebugSessionHostCompartment(JS::GetCompartment(promise))) {
+    return;
+  }
 
   if (!TrackUnhandledRejections(cx, promise, state)) {
     return;
@@ -2365,6 +2402,7 @@ static bool CreateMappedArrayBuffer(JSContext* cx, unsigned argc, Value* vp) {
   RootedObject obj(cx,
                    JS::NewMappedArrayBufferWithContents(cx, size, contents));
   if (!obj) {
+    JS::ReleaseMappedArrayBufferContents(contents, size);
     return false;
   }
 
@@ -2545,51 +2583,29 @@ static bool IgnoreUnhandledRejections(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
+// Deprecated: all JS engine options have been removed. Returns an empty string
+// with no arguments; throws for any unknown option name provided.
 static bool Options(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
 
-  JS::ContextOptions oldContextOptions = JS::ContextOptionsRef(cx);
-  for (unsigned i = 0; i < args.length(); i++) {
-    RootedString str(cx, JS::ToString(cx, args[i]));
+  if (args.length() >= 1) {
+    RootedString str(cx, JS::ToString(cx, args[0]));
     if (!str) {
       return false;
     }
-
     Rooted<JSLinearString*> opt(cx, str->ensureLinear(cx));
     if (!opt) {
       return false;
     }
-
-    if (StringEqualsLiteral(opt, "throw_on_asmjs_validation_failure")) {
-      JS::ContextOptionsRef(cx).toggleThrowOnAsmJSValidationFailure();
-    } else {
-      UniqueChars optChars = QuoteString(cx, opt, '"');
-      if (!optChars) {
-        return false;
-      }
-
-      JS_ReportErrorASCII(cx,
-                          "unknown option name %s."
-                          " The valid name is "
-                          "throw_on_asmjs_validation_failure.",
-                          optChars.get());
+    UniqueChars optChars = QuoteString(cx, opt, '"');
+    if (!optChars) {
       return false;
     }
-  }
-
-  UniqueChars names = DuplicateString("");
-  bool found = false;
-  if (names && oldContextOptions.throwOnAsmJSValidationFailure()) {
-    names = JS_sprintf_append(std::move(names), "%s%s", found ? "," : "",
-                              "throw_on_asmjs_validation_failure");
-    found = true;
-  }
-  if (!names) {
-    JS_ReportOutOfMemory(cx);
+    JS_ReportErrorASCII(cx, "unknown option name %s.", optChars.get());
     return false;
   }
 
-  JSString* str = JS_NewStringCopyZ(cx, names.get());
+  JSString* str = JS_NewStringCopyZ(cx, "");
   if (!str) {
     return false;
   }
@@ -2825,10 +2841,6 @@ static bool ConvertTranscodeResultToJSException(JSContext* cx,
     case JS::TranscodeResult::Failure_BadBuildId:
       MOZ_ASSERT(!cx->isExceptionPending());
       JS_ReportErrorASCII(cx, "the build-id does not match");
-      return false;
-    case JS::TranscodeResult::Failure_AsmJSNotSupported:
-      MOZ_ASSERT(!cx->isExceptionPending());
-      JS_ReportErrorASCII(cx, "Asm.js is not supported by XDR");
       return false;
     case JS::TranscodeResult::Failure_BadDecode:
       MOZ_ASSERT(!cx->isExceptionPending());
@@ -4099,9 +4111,7 @@ static bool CacheIRHealthReport(JSContext* cx, unsigned argc, Value* vp) {
 #endif /* JS_CACHEIR_SPEW */
 
 /* Pretend we can always preserve wrappers for dummy DOM objects. */
-static bool DummyPreserveWrapperCallback(JSContext* cx, HandleObject obj) {
-  return true;
-}
+static void DummyPreserveWrapperCallback(JSContext* cx, HandleObject obj) {}
 
 /* Wrappers stay preserved for dummy DOM objects. */
 static bool DummyHasReleasedWrapperCallback(HandleObject obj) { return false; }
@@ -4478,15 +4488,12 @@ static const JSClass sandbox_class = {
     &sandbox_classOps,
 };
 
-static void SetStandardRealmOptions(JSContext* cx, JS::RealmOptions& options) {
+void js::shell::SetStandardRealmOptions(JSContext* cx,
+                                        JS::RealmOptions& options) {
   options.creationOptions()
       .setSharedMemoryAndAtomicsEnabled(enableSharedMemory)
       .setCoopAndCoepEnabled(false)
       .setToSourceEnabled(enableToSource);
-
-  if (GetShellContext(cx)->disableDebuggerForNewGlobal) {
-    options.creationOptions().setInvisibleToDebugger(true);
-  }
 }
 
 [[nodiscard]] static bool CheckRealmOptions(JSContext* cx,
@@ -4849,7 +4856,7 @@ static bool ShapeOf(JSContext* cx, unsigned argc, JS::Value* vp) {
     return false;
   }
   JSObject* obj = &args[0].toObject();
-  args.rval().set(JS_NumberValue(double(uintptr_t(obj->shape()) >> 3)));
+  args.rval().setNumber(double(uintptr_t(obj->shape()) >> 3));
   return true;
 }
 
@@ -5228,23 +5235,6 @@ static bool CheckRegExpSyntax(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
-static bool IsPrefAvailable(const char* pref) {
-  if (!fuzzingSafe) {
-    // All prefs in fuzzing unsafe mode are enabled.
-    return true;
-  }
-#define WASM_FEATURE(NAME, LOWER_NAME, COMPILE_PRED, COMPILER_PRED, FLAG_PRED, \
-                     FLAG_FORCE_ON, FLAG_FUZZ_ON, PREF)                        \
-  if constexpr (!FLAG_FUZZ_ON) {                                               \
-    if (strcmp("wasm_" #PREF, pref) == 0) {                                    \
-      return false;                                                            \
-    }                                                                          \
-  }
-  JS_FOR_WASM_FEATURES(WASM_FEATURE)
-#undef WASM_FEATURE
-  return true;
-}
-
 template <typename T>
 static bool ParsePrefValue(const char* name, const char* val, T* result) {
   if constexpr (std::is_same_v<T, bool>) {
@@ -5274,7 +5264,8 @@ static bool ParsePrefValue(const char* name, const char* val, T* result) {
 static bool SetPrefToTrueForBool(const char* name) {
   // Search for a matching pref and try to set it to a default value for the
   // type.
-#define CHECK_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF)      \
+#define CHECK_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF,      \
+                   FUZZING_SAFE)                                       \
   if (strcmp(name, NAME) == 0) {                                       \
     if constexpr (std::is_same_v<TYPE, bool>) {                        \
       JS::Prefs::SETTER(true);                                         \
@@ -5328,8 +5319,9 @@ static bool SetPrefValue(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   // Search for a matching pref and try to set it to the provided value.
-#define CHECK_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF)             \
-  if (IsPrefAvailable(NAME) && StringEqualsLiteral(name, NAME)) {             \
+#define CHECK_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF,             \
+                   FUZZING_SAFE)                                              \
+  if (StringEqualsLiteral(name, NAME)) {                                      \
     if (IS_STARTUP_PREF) {                                                    \
       JS_ReportErrorASCII(cx, "%s is a startup pref and can't be set", NAME); \
       return false;                                                           \
@@ -5357,7 +5349,8 @@ static bool SetPrefValue(JSContext* cx, unsigned argc, Value* vp) {
 static bool SetPrefToValue(const char* name, size_t nameLen,
                            const char* value) {
   // Search for a matching pref and try to set it to the provided value.
-#define CHECK_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF)         \
+#define CHECK_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF,         \
+                   FUZZING_SAFE)                                          \
   if (nameLen == strlen(NAME) && memcmp(name, NAME, strlen(NAME)) == 0) { \
     TYPE v;                                                               \
     if (!ParsePrefValue<TYPE>(NAME, value, &v)) {                         \
@@ -5383,7 +5376,7 @@ static bool SetPrefToValue(const char* name, size_t nameLen,
 static bool SetPref(const char* pref) {
   const char* assign = strchr(pref, '=');
   if (!assign) {
-    if (IsPrefAvailable(pref) && !SetPrefToTrueForBool(pref)) {
+    if (!SetPrefToTrueForBool(pref)) {
       return false;
     }
     return true;
@@ -5392,30 +5385,29 @@ static bool SetPref(const char* pref) {
   size_t nameLen = assign - pref;
   const char* valStart = assign + 1;  // Skip '='.
 
-  if (IsPrefAvailable(pref) && !SetPrefToValue(pref, nameLen, valStart)) {
+  if (!SetPrefToValue(pref, nameLen, valStart)) {
     return false;
   }
   return true;
 }
 
 static void ListPrefs() {
-  auto printPref = [](const char* name, auto defaultVal) {
-    if (!IsPrefAvailable(name)) {
-      return;
-    }
+  auto printPref = [](const char* name, auto defaultVal, bool fuzzingSafe) {
+    const char* suffix = fuzzingSafe ? "" : "  [not fuzzing-safe]";
     using T = decltype(defaultVal);
     if constexpr (std::is_same_v<T, bool>) {
-      fprintf(stderr, "%s=%s\n", name, defaultVal ? "true" : "false");
+      fprintf(stderr, "%s=%s%s\n", name, defaultVal ? "true" : "false", suffix);
     } else if constexpr (std::is_same_v<T, int32_t>) {
-      fprintf(stderr, "%s=%d\n", name, defaultVal);
+      fprintf(stderr, "%s=%d%s\n", name, defaultVal, suffix);
     } else {
       static_assert(std::is_same_v<T, uint32_t>);
-      fprintf(stderr, "%s=%u\n", name, defaultVal);
+      fprintf(stderr, "%s=%u%s\n", name, defaultVal, suffix);
     }
   };
 
-#define PRINT_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF) \
-  printPref(NAME, JS::Prefs::CPP_NAME());
+#define PRINT_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF, \
+                   FUZZING_SAFE)                                  \
+  printPref(NAME, JS::Prefs::CPP_NAME(), FUZZING_SAFE);
   FOR_EACH_JS_PREF(PRINT_PREF)
 #undef PRINT_PREF
 }
@@ -5658,7 +5650,8 @@ static bool Elapsed(JSContext* cx, unsigned argc, Value* vp) {
   return false;
 }
 
-static ShellCompartmentPrivate* EnsureShellCompartmentPrivate(JSContext* cx) {
+ShellCompartmentPrivate* js::shell::EnsureShellCompartmentPrivate(
+    JSContext* cx) {
   Compartment* comp = cx->compartment();
   auto priv =
       static_cast<ShellCompartmentPrivate*>(JS_GetCompartmentPrivate(comp));
@@ -5667,6 +5660,17 @@ static ShellCompartmentPrivate* EnsureShellCompartmentPrivate(JSContext* cx) {
     JS_SetCompartmentPrivate(cx->compartment(), priv);
   }
   return priv;
+}
+
+static void ClearShellCompartmentPrivates(JSContext* cx) {
+  for (ZonesIter zone(cx->runtime(), SkipAtoms); !zone.done(); zone.next()) {
+    for (CompartmentsInZoneIter comp(zone); !comp.done(); comp.next()) {
+      auto* priv =
+          static_cast<ShellCompartmentPrivate*>(JS_GetCompartmentPrivate(comp));
+      JS_SetCompartmentPrivate(comp, nullptr);
+      js_delete(priv);
+    }
+  }
 }
 
 static bool ParseModule(JSContext* cx, unsigned argc, Value* vp) {
@@ -6012,6 +6016,22 @@ static bool InstantiateModuleStencilXDR(JSContext* cx, uint32_t argc,
   return true;
 }
 
+static bool CheckModuleFunctionAllowed(JSContext* cx) {
+  // These module functions are provided for testing purposes only. In a real
+  // implementation they are not accessible to user scripts and are called as
+  // part of the module loader itself.
+  //
+  // They should not be allowed in places where their use can break module
+  // loader invariants, for example from debugger hooks.
+
+  if (cx->noExecuteDebuggerTop) {
+    JS_ReportErrorASCII(cx, "Function not allowed inside debugger hooks");
+    return false;
+  }
+
+  return true;
+}
+
 static bool RegisterModule(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   if (!args.requireAtLeast(cx, "registerModule", 2)) {
@@ -6041,6 +6061,10 @@ static bool RegisterModule(JSContext* cx, unsigned argc, Value* vp) {
 
   Rooted<JSAtom*> specifier(cx, AtomizeString(cx, args[0].toString()));
   if (!specifier) {
+    return false;
+  }
+
+  if (!CheckModuleFunctionAllowed(cx)) {
     return false;
   }
 
@@ -6074,17 +6098,6 @@ static bool ClearModules(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
-static bool ModuleLoadResolved(JSContext* cx, HandleValue hostDefined) {
-  RootedObject module(cx, &hostDefined.toObject());
-  return JS::ModuleLink(cx, module);
-}
-
-static bool ModuleLoadRejected(JSContext* cx, HandleValue hostDefined,
-                               HandleValue error) {
-  JS_SetPendingException(cx, error);
-  return false;
-}
-
 static bool ModuleLink(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -6101,12 +6114,95 @@ static bool ModuleLink(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
+  if (!CheckModuleFunctionAllowed(cx)) {
+    return false;
+  }
+
   AutoRealm ar(cx, object);
 
   Rooted<ModuleObject*> module(cx,
                                object->as<ShellModuleObjectWrapper>().get());
+  if (!JS::ModuleLink(cx, module)) {
+    return false;
+  }
 
-  // TODO: Bug 1968904: Update ModuleLink
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool ModuleLoadRequestedModules(JSContext* cx, unsigned argc,
+                                       Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  if (args.length() != 1 || !args[0].isObject()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_INVALID_ARGS,
+                              "loadRequestedModules");
+    return false;
+  }
+
+  RootedObject object(cx, UncheckedUnwrap(&args[0].toObject()));
+  if (!object->is<ShellModuleObjectWrapper>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_INVALID_ARGS,
+                              "loadRequestedModules");
+    return false;
+  }
+
+  if (!CheckModuleFunctionAllowed(cx)) {
+    return false;
+  }
+
+  {
+    AutoRealm ar(cx, object);
+
+    Rooted<ModuleObject*> module(cx,
+                                 object->as<ShellModuleObjectWrapper>().get());
+    RootedValue hostDefined(cx, ObjectValue(*module));
+    RootedObject promise(cx);
+    if (!JS::LoadRequestedModules(cx, module, hostDefined, &promise)) {
+      return false;
+    }
+
+    args.rval().setObject(*promise);
+  }
+
+  return JS_WrapValue(cx, args.rval());
+}
+
+static bool ModuleLoadResolved(JSContext* cx, HandleValue hostDefined) {
+  RootedObject module(cx, &hostDefined.toObject());
+  return JS::ModuleLink(cx, module);
+}
+
+static bool ModuleLoadRejected(JSContext* cx, HandleValue hostDefined,
+                               HandleValue error) {
+  JS_SetPendingException(cx, error);
+  return false;
+}
+
+static bool ModuleLoadAndLink(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  if (args.length() != 1 || !args[0].isObject()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_INVALID_ARGS,
+                              "moduleLoadAndLink");
+    return false;
+  }
+
+  RootedObject object(cx, UncheckedUnwrap(&args[0].toObject()));
+  if (!object->is<ShellModuleObjectWrapper>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_INVALID_ARGS,
+                              "moduleLoadAndLink");
+    return false;
+  }
+
+  if (!CheckModuleFunctionAllowed(cx)) {
+    return false;
+  }
+
+  AutoRealm ar(cx, object);
+
+  Rooted<ModuleObject*> module(cx,
+                               object->as<ShellModuleObjectWrapper>().get());
   RootedValue hostDefined(cx, ObjectValue(*module));
   if (!JS::LoadRequestedModules(cx, module, hostDefined, ModuleLoadResolved,
                                 ModuleLoadRejected)) {
@@ -6130,6 +6226,10 @@ static bool ModuleEvaluate(JSContext* cx, unsigned argc, Value* vp) {
   if (!object->is<ShellModuleObjectWrapper>()) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_INVALID_ARGS,
                               "moduleEvaluate");
+    return false;
+  }
+
+  if (!CheckModuleFunctionAllowed(cx)) {
     return false;
   }
 
@@ -6189,9 +6289,10 @@ static bool GetModuleEnvironmentNames(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  // The "*namespace*" binding is a detail of current implementation so hide
-  // it to give stable results in tests.
+  // The "*namespace*" and "*deferred-namespace*" bindings are implementation
+  // details, hide them to give stable results in tests.
   ids.eraseIfEqual(NameToId(cx->names().star_namespace_star_));
+  ids.eraseIfEqual(NameToId(cx->names().star_deferred_namespace_star_));
 
   uint32_t length = ids.length();
   Rooted<ArrayObject*> array(cx, NewDenseFullyAllocatedArray(cx, length));
@@ -6235,7 +6336,8 @@ static bool GetModuleEnvironmentValue(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  if (module->hadEvaluationError()) {
+  if (module->hadEvaluationError() ||
+      module->status() == ModuleStatus::Unlinked) {
     JS_ReportErrorASCII(cx, "Module environment unavailable");
     return false;
   }
@@ -6257,6 +6359,49 @@ static bool GetModuleEnvironmentValue(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
+  return true;
+}
+
+static bool GetModuleLoadedModules(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (args.length() != 1) {
+    JS_ReportErrorASCII(cx, "Wrong number of arguments");
+    return false;
+  }
+
+  Rooted<ModuleObject*> module(cx);
+  if (args[0].isObject() && args[0].toObject().is<ShellModuleObjectWrapper>()) {
+    module = args[0].toObject().as<ShellModuleObjectWrapper>().get();
+  } else if (ModuleNamespaceObject::isInstance(args[0])) {
+    module = &args[0].toObject().as<ModuleNamespaceObject>().module();
+  } else {
+    JS_ReportErrorASCII(cx,
+                        "First argument should be a ShellModuleObjectWrapper "
+                        "or a module namespace object");
+    return false;
+  }
+
+  if (!module->hasCyclicModuleFields()) {
+    JS_ReportErrorASCII(
+        cx, "Operation is not supported on synthetic module objects.");
+    return false;
+  }
+
+  LoadedModuleMap& loadedModules = module->loadedModules();
+  uint32_t length = loadedModules.count();
+  Rooted<ArrayObject*> array(cx, NewDenseFullyAllocatedArray(cx, length));
+  if (!array) {
+    return false;
+  }
+
+  array->setDenseInitializedLength(length);
+  uint32_t i = 0;
+  for (auto iter = loadedModules.iter(); !iter.done(); iter.next()) {
+    JSAtom* specifier = iter.get().key()->as<ModuleRequestObject>().specifier();
+    array->initDenseElement(i++, StringValue(specifier));
+  }
+
+  args.rval().setObject(*array);
   return true;
 }
 
@@ -7357,6 +7502,7 @@ static bool NewGlobal(JSContext* cx, unsigned argc, Value* vp) {
   JS::RealmBehaviors& behaviors = options.behaviors();
   ShellGlobalKind kind = ShellGlobalKind::WindowProxy;
   bool immutablePrototype = true;
+  bool securityWrappers = false;
 
   SetStandardRealmOptions(cx, options);
 
@@ -7385,7 +7531,7 @@ static bool NewGlobal(JSContext* cx, unsigned argc, Value* vp) {
     if (!JS_GetProperty(cx, opts, "invisibleToDebugger", &v)) {
       return false;
     }
-    if (v.isBoolean() && !GetShellContext(cx)->disableDebuggerForNewGlobal) {
+    if (v.isBoolean()) {
       creationOptions.setInvisibleToDebugger(v.toBoolean());
     }
 
@@ -7442,11 +7588,6 @@ static bool NewGlobal(JSContext* cx, unsigned argc, Value* vp) {
         ReportAccessDenied(cx);
         return false;
       }
-      if (!js::IsWindowProxy(existingWindowProxy)) {
-        JS_ReportErrorASCII(
-            cx, "transplantWindowProxy: argument is not a WindowProxy");
-        return false;
-      }
       kind = ShellGlobalKind::WindowProxy;
     }
 
@@ -7455,6 +7596,13 @@ static bool NewGlobal(JSContext* cx, unsigned argc, Value* vp) {
     }
     if (v.isBoolean()) {
       immutablePrototype = v.toBoolean();
+    }
+
+    if (!JS_GetProperty(cx, opts, "securityWrappers", &v)) {
+      return false;
+    }
+    if (v.isBoolean()) {
+      securityWrappers = v.toBoolean();
     }
 
     if (!JS_GetProperty(cx, opts, "systemPrincipal", &v)) {
@@ -7537,13 +7685,28 @@ static bool NewGlobal(JSContext* cx, unsigned argc, Value* vp) {
     }
   }
 
+  // Ensure existingWindowProxy is a WindowProxy. This must be checked after
+  // operations that can run JS and transplant the WindowProxy.
+  if (existingWindowProxy && !js::IsWindowProxy(existingWindowProxy)) {
+    JS_ReportErrorASCII(cx,
+                        "transplantWindowProxy: argument is not a WindowProxy");
+    return false;
+  }
+
+  if (securityWrappers && creationOptions.compartmentSpecifier() ==
+                              JS::CompartmentSpecifier::ExistingCompartment) {
+    JS_ReportErrorASCII(cx, "securityWrappers requires a new compartment");
+    return false;
+  }
+
   if (!CheckRealmOptions(cx, options, principals.get())) {
     return false;
   }
 
-  RootedObject global(cx,
-                      NewGlobalObject(cx, options, principals.get(), kind,
-                                      immutablePrototype, existingWindowProxy));
+  RootedObject global(
+      cx,
+      NewGlobalObject(cx, options, principals.get(), kind, immutablePrototype,
+                      existingWindowProxy, securityWrappers));
   if (!global) {
     return false;
   }
@@ -7653,7 +7816,6 @@ static bool GetMaxArgs(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
 static bool GetAbstractModuleSource(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   if (JS::Prefs::experimental_source_phase_imports()) {
@@ -7668,7 +7830,6 @@ static bool GetAbstractModuleSource(JSContext* cx, unsigned argc, Value* vp) {
   }
   return true;
 }
-#endif
 
 static bool IsHTMLDDA_Call(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
@@ -7807,9 +7968,8 @@ static bool WithSourceHook(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  mozilla::UniquePtr<ShellSourceHook> hook =
-      mozilla::MakeUnique<ShellSourceHook>(cx,
-                                           args[0].toObject().as<JSFunction>());
+  auto hook = std::make_unique<ShellSourceHook>(
+      cx, args[0].toObject().as<JSFunction>());
   if (!hook) {
     return false;
   }
@@ -7890,6 +8050,12 @@ static void SingleStepCallback(void* arg, jit::Simulator* sim, void* pc) {
   // see WasmTailCallFPScratchReg and CollapseWasmFrameFast
   state.tempFP = (void*)sim->getRegister(jit::Simulator::t7);
 #  elif defined(JS_SIMULATOR_LOONG64)
+  state.sp = (void*)sim->getRegister(jit::Simulator::sp);
+  state.lr = (void*)sim->getRegister(jit::Simulator::ra);
+  state.fp = (void*)sim->getRegister(jit::Simulator::fp);
+  // see WasmTailCallFPScratchReg and CollapseWasmFrameFast
+  state.tempFP = (void*)sim->getRegister(jit::Simulator::t3);
+#  elif defined(JS_SIMULATOR_RISCV64)
   state.sp = (void*)sim->getRegister(jit::Simulator::sp);
   state.lr = (void*)sim->getRegister(jit::Simulator::ra);
   state.fp = (void*)sim->getRegister(jit::Simulator::fp);
@@ -8790,7 +8956,7 @@ static bool EnsureRootArray(JSContext* cx, gc::MarkColor color, unsigned argc,
     return false;
   }
 
-  GCPtr<ArrayObject*>& root =
+  HeapPtr<ArrayObject*>& root =
       (color == gc::MarkColor::Black) ? priv->blackRoot : priv->grayRoot;
 
   if (!root && !(root = NewTenuredDenseEmptyArray(cx))) {
@@ -8884,6 +9050,13 @@ static bool AddMarkObservers(JSContext* cx, unsigned argc, Value* vp) {
       cx->runtime()->gc.evictNursery();
     }
 
+    if (value.isSymbol()) {
+      JS::Symbol* symbol = value.toSymbol();
+      if (symbol->isLocal()) {
+        value.setSymbol(symbol->sharedSymbol());
+      }
+    }
+
     if (!markObservers->get().append(value)) {
       ReportOutOfMemory(cx);
       return false;
@@ -8900,7 +9073,7 @@ static const char* ObserveMarkColor(const Value& value) {
   }
 
   gc::Cell* cell = value.toGCThing();
-  Zone* zone = cell->zone();
+  Zone* zone = cell->zoneFromAnyThread();
   if (zone->isGCPreparing()) {
     // The mark bits are not valid during unmarking.
     return "unmarked";
@@ -9073,6 +9246,12 @@ class TransplantableProxyHandler final : public ForwardingProxyHandler {
     return IsProxy(obj) && GetProxyHandler(obj) == &singleton;
   }
 
+  bool mayBeSwapped() const override { return true; }
+
+  // For testing purposes allow these to be allocated in the nursery. This
+  // doesn't (currently) happen in the browser.
+  bool canNurseryAllocate() const override { return true; }
+
   static JSObject* GetAndClearExpandoObject(
       JSObject* obj, JS::MutableHandle<JS::Value> restoreToken) {
     MOZ_ASSERT(TransplantableProxyHandler::is(obj));
@@ -9139,9 +9318,9 @@ static bool CopyExpandoProperties(JSContext* cx, HandleObject target,
     MOZ_ASSERT(desc.isSome());
 
     JSAutoRealm dstRealm(cx, target);
-    cx->markId(id);
     RootedId wrappedId(cx, id);
-    if (!cx->compartment()->wrap(cx, &desc)) {
+    if (!cx->wrapOrRecordRefToId(&wrappedId) ||
+        !cx->compartment()->wrap(cx, &desc)) {
       return false;
     }
     Rooted<PropertyDescriptor> desc_(cx, *desc);
@@ -9942,6 +10121,25 @@ static bool DisableExecutionTracing(JSContext* cx, unsigned argc,
 
 // clang-format off
 static const JSFunctionSpecWithHelp shell_functions[] = {
+    JS_FN_HELP("debugSessionCreate", DebugSessionCreate, 1, 0,
+"debugSessionCreate(global)",
+"  Create a debug session for |global|. Debug sessions use the DebugSession\n"
+"  module shared with WebDriver BiDi. With --fuzzing-safe, they replace the\n"
+"  Debugger API. See debugSessionCommand for its commands."),
+
+    JS_FN_HELP("debugSessionCommand", DebugSessionCommand, 2, 0,
+"debugSessionCommand(command, [arg])",
+"  Run a debug session command:\n"
+"  - enable, disable: start or stop debugging the session's global.\n"
+"  - destroy: end the session.\n"
+"  - setBreakpoints: arg is a list of {id, url, line, column}.\n"
+"  - setPauseOnExceptions: arg is none, uncaught or all.\n"
+"  - setPauseActions: arg is a list of actions. Each pause takes actions from\n"
+"        the list until a resume or step action.\n"
+"  - listScripts: return the URLs of the debuggee's scripts.\n"
+"  - getScriptSource: arg is a URL, return the source of its script.\n"
+"  - takeLog: return and clear the list of pauses and evaluation results."),
+
     JS_FN_HELP("options", Options, 0, 0,
 "options([option ...])",
 "  Get or toggle JavaScript options."),
@@ -10168,7 +10366,19 @@ static const JSFunctionSpecWithHelp shell_functions[] = {
 
     JS_FN_HELP("moduleLink", ModuleLink, 1, 0,
 "moduleLink(moduleOjbect)",
-"  Link a module graph, performing the spec's Link method."),
+"  Link a module graph, performing the spec's Link method. The requested\n"
+"  modules must already have been loaded with loadRequestedModules()."),
+
+    JS_FN_HELP("loadRequestedModules", ModuleLoadRequestedModules, 1, 0,
+"loadRequestedModules(moduleOjbect)",
+"  Load a module graph, performing the spec's LoadRequestedModules method, and\n"
+"  return its promise."),
+
+    JS_FN_HELP("moduleLoadAndLink", ModuleLoadAndLink, 1, 0,
+"moduleLoadAndLink(moduleOjbect)",
+"  Load a module graph and link it, performing the spec's LoadRequestedModules\n"
+"  method followed by Link.  The shell's module loader is synchronous, so this\n"
+"  reports loading failures by throwing rather than by returning a promise."),
 
     JS_FN_HELP("moduleEvaluate", ModuleEvaluate, 1, 0,
 "moduleEvaluate(moduleOjbect)",
@@ -10181,6 +10391,11 @@ static const JSFunctionSpecWithHelp shell_functions[] = {
     JS_FN_HELP("getModuleEnvironmentValue", GetModuleEnvironmentValue, 2, 0,
 "getModuleEnvironmentValue(module, name)",
 "  Get the value of a bound name in a module environment.\n"),
+
+    JS_FN_HELP("getModuleLoadedModules", GetModuleLoadedModules, 1, 0,
+"getModuleLoadedModules(module)",
+"  Get the list of specifiers recorded in a module's [[LoadedModules]]. The\n"
+"  argument is either a module object or a module namespace object\n"),
 
     JS_FN_HELP("dumpStencil", DumpStencil, 1, 0,
 "dumpStencil(code, [options])",
@@ -10350,6 +10565,9 @@ static const JSFunctionSpecWithHelp shell_functions[] = {
 "          their prototypes will be sealed. These constructors will be defined on the\n"
 "          global as non-configurable and non-writable.\n"
 "      immutablePrototype: whether the global's prototype is immutable.\n"
+"      securityWrappers: If true, objects from other compartments will be\n"
+"         wrapped in the new global's compartment with security wrappers.\n"
+"         Requires a new compartment.\n"
 "      principal: if present, its value converted to a number must be an\n"
 "         integer that fits in 32 bits; use that as the new realm's\n"
 "         principal. Shell principals are toys, meant only for testing; one\n"
@@ -10405,11 +10623,9 @@ JS_FN_HELP("createUserArrayBuffer", CreateUserArrayBuffer, 1, 0,
 "getMaxArgs()",
 "  Return the maximum number of supported args for a call."),
 
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
     JS_FN_HELP("getAbstractModuleSource", GetAbstractModuleSource, 0, 0,
 "getAbstractModuleSource()",
 "  Return the %AbstractModuleSource% intrinsic constructor."),
-#endif
 
     JS_FN_HELP("createIsHTMLDDA", CreateIsHTMLDDA, 0, 0,
 "createIsHTMLDDA()",
@@ -10558,12 +10774,6 @@ JS_FN_HELP("createUserArrayBuffer", CreateUserArrayBuffer, 1, 0,
 "            below it (false). If omitted, this is treated as 'true'."),
 
 #ifndef __wasi__
-    JS_FN_HELP("wasmCompileInSeparateProcess", WasmCompileInSeparateProcess, 1, 0,
-"wasmCompileInSeparateProcess(buffer)",
-"  Compile the given buffer in a separate process, serialize the resulting\n"
-"  wasm::Module into bytes, and deserialize those bytes in the current\n"
-"  process, returning the resulting WebAssembly.Module."),
-
     JS_FN_HELP("wasmTextToBinary", WasmTextToBinary, 1, 0,
 "wasmTextToBinary(str)",
 "  Translates the given text wasm module into its binary encoding."),
@@ -10628,6 +10838,17 @@ static const JSFunctionSpecWithHelp diff_testing_unsafe_functions[] = {
 
 // clang-format off
 static const JSFunctionSpecWithHelp fuzzing_unsafe_functions[] = {
+#ifndef __wasi__
+    // Not fuzzing-safe: this spawns a child process to do the compile and
+    // serialize, and a fuzzing harness can interpose on that child to feed a
+    // tampered serialized module back for deserialization (bug 2043047).
+    JS_FN_HELP("wasmCompileInSeparateProcess", WasmCompileInSeparateProcess, 1, 0,
+"wasmCompileInSeparateProcess(buffer)",
+"  Compile the given buffer in a separate process, serialize the resulting\n"
+"  wasm::Module into bytes, and deserialize those bytes in the current\n"
+"  process, returning the resulting WebAssembly.Module."),
+#endif // __wasi__
+
     JS_FN_HELP("getSelfHostedValue", GetSelfHostedValue, 1, 0,
 "getSelfHostedValue()",
 "  Get a self-hosted value by its name. Note that these values don't get \n"
@@ -10899,6 +11120,9 @@ static ExtraGlobalBindingWithHelp extraGlobalBindingsWithHelp[] = {
 "      Getter with JSJitInfo.slotIndex\n"
 "    FakeDOMObject.prototype.global\n"
 "      Getter/setter with JSJitInfo::AliasEverything\n"
+"    FakeDOMObject.prototype.pendingGlobalProperties\n"
+"      Setting this to N makes the next get define N new global properties,\n"
+"      even though the getter has JSJitInfo::AliasNone\n"
 "    FakeDOMObject.prototype.doFoo()\n"
 "      Method with JSJitInfo\n"
 "    FakeDOMObject.prototype.getObject()\n"
@@ -11282,7 +11506,7 @@ static const JSClassOps global_classOps = {
 static constexpr uint32_t DOM_PROTOTYPE_SLOT = JSCLASS_GLOBAL_SLOT_COUNT;
 static constexpr uint32_t DOM_GLOBAL_SLOTS = 1;
 
-static const JSClass global_class = {
+const JSClass js::shell::ShellGlobalClass = {
     "global",
     JSCLASS_GLOBAL_FLAGS | JSCLASS_GLOBAL_FLAGS_WITH_SLOTS(DOM_GLOBAL_SLOTS),
     &global_classOps,
@@ -11307,7 +11531,7 @@ static bool dom_get_x(JSContext* cx, HandleObject obj, void* self,
                       JSJitGetterCallArgs args) {
   MOZ_ASSERT(JS::GetClass(obj) == GetDomClass());
   MOZ_ASSERT(self == DOM_PRIVATE_VALUE);
-  args.rval().set(JS_NumberValue(double(3.14)));
+  args.rval().setNumber(double(3.14));
   return true;
 }
 
@@ -11354,6 +11578,48 @@ static bool dom_set_global(JSContext* cx, HandleObject obj, void* self,
     return false;
   }
 
+  return true;
+}
+
+// Number of new global properties that the next call to the
+// FakeDOMObject.prototype.pendingGlobalProperties getter will define.
+static mozilla::Atomic<uint32_t> sFakeDOMPendingGlobalProperties(0);
+
+static bool dom_get_pendingGlobalProperties(JSContext* cx, HandleObject obj,
+                                            void* self,
+                                            JSJitGetterCallArgs args) {
+  MOZ_ASSERT(JS::GetClass(obj) == GetDomClass());
+  MOZ_ASSERT(self == DOM_PRIVATE_VALUE);
+
+  // Define new properties on the global, like a Gecko DOM getter that lazily
+  // defines interface constructors while creating a reflector. This may
+  // reallocate the global's dynamic slots.
+  static mozilla::Atomic<uint32_t> counter(0);
+  RootedObject global(cx, cx->global());
+  uint32_t count = sFakeDOMPendingGlobalProperties.exchange(0);
+  for (uint32_t i = 0; i < count; i++) {
+    char name[32];
+    SprintfLiteral(name, "__fakeDOMGlobalProp%u", uint32_t(counter++));
+    if (!JS_DefineProperty(cx, global, name, UndefinedHandleValue, 0)) {
+      return false;
+    }
+  }
+
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool dom_set_pendingGlobalProperties(JSContext* cx, HandleObject obj,
+                                            void* self,
+                                            JSJitSetterCallArgs args) {
+  MOZ_ASSERT(JS::GetClass(obj) == GetDomClass());
+  MOZ_ASSERT(self == DOM_PRIVATE_VALUE);
+
+  if (!args[0].isInt32() || args[0].toInt32() < 0) {
+    JS_ReportErrorASCII(cx, "Expected a non-negative int32");
+    return false;
+  }
+  sFakeDOMPendingGlobalProperties = uint32_t(args[0].toInt32());
   return true;
 }
 
@@ -11455,6 +11721,40 @@ static const JSJitInfo dom_global_getterinfo = {
     0                           /* slotIndex */
 };
 
+// Note: an AliasNone getter that may define properties on the global,
+// to mimic lazily initialized DOM constructors.
+static const JSJitInfo dom_pendingGlobalProperties_getterinfo = {
+    {(JSJitGetterOp)dom_get_pendingGlobalProperties},
+    {0}, /* protoID */
+    {0}, /* depth */
+    JSJitInfo::Getter,
+    JSJitInfo::AliasNone, /* aliasSet */
+    JSVAL_TYPE_UNDEFINED, /* returnType */
+    false,                /* isInfallible. False in setters. */
+    false,                /* isMovable */
+    false,                /* isEliminatable */
+    false,                /* isAlwaysInSlot */
+    false,                /* isLazilyCachedInSlot */
+    false,                /* isTypedMethod */
+    0                     /* slotIndex */
+};
+
+static const JSJitInfo dom_pendingGlobalProperties_setterinfo = {
+    {(JSJitGetterOp)dom_set_pendingGlobalProperties},
+    {0}, /* protoID */
+    {0}, /* depth */
+    JSJitInfo::Setter,
+    JSJitInfo::AliasEverything, /* aliasSet */
+    JSVAL_TYPE_UNKNOWN,         /* returnType */
+    false,                      /* isInfallible. False in setters. */
+    false,                      /* isMovable. */
+    false,                      /* isEliminatable. */
+    false,                      /* isAlwaysInSlot */
+    false,                      /* isLazilyCachedInSlot */
+    false,                      /* isTypedMethod */
+    0                           /* slotIndex */
+};
+
 static const JSJitInfo dom_global_setterinfo = {
     {(JSJitGetterOp)dom_set_global},
     {0}, /* protoID */
@@ -11512,6 +11812,10 @@ static const JSPropertySpec dom_props[] = {
     JSPropertySpec::nativeAccessors("global", JSPROP_ENUMERATE,
                                     dom_genericGetter, &dom_global_getterinfo,
                                     dom_genericSetter, &dom_global_setterinfo),
+    JSPropertySpec::nativeAccessors(
+        "pendingGlobalProperties", JSPROP_ENUMERATE, dom_genericGetter,
+        &dom_pendingGlobalProperties_getterinfo, dom_genericSetter,
+        &dom_pendingGlobalProperties_setterinfo),
     JS_PS_END,
 };
 
@@ -11549,7 +11853,7 @@ static bool dom_genericGetter(JSContext* cx, unsigned argc, JS::Value* vp) {
 
   RootedObject obj(cx, &args.thisv().toObject());
   if (JS::GetClass(obj) != &dom_class) {
-    args.rval().set(UndefinedValue());
+    args.rval().setUndefined();
     return true;
   }
 
@@ -11571,7 +11875,7 @@ static bool dom_genericSetter(JSContext* cx, unsigned argc, JS::Value* vp) {
 
   RootedObject obj(cx, &args.thisv().toObject());
   if (JS::GetClass(obj) != &dom_class) {
-    args.rval().set(UndefinedValue());
+    args.rval().setUndefined();
     return true;
   }
 
@@ -11583,7 +11887,7 @@ static bool dom_genericSetter(JSContext* cx, unsigned argc, JS::Value* vp) {
   if (!setter(cx, obj, val.toPrivate(), JSJitSetterCallArgs(args))) {
     return false;
   }
-  args.rval().set(UndefinedValue());
+  args.rval().setUndefined();
   return true;
 }
 
@@ -11597,7 +11901,7 @@ static bool dom_genericMethod(JSContext* cx, unsigned argc, JS::Value* vp) {
 
   RootedObject obj(cx, &args.thisv().toObject());
   if (JS::GetClass(obj) != &dom_class) {
-    args.rval().set(UndefinedValue());
+    args.rval().setUndefined();
     return true;
   }
 
@@ -11683,19 +11987,129 @@ static const JSPropertySpec TestingProperties[] = {
     JS_PS_END,
 };
 
-static JSObject* NewGlobalObject(JSContext* cx, JS::RealmOptions& options,
-                                 JSPrincipals* principals, ShellGlobalKind kind,
-                                 bool immutablePrototype,
-                                 JS::HandleObject existingWindowProxy) {
+static bool DefineStringInterruptCallbackGlobalFunctions(JSContext* cx,
+                                                         HandleObject global) {
+  RootedObject scratch(cx, JS_NewPlainObject(cx));
+  if (!scratch) {
+    return false;
+  }
+  if (!JS_DefineFunctionsWithHelp(cx, scratch, shell_functions) ||
+      !js::DefineTestingFunctions(cx, scratch, fuzzingSafe,
+                                  disableOOMFunctions)) {
+    return false;
+  }
+
+  static const char* const allowedProperties[] = {
+      "print",
+      "printErr",
+      "interruptIf",
+      "gc",
+      "minorgc",
+      "maybegc",
+      "gcparam",
+      "finishBackgroundFree",
+      "relazifyFunctions",
+      "gczeal",
+      "unsetgczeal",
+      "schedulegc",
+      "selectforgc",
+      "gcstate",
+      "schedulezone",
+      "startgc",
+      "finishgc",
+      "gcslice",
+      "abortgc",
+      "backtrace",
+      "enableGeckoProfiling",
+      "enableGeckoProfilingWithSlowAssertions",
+      "disableGeckoProfiling",
+      "readGeckoProfilingStack",
+      "readGeckoInterpProfilingStack",
+  };
+
+  RootedValue value(cx);
+  for (const char* name : allowedProperties) {
+    bool found;
+    if (!JS_HasProperty(cx, scratch, name, &found)) {
+      return false;
+    }
+    if (!found) {
+      continue;
+    }
+    if (!JS_GetProperty(cx, scratch, name, &value)) {
+      return false;
+    }
+    if (!JS_DefineProperty(cx, global, name, value, 0)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+static JSObject* NewStringInterruptCallbackGlobal(JSContext* cx) {
+  JS::RealmOptions options;
+  SetStandardRealmOptions(cx, options);
+  options.creationOptions().setInvisibleToDebugger(true);
+
   RootedObject glob(cx,
-                    JS_NewGlobalObject(cx, &global_class, principals,
+                    JS_NewGlobalObject(cx, &ShellGlobalClass, nullptr,
                                        JS::DontFireOnNewGlobalHook, options));
   if (!glob) {
     return nullptr;
   }
 
+  JSAutoRealm ar(cx, glob);
+  RootedObject proxy(cx, NewShellWindowProxy(cx, glob));
+  if (!proxy) {
+    return nullptr;
+  }
+  js::SetWindowProxy(cx, glob, proxy);
+#ifndef LAZY_STANDARD_CLASSES
+  if (!JS::InitRealmStandardClasses(cx)) {
+    return nullptr;
+  }
+#endif
+  bool succeeded;
+  if (!JS_SetImmutablePrototype(cx, glob, &succeeded)) {
+    return nullptr;
+  }
+  MOZ_ASSERT(succeeded);
+  if (!DefineStringInterruptCallbackGlobalFunctions(cx, glob)) {
+    return nullptr;
+  }
+  return glob;
+}
+
+static JSObject* NewGlobalObject(JSContext* cx, JS::RealmOptions& options,
+                                 JSPrincipals* principals, ShellGlobalKind kind,
+                                 bool immutablePrototype,
+                                 JS::HandleObject existingWindowProxy,
+                                 bool securityWrappers) {
+  RootedObject glob(cx,
+                    JS_NewGlobalObject(cx, &ShellGlobalClass, principals,
+                                       JS::DontFireOnNewGlobalHook, options));
+  if (!glob) {
+    return nullptr;
+  }
+
+  if (existingWindowProxy &&
+      JS::GetCompartment(existingWindowProxy) != JS::GetCompartment(glob) &&
+      !AllowNewWrapper(JS::GetCompartment(existingWindowProxy), glob)) {
+    JS_ReportErrorASCII(cx, "Cannot transplant into nuked compartment");
+    return nullptr;
+  }
+
   {
     JSAutoRealm ar(cx, glob);
+
+    if (securityWrappers) {
+      ShellCompartmentPrivate* priv = EnsureShellCompartmentPrivate(cx);
+      if (!priv) {
+        return nullptr;
+      }
+      priv->useSecurityWrappers = true;
+    }
 
     if (kind == ShellGlobalKind::WindowProxy) {
       RootedObject proxy(cx, NewShellWindowProxy(cx, glob));
@@ -11742,10 +12156,10 @@ static JSObject* NewGlobalObject(JSContext* cx, JS::RealmOptions& options,
     if (!JS_InitReflectParse(cx, glob)) {
       return nullptr;
     }
-    if (!GetShellContext(cx)->disableDebuggerForNewGlobal) {
-      if (!JS_DefineDebuggerObject(cx, glob)) {
-        return nullptr;
-      }
+    // With --fuzzing-safe the Debugger API is only available through the debug
+    // session module. See the SMDOC comment in DebugSession.cpp.
+    if (!fuzzingSafe && !JS_DefineDebuggerObject(cx, glob)) {
+      return nullptr;
     }
     if (!JS_DefineFunctionsWithHelp(cx, glob, shell_functions) ||
         !JS_DefineProfilingFunctions(cx, glob)) {
@@ -12059,7 +12473,6 @@ auto minVal(T a, Ts... args) {
 static void SetWorkerContextOptions(JSContext* cx) {
   // Copy option values from the main thread.
   JS::ContextOptionsRef(cx)
-      .setAsmJS(enableAsmJS)
       .setWasm(enableWasm)
       .setWasmBaseline(enableWasmBaseline)
       .setWasmIon(enableWasmOptimizing)
@@ -12219,8 +12632,7 @@ ShellContext::~ShellContext() {
   if (cx_) {
     JS_SetContextPrivate(cx_, nullptr);
     JS::SetHostCleanupFinalizationRegistryCallback(cx_, nullptr, nullptr);
-    JS_SetGrayGCRootsTracer(cx_, nullptr, nullptr);
-    JS_RemoveExtraGCRootsTracer(cx_, TraceBlackRoots, nullptr);
+    ClearShellCompartmentPrivates(cx_);
   }
   MOZ_ASSERT(offThreadJobs.empty());
 }
@@ -12310,7 +12722,9 @@ static int Shell(JSContext* cx, OptionParser* op) {
     // Only if there's no other error, report unhandled rejections.
     if (!result && !sc->exitCode) {
       AutoReportException are(cx);
-      if (!ReportUnhandledRejections(cx)) {
+      if (sc->pendingRootModuleEvaluations > 0) {
+        JS_ReportErrorASCII(cx, "Module evaluation not completed");
+      } else if (!ReportUnhandledRejections(cx)) {
         FILE* fp = ErrorFilePointer();
         fputs("Error while printing unhandled rejection\n", fp);
       }
@@ -12513,6 +12927,12 @@ static bool SetGCParameterFromArg(JSContext* cx, char* arg) {
     return false;
   }
 
+  // Some Params are not yet fuzzing safe and so we silently skip changing said
+  // parameters.
+  if (fuzzingSafe && !IsGCParameterFuzzingSafe(key)) {
+    return true;
+  }
+
   uint32_t paramValue = uint32_t(value);
   if (value == ULONG_MAX || value != paramValue ||
       !cx->runtime()->gc.setParameter(cx, key, paramValue)) {
@@ -12635,6 +13055,8 @@ int main(int argc, char** argv) {
 
   JS_SetTrustedPrincipals(cx, &ShellPrincipals::fullyTrusted);
   JS_SetSecurityCallbacks(cx, &ShellPrincipals::securityCallbacks);
+
+  JS_SetWrapObjectCallbacks(cx, &ShellWrapObjectCallbacks);
 
   JS_AddInterruptCallback(cx, ShellInterruptCallback);
 
@@ -12792,7 +13214,6 @@ bool InitOptionParser(OptionParser& op) {
                        -1) ||
       !op.addBoolOption('\0', "only-inline-selfhosted",
                         "Only inline selfhosted functions") ||
-      !op.addBoolOption('\0', "asmjs", "Enable asm.js compilation") ||
       !op.addStringOption(
           '\0', "wasm-compiler", "[option]",
           "Choose to enable a subset of the wasm compilers, valid options are "
@@ -12805,6 +13226,9 @@ bool InitOptionParser(OptionParser& op) {
       !op.addBoolOption('\0', "test-wasm-await-tier2",
                         "Forcibly activate tiering and block "
                         "instantiation on completion of tier2") ||
+      !op.addBoolOption('\0', "disable-main-thread-wasm-denormals",
+                        "Disable denormals (FTZ+DAZ) for wasm execution on "
+                        "the main thread, to emulate WebAudio worklets") ||
       !op.addBoolOption('\0', "no-native-regexp",
                         "Disable native regexp compilation") ||
       !op.addIntOption(
@@ -12912,6 +13336,9 @@ bool InitOptionParser(OptionParser& op) {
           "On-Stack Replacement (default: on, off to disable)") ||
       !op.addBoolOption('\0', "disable-bailout-loop-check",
                         "Turn off bailout loop check") ||
+      !op.addStringOption(
+          '\0', "canonicalize-nan-at-uses", "on/off",
+          "Canonicalize NaN values at uses (default: off, on to enable") ||
       !op.addBoolOption('\0', "enable-ic-frame-pointers",
                         "Use frame pointers in all IC stubs") ||
       !op.addBoolOption('\0', "scalar-replace-arguments",
@@ -12945,9 +13372,6 @@ bool InitOptionParser(OptionParser& op) {
       !op.addStringOption('\0', "ion-parallel-compile", "on/off",
                           "--ion-parallel compile is deprecated. Use "
                           "--ion-offthread-compile.") ||
-      !op.addBoolOption('\0', "disable-main-thread-denormals",
-                        "Disable Denormals on the main thread only, to "
-                        "emulate WebAudio worklets.") ||
       !op.addStringOption('\0', "object-keys-scalar-replacement", "on/off",
                           "Replace Object.keys with a NativeIterators "
                           "(default: on)") ||
@@ -13024,7 +13448,7 @@ bool InitOptionParser(OptionParser& op) {
           '\0', "no-sse42",
           "Pretend CPU does not support SSE4.2 instructions "
           "to test JIT codegen (no-op on platforms other than x86 and x64).") ||
-#ifdef ENABLE_WASM_AVX
+#ifdef ENABLE_JIT_AVX
       !op.addBoolOption('\0', "enable-avx",
                         "No-op. AVX is enabled by default, if available.") ||
       !op.addBoolOption(
@@ -13119,6 +13543,13 @@ bool InitOptionParser(OptionParser& op) {
                        "Stop the MIPS simulator after the given "
                        "NUMBER of instructions.",
                        -1) ||
+#ifdef JS_CODEGEN_LOONG64
+      !op.addStringOption(
+          '\0', "loong64-isa", "[isa]",
+          "Specify the LoongArch code generation ISA (\"la64v1.0\" or "
+          "\"la64v1.1\").") ||
+#endif
+#if defined(JS_SIMULATOR_LOONG64)
       !op.addBoolOption('\0', "loong64-sim-icache-checks",
                         "Enable icache flush checks in the LoongArch64 "
                         "simulator.") ||
@@ -13126,9 +13557,15 @@ bool InitOptionParser(OptionParser& op) {
                        "Stop the LoongArch64 simulator after the given "
                        "NUMBER of instructions.",
                        -1) ||
+#endif
 #ifdef JS_CODEGEN_RISCV64
       !op.addBoolOption('\0', "riscv-debug",
                         "Print riscv debugging messages.") ||
+      !op.addStringOption(
+          '\0', "riscv-ext", "[features]",
+          "Specify RISCV code generation features. Starts with ISA (\"rv64g\") "
+          "or profile (\"rva20u64\", \"rva22u64\", \"rva23u64\"), followed by "
+          "extensions separated with '_'.") ||
 #endif
 #ifdef JS_SIMULATOR_RISCV64
       !op.addBoolOption('\0', "riscv-sim-trace",
@@ -13214,12 +13651,9 @@ bool InitOptionParser(OptionParser& op) {
       !op.addBoolOption('\0', "enable-joint-iteration",
                         "Enable Joint Iteration") ||
       !op.addBoolOption('\0', "enable-atomics-pause", "Enable Atomics pause") ||
-      !op.addBoolOption('\0', "enable-explicit-resource-management",
-                        "Enable Explicit Resource Management") ||
-      !op.addBoolOption('\0', "disable-explicit-resource-management",
-                        "Disable Explicit Resource Management") ||
-      !op.addBoolOption('\0', "enable-temporal", "Enable Temporal") ||
       !op.addBoolOption('\0', "enable-import-bytes", "Enable import bytes") ||
+      !op.addBoolOption('\0', "enable-export-star-default",
+                        "Include default in export * declarations") ||
       !op.addBoolOption('\0', "enable-import-text", "Enable import text") ||
       !op.addBoolOption('\0', "enable-promise-allkeyed",
                         "Enable Promise.allKeyed") ||
@@ -13239,8 +13673,12 @@ bool InitOptionParser(OptionParser& op) {
           "Support <module source> specifier for test262 tests") ||
       !op.addBoolOption('\0', "enable-legacy-regexp",
                         "Enable Legacy RegExp features") ||
+      !op.addBoolOption('\0', "enable-regexp-buffer-boundaries",
+                        "Enable RegExp Buffer Boundaries") ||
       !op.addBoolOption('\0', "enable-wasm-esm-integration",
-                        "Enable wasm/esm integration")) {
+                        "Enable wasm/esm integration") ||
+      !op.addBoolOption('\0', "enable-defer-import-eval",
+                        "Enable Deferred Import Evaluation")) {
     return false;
   }
 
@@ -13261,6 +13699,8 @@ bool SetGlobalOptionsPreJSInit(const OptionParser& op) {
     fuzzingSafe =
         (getenv("MOZ_FUZZING_SAFE") && getenv("MOZ_FUZZING_SAFE")[0] != '0');
   }
+  JS::Prefs::setFuzzingSafe(fuzzingSafe);
+  JS::Prefs::setReportIgnoredFuzzingUnsafePrefs(true);
 
   if (op.getBoolOption("strict-benchmark-mode")) {
     sBenchmarkMode = BenchmarkMode::Strict;
@@ -13302,9 +13742,23 @@ bool SetGlobalOptionsPreJSInit(const OptionParser& op) {
   if (op.getBoolOption("enable-joint-iteration")) {
     JS::Prefs::setAtStartup_experimental_joint_iteration(true);
   }
-
   if (op.getBoolOption("enable-legacy-regexp")) {
-    JS::Prefs::set_experimental_legacy_regexp(true);
+    JS::Prefs::setAtStartup_experimental_legacy_regexp(true);
+  }
+  if (op.getBoolOption("enable-import-text")) {
+    JS::Prefs::set_experimental_import_text(true);
+  }
+  if (op.getBoolOption("enable-intl-locale-info")) {
+    JS::Prefs::setAtStartup_experimental_intl_locale_info(true);
+  }
+  if (op.getBoolOption("enable-iterator-includes")) {
+    JS::Prefs::setAtStartup_experimental_iterator_includes(true);
+  }
+  if (op.getBoolOption("enable-iterator-join")) {
+    JS::Prefs::setAtStartup_experimental_iterator_join(true);
+  }
+  if (op.getBoolOption("enable-iterator-chunking")) {
+    JS::Prefs::setAtStartup_experimental_iterator_chunking(true);
   }
 #ifdef NIGHTLY_BUILD
   if (op.getBoolOption("enable-async-iterator-helpers")) {
@@ -13322,32 +13776,25 @@ bool SetGlobalOptionsPreJSInit(const OptionParser& op) {
   if (op.getBoolOption("enable-import-bytes")) {
     JS::Prefs::setAtStartup_experimental_import_bytes(true);
   }
-  if (op.getBoolOption("enable-import-text")) {
-    JS::Prefs::set_experimental_import_text(true);
+  if (op.getBoolOption("enable-export-star-default")) {
+    JS::Prefs::setAtStartup_experimental_export_star_default(true);
   }
   if (op.getBoolOption("enable-promise-allkeyed")) {
     JS::Prefs::setAtStartup_experimental_promise_allkeyed(true);
   }
-  if (op.getBoolOption("enable-iterator-chunking")) {
-    JS::Prefs::setAtStartup_experimental_iterator_chunking(true);
-  }
-  if (op.getBoolOption("enable-iterator-join")) {
-    JS::Prefs::setAtStartup_experimental_iterator_join(true);
-  }
-  if (op.getBoolOption("enable-iterator-includes")) {
-    JS::Prefs::setAtStartup_experimental_iterator_includes(true);
-  }
   if (op.getBoolOption("enable-error-stack-trace-limit")) {
     JS::Prefs::setAtStartup_experimental_error_stack_trace_limit(true);
-  }
-  if (op.getBoolOption("enable-intl-locale-info")) {
-    JS::Prefs::setAtStartup_experimental_intl_locale_info(true);
   }
   if (op.getBoolOption("enable-wasm-esm-integration")) {
     JS::Prefs::set_experimental_wasm_esm_integration(true);
   }
+  if (op.getBoolOption("enable-regexp-buffer-boundaries")) {
+    JS::Prefs::setAtStartup_experimental_regexp_buffer_boundaries(true);
+  }
+  if (op.getBoolOption("enable-defer-import-eval")) {
+    JS::Prefs::setAtStartup_experimental_defer_import_eval(true);
+  }
 #endif
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
   if (op.getBoolOption("enable-source-phase-imports")) {
     JS::Prefs::set_experimental_source_phase_imports(true);
   }
@@ -13356,20 +13803,6 @@ bool SetGlobalOptionsPreJSInit(const OptionParser& op) {
         setAtStartup_experimental_source_phase_imports_test262_module_source(
             true);
   }
-#endif
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
-  if (op.getBoolOption("enable-explicit-resource-management")) {
-    JS::Prefs::set_experimental_explicit_resource_management(true);
-  }
-  if (op.getBoolOption("disable-explicit-resource-management")) {
-    JS::Prefs::set_experimental_explicit_resource_management(false);
-  }
-#endif
-#ifdef JS_HAS_INTL_API
-  if (op.getBoolOption("enable-temporal")) {
-    JS::Prefs::setAtStartup_experimental_temporal(true);
-  }
-#endif
   JS::Prefs::setAtStartup_experimental_weakrefs_expose_cleanupSome(true);
 
   if (op.getBoolOption("disable-property-error-message-fix")) {
@@ -13497,6 +13930,16 @@ bool SetGlobalOptionsPreJSInit(const OptionParser& op) {
     jit::ARM64Flags::DisableCPUFeatures(cssc);
   }
 #endif
+#if defined(JS_CODEGEN_LOONG64)
+  if (const char* str = op.getStringOption("loong64-isa")) {
+    jit::SetLOONG64ISAString(str);
+  }
+#endif
+#if defined(JS_CODEGEN_RISCV64)
+  if (const char* str = op.getStringOption("riscv-ext")) {
+    jit::SetRISCV64ExtensionsString(str);
+  }
+#endif
 #ifndef __wasi__
   if (op.getBoolOption("disable-wasm-huge-memory")) {
     JS::Prefs::setAtStartup_wasm_disable_huge_memory(true);
@@ -13553,19 +13996,29 @@ bool SetGlobalOptionsPostJSInit(const OptionParser& op) {
   }
 
   if (const char* xdr = op.getStringOption("selfhosted-xdr-path")) {
-    shell::selfHostedXDRPath = xdr;
+    if (fuzzingSafe) {
+      fprintf(stderr,
+              "Warning: ignoring --selfhosted-xdr-path with --fuzzing-safe\n");
+    } else {
+      shell::selfHostedXDRPath = xdr;
+    }
   }
   if (const char* opt = op.getStringOption("selfhosted-xdr-mode")) {
-    if (strcmp(opt, "encode") == 0) {
-      shell::encodeSelfHostedCode = true;
-    } else if (strcmp(opt, "decode") == 0) {
-      shell::encodeSelfHostedCode = false;
-    } else if (strcmp(opt, "off") == 0) {
-      shell::selfHostedXDRPath = nullptr;
+    if (fuzzingSafe) {
+      fprintf(stderr,
+              "Warning: ignoring --selfhosted-xdr-mode with --fuzzing-safe\n");
     } else {
-      MOZ_CRASH(
-          "invalid option value for --selfhosted-xdr-mode, must be "
-          "encode/decode");
+      if (strcmp(opt, "encode") == 0) {
+        shell::encodeSelfHostedCode = true;
+      } else if (strcmp(opt, "decode") == 0) {
+        shell::encodeSelfHostedCode = false;
+      } else if (strcmp(opt, "off") == 0) {
+        shell::selfHostedXDRPath = nullptr;
+      } else {
+        MOZ_CRASH(
+            "invalid option value for --selfhosted-xdr-mode, must be "
+            "encode/decode");
+      }
     }
   }
 
@@ -13656,8 +14109,6 @@ bool SetContextOptions(JSContext* cx, const OptionParser& op) {
 }
 
 bool SetContextWasmOptions(JSContext* cx, const OptionParser& op) {
-  enableAsmJS = op.getBoolOption("asmjs");
-
   enableWasm = true;
   enableWasmBaseline = true;
   enableWasmOptimizing = true;
@@ -13665,25 +14116,18 @@ bool SetContextWasmOptions(JSContext* cx, const OptionParser& op) {
   if (const char* str = op.getStringOption("wasm-compiler")) {
     if (strcmp(str, "none") == 0) {
       enableWasm = false;
-      // Disable asm.js -- no wasm compilers available.
-      enableAsmJS = false;
     } else if (strcmp(str, "baseline") == 0) {
       MOZ_ASSERT(enableWasmBaseline);
       enableWasmOptimizing = false;
     } else if (strcmp(str, "optimizing") == 0 ||
-               strcmp(str, "optimized") == 0) {
+               strcmp(str, "optimized") == 0 || strcmp(str, "ion") == 0) {
       enableWasmBaseline = false;
       MOZ_ASSERT(enableWasmOptimizing);
     } else if (strcmp(str, "baseline+optimizing") == 0 ||
-               strcmp(str, "baseline+optimized") == 0) {
+               strcmp(str, "baseline+optimized") == 0 ||
+               strcmp(str, "baseline+ion") == 0) {
       MOZ_ASSERT(enableWasmBaseline);
       MOZ_ASSERT(enableWasmOptimizing);
-    } else if (strcmp(str, "ion") == 0) {
-      enableWasmBaseline = false;
-      enableWasmOptimizing = true;
-    } else if (strcmp(str, "baseline+ion") == 0) {
-      MOZ_ASSERT(enableWasmBaseline);
-      enableWasmOptimizing = true;
     } else {
       return OptionFailure("wasm-compiler", str);
     }
@@ -13692,12 +14136,14 @@ bool SetContextWasmOptions(JSContext* cx, const OptionParser& op) {
   enableTestWasmAwaitTier2 = op.getBoolOption("test-wasm-await-tier2");
 
   JS::ContextOptionsRef(cx)
-      .setAsmJS(enableAsmJS)
       .setWasm(enableWasm)
       .setWasmForTrustedPrinciples(enableWasm)
       .setWasmBaseline(enableWasmBaseline)
       .setWasmIon(enableWasmOptimizing)
       .setTestWasmAwaitTier2(enableTestWasmAwaitTier2);
+  if (op.getBoolOption("disable-main-thread-wasm-denormals")) {
+    JS::ContextOptionsRef(cx).setWasmDisablesDenormals();
+  }
 
 #ifndef __wasi__
   // Also the following are to be propagated.
@@ -13966,35 +14412,6 @@ bool SetContextJITOptions(JSContext* cx, const OptionParser& op) {
     }
   }
 
-  if (op.getBoolOption("disable-main-thread-denormals")) {
-    // This is a simplified version of WebAudio code, which is good enough for
-    // fuzzing purposes.
-    //
-    // See dom/media/webaudio/blink/DenormalDisabler.h#124
-#if defined(__GNUC__) && defined(__SSE__) && defined(__x86_64__)
-    int savedCSR;
-    asm volatile("stmxcsr %0" : "=m"(savedCSR));
-    int newCSR = savedCSR | 0x8040;
-    asm volatile("ldmxcsr %0" : : "m"(newCSR));
-#elif defined(__arm__)
-    int savedCSR;
-    asm volatile("vmrs %[result], FPSCR" : [result] "=r"(savedCSR));
-    // Bit 24 is the flush-to-zero mode control bit. Setting it to 1 flushes
-    // denormals to 0.
-    int newCSR = savedCSR | (1 << 24);
-    asm volatile("vmsr FPSCR, %[src]" : : [src] "r"(newCSR));
-#elif defined(__aarch64__)
-    int savedCSR;
-    asm volatile("mrs %x[result], FPCR" : [result] "=r"(savedCSR));
-    // Bit 24 is the flush-to-zero mode control bit. Setting it to 1 flushes
-    // denormals to 0.
-    int newCSR = savedCSR | (1 << 24);
-    asm volatile("msr FPCR, %x[src]" : : [src] "r"(newCSR));
-#else
-    // Do nothing on other architecture.
-#endif
-  }
-
   if (const char* str = op.getStringOption("object-keys-scalar-replacement")) {
     if (strcmp(str, "on") == 0) {
       jit::JitOptions.disableObjectKeysScalarReplacement = false;
@@ -14178,6 +14595,16 @@ bool SetContextJITOptions(JSContext* cx, const OptionParser& op) {
 
   if (op.getBoolOption("disable-bailout-loop-check")) {
     jit::JitOptions.disableBailoutLoopCheck = true;
+  }
+
+  if (const char* str = op.getStringOption("canonicalize-nan-at-uses")) {
+    if (strcmp(str, "on") == 0) {
+      jit::JitOptions.disableCanonicalizeNaNAtUses = false;
+    } else if (strcmp(str, "off") == 0) {
+      jit::JitOptions.disableCanonicalizeNaNAtUses = true;
+    } else {
+      return OptionFailure("canonicalize-nan-at-uses", str);
+    }
   }
 
   if (op.getBoolOption("only-inline-selfhosted")) {

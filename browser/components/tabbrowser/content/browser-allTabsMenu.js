@@ -7,6 +7,7 @@ ChromeUtils.defineESModuleGetters(this, {
   GroupsPanel: "moz-src:///browser/components/tabbrowser/GroupsList.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   TabsPanel: "moz-src:///browser/components/tabbrowser/TabsList.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
 });
 
 var gTabsPanel = {
@@ -56,7 +57,7 @@ var gTabsPanel = {
     this.hiddenAudioTabsPopup = new TabsPanel({
       view: this.allTabsView,
       containerNode: this.hiddenAudioTabs,
-      filterFn: tab => tab.soundPlaying,
+      filterFn: tab => tab.soundPlaying || tab.muted,
       onlyHiddenTabs: true,
     });
     this.allTabsPanel = new TabsPanel({
@@ -86,20 +87,38 @@ var gTabsPanel = {
         !containersEnabled;
 
       const hasHiddenTabs = this.hasHiddenTabsExcludingFxView();
-      document.getElementById("allTabsMenu-hiddenTabsButton").hidden =
-        !hasHiddenTabs;
-      document.getElementById("allTabsMenu-hiddenTabsSeparator").hidden =
-        !hasHiddenTabs;
+      const hiddenTabsButton = document.getElementById(
+        "allTabsMenu-hiddenTabsButton"
+      );
+      const hiddenTabsSeparator = document.getElementById(
+        "allTabsMenu-hiddenTabsSeparator"
+      );
+      hiddenTabsButton.hidden = !hasHiddenTabs;
+
+      // Hidden tabs normally sit at the bottom of the list, but are bumped to
+      // the top if any of them are playing audio.
+      const hasHiddenAudioTabs = this.hiddenAudioTabs.hasChildNodes();
+      this.hiddenAudioTabs.hidden = !hasHiddenAudioTabs;
+      hiddenTabsSeparator.hidden = !hasHiddenAudioTabs;
+      if (hasHiddenAudioTabs) {
+        this.allTabsViewTabs.prepend(
+          hiddenTabsButton,
+          this.hiddenAudioTabs,
+          hiddenTabsSeparator
+        );
+      } else {
+        this.allTabsViewTabs.append(
+          hiddenTabsButton,
+          this.hiddenAudioTabs,
+          hiddenTabsSeparator
+        );
+      }
 
       let closeDuplicateTabsItem = document.getElementById(
         "allTabsMenu-closeDuplicateTabs"
       );
-      closeDuplicateTabsItem.disabled =
+      closeDuplicateTabsItem.hidden =
         !gBrowser.getAllDuplicateTabsToClose().length;
-
-      let syncedTabs = document.getElementById("allTabsMenu-syncedTabs");
-      syncedTabs.hidden =
-        !PlacesUIUtils.shouldShowTabsFromOtherComputersMenuitem();
     });
 
     this.allTabsView.addEventListener("ViewShown", () =>
@@ -128,9 +147,8 @@ var gTabsPanel = {
         case "allTabsMenu-hiddenTabsButton":
           PanelUI.showSubView(this.kElements.hiddenTabsView, target);
           break;
-        case "allTabsMenu-syncedTabs":
-          Glean.browserUiInteraction.listAllTabsAction.tabs_from_devices.add(1);
-          SidebarController.show("viewTabsSidebar");
+        case "allTabsMenu-viewAllTabs":
+          FirefoxViewHandler.openTab("opentabs");
           break;
         case "allTabsMenu-groupsViewShowMore":
           PanelUI.showSubView(this.kElements.groupsSubView, target);
@@ -147,11 +165,10 @@ var gTabsPanel = {
       ContextualIdentityService.getPublicIdentities().forEach(identity => {
         let menuitem = document.createXULElement("toolbarbutton");
         menuitem.setAttribute("class", "subviewbutton subviewbutton-iconic");
-        if (identity.name) {
-          menuitem.setAttribute("label", identity.name);
-        } else {
-          document.l10n.setAttributes(menuitem, identity.l10nId);
-        }
+        menuitem.setAttribute(
+          "label",
+          ContextualIdentityService.getUserContextLabel(identity.userContextId)
+        );
         // The styles depend on this.
         menuitem.setAttribute("usercontextid", identity.userContextId);
         // The command handler depends on this.
@@ -160,6 +177,7 @@ var gTabsPanel = {
         menuitem.classList.add("identity-color-" + identity.color);
 
         menuitem.setAttribute("command", "Browser:NewUserContextTab");
+        menuitem.setAttribute("data-container-entrypoint", "all_tabs_menu");
 
         frag.appendChild(menuitem);
         elements.push(menuitem);
@@ -243,7 +261,7 @@ var gTabsPanel = {
   },
 
   searchTabs() {
-    gURLBar.search(UrlbarTokenizer.RESTRICT.OPENPAGE, {
+    gURLBar.search(UrlbarShared.RESTRICT_TOKENS.OPENPAGE, {
       searchModeEntry: "tabmenu",
     });
   },

@@ -6,7 +6,6 @@
 #define ds_LifoAlloc_h
 
 #include "mozilla/Attributes.h"
-#include "mozilla/CheckedArithmetic.h"
 #include "mozilla/MemoryChecking.h"
 #include "mozilla/MemoryReporting.h"
 
@@ -220,10 +219,10 @@ struct CanLifoAlloc<T*> : std::true_type {};
 //   template <> struct CanLifoAlloc<MyType> : std::true_type {};
 //
 template <typename T>
-using lifo_alloc_pointer = typename std::enable_if<
-    js::CanLifoAlloc<typename std::remove_pointer<T>::type>::value ||
-        std::is_trivially_destructible_v<typename std::remove_pointer<T>::type>,
-    T>::type;
+using lifo_alloc_pointer = std::enable_if_t<
+    js::CanLifoAlloc<std::remove_pointer_t<T>>::value ||
+        std::is_trivially_destructible_v<std::remove_pointer_t<T>>,
+    T>;
 
 namespace detail {
 
@@ -233,10 +232,10 @@ class SingleLinkedList;
 template <typename T, typename D = JS::DeletePolicy<T>>
 class SingleLinkedListElement {
   friend class SingleLinkedList<T, D>;
-  js::UniquePtr<T, D> next_;
+  js::UniquePtr<T, D> next_{nullptr};
 
  public:
-  SingleLinkedListElement() : next_(nullptr) {}
+  SingleLinkedListElement() = default;
   ~SingleLinkedListElement() { MOZ_ASSERT(!next_); }
 
   T* next() const { return next_.get(); }
@@ -305,12 +304,7 @@ class SingleLinkedList {
       return *this;
     }
 
-    bool operator!=(const Iterator& other) const {
-      return current_ != other.current_;
-    }
-    bool operator==(const Iterator& other) const {
-      return current_ == other.current_;
-    }
+    bool operator==(const Iterator& other) const = default;
   };
 
   Iterator begin() const { return Iterator(head_.get()); }
@@ -1208,11 +1202,7 @@ class LifoAllocPolicy : public AllocPolicyBase {
     if (MOZ_UNLIKELY(!n)) {
       return nullptr;
     }
-    size_t oldLength;
-    [[maybe_unused]] bool nooverflow =
-        mozilla::SafeMul(oldSize, sizeof(T), &oldLength);
-    MOZ_ASSERT(nooverflow);
-    memcpy(n, p, std::min(oldLength, newSize * sizeof(T)));
+    std::copy_n(p, std::min(oldSize, newSize), n);
     return n;
   }
   template <typename T>

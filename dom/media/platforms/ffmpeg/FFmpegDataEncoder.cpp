@@ -19,7 +19,8 @@ template <>
 AVCodecID GetFFmpegEncoderCodecId<LIBAV_VER>(CodecType aCodec) {
 #if LIBAVCODEC_VERSION_MAJOR >= 58
   if (XRE_IsParentProcess() || XRE_IsContentProcess() ||
-      StaticPrefs::media_use_remote_encoder_video()) {
+      StaticPrefs::media_use_remote_encoder_video_software() ||
+      StaticPrefs::media_use_remote_encoder_video_platform()) {
     if (aCodec == CodecType::VP8) {
       return AV_CODEC_ID_VP8;
     }
@@ -42,7 +43,7 @@ AVCodecID GetFFmpegEncoderCodecId<LIBAV_VER>(CodecType aCodec) {
   }
 
   if (XRE_IsParentProcess() || XRE_IsContentProcess() ||
-      StaticPrefs::media_use_remote_encoder_audio()) {
+      StaticPrefs::media_use_remote_encoder_audio_software()) {
     if (aCodec == CodecType::Opus) {
       return AV_CODEC_ID_OPUS;
     }
@@ -91,12 +92,12 @@ AVCodec* FFmpegDataEncoder<LIBAV_VER>::FindSoftwareEncoder(
       continue;
     }
 
-    FFMPEGV_LOG("Using preferred software codec %s", codec->name);
+    FFMPEGV_LOG("Using preferred software codec {}", codec->name);
     return codec;
   }
 
   if (fallbackCodec) {
-    FFMPEGV_LOG("Using fallback software codec %s", fallbackCodec->name);
+    FFMPEGV_LOG("Using fallback software codec {}", fallbackCodec->name);
   }
   return fallbackCodec;
 #else
@@ -152,12 +153,12 @@ AVCodec* FFmpegDataEncoder<LIBAV_VER>::FindHardwareEncoder(
       continue;
     }
 
-    FFMPEGV_LOG("Using preferred hardware codec %s", codec->name);
+    FFMPEGV_LOG("Using preferred hardware codec {}", codec->name);
     return codec;
   }
 
   if (fallbackCodec) {
-    FFMPEGV_LOG("Using fallback hardware codec %s", fallbackCodec->name);
+    FFMPEGV_LOG("Using fallback hardware codec {}", fallbackCodec->name);
   }
   return fallbackCodec;
 }
@@ -215,7 +216,7 @@ RefPtr<MediaDataEncoder::EncodePromise> FFmpegDataEncoder<LIBAV_VER>::Encode(
     nsTArray<RefPtr<MediaData>>&& aSamples) {
   MOZ_ASSERT(!aSamples.IsEmpty());
 
-  FFMPEG_LOG("Encode: %zu samples", aSamples.Length());
+  FFMPEG_LOG("Encode: {} samples", aSamples.Length());
   return InvokeAsync(mTaskQueue, __func__,
                      [self = RefPtr<FFmpegDataEncoder<LIBAV_VER>>(this),
                       samples = std::move(aSamples)]() mutable {
@@ -245,15 +246,23 @@ RefPtr<ShutdownPromise> FFmpegDataEncoder<LIBAV_VER>::Shutdown() {
 
 RefPtr<GenericPromise> FFmpegDataEncoder<LIBAV_VER>::SetBitrate(
     uint32_t aBitrate) {
-  FFMPEG_LOG("SetBitrate");
-  return GenericPromise::CreateAndReject(NS_ERROR_NOT_IMPLEMENTED, __func__);
+  FFMPEG_LOG("SetBitrate: {}", aBitrate);
+  return InvokeAsync(
+      mTaskQueue, __func__,
+      [self = RefPtr{this}, aBitrate]() -> RefPtr<GenericPromise> {
+        auto changes = MakeRefPtr<EncoderConfigurationChangeList>();
+        changes->Push(BitrateChange(Some(aBitrate)));
+        return self->ProcessReconfigure(changes)->MapErr(
+            self->mTaskQueue, __func__,
+            [](const MediaResult& aError) { return aError.Code(); });
+      });
 }
 
 RefPtr<MediaDataEncoder::EncodePromise> FFmpegDataEncoder<
     LIBAV_VER>::ProcessEncode(nsTArray<RefPtr<MediaData>>&& aSamples) {
   MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
 
-  FFMPEG_LOG("ProcessEncode: %zu samples", aSamples.Length());
+  FFMPEG_LOG("ProcessEncode: {} samples", aSamples.Length());
 
 #if LIBAVCODEC_VERSION_MAJOR < 58
   // TODO(Bug 1868253): implement encode with avcodec_encode_video2().
@@ -265,7 +274,7 @@ RefPtr<MediaDataEncoder::EncodePromise> FFmpegDataEncoder<
     auto rv = EncodeInputWithModernAPIs(sample);
     if (rv.isErr()) {
       MediaResult e = rv.unwrapErr();
-      FFMPEG_LOG("%s", e.Description().get());
+      FFMPEG_LOG("{}", e.Description().get());
       return EncodePromise::CreateAndReject(e, __func__);
     }
     output.AppendElements(rv.unwrap());
@@ -281,7 +290,13 @@ FFmpegDataEncoder<LIBAV_VER>::ProcessReconfigure(
 
   FFMPEG_LOG("ProcessReconfigure");
 
+  if (NS_WARN_IF(!mCodecContext)) {
+    return ReconfigurationPromise::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR,
+                                                   __func__);
+  }
+
   bool ok = true;
+  nsresult rv = NS_ERROR_DOM_MEDIA_FATAL_ERR;
   for (const auto& confChange : aConfigurationChanges->mChanges) {
     // A reconfiguration on the fly succeeds if all changes can be applied
     // successfuly. In case of failure, the encoder will be drained and
@@ -292,18 +307,25 @@ FFmpegDataEncoder<LIBAV_VER>::ProcessReconfigure(
         [&](const DisplayDimensionsChange& aChange) -> bool { return false; },
         [&](const BitrateModeChange& aChange) -> bool { return false; },
         [&](const BitrateChange& aChange) -> bool {
-          // Verified on x264
-          if (!strcmp(mCodecContext->codec->name, "libx264")) {
-            if (aChange.get().isNothing()) {
-              return false;
-            }
-            MOZ_ASSERT(aChange.get().ref() != 0);
-            mConfig.mBitrate = aChange.get().ref();
-            mCodecContext->bit_rate =
-                AssertedCast<FFmpegBitRate>(mConfig.mBitrate);
-            return true;
+          if (aChange.get().isNothing()) {
+            return false;
           }
-          return false;
+          // Verified on x264. mediacodecenc forwards bit_rate changes with
+          // setParameters.
+          bool supported = !strcmp(mCodecContext->codec->name, "libx264");
+#ifdef MOZ_WIDGET_ANDROID
+          supported |= mIsMediaCodec;
+#endif
+          if (!supported) {
+            return false;
+          }
+          if (aChange.get().ref() == 0) {
+            rv = NS_ERROR_INVALID_ARG;
+            return false;
+          }
+          mConfig.mBitrate = SaturatingCast<int32_t>(aChange.get().ref());
+          SetContextBitrate();
+          return true;
         },
         [&](const FramerateChange& aChange) -> bool { return false; },
         [&](const UsageChange& aChange) -> bool { return false; },
@@ -315,7 +337,7 @@ FFmpegDataEncoder<LIBAV_VER>::ProcessReconfigure(
   if (ok) {
     return P::CreateAndResolve(true, __func__);
   }
-  return P::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
+  return P::CreateAndReject(rv, __func__);
 }
 
 RefPtr<MediaDataEncoder::EncodePromise>
@@ -331,7 +353,7 @@ FFmpegDataEncoder<LIBAV_VER>::ProcessDrain() {
   auto rv = DrainWithModernAPIs();
   if (rv.isErr()) {
     MediaResult e = rv.unwrapErr();
-    FFMPEG_LOG("%s", e.Description().get());
+    FFMPEG_LOG("{}", e.Description().get());
     return EncodePromise::CreateAndReject(rv.inspectErr(), __func__);
   }
   return EncodePromise::CreateAndResolve(rv.unwrap(), __func__);
@@ -357,12 +379,12 @@ void FFmpegDataEncoder<LIBAV_VER>::SetContextBitrate() {
     mCodecContext->rc_max_rate = AssertedCast<FFmpegBitRate>(mConfig.mBitrate);
     mCodecContext->rc_min_rate = AssertedCast<FFmpegBitRate>(mConfig.mBitrate);
     mCodecContext->bit_rate = AssertedCast<FFmpegBitRate>(mConfig.mBitrate);
-    FFMPEG_LOG("Encoding in CBR: %d", mConfig.mBitrate);
+    FFMPEG_LOG("Encoding in CBR: {}", mConfig.mBitrate);
   } else {
     mCodecContext->rc_max_rate = AssertedCast<FFmpegBitRate>(mConfig.mBitrate);
     mCodecContext->rc_min_rate = 0;
     mCodecContext->bit_rate = AssertedCast<FFmpegBitRate>(mConfig.mBitrate);
-    FFMPEG_LOG("Encoding in VBR: [%d;%d]", (int)mCodecContext->rc_min_rate,
+    FFMPEG_LOG("Encoding in VBR: [{};{}]", (int)mCodecContext->rc_min_rate,
                (int)mCodecContext->rc_max_rate);
   }
 }
@@ -382,6 +404,9 @@ void FFmpegDataEncoder<LIBAV_VER>::ShutdownInternal() {
 
 Result<AVCodecContext*, MediaResult>
 FFmpegDataEncoder<LIBAV_VER>::AllocateCodecContext(bool aHardware) {
+#ifdef MOZ_WIDGET_ANDROID
+  mIsMediaCodec = aHardware;
+#endif
   AVCodec* codec = nullptr;
   if (aHardware) {
 #ifdef MOZ_USE_HWDECODE
@@ -516,7 +541,7 @@ FFmpegDataEncoder<LIBAV_VER>::EncodeWithModernAPIs() {
     mLib->av_packet_unref(pkt);
     if (r.isErr()) {
       MediaResult e = r.unwrapErr();
-      FFMPEG_LOG("%s", e.Description().get());
+      FFMPEG_LOG("{}", e.Description().get());
       return Err(e);
     }
 
@@ -529,7 +554,7 @@ FFmpegDataEncoder<LIBAV_VER>::EncodeWithModernAPIs() {
     output.AppendElement(std::move(d));
   }
 
-  FFMPEG_LOG("Got %zu encoded data", output.Length());
+  FFMPEG_LOG("Got {} encoded data", output.Length());
   return std::move(output);
 }
 
@@ -589,7 +614,7 @@ FFmpegDataEncoder<LIBAV_VER>::DrainWithModernAPIs() {
     mLib->av_packet_unref(pkt);
     if (r.isErr()) {
       MediaResult e = r.unwrapErr();
-      FFMPEG_LOG("%s", e.Description().get());
+      FFMPEG_LOG("{}", e.Description().get());
       return Err(e);
     }
 
@@ -602,7 +627,7 @@ FFmpegDataEncoder<LIBAV_VER>::DrainWithModernAPIs() {
     output.AppendElement(std::move(d));
   }
 
-  FFMPEG_LOG("Encoding successful, %zu packets", output.Length());
+  FFMPEG_LOG("Encoding successful, {} packets", output.Length());
 
   // TODO: Evaluate a better solution (Bug 1869466)
   // TODO: Only re-create AVCodecContext when avcodec_flush_buffers is
@@ -610,7 +635,7 @@ FFmpegDataEncoder<LIBAV_VER>::DrainWithModernAPIs() {
   ShutdownInternal();
   MediaResult r = InitEncoder();
   if (NS_FAILED(r.Code())) {
-    FFMPEG_LOG("%s", r.Description().get());
+    FFMPEG_LOG("{}", r.Description().get());
     return Err(r);
   }
 

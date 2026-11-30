@@ -2,11 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include <algorithm>
-
 #include "WebSocketChannel.h"
 
-#include "WebSocketConnectionBase.h"
+#include <algorithm>
+
 #include "WebSocketFrame.h"
 #include "WebSocketLog.h"
 #include "mozilla/Atomics.h"
@@ -18,9 +17,9 @@
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticMutex.h"
 #include "mozilla/StaticPrefs_privacy.h"
-#include "mozilla/glean/NetwerkProtocolWebsocketMetrics.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/Utf8.h"
+#include "mozilla/glean/NetwerkProtocolWebsocketMetrics.h"
 #include "mozilla/net/WebSocketEventService.h"
 #include "nsCRT.h"
 #include "nsCharSeparatedTokenizer.h"
@@ -42,7 +41,6 @@
 #include "nsINode.h"
 #include "nsIObserverService.h"
 #include "nsIPrefBranch.h"
-#include "nsIProtocolHandler.h"
 #include "nsIProtocolProxyService.h"
 #include "nsIProxiedChannel.h"
 #include "nsIProxyInfo.h"
@@ -76,11 +74,11 @@ using namespace mozilla::net;
 namespace mozilla::net {
 
 NS_IMPL_ISUPPORTS(WebSocketChannel, nsIWebSocketChannel, nsIHttpUpgradeListener,
-                  nsIRequestObserver, nsIStreamListener, nsIProtocolHandler,
-                  nsIInputStreamCallback, nsIOutputStreamCallback,
-                  nsITimerCallback, nsIDNSListener, nsIProtocolProxyCallback,
-                  nsIInterfaceRequestor, nsIChannelEventSink,
-                  nsIThreadRetargetableRequest, nsIObserver, nsINamed)
+                  nsIRequestObserver, nsIStreamListener, nsIInputStreamCallback,
+                  nsIOutputStreamCallback, nsITimerCallback, nsIDNSListener,
+                  nsIProtocolProxyCallback, nsIInterfaceRequestor,
+                  nsIChannelEventSink, nsIThreadRetargetableRequest,
+                  nsIObserver, nsINamed)
 
 // We implement RFC 6455, which uses Sec-WebSocket-Version: 13 on the wire.
 #define SEC_WEBSOCKET_VERSION "13"
@@ -121,8 +119,12 @@ const uint32_t kWSReconnectMaxDelay = 60 * 1000;
 // to same host/path/port.
 class FailDelay {
  public:
-  FailDelay(nsCString address, nsCString path, int32_t port)
-      : mAddress(std::move(address)), mPath(std::move(path)), mPort(port) {
+  FailDelay(nsCString address, nsCString path, int32_t port,
+            nsCString originSuffix)
+      : mAddress(std::move(address)),
+        mPath(std::move(path)),
+        mPort(port),
+        mOriginSuffix(std::move(originSuffix)) {
     mLastFailure = TimeStamp::Now();
     mNextDelay = kWSReconnectInitialBaseDelay +
                  (rand() % kWSReconnectInitialRandomDelay);
@@ -160,6 +162,7 @@ class FailDelay {
   nsCString mAddress;  // IP address (or hostname if using proxy)
   nsCString mPath;
   int32_t mPort;
+  nsCString mOriginSuffix;
 
  private:
   TimeStamp mLastFailure;  // Time of last failed attempt
@@ -190,18 +193,23 @@ class FailDelayManager {
 
   ~FailDelayManager() { MOZ_COUNT_DTOR(FailDelayManager); }
 
-  void Add(nsCString& address, nsCString& path, int32_t port) {
-    if (mDelaysDisabled) return;
+  void Add(nsCString& address, nsCString& path, int32_t port,
+           nsCString& originSuffix) {
+    if (mDelaysDisabled) {
+      return;
+    }
 
-    UniquePtr<FailDelay> record(new FailDelay(address, path, port));
-    mEntries.AppendElement(std::move(record));
+    mEntries.AppendElement(
+        std::make_unique<FailDelay>(address, path, port, originSuffix));
   }
 
   // Element returned may not be valid after next main thread event: don't keep
   // pointer to it around
   FailDelay* Lookup(nsCString& address, nsCString& path, int32_t port,
-                    uint32_t* outIndex = nullptr) {
-    if (mDelaysDisabled) return nullptr;
+                    nsCString& originSuffix, uint32_t* outIndex = nullptr) {
+    if (mDelaysDisabled) {
+      return nullptr;
+    }
 
     FailDelay* result = nullptr;
     TimeStamp rightNow = TimeStamp::Now();
@@ -211,7 +219,7 @@ class FailDelayManager {
     for (int32_t i = mEntries.Length() - 1; i >= 0; --i) {
       FailDelay* fail = mEntries[i].get();
       if (fail->mAddress.Equals(address) && fail->mPath.Equals(path) &&
-          fail->mPort == port) {
+          fail->mPort == port && fail->mOriginSuffix.Equals(originSuffix)) {
         if (outIndex) *outIndex = i;
         result = fail;
         // break here: removing more entries would mess up *outIndex.
@@ -230,7 +238,8 @@ class FailDelayManager {
   void DelayOrBegin(WebSocketChannel* ws) {
     if (!mDelaysDisabled) {
       uint32_t failIndex = 0;
-      FailDelay* fail = Lookup(ws->mAddress, ws->mPath, ws->mPort, &failIndex);
+      FailDelay* fail = Lookup(ws->mAddress, ws->mPath, ws->mPort,
+                               ws->mOriginSuffix, &failIndex);
 
       if (fail) {
         TimeStamp rightNow = TimeStamp::Now();
@@ -266,14 +275,15 @@ class FailDelayManager {
 
   // Remove() also deletes all expired entries as it iterates: better for
   // battery life than using a periodic timer.
-  void Remove(nsCString& address, nsCString& path, int32_t port) {
+  void Remove(nsCString& address, nsCString& path, int32_t port,
+              nsCString& originSuffix) {
     TimeStamp rightNow = TimeStamp::Now();
 
     // iterate from end, to make deletion indexing easier
     for (int32_t i = mEntries.Length() - 1; i >= 0; --i) {
       FailDelay* entry = mEntries[i].get();
       if ((entry->mAddress.Equals(address) && entry->mPath.Equals(path) &&
-           entry->mPort == port) ||
+           entry->mPort == port && entry->mOriginSuffix.Equals(originSuffix)) ||
           entry->IsExpired(rightNow)) {
         mEntries.RemoveElementAt(i);
       }
@@ -325,13 +335,13 @@ class nsWSAdmissionManager {
     bool hostFound = (sManager->IndexOf(ws->mAddress, ws->mOriginSuffix) >= 0);
 
     uint32_t failIndex = 0;
-    FailDelay* fail = sManager->mFailures.Lookup(ws->mAddress, ws->mPath,
-                                                 ws->mPort, &failIndex);
+    FailDelay* fail = sManager->mFailures.Lookup(
+        ws->mAddress, ws->mPath, ws->mPort, ws->mOriginSuffix, &failIndex);
     bool existingFail = fail != nullptr;
 
     // Always add ourselves to queue, even if we'll connect immediately
-    UniquePtr<nsOpenConn> newdata(
-        new nsOpenConn(ws->mAddress, ws->mOriginSuffix, existingFail, ws));
+    auto newdata = std::make_unique<nsOpenConn>(ws->mAddress, ws->mOriginSuffix,
+                                                existingFail, ws);
 
     // If a connection has not previously failed then prioritize it over
     // connections that have
@@ -374,7 +384,7 @@ class nsWSAdmissionManager {
 
     // Connection succeeded, so stop keeping track of any previous failures
     sManager->mFailures.Remove(aChannel->mAddress, aChannel->mPath,
-                               aChannel->mPort);
+                               aChannel->mPort, aChannel->mOriginSuffix);
 
     // Check for queued connections to same host.
     // Note: still need to check for failures, since next websocket with same
@@ -395,8 +405,9 @@ class nsWSAdmissionManager {
 
     if (NS_FAILED(aReason)) {
       // Have we seen this failure before?
-      FailDelay* knownFailure = sManager->mFailures.Lookup(
-          aChannel->mAddress, aChannel->mPath, aChannel->mPort);
+      FailDelay* knownFailure =
+          sManager->mFailures.Lookup(aChannel->mAddress, aChannel->mPath,
+                                     aChannel->mPort, aChannel->mOriginSuffix);
       if (knownFailure) {
         if (aReason == NS_ERROR_NOT_CONNECTED) {
           // Don't count close() before connection as a network error
@@ -415,7 +426,7 @@ class nsWSAdmissionManager {
              aChannel->mAddress.get(), aChannel->mPath.get(),
              (int)aChannel->mPort, aChannel));
         sManager->mFailures.Add(aChannel->mAddress, aChannel->mPath,
-                                aChannel->mPort);
+                                aChannel->mPort, aChannel->mOriginSuffix);
       }
     }
 
@@ -1134,8 +1145,8 @@ class OutboundMessage {
     }
 
     mDeflated = true;
-    mMsg.as<pString>().mOrigValue = mMsg.as<pString>().mValue;
-    mMsg.as<pString>().mValue = temp;
+    mMsg.as<pString>().mOrigValue = std::move(mMsg.as<pString>().mValue);
+    mMsg.as<pString>().mValue = std::move(temp);
     return true;
   }
 
@@ -1728,7 +1739,8 @@ nsresult WebSocketChannel::ProcessInput(uint8_t* buffer, uint32_t count) {
             finBit, rsvBit1, rsvBit2, rsvBit3, opcode, maskBit, mask, utf8Data);
 
         if (frame) {
-          mService->FrameReceived(mSerial, mInnerWindowID, frame.forget());
+          mService->FrameReceived(mSerial, mInnerWindowID, mHttpChannelId,
+                                  frame.forget());
         }
 
         if (nsCOMPtr<nsIEventTarget> target = GetTargetThread()) {
@@ -1791,7 +1803,8 @@ nsresult WebSocketChannel::ProcessInput(uint8_t* buffer, uint32_t count) {
         if (frame) {
           // We send the frame immediately becuase we want to have it dispatched
           // before the CallOnServerClose.
-          mService->FrameReceived(mSerial, mInnerWindowID, frame.forget());
+          mService->FrameReceived(mSerial, mInnerWindowID, mHttpChannelId,
+                                  frame.forget());
           frame = nullptr;
         }
 
@@ -1835,7 +1848,8 @@ nsresult WebSocketChannel::ProcessInput(uint8_t* buffer, uint32_t count) {
       }
 
       if (frame) {
-        mService->FrameReceived(mSerial, mInnerWindowID, frame.forget());
+        mService->FrameReceived(mSerial, mInnerWindowID, mHttpChannelId,
+                                frame.forget());
       }
     } else if (opcode == nsIWebSocketFrame::OPCODE_BINARY) {
       if (RefPtr<BaseWebSocketChannel::ListenerAndContextContainer> listener =
@@ -1869,7 +1883,8 @@ nsresult WebSocketChannel::ProcessInput(uint8_t* buffer, uint32_t count) {
             mService->CreateFrameIfNeeded(finBit, rsvBit1, rsvBit2, rsvBit3,
                                           opcode, maskBit, mask, binaryData);
         if (frame) {
-          mService->FrameReceived(mSerial, mInnerWindowID, frame.forget());
+          mService->FrameReceived(mSerial, mInnerWindowID, mHttpChannelId,
+                                  frame.forget());
         }
 
         if (nsCOMPtr<nsIEventTarget> target = GetTargetThread()) {
@@ -2003,11 +2018,7 @@ void WebSocketChannel::EnqueueOutgoingMessage(nsDeque<OutboundMessage>& aQueue,
        this, aMsg, msgNames[aMsg->GetMsgType()], aMsg->Length()));
 
   aQueue.Push(aMsg);
-  if (mSocketOut) {
-    OnOutputStreamReady(mSocketOut);
-  } else {
-    DoEnqueueOutgoingMessage();
-  }
+  OnOutputStreamReady(mSocketOut);
 }
 
 uint16_t WebSocketChannel::ResultToCloseCode(nsresult resultCode) {
@@ -2230,7 +2241,8 @@ void WebSocketChannel::PrimeNewOutgoingMessage() {
       mCurrentOut->OrigLength());
 
   if (frame) {
-    mService->FrameSent(mSerial, mInnerWindowID, frame.forget());
+    mService->FrameSent(mSerial, mInnerWindowID, mHttpChannelId,
+                        frame.forget());
   }
 
   if (mask) {
@@ -2340,11 +2352,6 @@ void WebSocketChannel::CleanupConnection() {
     mTransport = nullptr;
   }
 
-  if (mConnection) {
-    mConnection->Close();
-    mConnection = nullptr;
-  }
-
   if (mConnectionLogService && !mPrivateBrowsing) {
     mConnectionLogService->RemoveHost(mHost, mSerial);
   }
@@ -2437,16 +2444,13 @@ void WebSocketChannel::DoStopSession(nsresult reason) {
           mTCPClosed = true;
         }
       } while (NS_SUCCEEDED(rv) && count > 0 && total < 32000);
-    } else if (mConnection) {
-      mConnection->DrainSocketData();
     }
   }
 
   int32_t sessionCount = kLingeringCloseThreshold;
   nsWSAdmissionManager::GetSessionCount(sessionCount);
 
-  if (!mTCPClosed && (mTransport || mConnection) &&
-      sessionCount < kLingeringCloseThreshold) {
+  if (!mTCPClosed && mTransport && sessionCount < kLingeringCloseThreshold) {
     // 7.1.1 says that the client SHOULD wait for the server to close the TCP
     // connection. This is so we can reuse port numbers before 2 MSL expires,
     // which is not really as much of a concern for us as the amount of state
@@ -2524,8 +2528,8 @@ void WebSocketChannel::AbortSession(nsresult reason) {
       return;
     }
 
-    if ((mTransport || mConnection) && reason != NS_BASE_STREAM_CLOSED &&
-        !mRequestedClose && !mClientClosed && !mServerClosed && mDataStarted) {
+    if (mTransport && reason != NS_BASE_STREAM_CLOSED && !mRequestedClose &&
+        !mClientClosed && !mServerClosed && mDataStarted) {
       mRequestedClose = true;
       mStopOnClose = reason;
       mIOThread->Dispatch(
@@ -2738,7 +2742,7 @@ nsresult WebSocketChannel::HandleExtensions() {
   }
 
   MutexAutoLock lock(mCompressorMutex);
-  mPMCECompressor = MakeUnique<PMCECompression>(
+  mPMCECompressor = std::make_unique<PMCECompression>(
       clientNoContextTakeover, clientMaxWindowBits, serverMaxWindowBits);
   if (mPMCECompressor->Active()) {
     LOG(
@@ -2900,7 +2904,7 @@ nsresult WebSocketChannel::DoAdmissionDNS() {
   nsCString path;
   rv = mURI->GetFilePath(path);
   NS_ENSURE_SUCCESS(rv, rv);
-  mPath = path;
+  mPath = std::move(path);
   rv = mURI->GetPort(&mPort);
   NS_ENSURE_SUCCESS(rv, rv);
   if (mPort == -1) mPort = (mEncrypted ? kDefaultWSSPort : kDefaultWSPort);
@@ -2997,15 +3001,20 @@ nsresult WebSocketChannel::StartWebsocketData() {
   mIOThread->Dispatch(NS_NewRunnableFunction(
       "WebSocketChannel::StartWebsocketData", [self{std::move(self)}] {
         LOG(("WebSocketChannel::DoStartWebsocketData() %p", self.get()));
+        {
+          MutexAutoLock lock(self->mMutex);
+          if (self->mStopped) {
+            return;
+          }
+          self->mDataStarted = true;
+        }
 
         NS_DispatchToMainThread(
             NewRunnableMethod("net::WebSocketChannel::NotifyOnStart", self,
                               &WebSocketChannel::NotifyOnStart),
             NS_DISPATCH_NORMAL);
 
-        nsresult rv = self->mConnection ? self->mConnection->StartReading()
-                                        : self->mSocketIn->AsyncWait(
-                                              self, 0, 0, self->mIOThread);
+        nsresult rv = self->mSocketIn->AsyncWait(self, 0, 0, self->mIOThread);
         if (NS_FAILED(rv)) {
           self->AbortSession(rv);
         }
@@ -3030,7 +3039,6 @@ void WebSocketChannel::NotifyOnStart() {
       GetListenerMT();
   LOG(("WebSocketChannel::NotifyOnStart Notifying Listener %p",
        listener ? listener->mListener.get() : nullptr));
-  mDataStarted = true;
   if (listener) {
     nsresult rv = listener->mListener->OnStart(listener->mContext);
     if (NS_FAILED(rv)) {
@@ -3396,14 +3404,6 @@ WebSocketChannel::GetSecurityInfo(nsITransportSecurityInfo** aSecurityInfo) {
 
   *aSecurityInfo = nullptr;
 
-  if (mConnection) {
-    nsresult rv = mConnection->GetSecurityInfo(aSecurityInfo);
-    if (NS_FAILED(rv)) {
-      return rv;
-    }
-    return NS_OK;
-  }
-
   if (mTransport) {
     nsCOMPtr<nsITLSSocketControl> tlsSocketControl;
     nsresult rv =
@@ -3536,7 +3536,8 @@ WebSocketChannel::AsyncOpenNative(nsIURI* aURI, const nsACString& aOrigin,
     mWasOpened = 1;
     {
       MutexAutoLock lock(mMutex);
-      mListenerMT = new ListenerAndContextContainer(aListener, aContext);
+      mListenerMT =
+          MakeRefPtr<ListenerAndContextContainer>(aListener, aContext);
     }
     rv = mServerTransportProvider->SetListener(this);
     MOZ_ASSERT(NS_SUCCEEDED(rv));
@@ -3570,21 +3571,12 @@ WebSocketChannel::AsyncOpenNative(nsIURI* aURI, const nsACString& aOrigin,
     return rv;
   }
 
-  // Ideally we'd call newChannelFromURIWithLoadInfo here, but that doesn't
-  // allow setting proxy uri/flags
-  rv = ioService->NewChannelFromURIWithProxyFlags(
+  rv = ioService->NewChannelFromURIWithProxyFlagsAndLoadInfo(
       localURI, mURI,
       nsIProtocolProxyService::RESOLVE_PREFER_SOCKS_PROXY |
           nsIProtocolProxyService::RESOLVE_PREFER_HTTPS_PROXY |
           nsIProtocolProxyService::RESOLVE_ALWAYS_TUNNEL,
-      mLoadInfo->LoadingNode(), mLoadInfo->GetLoadingPrincipal(),
-      mLoadInfo->TriggeringPrincipal(), mLoadInfo->GetSecurityFlags(),
-      mLoadInfo->InternalContentPolicyType(), getter_AddRefs(localChannel));
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  // Please note that we still call SetLoadInfo on the channel because
-  // we want the same instance of the loadInfo to be set on the channel.
-  rv = localChannel->SetLoadInfo(mLoadInfo);
+      mLoadInfo, getter_AddRefs(localChannel));
   NS_ENSURE_SUCCESS(rv, rv);
 
   // Pass most GetInterface() requests through to our instantiator, but handle
@@ -3645,7 +3637,7 @@ WebSocketChannel::AsyncOpenNative(nsIURI* aURI, const nsACString& aOrigin,
   mWasOpened = 1;
   {
     MutexAutoLock lock(mMutex);
-    mListenerMT = new ListenerAndContextContainer(aListener, aContext);
+    mListenerMT = MakeRefPtr<ListenerAndContextContainer>(aListener, aContext);
   }
   IncrementSessionCount();
 
@@ -3793,55 +3785,6 @@ WebSocketChannel::OnTransportAvailable(nsISocketTransport* aTransport,
   rv = mTransport->SetSecurityCallbacks(this);
   if (NS_WARN_IF(NS_FAILED(rv))) return rv;
 
-  return OnTransportAvailableInternal();
-}
-
-NS_IMETHODIMP
-WebSocketChannel::OnWebSocketConnectionAvailable(
-    WebSocketConnectionBase* aConnection) {
-  if (!NS_IsMainThread()) {
-    RefPtr<WebSocketChannel> self = this;
-    RefPtr<WebSocketConnectionBase> connection = aConnection;
-    return NS_DispatchToMainThread(NS_NewRunnableFunction(
-        "WebSocketChannel::OnWebSocketConnectionAvailable",
-        [self, connection]() {
-          self->OnWebSocketConnectionAvailable(connection);
-        }));
-  }
-
-  LOG(
-      ("WebSocketChannel::OnWebSocketConnectionAvailable %p [%p] "
-       "rcvdonstart=%d\n",
-       this, aConnection, mGotUpgradeOK));
-
-  MOZ_ASSERT(NS_IsMainThread(), "not main thread");
-  MOZ_ASSERT(!mRecvdHttpUpgradeTransport,
-             "OnWebSocketConnectionAvailable duplicated");
-  MOZ_ASSERT(aConnection);
-
-  if (mStopped) {
-    LOG(("WebSocketChannel::OnWebSocketConnectionAvailable: Already stopped"));
-    aConnection->Close();
-    return NS_OK;
-  }
-
-  nsresult rv = aConnection->Init(this);
-  if (NS_FAILED(rv)) {
-    return rv;
-  }
-
-  mConnection = aConnection;
-  // Note: mIOThread will be IPDL background thread.
-  mConnection->GetIoTarget(getter_AddRefs(mIOThread));
-  return OnTransportAvailableInternal();
-}
-
-nsresult WebSocketChannel::OnTransportAvailableInternal() {
-  MOZ_ASSERT(NS_IsMainThread(), "not main thread");
-  MOZ_ASSERT(!mRecvdHttpUpgradeTransport,
-             "OnWebSocketConnectionAvailable duplicated");
-  MOZ_ASSERT(mSocketIn || mConnection);
-
   mRecvdHttpUpgradeTransport = 1;
   if (mGotUpgradeOK) {
     // We're now done CONNECTING, which means we can now open another,
@@ -3859,7 +3802,7 @@ nsresult WebSocketChannel::OnTransportAvailableInternal() {
       int32_t clientMaxWindowBits;
       int32_t serverMaxWindowBits;
 
-      nsresult rv = ParseWebSocketExtension(
+      rv = ParseWebSocketExtension(
           mNegotiatedExtensions, eParseServerSide, clientNoContextTakeover,
           serverNoContextTakeover, clientMaxWindowBits, serverMaxWindowBits);
       MOZ_RELEASE_ASSERT(NS_SUCCEEDED(rv), "illegal value provided by server");
@@ -3872,7 +3815,7 @@ nsresult WebSocketChannel::OnTransportAvailableInternal() {
       }
 
       MutexAutoLock lock(mCompressorMutex);
-      mPMCECompressor = MakeUnique<PMCECompression>(
+      mPMCECompressor = std::make_unique<PMCECompression>(
           serverNoContextTakeover, serverMaxWindowBits, clientMaxWindowBits);
       if (mPMCECompressor->Active()) {
         LOG(
@@ -3901,7 +3844,11 @@ nsresult WebSocketChannel::OnTransportAvailableInternal() {
 
 NS_IMETHODIMP
 WebSocketChannel::OnUpgradeFailed(nsresult aErrorCode) {
-  // When socket process is enabled, this could be called on background thread.
+  if (!NS_IsMainThread()) {
+    return NS_DispatchToMainThread(NewRunnableMethod<nsresult>(
+        "net::WebSocketChannel::OnUpgradeFailed", this,
+        &WebSocketChannel::OnUpgradeFailed, aErrorCode));
+  }
 
   LOG(("WebSocketChannel::OnUpgradeFailed() %p [aErrorCode %" PRIx32 "]", this,
        static_cast<uint32_t>(aErrorCode)));
@@ -4066,7 +4013,7 @@ WebSocketChannel::OnStartRequest(nsIRequest* aRequest) {
       if (NS_SUCCEEDED(rv)) {
         LOG(("WebsocketChannel::OnStartRequest: subprotocol %s confirmed",
              respProtocol.get()));
-        mProtocol = respProtocol;
+        mProtocol = std::move(respProtocol);
       } else {
         LOG(
             ("WebsocketChannel::OnStartRequest: "
@@ -4288,77 +4235,6 @@ WebSocketChannel::OnDataAvailable(nsIRequest* aRequest,
        aCount));
 
   return NS_OK;
-}
-
-void WebSocketChannel::DoEnqueueOutgoingMessage() {
-  LOG(("WebSocketChannel::DoEnqueueOutgoingMessage() %p\n", this));
-  MOZ_ASSERT(mIOThread->IsOnCurrentThread(), "not on right thread");
-
-  if (!mCurrentOut) {
-    PrimeNewOutgoingMessage();
-  }
-
-  while (mCurrentOut && mConnection) {
-    nsresult rv = NS_OK;
-    if (mCurrentOut->Length() - mCurrentOutSent == 0) {
-      LOG(
-          ("WebSocketChannel::DoEnqueueOutgoingMessage: "
-           "Try to send %u of hdr/copybreak\n",
-           mHdrOutToSend));
-      rv = mConnection->WriteOutputData(mOutHeader, mHdrOutToSend, nullptr, 0);
-    } else {
-      LOG(
-          ("WebSocketChannel::DoEnqueueOutgoingMessage: "
-           "Try to send %u of hdr and %u of data\n",
-           mHdrOutToSend, mCurrentOut->Length()));
-      rv = mConnection->WriteOutputData(mOutHeader, mHdrOutToSend,
-                                        (uint8_t*)mCurrentOut->BeginReading(),
-                                        mCurrentOut->Length());
-    }
-
-    LOG(("WebSocketChannel::DoEnqueueOutgoingMessage: rv %" PRIx32 "\n",
-         static_cast<uint32_t>(rv)));
-    if (NS_FAILED(rv)) {
-      AbortSession(rv);
-      return;
-    }
-
-    if (RefPtr<BaseWebSocketChannel::ListenerAndContextContainer> listener =
-            GetListenerMT()) {
-      // TODO: Currently, we assume that data is completely written to the
-      // socket after sending it to socket process, but it's not true. The data
-      // could be queued in socket process and waiting for the socket to be able
-      // to write. We should implement flow control for this in bug 1726552.
-      if (nsCOMPtr<nsIEventTarget> target = GetTargetThread()) {
-        target->Dispatch(new CallAcknowledge(this, std::move(listener),
-                                             mCurrentOut->OrigLength()),
-                         NS_DISPATCH_NORMAL);
-      } else {
-        AbortSession(NS_ERROR_UNEXPECTED);
-        return;
-      }
-    }
-    DeleteCurrentOutGoingMessage();
-    PrimeNewOutgoingMessage();
-  }
-
-  if (mReleaseOnTransmit) {
-    ReleaseSession();
-  }
-}
-
-void WebSocketChannel::OnError(nsresult aStatus) { AbortSession(aStatus); }
-
-void WebSocketChannel::OnTCPClosed() { mTCPClosed = true; }
-
-nsresult WebSocketChannel::OnDataReceived(uint8_t* aData, uint32_t aCount) {
-  nsresult rv = ProcessInput(aData, aCount);
-  if (NS_FAILED(rv)) {
-    mFragmentAccumulator = 0;
-    mFragmentOpcode = nsIWebSocketFrame::OPCODE_CONTINUATION;
-    mBuffered = 0;
-  }
-  return rv;
 }
 
 }  // namespace mozilla::net

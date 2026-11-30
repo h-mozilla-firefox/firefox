@@ -10,7 +10,6 @@
 #include "SVGAnimatedPreserveAspectRatio.h"
 #include "SVGAnimatedViewBox.h"
 #include "SVGGraphicsElement.h"
-#include "SVGPoint.h"
 #include "SVGPreserveAspectRatio.h"
 #include "nsIContentInlines.h"
 
@@ -31,12 +30,12 @@ class SVGViewportElement : public SVGGraphicsElement {
 
  protected:
   explicit SVGViewportElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+      already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
   ~SVGViewportElement() = default;
 
  public:
   // nsIContent interface
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* aAttribute) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const override;
 
   // SVGElement specializations:
   gfxMatrix ChildToUserSpaceTransform() const override;

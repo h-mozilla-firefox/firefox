@@ -166,11 +166,17 @@ struct SizeComputationInput {
                       LayoutFrameType aFrameType);
 
  protected:
+  /**
+   * @param aTrimmedMarginSides The sides, in aCBWM, whose margin is truncated
+   *        to zero because of `margin-trim` on an ancestor. Only block-axis
+   *        sides are supported.
+   */
   void InitOffsets(WritingMode aCBWM, nscoord aPercentBasis,
                    LayoutFrameType aFrameType, ComputeSizeFlags aFlags,
                    const Maybe<LogicalMargin>& aBorder,
                    const Maybe<LogicalMargin>& aPadding,
-                   const nsStyleDisplay* aDisplay = nullptr);
+                   const nsStyleDisplay* aDisplay = nullptr,
+                   EnumSet<LogicalSide> aTrimmedMarginSides = {});
 
   /**
    * Convert StyleSize or StyleMaxSize to nscoord when percentages depend on the
@@ -180,7 +186,6 @@ struct SizeComputationInput {
    */
   template <typename SizeOrMaxSize>
   inline nscoord ComputeISizeValue(const LogicalSize& aContainingBlockSize,
-                                   StyleBoxSizing aBoxSizing,
                                    const SizeOrMaxSize&) const;
 
   /**
@@ -273,6 +278,19 @@ struct ReflowInput : public SizeComputationInput {
   }
   nscoord ComputedMaxBSize() const {
     return mComputedMaxSize.BSize(mWritingMode);
+  }
+
+  // The block-size to resolve percentages against when they are resolved
+  // against our own content-box size, e.g. percentage gaps in a flex or grid
+  // container.
+  nscoord ComputedBSizeAsPercentageBasis() const {
+    if (mFlags.mTreatBSizeAsIndefinite) {
+      return NS_UNCONSTRAINEDSIZE;
+    }
+    if (mPercentageBasisInBlockAxis) {
+      return *mPercentageBasisInBlockAxis;
+    }
+    return ComputedBSize();
   }
 
   // WARNING: In general, adjusting available inline-size or block-size is not
@@ -490,9 +508,10 @@ struct ReflowInput : public SizeComputationInput {
     // a "fake" reflow input made in order to be the parent of a real one
     bool mDummyParentReflowInput : 1;
 
-    // Should this frame reflow its place-holder children? If the available
-    // height of this frame didn't change, but its in a paginated environment
-    // (e.g. columns), it should always reflow its placeholder children.
+    // Should this frame reflow its placeholder children? If the available
+    // block-size of this frame didn't change, but it's in a fragmented
+    // environment (e.g. columns), it should always reflow its placeholder
+    // children.
     bool mMustReflowPlaceholders : 1;
 
     // the STATIC_POS_IS_CB_ORIGIN ctor flag
@@ -535,6 +554,35 @@ struct ReflowInput : public SizeComputationInput {
     // If true, then children of this frame can generate class A breakpoints
     // for paginated reflow.
     bool mCanHaveClassABreakpoints : 1;
+
+    // If true, indicates that an ancestor of this frame has requested
+    // text-box-trim on the start side of this frame.
+    // https://drafts.csswg.org/css-inline-3/#text-box-trim
+    bool mShouldApplyTextBoxTrimStart : 1;
+
+    // These two flags indicate that an ancestor of this frame has requested
+    // text-box-trim on the end side of this frame's block. Note that two
+    // flags are required -- one for trimming the last line of the block,
+    // and one for trimming the last line of each fragment -- because whether
+    // this particular frame is an intermediate fragment is not known until
+    // it is actually reflowed.
+    // https://drafts.csswg.org/css-inline-3/#text-box-trim
+    bool mShouldApplyTextBoxTrimAtBlockEnd : 1;
+    bool mShouldApplyTextBoxTrimAtFragmentEnd : 1;
+
+    // Used to propagate to descendants of a line-clamp root frame whether
+    // line-clamp auto should be applied. True after the first reflow, when
+    // dimensions used for correctly tracking BSize are available.
+    bool mDimensionsReadyForLineClampAuto : 1;
+
+    // Whether this frame's block-start or block-end margin is trimmed in its
+    // cb's writing mode. They are set explicitly for each ReflowInput and not
+    // inherited, because trimming reaches a descendant's margin only when that
+    // margin adjoins the trimmed edge through a collapsed margin. Border,
+    // padding or margin root can stop the propagation.
+    // https://drafts.csswg.org/css-box-4/#margin-trim
+    bool mTrimBStartMargin : 1;
+    bool mTrimBEndMargin : 1;
   };
   Flags mFlags;
 
@@ -583,6 +631,12 @@ struct ReflowInput : public SizeComputationInput {
     // @note In a Grid container's masonry axis we'll always use
     // the placeholder's position in that axis regardless of this flag.
     StaticPosIsCBOrigin,
+
+    // The frame's block-start / block-end margin (in its containing block's
+    // writing mode) is trimmed to zero because of `margin-trim` on a block
+    // container ancestor. See Flags::mTrimBStartMargin.
+    TrimBStartMargin,
+    TrimBEndMargin,
   };
   using InitFlags = EnumSet<InitFlag>;
 
@@ -670,11 +724,6 @@ struct ReflowInput : public SizeComputationInput {
    * Calculate the used line-height property without a reflow input instance.
    * The return value will be >= 0.
    *
-   * @param aBlockBSize The computed block size of the content rect of the block
-   *                    that the line should fill. Only used with
-   *                    line-height:-moz-block-height. NS_UNCONSTRAINEDSIZE
-   *                    results in a normal line-height for
-   *                    line-height:-moz-block-height.
    * @param aFontSizeInflation The result of the appropriate
    *                           nsLayoutUtils::FontSizeInflationFor call,
    *                           or 1.0 if during intrinsic size
@@ -682,23 +731,19 @@ struct ReflowInput : public SizeComputationInput {
    */
   static nscoord CalcLineHeight(const ComputedStyle&,
                                 nsPresContext* aPresContext,
-                                const nsIContent* aContent, nscoord aBlockBSize,
+                                const nsIContent* aContent,
                                 float aFontSizeInflation);
-
   static nscoord CalcLineHeight(const StyleLineHeight&,
                                 const nsStyleFont& aRelativeToFont,
                                 nsPresContext* aPresContext, bool aIsVertical,
-                                const nsIContent* aContent, nscoord aBlockBSize,
+                                const nsIContent* aContent,
                                 float aFontSizeInflation);
-
   static nscoord CalcLineHeightForCanvas(const StyleLineHeight& aLh,
                                          const nsFont& aRelativeToFont,
                                          nsAtom* aLanguage,
                                          bool aExplicitLanguage,
                                          nsPresContext* aPresContext,
                                          WritingMode aWM);
-
-  static constexpr float kNormalLineHeightFactor = 1.2f;
 
   /**
    * Apply the mComputed(Min/Max)ISize constraints to the content
@@ -781,9 +826,7 @@ struct ReflowInput : public SizeComputationInput {
   // https://drafts.csswg.org/css-sizing-4/#aspect-ratio-minimum
   bool ShouldApplyAutomaticMinimumOnBlockAxis() const;
 
-  // Returns true if mFrame has a constrained available block-size, or if mFrame
-  // is a continuation. When this method returns true, mFrame can be considered
-  // to be in a "fragmented context."
+  // Returns true if mFrame can be considered to be in a "fragmented context."
   //
   // Note: this method usually returns true when mFrame is in a paged
   // environment (e.g. printing) or has a multi-column container ancestor.
@@ -893,13 +936,15 @@ struct ReflowInput : public SizeComputationInput {
   // stores them in the assorted data members
   void ComputeMinMaxValues(const LogicalSize& aCBSize);
 
-  // aInsideBoxSizing returns the part of the padding, border, and margin
-  // in the aAxis dimension that goes inside the edge given by box-sizing;
-  // aOutsideBoxSizing returns the rest.
-  void CalculateBorderPaddingMargin(LogicalAxis aAxis,
-                                    nscoord aContainingBlockSize,
-                                    nscoord* aInsideBoxSizing,
-                                    nscoord* aOutsideBoxSizing) const;
+  struct BorderPaddingMargin {
+    nscoord mBorderPadding = 0;
+    nscoord mMargin = 0;
+  };
+  // Computes the sum of border and padding, and the sum of margins, in aAxis,
+  // as the frame would have them if it were in-flow. 'auto' margins are
+  // treated as zero.
+  BorderPaddingMargin CalculateBorderPaddingMargin(
+      LogicalAxis aAxis, nscoord aContainingBlockSize) const;
 
   void CalculateBlockSideMargins();
 

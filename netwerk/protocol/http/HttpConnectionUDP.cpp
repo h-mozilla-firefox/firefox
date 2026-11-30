@@ -17,19 +17,20 @@
 
 #include "ASpdySession.h"
 #include "ConnectionHandle.h"
+#include "Http3Session.h"
+#include "HttpConnectionUDP.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/glean/NetwerkMetrics.h"
-#include "HttpConnectionUDP.h"
+#include "nsComponentManagerUtils.h"
 #include "nsHttpConnectionMgr.h"
 #include "nsHttpHandler.h"
 #include "nsHttpTransaction.h"
-#include "Http3Session.h"
-#include "nsComponentManagerUtils.h"
 #include "nsIDNSRecord.h"
 #include "nsIHttpChannelInternal.h"
+#include "nsINetAddr.h"
 #include "nsISocketProvider.h"
 #include "nsNetAddr.h"
-#include "nsINetAddr.h"
+#include "nsSocketTransportService2.h"
 #include "nsStringStream.h"
 #include "nsThreadUtils.h"
 
@@ -109,7 +110,7 @@ class ConnectUDPTransaction : public nsAHttpTransaction {
   void SetProxyConnectFailed() override {
     mTransaction->SetProxyConnectFailed();
   }
-  nsHttpRequestHead* RequestHead() override {
+  const nsHttpRequestHead* RequestHead() override {
     return mTransaction->RequestHead();
   }
   uint32_t Http1xTransactionCount() override { return 0; }
@@ -168,6 +169,7 @@ class Http3ConnectTransaction : public ConnectUDPTransaction {
   }
 
   void Close(nsresult reason) override { mConnection = nullptr; }
+  const nsHttpRequestHead* RequestHead() override { return nullptr; }
 
  private:
   virtual ~Http3ConnectTransaction() {
@@ -200,6 +202,29 @@ HttpConnectionUDP::~HttpConnectionUDP() {
              "Should not have any queued transactions");
 }
 
+void HttpConnectionUDP::RekeyAfterHttp3OnlyHandOff(
+    nsHttpConnectionInfo* aConnInfo) {
+  MOZ_ASSERT(aConnInfo);
+  MOZ_ASSERT(mConnInfo);
+  MOZ_ASSERT(mConnInfo->GetHttp3Only(),
+             "only an h3-only connection info gets handed off");
+  MOZ_ASSERT(!aConnInfo->GetHttp3Only(),
+             "hand-off must relax the policy to Allowed");
+  MOZ_ASSERT(aConnInfo->GetOrigin().Equals(mConnInfo->GetOrigin()) &&
+                 aConnInfo->OriginPort() == mConnInfo->OriginPort(),
+             "hand-off must not change the origin");
+
+  LOG(("HttpConnectionUDP::RekeyAfterHttp3OnlyHandOff this=%p %s -> %s", this,
+       mConnInfo->HashKey().get(), aConnInfo->HashKey().get()));
+  mConnInfo = aConnInfo;
+
+  // The session holds its own clone and later resolves connection entries from
+  // it, so it has to be re-keyed too.
+  if (mHttp3Session) {
+    mHttp3Session->RekeyAfterHttp3OnlyHandOff(aConnInfo);
+  }
+}
+
 nsresult HttpConnectionUDP::Init(nsHttpConnectionInfo* info,
                                  nsIDNSRecord* dnsRecord, nsresult status,
                                  nsIInterfaceRequestor* callbacks,
@@ -210,7 +235,11 @@ nsresult HttpConnectionUDP::Init(nsHttpConnectionInfo* info,
 
   mConnInfo = info;
   MOZ_ASSERT(mConnInfo);
-  MOZ_ASSERT(mConnInfo->IsHttp3() || mConnInfo->IsHttp3ProxyConnection());
+  // Direct/alt-svc H3, a MASQUE proxy, or the outer H3 connection to an HTTPS
+  // CONNECT proxy (whose HTTPS RR advertised h3, so IsHttp3ProxyConnection() is
+  // false).
+  MOZ_ASSERT(mConnInfo->IsHttp3() || mConnInfo->IsHttp3ProxyConnection() ||
+             (mConnInfo->UsingHttpsProxy() && mConnInfo->UsingConnect()));
 
   mErrorBeforeConnect = status;
   mAlpnToken = mConnInfo->GetNPNToken();
@@ -228,11 +257,15 @@ nsresult HttpConnectionUDP::Init(nsHttpConnectionInfo* info,
   dnsAddrRecord->GetEffectiveTRRMode(&mEffectiveTRRMode);
   dnsAddrRecord->GetTrrSkipReason(&mTRRSkipReason);
   NetAddr peerAddr;
-  uint16_t port =
-      mConnInfo->IsHttp3ProxyConnection()
-          ? mConnInfo->ProxyPort()
-          : (!mConnInfo->GetRoutedHost().IsEmpty() ? mConnInfo->RoutedPort()
-                                                   : mConnInfo->OriginPort());
+  // An outer proxy CONNECT connection targets the proxy, so use the proxy port;
+  // otherwise it's a direct/alt-svc H3 connection to the origin.
+  bool outerProxyConn =
+      mConnInfo->IsHttp3ProxyConnection() ||
+      (mConnInfo->UsingHttpsProxy() && mConnInfo->UsingConnect());
+  uint16_t port = outerProxyConn ? mConnInfo->ProxyPort()
+                                 : (!mConnInfo->GetRoutedHost().IsEmpty()
+                                        ? mConnInfo->RoutedPort()
+                                        : mConnInfo->OriginPort());
 
   nsresult rv = dnsAddrRecord->GetNextAddr(port, &peerAddr);
   if (NS_FAILED(rv)) {
@@ -322,6 +355,7 @@ nsresult HttpConnectionUDP::InitCommon(nsIUDPSocket* aSocket,
   if (caps & NS_HTTP_LOAD_ANONYMOUS) {
     providerFlags |= nsISocketProvider::ANONYMOUS_CONNECT;
   }
+  mSocket->SetOriginAttributes(mConnInfo->GetOriginAttributes());
   if (mConnInfo->GetPrivate()) {
     providerFlags |= nsISocketProvider::NO_PERMANENT_STORAGE;
   }
@@ -418,14 +452,8 @@ nsresult HttpConnectionUDP::Activate(nsAHttpTransaction* trans, uint32_t caps,
     if (!mExperienced && mHttp3Session && mHttp3Session->IsConnected()) {
       mExperienced = true;
     }
-    if (mBootstrappedTimingsSet) {
-      mBootstrappedTimingsSet = false;
-      if (hTrans) {
-        hTrans->BootstrapTimings(mBootstrappedTimings);
-      }
-    }
-    mBootstrappedTimings = TimingStruct();
   }
+  HandOffConnectPhase(trans);
 
   mTransactionCaps = caps;
   mPriority = pri;
@@ -452,6 +480,12 @@ nsresult HttpConnectionUDP::Activate(nsAHttpTransaction* trans, uint32_t caps,
   // Important: we must not reset the transaction while the outer connection
   // is still connecting. Resetting here could lead to opening another HTTP/3
   // connection.
+  //
+  // TODO: this is the legacy masque outer-proxy path (queue +
+  // ResetTransaction). Remove it once Happy Eyeballs establishes the outer
+  // proxy connection by default (network.http.happy_eyeballs_proxy_enabled); HE
+  // handles this via
+  // HappyEyeballsConnectionAttempt::MaybeDispatchOuterProxyConn.
   if (IsProxyConnectInProgress() && !mIsInTunnel && hTrans) {
     if (!mConnected) {
       mQueuedHttpConnectTransaction.AppendElement(hTrans);
@@ -478,7 +512,7 @@ nsresult HttpConnectionUDP::Activate(nsAHttpTransaction* trans, uint32_t caps,
             event.forget(), nsIRunnablePriority::PRIORITY_MEDIUMHIGH);
       }
 
-      NS_DispatchToCurrentThread(event);
+      DispatchToCurrent(event.forget());
     }
     return NS_OK;
   }
@@ -561,7 +595,7 @@ void HttpConnectionUDP::OnConnected() {
 
 already_AddRefed<nsIInputStream> HttpConnectionUDP::CreateProxyConnectStream(
     nsAHttpTransaction* trans) {
-  UniquePtr<nsHttpRequestHead> request = MakeUnique<nsHttpRequestHead>();
+  auto request = std::make_unique<nsHttpRequestHead>();
   nsAutoCString host;
   DebugOnly<nsresult> rv{};
   rv = nsHttpHandler::GenerateHostPort(
@@ -716,6 +750,11 @@ bool HttpConnectionUDP::JoinConnection(const nsACString& hostname,
 }
 
 bool HttpConnectionUDP::CanReuse() {
+#ifdef DEBUG
+  if (StaticPrefs::network_http_http3_force_cannot_reuse_for_testing()) {
+    return false;
+  }
+#endif
   if (NS_FAILED(mErrorBeforeConnect)) {
     return false;
   }
@@ -727,6 +766,15 @@ bool HttpConnectionUDP::CanReuse() {
     return mHttp3Session->CanReuse();
   }
   return false;
+}
+
+bool HttpConnectionUDP::IsConnectedAndUnusable() {
+  // mExperienced is set only after the QUIC/TLS handshake completes and a real
+  // transaction is served, so it excludes still-handshaking connections (which
+  // report !CanReuse() transiently). Combined with !CanReuse() this identifies
+  // a connection that was usable and can no longer serve new transactions
+  // (either DontReuse'd or its Http3Session went away, e.g. GOAWAY).
+  return mExperienced && !CanReuse();
 }
 
 bool HttpConnectionUDP::CanDirectlyActivate() {
@@ -764,7 +812,7 @@ nsresult HttpConnectionUDP::OnHeadersAvailable(nsAHttpTransaction* trans,
   uint16_t responseStatus = responseHead->Status();
   nsHttpTransaction* hTrans = trans->QueryHttpTransaction();
   if (mState == HttpConnectionState::SETTING_UP_TUNNEL) {
-    HandleTunnelResponse(hTrans, responseStatus, reset);
+    HandleTunnelResponse(hTrans, *responseHead, reset);
     return NS_OK;
   }
 
@@ -787,18 +835,21 @@ nsresult HttpConnectionUDP::OnHeadersAvailable(nsAHttpTransaction* trans,
 }
 
 void HttpConnectionUDP::HandleTunnelResponse(
-    nsHttpTransaction* aHttpTransaction, uint16_t responseStatus, bool* reset) {
+    nsHttpTransaction* aHttpTransaction, const nsHttpResponseHead& responseHead,
+    bool* reset) {
   LOG(("HttpConnectionUDP::HandleTunnelResponse mIsInTunnel=%d", mIsInTunnel));
   MOZ_ASSERT(TunnelSetupInProgress());
   MOZ_ASSERT(mIsInTunnel);
 
-  if (responseStatus == 200) {
+  mProxyConnectResponseHead =
+      MakeRefPtr<ProxyConnectResponseHead>(responseHead);
+  if (responseHead.Status() == 200) {
     ChangeState(HttpConnectionState::REQUEST);
   }
 
   bool onlyConnect = mTransactionCaps & NS_HTTP_CONNECT_ONLY;
-  aHttpTransaction->OnProxyConnectComplete(responseStatus);
-  if (responseStatus == 200) {
+  aHttpTransaction->OnProxyConnectComplete(mProxyConnectResponseHead);
+  if (responseHead.Status() == 200) {
     LOG(("proxy CONNECT succeeded! onlyconnect=%d mIsInTunnel=%d\n",
          onlyConnect, mIsInTunnel));
     // If we're only connecting, we don't need to reset the transaction
@@ -826,6 +877,11 @@ void HttpConnectionUDP::HandleTunnelResponse(
   }
 }
 
+// TODO: legacy masque outer-proxy path — converts the outer connection to a
+// wildcard proxy connection and resets the transaction so it re-dispatches
+// through a tunnel. Remove once Happy Eyeballs establishes the outer proxy
+// connection by default (network.http.happy_eyeballs_proxy_enabled); HE does
+// this in HappyEyeballsConnectionAttempt::MaybeDispatchOuterProxyConn.
 void HttpConnectionUDP::ResetTransaction(nsHttpTransaction* aHttpTransaction) {
   LOG(("HttpConnectionUDP::ResetTransaction [this=%p mState=%d]\n", this,
        static_cast<uint32_t>(mState)));
@@ -956,7 +1012,7 @@ nsresult HttpConnectionUDP::ResumeSend() {
                                       nsIRunnablePriority::PRIORITY_MEDIUMHIGH);
   }
 
-  NS_DispatchToCurrentThread(event);
+  DispatchToCurrent(event.forget());
   return NS_OK;
 }
 
@@ -967,7 +1023,7 @@ void HttpConnectionUDP::ForceSendIO(nsITimer* aTimer, void* aClosure) {
   HttpConnectionUDP* self = static_cast<HttpConnectionUDP*>(aClosure);
   MOZ_ASSERT(aTimer == self->mForceSendTimer);
   self->mForceSendTimer = nullptr;
-  NS_DispatchToCurrentThread(new HttpConnectionUDPForceIO(self, false));
+  DispatchToCurrent(do_AddRef(new HttpConnectionUDPForceIO(self, false)));
 }
 
 nsresult HttpConnectionUDP::MaybeForceSendIO() {
@@ -995,7 +1051,7 @@ nsresult HttpConnectionUDP::ForceRecv() {
   LOG(("HttpConnectionUDP::ForceRecv [this=%p]\n", this));
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
 
-  return NS_DispatchToCurrentThread(new HttpConnectionUDPForceIO(this, true));
+  return DispatchToCurrent(do_AddRef(new HttpConnectionUDPForceIO(this, true)));
 }
 
 // trigger an asynchronous write
@@ -1032,6 +1088,12 @@ void HttpConnectionUDP::CloseTransaction(nsAHttpTransaction* trans,
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
 
   if (NS_SUCCEEDED(reason) || (reason == NS_BASE_STREAM_CLOSED)) {
+    if (aIsShutdown && mHttp3Session) {
+      // The underlying socket has been closed. Cancel the Http3Session timer
+      // to prevent it from firing on the now-closed socket.
+      mHttp3Session->SetCleanShutdown(true);
+      mHttp3Session->Close(reason);
+    }
     return;
   }
 

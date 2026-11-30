@@ -378,7 +378,8 @@ class SourcesManager extends EventEmitter {
     // Fetch the sources with the same principal as the original document
     const win = this._thread.targetActor.window;
     let principal, cacheKey;
-    // On xpcshell, we don't have a window but a Sandbox
+    // On xpcshell, or when the source comes from a content process target actor,
+    // we don't have a window but a Sandbox
     if (!isWorker && win instanceof Ci.nsIDOMWindow && win.docShell) {
       const docShell = win.docShell;
       const channel = docShell.currentDocumentChannel;
@@ -397,6 +398,8 @@ class SourcesManager extends EventEmitter {
     let result;
     try {
       result = await fetch(url, {
+        // Pass the window, if available, to be flagged with the proper browsingContext/browserId.
+        window: !isWorker && win instanceof Ci.nsIDOMWindow ? win : null,
         principal,
         cacheKey,
         loadFromCache,
@@ -411,11 +414,13 @@ class SourcesManager extends EventEmitter {
     // be associated with. We want to always show contents that include that
     // actual text (otherwise it will be very confusing or unusable for users),
     // so replace the contents with the actual text if there is a mismatch.
-    const actors = [...this._sourceActors.values()].filter(
-      // Bug 1907977: some source may not have a valid source text content exposed by spidermonkey
-      // and have their text be "[no source]", so avoid falling back to them and consider
-      // the request fallback.
-      actor => actor.url == url && actor.actualText() != "[no source]"
+    const actors = Array.from(
+      this._sourceActors.values().filter(
+        // Bug 1907977: some source may not have a valid source text content exposed by spidermonkey
+        // and have their text be "[no source]", so avoid falling back to them and consider
+        // the request fallback.
+        actor => actor.url == url && actor.actualText() != "[no source]"
+      )
     );
     if (!actors.every(actor => actor.contentMatches(result))) {
       if (actors.length > 1) {
@@ -445,9 +450,9 @@ class SourcesManager extends EventEmitter {
 
 function isLocationInRange({ line, column }, range) {
   return (
-    (range.start.line <= line ||
+    (range.start.line < line ||
       (range.start.line == line && range.start.column <= column)) &&
-    (range.end.line >= line ||
+    (range.end.line > line ||
       (range.end.line == line && range.end.column >= column))
   );
 }

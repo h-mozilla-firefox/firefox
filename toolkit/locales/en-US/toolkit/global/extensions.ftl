@@ -69,6 +69,8 @@ webext-perms-optional-perms-deny =
 
 webext-perms-host-description-all-urls = Access your data for all websites
 
+webext-perms-host-description-file-urls = Access local files on your computer
+
 # Variables:
 #   $domain (String): will be replaced by the DNS domain for which a webextension is requesting access (e.g., mozilla.org)
 webext-perms-host-description-wildcard = Access your data for sites in the { $domain } domain
@@ -165,8 +167,3 @@ webext-site-perms-header-unsigned-with-perms = Add { $extension }? This extensio
 webext-site-perms-midi = Access MIDI devices
 webext-site-perms-midi-sysex = Access MIDI devices with SysEx support
 webext-site-perms-serial = Access serial devices
-
-## Colorway theme migration
-
-webext-colorway-theme-migration-notification-message = <b>Your colorway theme was removed.</b> { -brand-shorter-name } updated its colorways collection. You can find the latest versions on the add-ons site.
-webext-colorway-theme-migration-notification-button = Get updated colorways

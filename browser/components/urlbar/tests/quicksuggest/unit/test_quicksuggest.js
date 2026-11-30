@@ -19,6 +19,23 @@ add_setup(async function init() {
   await QuickSuggestTestUtils.ensureQuickSuggestInit();
 });
 
+// The Rust backend should remain enabled regardless of the
+// `suggest.quicksuggest.all` pref.
+add_task(async function suggestAllPref() {
+  UrlbarPrefs.set("suggest.quicksuggest.all", false);
+  UrlbarPrefs.set("suggest.quicksuggest.sponsored", false);
+  await QuickSuggestTestUtils.forceSync();
+
+  Assert.ok(
+    QuickSuggest.getFeature("SuggestBackendRust").isEnabled,
+    "SuggestBackendRust should remain enabled when `suggest.quicksuggest.all` is false"
+  );
+
+  UrlbarPrefs.clear("suggest.quicksuggest.all");
+  UrlbarPrefs.clear("suggest.quicksuggest.sponsored");
+  await QuickSuggestTestUtils.forceSync();
+});
+
 add_task(async function maxResults() {
   UrlbarPrefs.set("suggest.quicksuggest.sponsored", true);
   await QuickSuggestTestUtils.forceSync();
@@ -109,8 +126,8 @@ add_task(async function manySuggestResults() {
   for (let i = 0; i < UrlbarPrefs.get("maxRichResults"); i++) {
     additionals.push(
       new UrlbarResult({
-        type: UrlbarUtils.RESULT_TYPE.URL,
-        source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+        type: UrlbarShared.RESULT_TYPE.URL,
+        source: UrlbarShared.RESULT_SOURCE.HISTORY,
         payload: { url: "http://example.org/" + i },
       })
     );
@@ -174,7 +191,7 @@ add_task(async function manySuggestResults() {
                   url: record.url,
                   suggestedIndex: -1,
                 }),
-                { exposureTelemetry: UrlbarUtils.EXPOSURE_TELEMETRY.HIDDEN }
+                { exposureTelemetry: UrlbarShared.EXPOSURE_TELEMETRY.HIDDEN }
               )
             )
             .reverse(),
@@ -359,7 +376,7 @@ add_task(async function tabToSearch() {
           // tab to search
           makeSearchResult(context, {
             engineName: engine.name,
-            engineIconUri: UrlbarUtils.ICON.SEARCH_GLASS,
+            engineIconUri: UrlbarShared.ICON.SEARCH_GLASS,
             searchUrlDomainWithoutSuffix: UrlbarUtils.stripPublicSuffixFromHost(
               engine.searchUrlDomain
             ),
@@ -444,6 +461,12 @@ add_task(async function globalAction() {
             actionsResults: [
               {
                 providerName: "ActionsProviderContextualSearch",
+                key: "matched-contextual-search",
+                l10nId: "urlbar-result-search-with",
+                l10nArgs: { engine: "Amp" },
+                icon: "chrome://browser/skin/search-engine-placeholder@2x.png",
+                dataset: { providesSearchMode: true },
+                engine: "Amp",
               },
             ],
             query: "",

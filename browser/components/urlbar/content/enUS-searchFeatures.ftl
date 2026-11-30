@@ -78,18 +78,12 @@ firefox-suggest-weather-high-low = High: { $high }°{ $unit } · Low: { $low }°
 
 ## These strings are used as labels of menu items in the result menu.
 
-firefox-suggest-command-dont-show-this =
-  .label = Don’t show this
-firefox-suggest-command-dont-show-mdn =
-  .label = Don’t show { -mdn-brand-short-name } suggestions
-firefox-suggest-command-not-interested =
-  .label = Not interested
-firefox-suggest-command-dont-show-this-suggestion =
-  .label = Don’t show this suggestion
-firefox-suggest-command-dont-show-any-suggestions =
-  .label = Don’t show any suggestions
-firefox-suggest-command-dont-show-addons =
-  .label = Don’t show { -brand-product-name } extension suggestions
+firefox-suggest-command-dont-show-this2 = Don’t show this
+firefox-suggest-command-dont-show-mdn2 = Don’t show { -mdn-brand-short-name } suggestions
+firefox-suggest-command-not-interested2 = Not interested
+firefox-suggest-command-dont-show-this-suggestion2 = Don’t show this suggestion
+firefox-suggest-command-dont-show-any-suggestions2 = Don’t show any suggestions
+firefox-suggest-command-dont-show-addons2 = Don’t show { -brand-product-name } extension suggestions
 
 ## These strings are used for Yelp suggestions in the urlbar.
 
@@ -190,14 +184,6 @@ firefox-suggest-onboarding-main-reject-option-description-3 = Leave the default 
 firefox-suggest-onboarding-main-submit-button = Save preferences
 firefox-suggest-onboarding-main-skip-link = Not now
 
-urlbar-firefox-suggest-contextual-opt-in-title-1 =
-  Find the best of the web, faster
-urlbar-firefox-suggest-contextual-opt-in-description-3 =
-  We’re building a better search experience. When you share search query data with { -vendor-short-name }, we can create more relevant suggestions from { -brand-short-name } and our partners.
-  <a data-l10n-name="learn-more-link">Learn more</a>
-urlbar-firefox-suggest-contextual-opt-in-allow = Allow suggestions
-urlbar-firefox-suggest-contextual-opt-in-dismiss = Not now
-
 ## Local search mode indicator labels in the urlbar
 
 urlbar-search-mode-bookmarks-en = Bookmarks
@@ -215,8 +201,7 @@ urlbar-result-yelp-realtime-opt-in-title = Find great places nearby and more
 urlbar-result-yelp-realtime-opt-in-description = Get suggestions for nearby places and services — plus updates on stocks, sports scores, and more from our partners by sharing search query data with { -vendor-short-name }. <a data-l10n-name="learn-more-link">Learn more</a>
 
 # This string is shown in the result menu.
-urlbar-result-menu-dont-show-yelp-realtime =
-  .label = Don’t show { -yelp-brand-name } suggestions
+urlbar-result-menu-dont-show-yelp-realtime2 = Don’t show { -yelp-brand-name } suggestions
 
 # A message that replaces a result when the user dismisses Yelp realtime
 # suggestions.
@@ -261,8 +246,7 @@ urlbar-result-aria-group-yelp-realtime =
 ## and the status like delayed, etc.
 
 # This string is shown in the result menu.
-urlbar-result-menu-dont-show-flight-status =
-  .label = Don’t show flight status suggestions
+urlbar-result-menu-dont-show-flight-status2 = Don’t show flight status suggestions
 
 # A message that replaces a result when the user dismisses flight status
 # suggestions.
@@ -343,8 +327,7 @@ urlbar-result-sports-status-live = Live
 urlbar-result-sports-status-final = Final
 
 # This string is shown in the result menu.
-urlbar-result-menu-dont-show-sports =
-  .label = Don’t show sports suggestions
+urlbar-result-menu-dont-show-sports2 = Don’t show sports suggestions
 
 # A message that replaces a result when the user dismisses sports suggestions.
 urlbar-result-dismissal-acknowledgment-sports = Thanks for your feedback. You won’t see sports suggestions anymore.
@@ -353,20 +336,23 @@ urlbar-result-dismissal-acknowledgment-sports = Thanks for your feedback. You wo
 urlbar-result-aria-group-sports =
   .aria-label = Sports suggestions
 
-## For urlbar results with last-visited dates like history, bookmarks, and top
-## sites, these strings replace their URL when the user selects or hovers over
-## them. They explain the reason the result is shown.
-##
-## TODO: Move these to browser.ftl when they are finalized.
+## These strings are used for temporal search suggestions in the urlbar.
+## Temporal search suggestions are curated searches related to the time of year,
+## like a holiday, shown when the urlbar is focused.
 
-# This explanation is used when the when the last-visited date is formatted as
-# an absolute date like "11 May" or "11 May 2026".
-# Variables:
-#   $date (string) - A localized absolute date string
-urlbar-result-explanation-last-visited-absolute = You last visited this on { $date }
+# A label shown above temporal search suggestions.
+urlbar-group-temporal-seasonal =
+  .label = Seasonal searches
 
-# This explanation is used when the when the last-visited date is formatted as
-# one of the following relative dates: "yesterday", "today"
-# Variables:
-#   $date (string) - A localized relative date string
-urlbar-result-explanation-last-visited-relative = You last visited this { $date }
+# This string is shown in the result menu.
+urlbar-result-menu-dont-show-temporal-seasonal = Don’t show seasonal searches
+  .accesskey = D
+
+# A message that replaces a result when the user dismisses temporal search
+# suggestions.
+urlbar-temporal-seasonal-dismissal-acknowledgment = Thanks for your feedback. You won’t see seasonal searches anymore.
+
+# A checkbox in the address bar settings that controls whether seasonal search
+# suggestions are shown.
+addressbar-locbar-suggest-temporal-seasonal-option =
+  .label = Seasonal search suggestions

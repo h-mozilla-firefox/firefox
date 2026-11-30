@@ -2,23 +2,26 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use api::{units::*, ClipMode, ColorF};
-use euclid::{Scale, point2};
+use api::{BorderRadius, ClipMode, ColorF, units::*};
+use euclid::{SideOffsets2D, Size2D, point2};
 
 use crate::ItemUid;
+use crate::border::NinePatchDescriptorExt;
 use crate::gpu_types::ClipSpace;
 use crate::pattern::repeat::RepeatedPattern;
-use crate::render_task::{SubTask, RectangleClipSubTask, ImageClipSubTask};
+use crate::path_tiler::PathTransform;
+use crate::render_task::{ImageClipSubTask, PathClipSubTask, RectangleClipSubTask, SubTask};
 use crate::transform::TransformPalette;
 use crate::batch::{BatchKey, BatchKind, BatchTextures};
-use crate::clip::{clamped_radius, ClipChainInstance, ClipIntern, ClipItemKind, ClipNodeRange, ClipStore, ClipNodeInstance, ClipItem};
+use crate::clip::clamped_radius;
 use crate::command_buffer::{CommandBufferIndex, PrimitiveCommand, QuadFlags};
-use crate::frame_builder::{FrameBuildingContext, FrameBuildingState, PictureContext};
+use crate::command_buffer::CommandBufferList;
+use crate::frame_builder::FrameBuildingState;
 use crate::gpu_types::{PrimitiveInstanceData, QuadHeader, QuadInstance, QuadPrimitive, QuadSegment, ZBufferId};
-use crate::intern::DataStore;
 use crate::internal_types::TextureSource;
-use crate::pattern::{Pattern, PatternBuilder, PatternBuilderContext, PatternBuilderState, PatternKind, PatternShaderInput};
-use crate::prim_store::{NinePatchDescriptor, PrimitiveInstanceIndex, PrimitiveScratchBuffer};
+use crate::pattern::{Pattern, PatternBuilder, PatternBuilderState, PatternKind, PatternShaderInput};
+use crate::prim_store::{NinePatchDescriptor, PrimitiveScratchBuffer};
+use crate::quad_clip::{QuadClip, QuadClipShape, QuadClipStack, QuadMaskTile};
 use crate::render_task::{RenderTask, RenderTaskAddress, RenderTaskKind};
 use crate::render_task_cache::{RenderTaskCacheKey, RenderTaskCacheKeyKind, RenderTaskParent};
 use crate::render_task_graph::{RenderTaskGraph, RenderTaskGraphBuilder, RenderTaskId, SubTaskRange};
@@ -27,8 +30,8 @@ use crate::segment::EdgeMask;
 use crate::space::SpaceMapper;
 use crate::spatial_tree::{CoordinateSpaceMapping, SpatialNodeIndex, SpatialTree};
 use crate::transform::GpuTransformId;
-use crate::util::{extract_inner_rect_k, MaxRect, ScaleOffset};
-use crate::visibility::compute_conservative_visible_rect;
+use crate::util::{extract_inner_rect_k, MatrixHelpers, MaxRect, ScaleOffset};
+use crate::visibility::compute_surface_visible_rect;
 
 /// This type reflects the unfortunate situation with quad coordinates where we
 /// sometimes use layout and sometimes device coordinates.
@@ -53,6 +56,28 @@ pub struct QuadCacheKey {
     pub transform: [u32; 4],
 }
 
+/// The geometry and anti-aliasing parameters that most quad primitives need.
+#[derive(Copy, Clone, Debug)]
+pub struct QuadDescriptor {
+    /// Situates the pattern (gradient line, image UV space, box shadow geometry,
+    /// ...) in the primitive's local space. Contributes nothing to coverage, and
+    /// is unconstrained relative to `bounds`: it can be larger, smaller or
+    /// disjoint.
+    pub pattern_rect: LayoutRect,
+    /// The coverage rect in local space.
+    pub bounds: LayoutRect,
+    /// Which edges are anti-aliased if the primitive is axis-aligned.
+    ///
+    /// Typically no edges for CSS primitives and all edges for SVG primitives:
+    /// web specs require anti-aliasing the axis-aligned edges of SVG content but
+    /// not those of CSS content.
+    pub aligned_aa_edges: EdgeMask,
+    /// Which edges are anti-aliased if the primitive is not axis-aligned.
+    ///
+    /// Typically all edges, or at least a superset of `aligned_aa_edges`.
+    pub transformed_aa_edges: EdgeMask,
+}
+
 /// Contains some transform-related information that is computed
 /// per primitive cluster.
 pub struct QuadTransformState {
@@ -73,6 +98,22 @@ impl QuadTransformState {
             prim_spatial_node: SpatialNodeIndex::INVALID,
             raster_spatial_node: SpatialNodeIndex::INVALID,
             device_pixel_scale: DevicePixelScale::identity(),
+        }
+    }
+
+    pub fn from_scale_offset(
+        local_to_raster: ScaleOffset,
+        prim_node: SpatialNodeIndex,
+        raster_node: SpatialNodeIndex,
+        scale: DevicePixelScale,
+    ) -> QuadTransformState {
+        QuadTransformState {
+            map_prim_to_raster: CoordinateSpaceMapping::ScaleOffset(local_to_raster),
+            as_scale_offset: Some(local_to_raster.then_scale(scale.0)),
+            is_2d_axis_aligned: true,
+            prim_spatial_node: prim_node,
+            raster_spatial_node: raster_node,
+            device_pixel_scale: scale,
         }
     }
 
@@ -115,15 +156,52 @@ impl QuadTransformState {
         self.as_scale_offset.as_ref()
     }
 
-    // X and Y scale facotrs of the local to device transform.
+    // X and Y scale factors of the local to raster transform, excluding the
+    // target surface's device pixel scale.
+    pub fn raster_scale_factors(&self) -> (f32, f32) {
+        self.map_prim_to_raster.scale_factors()
+    }
+
+    // X and Y scale factors of the local to device transform.
     pub fn scale_factors(&self) -> (f32, f32) {
-        let s = self.map_prim_to_raster.scale_factors();
+        let s = self.raster_scale_factors();
 
         (s.0 * self.device_pixel_scale().0, s.1 * self.device_pixel_scale().0)
     }
 
+    // X and Y scale factors of the local to device transform, or None if the
+    // transform's perspective divide varies across the primitive's plane, where
+    // no single scale factor describes it.
+    pub fn coplanar_scale_factors(&self) -> Option<(f32, f32)> {
+        let (x, y) = self.map_prim_to_raster.coplanar_scale_factors()?;
+        let device_pixel_scale = self.device_pixel_scale().0;
+
+        Some((x * device_pixel_scale, y * device_pixel_scale))
+    }
+
     pub fn prim_spatial_node_index(&self) -> SpatialNodeIndex {
         self.prim_spatial_node
+    }
+
+    /// Map a rect in the target surface's device space back into the
+    /// primitive's local space, or `None` if the transform cannot be inverted.
+    pub fn unmap_rect(&self, device_rect: &DeviceRect) -> Option<LayoutRect> {
+        if let Some(ref local_to_device) = self.as_scale_offset {
+            return Some(local_to_device.unmap_rect(device_rect));
+        }
+
+        let inv_scale = 1.0 / self.device_pixel_scale.0;
+        let raster_rect: LayoutRect = device_rect.cast_unit().scale(inv_scale, inv_scale);
+
+        match self.map_prim_to_raster {
+            CoordinateSpaceMapping::Local => Some(raster_rect),
+            CoordinateSpaceMapping::ScaleOffset(ref scale_offset) => {
+                Some(scale_offset.unmap_rect(&raster_rect))
+            }
+            CoordinateSpaceMapping::Transform(ref transform) => {
+                transform.inverse_rect_footprint(&raster_rect)
+            }
+        }
     }
 
     pub fn raster_spatial_node_index(&self) -> SpatialNodeIndex {
@@ -166,33 +244,19 @@ pub enum QuadRenderStrategy {
 
 pub fn prepare_quad(
     pattern_builder: &dyn PatternBuilder,
-    local_rect: &LayoutRect,
-    local_clip_rect: &LayoutRect,
-    aligned_aa_edges: EdgeMask,
-    transfomed_aa_edges: EdgeMask,
-    prim_instance_index: PrimitiveInstanceIndex,
+    desc: &QuadDescriptor,
     cache_key: &Option<QuadCacheKey>,
-    clip_chain: &ClipChainInstance,
+    clips: &QuadClipStack,
     transform: &mut QuadTransformState,
 
-    frame_context: &FrameBuildingContext,
-    pic_context: &PictureContext,
+    spatial_tree: &SpatialTree,
     targets: &[CommandBufferIndex],
-    interned_clips: &DataStore<ClipIntern>,
 
     frame_state: &mut FrameBuildingState,
     scratch: &mut PrimitiveScratchBuffer,
 ) {
-    let pattern_ctx = PatternBuilderContext {
-        spatial_tree: frame_context.spatial_tree,
-        fb_config: frame_context.fb_config,
-        prim_origin: local_rect.min,
-    };
-
     let pattern = pattern_builder.build(
-        None,
-        LayoutVector2D::zero(),
-        &pattern_ctx,
+        &desc.pattern_rect,
         &mut PatternBuilderState {
             frame_gpu_data: frame_state.frame_gpu_data,
             transforms: frame_state.transforms,
@@ -203,30 +267,22 @@ pub fn prepare_quad(
         Some(_) => QuadRenderStrategy::Indirect,
         None => get_prim_render_strategy(
             transform.prim_spatial_node_index(),
-            clip_chain,
-            frame_state.clip_store,
-            interned_clips,
+            clips,
             transform.is_2d_scale_offset(),
-            pattern_ctx.spatial_tree,
+            spatial_tree,
         ),
     };
 
     prepare_quad_impl(
         strategy,
         &pattern,
-        local_rect,
-        local_clip_rect,
-        aligned_aa_edges,
-        transfomed_aa_edges,
-        prim_instance_index,
+        desc,
         cache_key,
-        clip_chain,
+        clips,
 
         transform,
-        &pattern_ctx,
-        pic_context,
+        spatial_tree,
         targets,
-        interned_clips,
 
         frame_state,
         scratch,
@@ -235,41 +291,28 @@ pub fn prepare_quad(
 
 pub fn prepare_repeatable_quad(
     pattern_builder: &dyn PatternBuilder,
-    local_rect: &LayoutRect,
+    desc: &QuadDescriptor,
     stretch_size: LayoutSize,
     tile_spacing: LayoutSize,
-    aligned_aa_edges: EdgeMask,
-    transfomed_aa_edges: EdgeMask,
-    prim_instance_index: PrimitiveInstanceIndex,
     cache_key: &Option<QuadCacheKey>,
-    clip_chain: &ClipChainInstance,
+    clips: &QuadClipStack,
     transform: &mut QuadTransformState,
 
-    frame_context: &FrameBuildingContext,
-    pic_context: &PictureContext,
+    spatial_tree: &SpatialTree,
     targets: &[CommandBufferIndex],
-    interned_clips: &DataStore<ClipIntern>,
 
     frame_state: &mut FrameBuildingState,
     scratch: &mut PrimitiveScratchBuffer,
 ) {
-    let pattern_ctx = PatternBuilderContext {
-        spatial_tree: frame_context.spatial_tree,
-        fb_config: frame_context.fb_config,
-        prim_origin: local_rect.min,
-    };
-
     let pattern = pattern_builder.build(
-        None,
-        LayoutVector2D::zero(),
-        &pattern_ctx,
+        &desc.pattern_rect,
         &mut PatternBuilderState {
             frame_gpu_data: frame_state.frame_gpu_data,
             transforms: frame_state.transforms,
         },
     );
 
-    // This could move back into preapre_quad_impl if it took the tile's
+    // This could move back into prepare_quad_impl if it took the tile's
     // coverage rect into account rather than the whole primitive's, but
     // for now it does the latter so we might as well not do the work
     // multiple times.
@@ -277,45 +320,41 @@ pub fn prepare_repeatable_quad(
         Some(_) => QuadRenderStrategy::Indirect,
         None => get_prim_render_strategy(
             transform.prim_spatial_node_index(),
-            clip_chain,
-            frame_state.clip_store,
-            interned_clips,
+            clips,
             transform.is_2d_scale_offset(),
-            pattern_ctx.spatial_tree,
+            spatial_tree,
         ),
     };
 
-    let needs_repetition = stretch_size.width < local_rect.width()
-        || stretch_size.height < local_rect.height();
+    let needs_repetition = stretch_size.width < desc.pattern_rect.width()
+        || stretch_size.height < desc.pattern_rect.height();
 
     if !needs_repetition {
         // The stretch size may be larger than the local rect's size which
-        // should resut in some stretching (without repetitions). However,
+        // should result in some stretching (without repetitions). However,
         // the non-repeated quad code paths don't take a stretch_size, so
-        // we bake it into the local rect and make sure that the local clip
-        // prevents the primitive from overflowing its initial bounds.
-        let local_clip_rect = clip_chain.local_clip_rect.intersection_unchecked(&local_rect);
-        let local_rect = LayoutRect::from_origin_and_size(
-            local_rect.min,
-            stretch_size,
-        );
+        // we bake it into the local rect. The bounds are unchanged: the
+        // stretched rect only situates the pattern, and since there are no
+        // repetitions it contains the original rect, so it cannot shrink the
+        // coverage either.
+        let stretched_desc = QuadDescriptor {
+            pattern_rect: LayoutRect::from_origin_and_size(
+                desc.pattern_rect.min,
+                stretch_size,
+            ),
+            ..*desc
+        };
 
         // Most common path.
         prepare_quad_impl(
             strategy,
             &pattern,
-            &local_rect,
-            &local_clip_rect,
-            aligned_aa_edges,
-            transfomed_aa_edges,
-            prim_instance_index,
+            &stretched_desc,
             &cache_key,
-            clip_chain,
+            clips,
             transform,
-            &pattern_ctx,
-            pic_context,
+            spatial_tree,
             targets,
-            interned_clips,
             frame_state,
             scratch,
         );
@@ -324,7 +363,7 @@ pub fn prepare_repeatable_quad(
     }
 
     let pattern_rect = LayoutRect::from_origin_and_size(
-        local_rect.min,
+        desc.pattern_rect.min,
         stretch_size,
     );
 
@@ -338,14 +377,14 @@ pub fn prepare_repeatable_quad(
 
     // If the number of repetitions is high, we are better off using the repeat shader,
     // but we want to avoid the extra render task if it is large.
-    let num_repetitions = local_rect.area() / stretch_size.area();
+    let num_repetitions = desc.pattern_rect.area() / stretch_size.area();
     let repeat_using_a_shader = src_task_id.is_some()
         || (num_repetitions > 16.0 && surface_rect.width() < 1024.0 && surface_rect.height() < 1024.0)
         || (num_repetitions > 64.0 && surface_rect.area() < 1024.0 * 1024.0);
 
     if repeat_using_a_shader {
-        let src_task_id = match src_task_id {
-            Some(task) => task,
+        let (src_task_id, base_color) = match src_task_id {
+            Some(task) => (task, pattern.base_color),
             None => {
                 // The source is not an image. Make it one by rendering
                 // the pattern in a render task.
@@ -371,14 +410,13 @@ pub fn prepare_repeatable_quad(
                     EdgeMask::empty(),
                     cache_key,
                     None,
-                    &pattern_ctx,
-                    interned_clips,
+                    spatial_tree,
                     frame_state,
                 ) else {
                     return;
                 };
 
-                task_id
+                (task_id, ColorF::WHITE)
             }
         };
 
@@ -390,32 +428,24 @@ pub fn prepare_repeatable_quad(
         };
 
         let repeat_pattern = repetitions.build(
-            None,
-            LayoutVector2D::zero(),
-            &pattern_ctx,
+            &desc.pattern_rect,
             &mut PatternBuilderState {
                 frame_gpu_data: frame_state.frame_gpu_data,
                 transforms: frame_state.transforms,
             },
-        );
+        ).with_base_color(base_color);
 
         // Note: caching is disabled when using the repeating shader.
         // The cache key would need more information about the repetition.
         prepare_quad_impl(
             strategy,
             &repeat_pattern,
-            local_rect,
-            &clip_chain.local_clip_rect,
-            aligned_aa_edges,
-            transfomed_aa_edges,
-            prim_instance_index,
+            desc,
             &None,
-            clip_chain,
+            clips,
             transform,
-            &pattern_ctx,
-            pic_context,
+            spatial_tree,
             targets,
-            interned_clips,
             frame_state,
             scratch,
         );
@@ -425,24 +455,27 @@ pub fn prepare_repeatable_quad(
 
     // Repeat by duplicating the primitive.
 
-    let visible_rect = compute_conservative_visible_rect(
-        clip_chain,
-        frame_state.current_dirty_region().combined,
-        frame_state.current_dirty_region().visibility_spatial_node,
-        transform.prim_spatial_node_index(),
-        frame_context.spatial_tree,
-    ).intersection_unchecked(&clip_chain.local_clip_rect);
+    let visible_rect = compute_surface_visible_rect(
+        &clips.surface_clip_rect(),
+        clips.coverage_rect(),
+        transform,
+        &desc.bounds,
+    );
 
     let stride = stretch_size + tile_spacing;
-    let repetitions = crate::image_tiling::repetitions(&local_rect, &visible_rect, stride);
+    let repetitions = crate::image_tiling::repetitions(&desc.pattern_rect, &visible_rect, stride);
     for tile in repetitions {
         let tile_rect = LayoutRect::from_origin_and_size(tile.origin, stretch_size);
-        let clip_rect = clip_chain.local_clip_rect.intersection_unchecked(&tile_rect);
-        let pattern_offset = tile.origin - local_rect.min;
+        // The last tile of each row/column typically extends past the
+        // primitive, so the tile rect is part of each tile's coverage on top of
+        // the primitive's own bounds.
+        let tile_bounds = desc.bounds.intersection_unchecked(&tile_rect);
+        if tile_bounds.is_empty() {
+            continue;
+        }
+
         let pattern = pattern_builder.build(
-            None,
-            pattern_offset,
-            &pattern_ctx,
+            &tile_rect,
             &mut PatternBuilderState {
                 frame_gpu_data: frame_state.frame_gpu_data,
                 transforms: frame_state.transforms,
@@ -452,55 +485,41 @@ pub fn prepare_repeatable_quad(
         prepare_quad_impl(
             strategy,
             &pattern,
-            &tile_rect,
-            &clip_rect,
-            aligned_aa_edges & tile.edge_flags,
-            transfomed_aa_edges & tile.edge_flags,
-            prim_instance_index,
+            &QuadDescriptor {
+                pattern_rect: tile_rect,
+                bounds: tile_bounds,
+                aligned_aa_edges: desc.aligned_aa_edges & tile.edge_flags,
+                transformed_aa_edges: desc.transformed_aa_edges & tile.edge_flags,
+            },
             // Bug 2017832 - Caching breaks manually repeated patterns
             // with SWGL for some reason.
             &None,
-            clip_chain,
+            clips,
             transform,
-            &pattern_ctx,
-            pic_context,
+            spatial_tree,
             targets,
-            interned_clips,
             frame_state,
             scratch,
         );
     }
 }
 
-pub fn prepare_border_image_nine_patch(
+pub fn prepare_border_nine_patch(
     nine_patch: &NinePatchDescriptor,
     pattern_builder: &dyn PatternBuilder,
-    local_rect: &LayoutRect,
+    desc: &QuadDescriptor,
     stretch_size: LayoutSize,
-    aligned_aa_edges: EdgeMask,
-    transfomed_aa_edges: EdgeMask,
-    prim_instance_index: PrimitiveInstanceIndex,
-    clip_chain: &ClipChainInstance,
+    clips: &QuadClipStack,
     transform: &mut QuadTransformState,
 
-    frame_context: &FrameBuildingContext,
-    pic_context: &PictureContext,
+    spatial_tree: &SpatialTree,
     targets: &[CommandBufferIndex],
-    interned_clips: &DataStore<ClipIntern>,
 
     frame_state: &mut FrameBuildingState,
     scratch: &mut PrimitiveScratchBuffer,
 ) {
-    let pattern_ctx = PatternBuilderContext {
-        spatial_tree: frame_context.spatial_tree,
-        fb_config: frame_context.fb_config,
-        prim_origin: local_rect.min,
-    };
-
     let pattern = pattern_builder.build(
-        None,
-        LayoutVector2D::zero(),
-        &pattern_ctx,
+        &desc.pattern_rect,
         &mut PatternBuilderState {
             frame_gpu_data: frame_state.frame_gpu_data,
             transforms: frame_state.transforms,
@@ -509,11 +528,9 @@ pub fn prepare_border_image_nine_patch(
 
     let strategy = get_prim_render_strategy(
         transform.prim_spatial_node_index(),
-        clip_chain,
-        frame_state.clip_store,
-        interned_clips,
+        clips,
         transform.is_2d_scale_offset(),
-        pattern_ctx.spatial_tree,
+        spatial_tree,
     );
 
     // The indirect transform drives the resolution at which each segment is going
@@ -521,12 +538,12 @@ pub fn prepare_border_image_nine_patch(
     let scales = transform.scale_factors();
     let base_indirect_transform = ScaleOffset::from_scale(scales.into());
 
-    nine_patch.for_each_segment(local_rect, &mut|dst_rect, src_rect, side, _repeat_h, _repeat_v| {
+    nine_patch.for_each_segment(&desc.pattern_rect, &mut|dst_rect, src_rect, side, _repeat_h, _repeat_v| {
         // First find the sub-rect of the source pattern that this segment is using.
-        let min_x = local_rect.min.x + stretch_size.width * src_rect.uv0.x;
-        let min_y = local_rect.min.y + stretch_size.height * src_rect.uv0.y;
-        let max_x = local_rect.min.x + stretch_size.width * src_rect.uv1.x;
-        let max_y = local_rect.min.y + stretch_size.height * src_rect.uv1.y;
+        let min_x = desc.pattern_rect.min.x + stretch_size.width * src_rect.uv0.x;
+        let min_y = desc.pattern_rect.min.y + stretch_size.height * src_rect.uv0.y;
+        let max_x = desc.pattern_rect.min.x + stretch_size.width * src_rect.uv1.x;
+        let max_y = desc.pattern_rect.min.y + stretch_size.height * src_rect.uv1.y;
         let pattern_rect = LayoutRect {
             min: point2(min_x, min_y),
             max: point2(max_x, max_y),
@@ -566,8 +583,7 @@ pub fn prepare_border_image_nine_patch(
             EdgeMask::empty(),
             &None,
             None,
-            &pattern_ctx,
-            interned_clips,
+            spatial_tree,
             frame_state,
         ) else {
             return;
@@ -578,19 +594,20 @@ pub fn prepare_border_image_nine_patch(
         prepare_quad_impl(
             strategy,
             &img_pattern,
-            &dst_rect,
-            &clip_chain.local_clip_rect,
-            aligned_aa_edges & side,
-            transfomed_aa_edges & side,
-            prim_instance_index,
+            &QuadDescriptor {
+                pattern_rect: *dst_rect,
+                // Each segment covers its own destination rect, within the
+                // primitive's bounds.
+                bounds: desc.bounds.intersection_unchecked(dst_rect),
+                aligned_aa_edges: desc.aligned_aa_edges & side,
+                transformed_aa_edges: desc.transformed_aa_edges & side,
+            },
             &None,
-            clip_chain,
+            clips,
 
             transform,
-            &pattern_ctx,
-            pic_context,
+            spatial_tree,
             targets,
-            interned_clips,
 
             frame_state,
             scratch,
@@ -601,19 +618,13 @@ pub fn prepare_border_image_nine_patch(
 fn prepare_quad_impl(
     strategy: QuadRenderStrategy,
     pattern: &Pattern,
-    local_rect: &LayoutRect,
-    local_clip_rect: &LayoutRect,
-    aligned_aa_edges: EdgeMask,
-    transfomed_aa_edges: EdgeMask,
-    prim_instance_index: PrimitiveInstanceIndex,
+    desc: &QuadDescriptor,
     cache_key: &Option<QuadCacheKey>,
-    clip_chain: &ClipChainInstance,
+    clips: &QuadClipStack,
 
     transform: &mut QuadTransformState,
-    ctx: &PatternBuilderContext,
-    pic_context: &PictureContext,
+    spatial_tree: &SpatialTree,
     targets: &[CommandBufferIndex],
-    interned_clips: &DataStore<ClipIntern>,
 
     frame_state: &mut FrameBuildingState,
     scratch: &mut PrimitiveScratchBuffer,
@@ -630,7 +641,7 @@ fn prepare_quad_impl(
             transform.prim_spatial_node_index(),
             transform.raster_spatial_node_index(),
             transform.device_pixel_scale().get(),
-            ctx.spatial_tree,
+            spatial_tree,
         )
     };
 
@@ -639,22 +650,20 @@ fn prepare_quad_impl(
 
     let mut quad_flags = QuadFlags::empty();
 
-    // Only use AA edge instances if the primitive is large enough to require it
-    let prim_size = local_rect.size();
-    if prim_size.width > MIN_AA_SEGMENTS_SIZE && prim_size.height > MIN_AA_SEGMENTS_SIZE {
-        quad_flags |= QuadFlags::USE_AA_SEGMENTS;
-    }
-
     let needs_scissor = !prim_is_2d_scale_translation;
     if !needs_scissor {
         quad_flags |= QuadFlags::APPLY_RENDER_TASK_CLIP;
     }
 
     let aa_flags = if prim_is_2d_axis_aligned {
-        aligned_aa_edges
+        desc.aligned_aa_edges
     } else {
-        transfomed_aa_edges
+        desc.transformed_aa_edges
     };
+
+    let local_bounds = desc.bounds
+        .intersection_unchecked(&clips.local_clip_rect());
+    let local_pattern_rect = desc.pattern_rect;
 
     // We round the coordinates of non-antialiased edges of the primitive.
     // This allows us to ensure that indirect axis-aligned primitives cover the render
@@ -668,8 +677,8 @@ fn prepare_quad_impl(
         }
 
         let quad = create_quad_primitive(
-            local_rect,
-            local_clip_rect,
+            &local_bounds,
+            &local_pattern_rect,
             &DeviceRect::max_rect(),
             transform.as_2d_scale_offset(),
             round_edges,
@@ -678,14 +687,32 @@ fn prepare_quad_impl(
 
         let main_prim_address = frame_state.frame_gpu_data.f32.push(&quad);
 
+        let device_bounds = match transform.as_2d_scale_offset() {
+            // The exact device-space footprint of this quad. `local_bounds` is
+            // the quad's own coverage rect, so a primitive split into several
+            // quads gets a tight rect for each one rather than sharing the
+            // primitive's.
+            Some(local_to_device) => local_to_device.map_rect(&local_bounds),
+            // Not axis-aligned in device space, so there is no tight rect to
+            // derive: bound the primitive's whole coverage rect.
+            None => clips.coverage_rect(),
+        };
+
+        // Only use AA edge instances if the drawn area is large enough to require it.
+        // A batch with an inline backdrop readback must hold a single instance, so
+        // patterns that need one can't be split into AA edge instances.
+        if can_use_aa_segments(&device_bounds, &local_bounds, pattern.kind) {
+            quad_flags |= QuadFlags::USE_AA_SEGMENTS;
+        }
+
         // Render the primitive as a single instance. Coordinates are provided to the
         // shader in layout space.
         frame_state.push_prim(
             &PrimitiveCommand::quad(
                 pattern.kind,
                 pattern.shader_input,
-                pattern.texture_input.task_id,
-                crate::prim_store::storage::Index::from_u32(prim_instance_index.0),
+                pattern.texture_input.task_ids,
+                device_bounds,
                 main_prim_address,
                 transform_id,
                 quad_flags,
@@ -696,40 +723,37 @@ fn prepare_quad_impl(
             targets,
         );
 
-        // If the pattern samples from a texture, add it as a dependency
-        // of the surface we're drawing directly on to.
-        if pattern.texture_input.task_id != RenderTaskId::INVALID {
-            frame_state
-                .surface_builder
-                .add_child_render_task(pattern.texture_input.task_id, frame_state.rg_builder);
+        // If the pattern samples from one or more textures, add them as
+        // dependencies of the surface we're drawing directly on to.
+        for task_id in pattern.texture_input.task_ids {
+            if task_id != RenderTaskId::INVALID {
+                frame_state
+                    .surface_builder
+                    .add_child_render_task(task_id, frame_state.rg_builder);
+            }
         }
 
         return;
     }
 
-    let surface = &mut frame_state.surfaces[pic_context.surface_index.0];
-    let clipped_pic_rect = clip_chain.pic_coverage_rect.intersection_unchecked(&surface.clipping_rect);
-
-    let pic_to_raster = SpaceMapper::new_with_target(
-        surface.raster_spatial_node_index,
-        surface.surface_spatial_node_index,
-        RasterRect::max_rect(),
-        ctx.spatial_tree,
-    );
-    let Some(clipped_raster_rect) = pic_to_raster.map(&clipped_pic_rect) else { return; };
-
-    // TODO: we are making the assumption that raster space and world space have the same
-    // scale. I think that it is the case, but it's not super clean.
-    let device_scale: Scale<f32, RasterPixel, DevicePixel> = Scale::new(transform.device_pixel_scale.0);
-
     // Rounding is important here because clipped_surface_rect.min may be used as the origin
     // of render tasks. Fractional values would introduce fractional offsets in the render tasks.
-    let mut clipped_surface_rect = (clipped_raster_rect * device_scale).round();
+    let mut clipped_surface_rect = clips.coverage_rect()
+        .intersection_unchecked(&clips.surface_clip_rect())
+        .round();
 
     if let Some(t) = transform.as_2d_scale_offset() {
-        let clipped_local_rect = local_rect.intersection_unchecked(local_clip_rect);
+        let prim_surface_rect = t.map_rect(&local_bounds);
+        // Snap the rectangle to the pixel grid...
+        let prim_surface_rect = round_edges.select(
+            // ... to the nearest pixel for non-antialiased edges.
+            prim_surface_rect.round(),
+            // ... conservatively for antialiased edges so that the AA
+            // is included.
+            prim_surface_rect.round_out()
+        );
         clipped_surface_rect = clipped_surface_rect.intersection_unchecked(
-            &t.map_rect(&clipped_local_rect).round_out(),
+            &prim_surface_rect,
         );
     }
 
@@ -738,14 +762,25 @@ fn prepare_quad_impl(
         return;
     }
 
+    // Only use AA edge instances if the drawn area is large enough to require it.
+    if clipped_surface_rect.width() > MIN_AA_SEGMENTS_SIZE
+        && clipped_surface_rect.height() > MIN_AA_SEGMENTS_SIZE
+        && local_bounds.width() > MIN_AA_SEGMENTS_SIZE
+        && local_bounds.height() > MIN_AA_SEGMENTS_SIZE {
+        quad_flags |= QuadFlags::USE_AA_SEGMENTS;
+    }
+
     match strategy {
         QuadRenderStrategy::Direct => {}
         QuadRenderStrategy::Indirect => {
+            let (local_bounds, aa_flags) = clips.adjust_border_clip_coverage(
+                local_bounds, aa_flags, transform, &clipped_surface_rect,
+            );
             let Some(task_id) = prepare_indirect_pattern(
                 transform.prim_spatial_node_index(),
                 transform.raster_spatial_node_index(),
-                local_rect,
-                local_clip_rect,
+                &local_bounds,
+                &local_pattern_rect,
                 &clipped_surface_rect,
                 transform.as_2d_scale_offset(),
                 transform.device_pixel_scale(),
@@ -754,18 +789,15 @@ fn prepare_quad_impl(
                 quad_flags,
                 aa_flags,
                 cache_key,
-                Some(clip_chain),
-                ctx,
-                interned_clips,
+                Some(clips),
+                spatial_tree,
                 frame_state,
             ) else {
                 return;
             };
 
             add_composite_prim(
-                pattern.base_color,
                 pattern.blend_mode,
-                prim_instance_index,
                 &clipped_surface_rect,
                 frame_state,
                 targets,
@@ -774,19 +806,16 @@ fn prepare_quad_impl(
         }
         QuadRenderStrategy::Tiled => {
             prepare_tiles(
-                prim_instance_index,
-                local_rect,
-                local_clip_rect,
+                &local_bounds,
+                &local_pattern_rect,
                 &clipped_surface_rect,
                 pattern,
                 quad_flags,
                 aa_flags,
-                clip_chain,
+                clips,
                 transform_id,
                 transform,
-                pic_context,
-                ctx,
-                interned_clips,
+                spatial_tree,
                 frame_state,
                 scratch,
                 targets,
@@ -794,20 +823,18 @@ fn prepare_quad_impl(
         }
         QuadRenderStrategy::NinePatch { clip_rect, radius } => {
             prepare_nine_patch(
-                prim_instance_index,
-                local_rect,
-                local_clip_rect,
+                &local_bounds,
+                &local_pattern_rect,
                 &clipped_surface_rect,
                 &clip_rect,
                 radius,
                 pattern,
                 quad_flags,
                 aa_flags,
-                clip_chain.clips_range,
+                clips,
                 transform,
                 transform_id,
-                ctx,
-                interned_clips,
+                spatial_tree,
                 frame_state,
                 scratch,
                 targets,
@@ -819,8 +846,8 @@ fn prepare_quad_impl(
 fn prepare_indirect_pattern(
     prim_spatial_node_index: SpatialNodeIndex,
     raster_spatial_node_index: SpatialNodeIndex,
-    local_rect: &LayoutRect,
-    local_clip_rect: &LayoutRect,
+    local_bounds: &LayoutRect,
+    local_pattern_rect: &LayoutRect,
     clipped_surface_rect: &DeviceRect,
     local_to_device_scale_offset: Option<&ScaleOffset>,
     device_pixel_scale: DevicePixelScale,
@@ -829,15 +856,14 @@ fn prepare_indirect_pattern(
     mut quad_flags: QuadFlags,
     aa_flags: EdgeMask,
     cache_key: &Option<QuadCacheKey>,
-    clip_chain: Option<&ClipChainInstance>,
-    ctx: &PatternBuilderContext,
-    interned_clips: &DataStore<ClipIntern>,
+    clips: Option<&QuadClipStack>,
+    spatial_tree: &SpatialTree,
     frame_state: &mut FrameBuildingState,
 ) -> Option<RenderTaskId> {
     let round_edges = !aa_flags;
     let quad = create_quad_primitive(
-        local_rect,
-        local_clip_rect,
+        local_bounds,
+        local_pattern_rect,
         clipped_surface_rect,
         local_to_device_scale_offset,
         round_edges,
@@ -848,16 +874,18 @@ fn prepare_indirect_pattern(
 
     let mut clipped_surface_rect = *clipped_surface_rect;
     if local_to_device_scale_offset.is_some() && aa_flags.is_empty() {
-        // If the primitive has a simple transform, then quad.clip is in device space
-        // and is a strict subset of clipped_surface_rect. If there is no anti-aliasing,
-        // and the pattern is opaque, we want to ensure that the primitive covers the
-        // entire render task so that we can safely skip clearing it.
-        // In this situation, create_quad_primitive has rounded the edges of quad.clip
-        // so we are not introducing a fractional offset in clipped_surface_rect.
-        clipped_surface_rect = quad.clip.cast_unit();
+        // If the primitive has a simple transform, then quad.bounds is in device
+        // space and is a subset of clipped_surface_rect (the clip rect is folded
+        // into the bounds). If there is no anti-aliasing, and the pattern is
+        // opaque, we want to ensure that the primitive covers the entire render
+        // task so that we can safely skip clearing it.
+        // In this situation, create_quad_primitive has rounded the edges of
+        // quad.bounds so we are not introducing a fractional offset in
+        // clipped_surface_rect.
+        clipped_surface_rect = quad.bounds.cast_unit();
     }
 
-    let task_size = clipped_surface_rect.size().to_i32();
+    let task_size = clipped_surface_rect.size().try_cast::<i32>()?;
     if task_size.is_empty() {
         return None;
     }
@@ -876,19 +904,12 @@ fn prepare_indirect_pattern(
 
     let needs_scissor = local_to_device_scale_offset.is_none();
 
-    let mut local_coverage_rect = *local_rect;
-    let mut clips_range = ClipNodeRange { first: 0, count: 0 };
-    if let Some(clip_chain) = clip_chain {
-        local_coverage_rect = local_coverage_rect.intersection_unchecked(local_clip_rect);
-        clips_range = clip_chain.clips_range;
-    }
-
     Some(add_render_task_with_mask(
         &pattern,
-        &local_coverage_rect,
+        local_bounds,
         task_size,
         clipped_surface_rect.min,
-        clips_range,
+        clips,
         prim_spatial_node_index,
         raster_spatial_node_index,
         main_prim_address,
@@ -898,27 +919,24 @@ fn prepare_indirect_pattern(
         device_pixel_scale,
         needs_scissor,
         cache_key.as_ref(),
-        ctx.spatial_tree,
-        interned_clips,
+        spatial_tree,
         frame_state,
     ))
 }
 
 fn prepare_nine_patch(
-    prim_instance_index: PrimitiveInstanceIndex,
-    local_rect: &LayoutRect,
-    local_clip_rect: &LayoutRect,
+    local_bounds: &LayoutRect,
+    local_pattern_rect: &LayoutRect,
     clipped_surface_rect: &DeviceRect,
     ninepatch_rect: &LayoutRect,
     radius: LayoutVector2D,
     pattern: &Pattern,
     mut quad_flags: QuadFlags,
     aa_flags: EdgeMask,
-    clips_range: ClipNodeRange,
+    clips: &QuadClipStack,
     transform: &mut QuadTransformState,
     gpu_transform: GpuTransformId,
-    ctx: &PatternBuilderContext,
-    interned_clips: &DataStore<ClipIntern>,
+    spatial_tree: &SpatialTree,
     frame_state: &mut FrameBuildingState,
     scratch: &mut PrimitiveScratchBuffer,
     targets: &[CommandBufferIndex],
@@ -928,19 +946,14 @@ fn prepare_nine_patch(
     // destination picture.
 
     let local_to_device = transform.as_2d_scale_offset().unwrap();
-    let mut device_prim_rect: DeviceRect = local_to_device.map_rect(&local_rect);
-    let mut device_clip_rect: DeviceRect = local_to_device
-        .map_rect(&local_clip_rect)
-        .intersection_unchecked(clipped_surface_rect);
+    let mut device_bounds: DeviceRect = local_to_device.map_rect(local_bounds);
+    let device_pattern_rect: DeviceRect = local_to_device.map_rect(local_pattern_rect);
 
     let rounded_edges = !aa_flags;
-    device_prim_rect = rounded_edges.select(device_prim_rect.round(), device_prim_rect);
-    device_clip_rect = rounded_edges
-        .select(device_clip_rect.round(), device_clip_rect)
-        .intersection_unchecked(&device_prim_rect);
-    let clipped_surface_rect = rounded_edges
-        .select(device_clip_rect, *clipped_surface_rect);
-
+    device_bounds = rounded_edges.select(
+        device_bounds.round(),
+        device_bounds,
+    ).intersection_unchecked(clipped_surface_rect);
 
     let local_corner_0 = LayoutRect::new(
         ninepatch_rect.min,
@@ -992,10 +1005,10 @@ fn prepare_nine_patch(
 
     let indirect_prim_address = write_device_prim_blocks(
         &mut frame_state.frame_gpu_data.f32,
-        &device_prim_rect,
-        &device_clip_rect,
+        &device_bounds,
+        &device_pattern_rect,
         pattern.base_color,
-        pattern.texture_input.task_id,
+        pattern.texture_input.task_id(),
         &[],
         local_to_device.inverse(),
     );
@@ -1021,7 +1034,7 @@ fn prepare_nine_patch(
             }
 
             let segment = DeviceRect::new(point2(x0, y0), point2(x1, y1));
-            let segment_device_rect = match segment.intersection(&clipped_surface_rect) {
+            let segment_device_rect = match segment.intersection(&device_bounds) {
                 Some(rect) => rect,
                 None => {
                     continue;
@@ -1029,13 +1042,18 @@ fn prepare_nine_patch(
             };
 
             if should_create_task(mode, x, y) {
-                let task_size = segment_device_rect.size().to_i32();
+                // The segment rect can have a sub-pixel size where it meets the antialiased
+                // bounds of the primitive; round up so the task is never empty
+                // and covers the area that gets drawn.
+                let Some(task_size) = segment_device_rect.size().ceil().try_cast::<i32>() else {
+                    continue;
+                };
                 let task_id = add_render_task_with_mask(
                     pattern,
-                    &local_rect,
+                    &local_bounds,
                     task_size,
                     segment_device_rect.min,
-                    clips_range,
+                    Some(clips),
                     transform.prim_spatial_node_index(),
                     transform.raster_spatial_node_index(),
                     indirect_prim_address,
@@ -1045,8 +1063,7 @@ fn prepare_nine_patch(
                     transform.device_pixel_scale(),
                     false,
                     None,
-                    ctx.spatial_tree,
-                    interned_clips,
+                    spatial_tree,
                     frame_state,
                 );
                 scratch.frame.quad_indirect_segments.push(QuadSegment {
@@ -1056,7 +1073,7 @@ fn prepare_nine_patch(
             } else {
                 scratch.frame.quad_direct_segments.push(QuadSegment {
                     rect: segment_device_rect.to_f32().cast_unit(),
-                    task_id: pattern.texture_input.task_id,
+                    task_id: pattern.texture_input.task_id(),
                 });
             };
         }
@@ -1066,9 +1083,8 @@ fn prepare_nine_patch(
         add_pattern_prim(
             pattern,
             local_to_device.inverse(),
-            prim_instance_index,
-            &device_prim_rect,
-            &device_clip_rect,
+            &device_bounds,
+            &device_pattern_rect,
             pattern.is_opaque,
             frame_state,
             targets,
@@ -1078,10 +1094,8 @@ fn prepare_nine_patch(
 
     if !scratch.frame.quad_indirect_segments.is_empty() {
         add_composite_prim(
-            pattern.base_color,
             pattern.blend_mode,
-            prim_instance_index,
-            &device_clip_rect,
+            &device_bounds,
             frame_state,
             targets,
             &scratch.frame.quad_indirect_segments,
@@ -1090,19 +1104,16 @@ fn prepare_nine_patch(
 }
 
 fn prepare_tiles(
-    prim_instance_index: PrimitiveInstanceIndex,
-    local_rect: &LayoutRect,
-    local_clip_rect: &LayoutRect,
-    device_clip_rect: &DeviceRect,
+    local_bounds: &LayoutRect,
+    local_pattern_rect: &LayoutRect,
+    device_bounds: &DeviceRect,
     pattern: &Pattern,
     mut quad_flags: QuadFlags,
     aa_flags: EdgeMask,
-    clip_chain: &ClipChainInstance,
+    clips: &QuadClipStack,
     gpu_transform: GpuTransformId,
     transform: &mut QuadTransformState,
-    pic_context: &PictureContext,
-    ctx: &PatternBuilderContext,
-    interned_clips: &DataStore<ClipIntern>,
+    spatial_tree: &SpatialTree,
     frame_state: &mut FrameBuildingState,
     scratch: &mut PrimitiveScratchBuffer,
     targets: &[CommandBufferIndex],
@@ -1114,13 +1125,7 @@ fn prepare_tiles(
     //  - in layout space for the render task,
     //  - in device space for the instances that draw into the destination picture.
 
-    let surface = &mut frame_state.surfaces[pic_context.surface_index.0];
-    surface.map_local_to_picture.set_target_spatial_node(
-        transform.prim_spatial_node_index(),
-        ctx.spatial_tree,
-    );
-
-    let unclipped_surface_rect = device_clip_rect.round_out();
+    let unclipped_surface_rect = device_bounds.round_out();
 
     let force_masks = !transform.is_2d_scale_offset();
     // Set up the tile classifier for the params of this quad
@@ -1134,14 +1139,25 @@ fn prepare_tiles(
         RasterRect::max_rect(),
     );
 
+    let prim_spatial_node_index = transform.prim_spatial_node_index();
+
     // Walk each clip, extract the local mask regions and add them to the tile classifier.
-    for i in 0 .. clip_chain.clips_range.count {
-        let clip_instance = frame_state.clip_store.get_instance_from_range(&clip_chain.clips_range, i);
-        let clip_node = &interned_clips[clip_instance.handle];
+    for clip in clips.clips() {
+        // A clip outside the 3D context that established this surface's raster
+        // root has no transform into raster space to ask for, so don't ask: the
+        // spatial tree only builds transforms towards the root and would panic.
+        // Such a clip takes the same conservative path as a non-axis-aligned one.
+        let clip_to_raster_scale_offset = if spatial_tree.can_get_relative_transform(
+            clip.spatial_node,
+            transform.raster_spatial_node_index(),
+        ) {
+            clip_to_raster.set_target_spatial_node(clip.spatial_node, spatial_tree);
+            clip_to_raster.as_2d_scale_offset()
+        } else {
+            None
+        };
 
-        clip_to_raster.set_target_spatial_node(clip_instance.spatial_node_index, ctx.spatial_tree);
-
-        let transform = match clip_to_raster.as_2d_scale_offset() {
+        let transform = match clip_to_raster_scale_offset {
             Some(t) => t.then_scale(transform.device_pixel_scale.0),
             None => {
                 // If the clip transform is not axis-aligned, just assume the entire primitive
@@ -1153,19 +1169,27 @@ fn prepare_tiles(
             }
         };
 
+        // A rect clip in the same coordinate system as the primitive is folded
+        // into the local clip rect and applied directly by the pattern shader, so
+        // tiles straddling its boundary don't need a clip mask.
+        let applied_as_local_clip = spatial_tree.is_matching_coord_system(
+            prim_spatial_node_index,
+            clip.spatial_node,
+        );
+
         // Add regions to the classifier depending on the clip kind
-        match clip_node.item.kind {
-            ClipItemKind::Rectangle { mode } => {
-                let rect = transform.map_rect(&clip_instance.clip_rect);
-                scratch.retained.quad_tile_classifier.add_clip_rect(rect, mode);
+        match clip.shape {
+            QuadClipShape::Rectangle { mode } => {
+                let rect = transform.map_rect(&clip.rect);
+                scratch.retained.quad_tile_classifier.add_clip_rect(rect, mode, applied_as_local_clip);
             }
-            ClipItemKind::RoundedRectangle { mode: ClipMode::Clip, ref radius } => {
+            QuadClipShape::RoundedRectangle { mode: ClipMode::Clip, ref radius, ref inset } => {
                 // For rounded-rects with Clip mode, we need a mask for each corner,
                 // and to add the clip rect itself (to cull tiles outside that rect)
 
                 // Map the local rect and radii
-                let radius = clamped_radius(radius, clip_instance.clip_rect.size());
-                let clip_device_rect = transform.map_rect(&clip_instance.clip_rect);
+                let radius = clamped_radius(radius, clip.rect.size());
+                let clip_device_rect = transform.map_rect(&clip.rect);
                 // If the transform has a negative scale, the rect will be correctly
                 // flipped by the transform so that it isn't empty, but the sizes will
                 // be negative. Make sure that the size stay positive.
@@ -1174,55 +1198,88 @@ fn prepare_tiles(
                 let r_br = transform.map_size(&radius.bottom_right).abs();
                 let r_bl = transform.map_size(&radius.bottom_left).abs();
 
+                let inset: SideOffsets2D<f32, DevicePixel> = transform.map_side_offsets(&inset);
+
+                let i_tl = if radius.shape_top_left < 1.0 {
+                    Size2D::new(inset.top, inset.left)
+                } else {
+                    Size2D::zero()
+                };
+                let i_tr = if radius.shape_top_right < 1.0 {
+                    Size2D::new(inset.top, inset.right)
+                } else {
+                    Size2D::zero()
+                };
+                let i_br = if radius.shape_bottom_right < 1.0 {
+                    Size2D::new(inset.bottom, inset.right)
+                } else {
+                    Size2D::zero()
+                };
+                let i_bl = if radius.shape_bottom_left < 1.0 {
+                    Size2D::new(inset.bottom, inset.left)
+                } else {
+                    Size2D::zero()
+                };
+
                 // Construct the mask regions for each corner
                 let c_tl = DeviceRect::from_origin_and_size(
                     clip_device_rect.min,
-                    r_tl,
+                    r_tl + i_tl,
                 );
                 let c_tr = DeviceRect::from_origin_and_size(
                     DevicePoint::new(
                         clip_device_rect.max.x - r_tr.width,
                         clip_device_rect.min.y,
                     ),
-                    r_tr,
+                    r_tr + i_tr,
                 );
                 let c_br = DeviceRect::from_origin_and_size(
                     DevicePoint::new(
                         clip_device_rect.max.x - r_br.width,
                         clip_device_rect.max.y - r_br.height,
                     ),
-                    r_br,
+                    r_br + i_br,
                 );
                 let c_bl = DeviceRect::from_origin_and_size(
                     DevicePoint::new(
                         clip_device_rect.min.x,
                         clip_device_rect.max.y - r_bl.height,
                     ),
-                    r_bl,
+                    r_bl + i_bl,
                 );
 
-                scratch.retained.quad_tile_classifier.add_clip_rect(clip_device_rect, ClipMode::Clip);
+                scratch.retained.quad_tile_classifier.add_clip_rect(clip_device_rect, ClipMode::Clip, applied_as_local_clip);
                 scratch.retained.quad_tile_classifier.add_mask_region(c_tl);
                 scratch.retained.quad_tile_classifier.add_mask_region(c_tr);
                 scratch.retained.quad_tile_classifier.add_mask_region(c_br);
                 scratch.retained.quad_tile_classifier.add_mask_region(c_bl);
             }
-            ClipItemKind::RoundedRectangle { mode: ClipMode::ClipOut, ref radius } => {
-                let radius = clamped_radius(radius, clip_instance.clip_rect.size());
+            QuadClipShape::RoundedRectangle { mode: ClipMode::ClipOut, ref radius , ref inset } => {
+                let radius = clamped_radius(radius, clip.rect.size());
                 // Try to find an inner rect within the clip-out rounded rect that we can
                 // use to cull inner tiles. If we can't, the entire rect needs to be masked
-                match extract_inner_rect_k(&clip_instance.clip_rect, &radius, 0.5) {
+                match extract_inner_rect_k(&clip.rect, &radius, &inset, 0.5) {
                     Some(ref inner_rect) => {
                         let rect = transform.map_rect(inner_rect);
-                        scratch.retained.quad_tile_classifier.add_clip_rect(rect, ClipMode::ClipOut);
+                        scratch.retained.quad_tile_classifier.add_clip_rect(rect, ClipMode::ClipOut, false);
                     }
                     None => {
-                        let clip_device_rect = transform.map_rect(&clip_instance.clip_rect);
+                        let clip_device_rect = transform.map_rect(&clip.rect);
                         scratch.retained.quad_tile_classifier.add_mask_region(clip_device_rect);
                     }
                 }
             }
-            ClipItemKind::Image { .. } => {
+            QuadClipShape::Path { ref path, origin, .. } => {
+                // Nothing is visible outside of the path's bounds, and
+                // anything inside of them may need a mask.
+                let path_rect = path.aabb().translate(origin.to_vector());
+                let rect = clip.rect.intersection(&path_rect).unwrap_or(clip.rect);
+                let device_rect = transform.map_rect(&rect);
+                scratch.retained.quad_tile_classifier.add_clip_rect(device_rect, ClipMode::Clip, false);
+                scratch.retained.quad_tile_classifier.add_mask_region(device_rect);
+            }
+            QuadClipShape::Border { .. } => unreachable!(),
+            QuadClipShape::Mask { .. } => {
                 panic!("bug: image clips unexpected in this path");
             }
         }
@@ -1230,9 +1287,9 @@ fn prepare_tiles(
 
     let indirect_prim_address = write_prim_blocks(
         &mut frame_state.frame_gpu_data.f32,
-        local_rect,
-        local_clip_rect,
-        device_clip_rect,
+        local_bounds,
+        local_pattern_rect,
+        device_bounds,
         transform.as_2d_scale_offset(),
         !aa_flags,
         pattern,
@@ -1258,7 +1315,9 @@ fn prepare_tiles(
         // f32 precision, causing a panic in new_dynamic, so just
         // skip segments that would produce zero size tasks.
         // https://bugzilla.mozilla.org/show_bug.cgi?id=1941838#c13
-        let tile_size = tile.rect.size().to_i32();
+        let Some(tile_size) = tile.rect.size().try_cast::<i32>() else {
+            continue;
+        };
         if tile_size.is_empty() {
             continue;
         }
@@ -1276,10 +1335,10 @@ fn prepare_tiles(
             let needs_scissor = !transform.is_2d_scale_offset();
             let task_id = add_render_task_with_mask(
                 pattern,
-                local_rect,
+                local_bounds,
                 tile_size,
                 tile.rect.min,
-                clip_chain.clips_range,
+                Some(clips),
                 transform.prim_spatial_node_index(),
                 transform.raster_spatial_node_index(),
                 indirect_prim_address,
@@ -1289,8 +1348,7 @@ fn prepare_tiles(
                 transform.device_pixel_scale(),
                 needs_scissor,
                 None,
-                ctx.spatial_tree,
-                interned_clips,
+                spatial_tree,
                 frame_state,
             );
 
@@ -1302,23 +1360,22 @@ fn prepare_tiles(
     }
 
     if !scratch.frame.quad_direct_segments.is_empty() {
-        // Nine-patch segments are only allowed for axis-aligned primitives.
+        // Tile segments are only allowed for axis-aligned primitives.
         let local_to_device = transform.as_2d_scale_offset().unwrap();
 
-        let device_prim_rect: DeviceRect = local_to_device.map_rect(&local_rect);
+        let device_pattern_rect: DeviceRect = local_to_device.map_rect(&local_pattern_rect);
 
-        if pattern.texture_input.task_id != RenderTaskId::INVALID {
+        if pattern.texture_input.task_id() != RenderTaskId::INVALID {
             for segment in &mut scratch.frame.quad_direct_segments {
-                segment.task_id = pattern.texture_input.task_id;
+                segment.task_id = pattern.texture_input.task_id();
             }
         }
 
         add_pattern_prim(
             pattern,
             local_to_device.inverse(),
-            prim_instance_index,
-            &device_prim_rect,
-            &device_clip_rect,
+            &device_bounds,
+            &device_pattern_rect,
             pattern.is_opaque,
             frame_state,
             targets,
@@ -1328,10 +1385,8 @@ fn prepare_tiles(
 
     if !scratch.frame.quad_indirect_segments.is_empty() {
         add_composite_prim(
-            pattern.base_color,
             pattern.blend_mode,
-            prim_instance_index,
-            device_clip_rect,
+            device_bounds,
             frame_state,
             targets,
             &scratch.frame.quad_indirect_segments,
@@ -1341,13 +1396,14 @@ fn prepare_tiles(
 
 fn get_prim_render_strategy(
     prim_spatial_node_index: SpatialNodeIndex,
-    clip_chain: &ClipChainInstance,
-    clip_store: &ClipStore,
-    interned_clips: &DataStore<ClipIntern>,
+    clips: &QuadClipStack,
     prim_is_scale_offset: bool,
     spatial_tree: &SpatialTree,
 ) -> QuadRenderStrategy {
-    if !clip_chain.needs_mask {
+    if clips.clips().iter().any(|clip| matches!(clip.shape, QuadClipShape::Border { .. })) {
+        return QuadRenderStrategy::Indirect;
+    }
+    if !clips.needs_mask() {
         return QuadRenderStrategy::Direct
     }
 
@@ -1356,9 +1412,9 @@ fn get_prim_render_strategy(
     // tiling path works with non-axis-aligned primitives but less efficiently than
     // the indirect path since all tiles end up treated as masks.
     let try_split_prim = if prim_is_scale_offset {
-        // TODO: we should compute this based on the (tightest possible)
-        // rect in device space instead of a rect in picture space.
-        let size = clip_chain.pic_coverage_rect.size();
+        // TODO: the coverage rect bounds the whole primitive. A tighter rect
+        // would split fewer primitives that only need it in part.
+        let size = clips.coverage_rect().size();
         size.width > MIN_QUAD_SPLIT_SIZE || size.height > MIN_QUAD_SPLIT_SIZE
     } else {
         false
@@ -1368,12 +1424,11 @@ fn get_prim_render_strategy(
         return QuadRenderStrategy::Indirect;
     }
 
-    if prim_is_scale_offset && clip_chain.clips_range.count == 1 {
-        let clip_instance = clip_store.get_instance_from_range(&clip_chain.clips_range, 0);
-        let clip_node = &interned_clips[clip_instance.handle];
+    if prim_is_scale_offset && clips.len() == 1 {
+        let clip = &clips.clips()[0];
 
-        if let ClipItemKind::RoundedRectangle { ref radius, mode: ClipMode::Clip, .. } = clip_node.item.kind {
-            let size = clip_instance.clip_rect.size();
+        if let QuadClipShape::RoundedRectangle { ref radius, ref inset, mode: ClipMode::Clip } = clip.shape {
+            let size = clip.rect.size();
             let radius = clamped_radius(radius, size);
             let max_corner_width = radius.top_left.width
                                         .max(radius.bottom_left.width)
@@ -1383,27 +1438,52 @@ fn get_prim_render_strategy(
                                         .max(radius.bottom_left.height)
                                         .max(radius.top_right.height)
                                         .max(radius.bottom_right.height);
+            
+            let mut max_inset_width = 0.0f32;
+            let mut max_inset_height = 0.0f32;
+            if radius.shape_top_left < 1.0 {
+                max_inset_width = max_inset_width.max(inset.top);
+                max_inset_height = max_inset_height.max(inset.left);
+            }
+            if radius.shape_top_right < 1.0 {
+                max_inset_width = max_inset_width.max(inset.top);
+                max_inset_height = max_inset_height.max(inset.right);
+            }
+            if radius.shape_bottom_right < 1.0 {
+                max_inset_width = max_inset_width.max(inset.bottom);
+                max_inset_height = max_inset_height.max(inset.right);
+            }
+            if radius.shape_bottom_left < 1.0 {
+                max_inset_width = max_inset_width.max(inset.bottom);
+                max_inset_height = max_inset_height.max(inset.left);
+            }
 
-            if max_corner_width <= 0.5 * size.width &&
-                max_corner_height <= 0.5 * size.height {
+            if (max_corner_width + max_inset_width) <= 0.5 * size.width &&
+                (max_corner_height + max_inset_height) <= 0.5 * size.height {
 
                 let clip_prim_coords_match = spatial_tree.is_matching_coord_system(
                     prim_spatial_node_index,
-                    clip_instance.spatial_node_index,
+                    clip.spatial_node,
                 );
 
                 if clip_prim_coords_match {
                     let map_clip_to_prim = SpaceMapper::new_with_target(
                         prim_spatial_node_index,
-                        clip_instance.spatial_node_index,
+                        clip.spatial_node,
                         LayoutRect::max_rect(),
                         spatial_tree,
                     );
 
-                    if let Some(rect) = map_clip_to_prim.map(&clip_instance.clip_rect) {
+                    if let Some(clip_rect) = map_clip_to_prim.map(&clip.rect) {
+                        // The two spaces can be flipped with respect to one another,
+                        // in which case the mapped vector has negative components.
+                        // The nine-patch decomposition needs positive corner extents.
+                        let radius = map_clip_to_prim.map_vector(
+                            LayoutVector2D::new(max_corner_width + max_inset_width, max_corner_height + max_inset_height)
+                        ).abs();
                         return QuadRenderStrategy::NinePatch {
-                            radius: LayoutVector2D::new(max_corner_width, max_corner_height),
-                            clip_rect: rect,
+                            radius,
+                            clip_rect,
                         };
                     }
                 }
@@ -1418,15 +1498,15 @@ fn get_prim_render_strategy(
 /// maximum size.
 /// Also ensure that near-zero size tasks do are at least
 fn adjust_indirect_pattern_resolution(
-    local_rect: &LayoutRect,
+    pattern_rect: &LayoutRect,
     max_device_size: f32,
     device_rect: &mut DeviceRect,
     indirect_transform: &mut ScaleOffset,
 ) {
     // This catches invalid cases such as NaNs or zeroes that would have caused us
     // to loop forever.
-    let valid = local_rect.width() > 0.0
-        && local_rect.height() > 0.0
+    let valid = pattern_rect.width() > 0.0
+        && pattern_rect.height() > 0.0
         && indirect_transform.scale.x != 0.0
         && indirect_transform.scale.y != 0.0;
 
@@ -1437,33 +1517,32 @@ fn adjust_indirect_pattern_resolution(
     // Down-scale until the render task fits in the provided maximum size.
     while device_rect.width() > max_device_size {
         indirect_transform.scale.x *= 0.5;
-        *device_rect = indirect_transform.map_rect(local_rect);
+        *device_rect = indirect_transform.map_rect(pattern_rect);
     }
     while device_rect.height() > max_device_size {
         indirect_transform.scale.y *= 0.5;
-        *device_rect = indirect_transform.map_rect(local_rect);
+        *device_rect = indirect_transform.map_rect(pattern_rect);
     }
 
     // Up-scale until the render task size rounds to at least one pixel.
     while device_rect.width() <= 0.5 {
         indirect_transform.scale.x *= 2.0;
-        *device_rect = indirect_transform.map_rect(local_rect);
+        *device_rect = indirect_transform.map_rect(pattern_rect);
     }
     while device_rect.height() <= 0.5 {
         indirect_transform.scale.y *= 2.0;
-        *device_rect = indirect_transform.map_rect(local_rect);
+        *device_rect = indirect_transform.map_rect(pattern_rect);
     }
 }
 
 pub fn cache_key(
     prim_uid: ItemUid,
     transform: &QuadTransformState,
-    clip_chain: &ClipChainInstance,
-    clip_store: &ClipStore,
+    clips: &QuadClipStack,
 ) -> Option<QuadCacheKey> {
     const CACHE_MAX_CLIPS: usize = 3;
 
-    if (clip_chain.clips_range.count as usize) >= CACHE_MAX_CLIPS {
+    if clips.clips().len() >= CACHE_MAX_CLIPS {
         return None;
     }
 
@@ -1480,10 +1559,9 @@ pub fn cache_key(
 
     let mut clip_uids = [!0; CACHE_MAX_CLIPS];
 
-    for i in 0 .. clip_chain.clips_range.count {
-        let clip_instance = clip_store.get_instance_from_range(&clip_chain.clips_range, i);
-        clip_uids[i as usize] = clip_instance.handle.uid().get_uid();
-        if clip_instance.spatial_node_index != prim_spatial_node_index {
+    for (i, clip) in clips.clips().iter().enumerate() {
+        clip_uids[i] = clip.uid;
+        if clip.spatial_node != prim_spatial_node_index {
             return None;
         }
     }
@@ -1502,10 +1580,10 @@ pub fn cache_key(
 
 fn add_render_task_with_mask(
     pattern: &Pattern,
-    prim_local_coverage_rect: &LayoutRect,
+    local_bounds: &LayoutRect,
     task_size: DeviceIntSize,
     content_origin: DevicePoint,
-    clips_range: ClipNodeRange,
+    clips: Option<&QuadClipStack>,
     prim_spatial_node_index: SpatialNodeIndex,
     raster_spatial_node_index: SpatialNodeIndex,
     prim_address_f: GpuBufferAddress,
@@ -1516,12 +1594,12 @@ fn add_render_task_with_mask(
     needs_scissor_rect: bool,
     cache_key: Option<&RenderTaskCacheKey>,
     spatial_tree: &SpatialTree,
-    interned_clips: &DataStore<ClipIntern>,
     frame_state: &mut FrameBuildingState,
 ) -> RenderTaskId {
     let transforms = &mut frame_state.transforms;
-    let clip_store = &frame_state.clip_store;
-    let is_opaque = pattern.is_opaque && clips_range.count == 0;
+    let cmd_buffers = &mut frame_state.cmd_buffers;
+    let clips = clips.filter(|clips| !clips.is_empty());
+    let is_opaque = pattern.is_opaque && clips.is_none();
     frame_state.resource_cache.request_render_task(
         cache_key.cloned(),
         is_opaque,
@@ -1541,36 +1619,37 @@ fn add_render_task_with_mask(
                     aa_flags,
                     quad_flags,
                     needs_scissor_rect,
-                    pattern.texture_input.task_id,
+                    pattern.texture_input.task_ids,
                 ),
             ));
 
-            // If the pattern samples from a texture, add it as a dependency
-            // of the indirect render task that relies on it.
-            if pattern.texture_input.task_id != RenderTaskId::INVALID {
-                rg_builder.add_dependency(task_id, pattern.texture_input.task_id);
+            // If the pattern samples from one or more textures, add them as
+            // dependencies of the indirect render task that relies on them.
+            for input_task_id in pattern.texture_input.task_ids {
+                if input_task_id != RenderTaskId::INVALID {
+                    rg_builder.add_dependency(task_id, input_task_id);
+                }
             }
 
-            if clips_range.count > 0 {
+            if let Some(clips) = clips {
                 let task_rect = DeviceRect::from_origin_and_size(
                     content_origin,
                     task_size.to_f32(),
                 );
 
                 prepare_clip_range(
-                    clips_range,
+                    clips,
                     task_id,
                     &task_rect,
-                    prim_local_coverage_rect,
+                    local_bounds,
                     prim_spatial_node_index,
                     raster_spatial_node_index,
                     device_pixel_scale,
-                    interned_clips,
-                    clip_store,
                     spatial_tree,
                     rg_builder,
                     gpu_buffer,
                     transforms,
+                    cmd_buffers,
                 );
             }
 
@@ -1582,20 +1661,19 @@ fn add_render_task_with_mask(
 fn add_pattern_prim(
     pattern: &Pattern,
     pattern_transform: ScaleOffset,
-    prim_instance_index: PrimitiveInstanceIndex,
-    rect: &DeviceRect,
-    clip_rect: &DeviceRect,
+    coverage_rect: &DeviceRect,
+    pattern_rect: &DeviceRect,
     is_opaque: bool,
     frame_state: &mut FrameBuildingState,
     targets: &[CommandBufferIndex],
     segments: &[QuadSegment],
 ) {
-    let prim_address = write_device_prim_blocks(
+    let prim_address = write_prim_blocks_impl(
         &mut frame_state.frame_gpu_data.f32,
-        rect,
-        clip_rect,
+        coverage_rect.to_untyped(),
+        pattern_rect.to_untyped(),
         pattern.base_color,
-        pattern.texture_input.task_id,
+        pattern.texture_input.task_id(),
         segments,
         pattern_transform,
     );
@@ -1612,8 +1690,8 @@ fn add_pattern_prim(
         &PrimitiveCommand::quad(
             pattern.kind,
             pattern.shader_input,
-            pattern.texture_input.task_id,
-            crate::prim_store::storage::Index::from_u32(prim_instance_index.0),
+            pattern.texture_input.task_ids,
+            *coverage_rect,
             prim_address,
             GpuTransformId::IDENTITY,
             quad_flags,
@@ -1626,9 +1704,7 @@ fn add_pattern_prim(
 }
 
 fn add_composite_prim(
-    base_color: ColorF,
     blend_mode: BlendMode,
-    prim_instance_index: PrimitiveInstanceIndex,
     rect: &DeviceRect,
     frame_state: &mut FrameBuildingState,
     targets: &[CommandBufferIndex],
@@ -1645,12 +1721,7 @@ fn add_composite_prim(
         &mut frame_state.frame_gpu_data.f32,
         rect,
         rect,
-        // TODO: The base color for composite prim should be opaque white
-        // (or white with some transparency to support an opacity directly
-        // in the quad primitive). However, passing opaque white
-        // here causes glitches with Adreno GPUs on Windows specifically
-        // (See bug 1897444).
-        base_color,
+        ColorF::WHITE,
         RenderTaskId::INVALID,
         segments,
         ScaleOffset::identity(),
@@ -1667,8 +1738,8 @@ fn add_composite_prim(
                 crate::pattern::TEXTURED_SHADER_MODE_TEXTURE,
                 crate::pattern::TEXTURED_SHADER_MAP_TO_SEGMENT,
             ),
-            RenderTaskId::INVALID,
-            crate::prim_store::storage::Index::from_u32(prim_instance_index.0),
+            [RenderTaskId::INVALID; 3],
+            *rect,
             composite_prim_address,
             GpuTransformId::IDENTITY,
             quad_flags,
@@ -1681,40 +1752,37 @@ fn add_composite_prim(
 }
 
 pub fn prepare_clip_range(
-    clips_range: ClipNodeRange,
+    clips: &QuadClipStack,
     masked_prim_task_id: RenderTaskId,
     task_rect: &DeviceRect,
     prim_local_coverage_rect: &LayoutRect,
     prim_spatial_node_index: SpatialNodeIndex,
     raster_spatial_node_index: SpatialNodeIndex,
     device_pixel_scale: DevicePixelScale,
-    interned_clips: &DataStore<ClipIntern>,
-    clip_store: &ClipStore,
     spatial_tree: &SpatialTree,
     rg_builder: &mut RenderTaskGraphBuilder,
     gpu_buffer: &mut GpuBufferBuilderF,
     transforms: &mut TransformPalette,
+    cmd_buffers: &mut CommandBufferList,
 ) {
     let mut sub_tasks = rg_builder.begin_sub_tasks();
 
-    for i in 0 .. clips_range.count {
-        let clip_instance = clip_store.get_instance_from_range(&clips_range, i);
-        let clip_item = &interned_clips[clip_instance.handle].item;
-
+    for clip in clips.clips() {
         prepare_clip_task(
-            clip_instance,
-            clip_item,
+            clip,
+            masked_prim_task_id,
+            clips.mask_tiles(clip),
             task_rect,
             prim_local_coverage_rect,
             prim_spatial_node_index,
             raster_spatial_node_index,
             device_pixel_scale,
-            clip_store,
             spatial_tree,
             gpu_buffer,
             transforms,
             rg_builder,
             &mut sub_tasks,
+            cmd_buffers,
         );
     }
 
@@ -1723,72 +1791,228 @@ pub fn prepare_clip_range(
         .set_sub_tasks(sub_tasks);
 }
 
-pub fn prepare_clip_task(
-    clip_instance: &ClipNodeInstance,
-    clip_item: &ClipItem,
+/// Write the GPU buffer blocks describing a (rounded) rectangle clip, in the
+/// format consumed by ps_quad_mask. Returns the clip's address along with
+/// whether the uniform-radius fast path can be used.
+pub fn write_rounded_rect_clip_blocks(
+    gpu_buffer: &mut GpuBufferBuilderF,
+    clip_rect: LayoutRect,
+    radius: &BorderRadius,
+    inset: LayoutSideOffsets,
+    mode: ClipMode,
+) -> (GpuBufferAddress, bool, bool) {
+    let radius = clamped_radius(radius, clip_rect.size());
+
+    if radius.can_use_fast_path_in(&clip_rect) {
+        let mut writer = gpu_buffer.write_blocks(3);
+        writer.push_one(clip_rect);
+        writer.push_one([
+            radius.bottom_right.width,
+            radius.top_right.width,
+            radius.bottom_left.width,
+            radius.top_left.width,
+        ]);
+        writer.push_one([mode as i32 as f32, 0.0, 0.0, 0.0]);
+
+        (writer.finish(), true, false)
+    } else {
+        let superellipse = !radius.shapes_all_round();
+        let block_count = if superellipse { 6 } else { 4 };
+        let mut writer = gpu_buffer.write_blocks(block_count);
+        writer.push_one(clip_rect);
+        writer.push_one([
+            radius.top_left.width,
+            radius.top_left.height,
+            radius.top_right.width,
+            radius.top_right.height,
+        ]);
+        writer.push_one([
+            radius.bottom_left.width,
+            radius.bottom_left.height,
+            radius.bottom_right.width,
+            radius.bottom_right.height,
+        ]);
+        writer.push_one([mode as i32 as f32, 0.0, 0.0, 0.0]);
+        if superellipse {
+            writer.push_one([
+                radius.shape_top_left,
+                radius.shape_top_right,
+                radius.shape_bottom_right,
+                radius.shape_bottom_left,
+            ]);
+            writer.push_one(inset);
+        }
+
+        (writer.finish(), false, superellipse)
+    }
+}
+
+fn prepare_border_mask(
+    clip: &QuadClip,
+    border: api::NormalBorder,
+    widths: LayoutSideOffsets,
+    task_rect: &DeviceRect,
+    raster_spatial_node_index: SpatialNodeIndex,
+    device_pixel_scale: DevicePixelScale,
+    spatial_tree: &SpatialTree,
+    gpu_buffer: &mut GpuBufferBuilderF,
+    rg_builder: &mut RenderTaskGraphBuilder,
+    cmd_buffers: &mut CommandBufferList,
+    transforms: &mut TransformPalette,
+) -> (DeviceRect, RenderTaskId) {
+    use crate::prim_store::borders::BorderRasterization;
+    use crate::render_task_cache::to_cache_size;
+
+    let mut transform = QuadTransformState::new();
+    transform.set(clip.spatial_node, raster_spatial_node_index, spatial_tree, device_pixel_scale);
+    let raster = BorderRasterization::new(clip.rect, border, widths, &transform, true, spatial_tree);
+    let mut segment_scale = raster.scale;
+    let device_rect = task_rect.round_out();
+    let mask_rect = transform.unmap_rect(&device_rect)
+        .unwrap_or(clip.rect)
+        .inflate(2.0 / raster.scale.0, 2.0 / raster.scale.0);
+    let size = device_rect.size().to_i32();
+    let transform_id = if transform.is_2d_scale_offset() {
+        GpuTransformId::IDENTITY
+    } else {
+        transforms.gpu.get_id_with_post_scale(
+            clip.spatial_node, raster_spatial_node_index, device_pixel_scale.get(), spatial_tree,
+        )
+    };
+    let quad_flags = if transform.is_2d_scale_offset() {
+        QuadFlags::APPLY_RENDER_TASK_CLIP
+    } else {
+        QuadFlags::empty()
+    };
+    let cmd_buffer = cmd_buffers.create_cmd_buffer();
+    let task_id = rg_builder.add().init(RenderTask::new_dynamic(
+        size,
+        RenderTaskKind::new_picture(
+            size, false, device_rect.min, raster_spatial_node_index, raster_spatial_node_index,
+            device_pixel_scale, None, None, Some(ColorF::TRANSPARENT),
+            cmd_buffer, false, None,
+        ),
+    ));
+
+    for segment in &raster.segments {
+        let visible_bounds = segment.bounds(&mask_rect);
+        if visible_bounds.is_empty() {
+            continue;
+        }
+        let (mut pattern, stretch_size, spacing) = if segment.is_solid.is_some() {
+            (Pattern::color(ColorF::WHITE), segment.pattern_rect.size(), LayoutSize::zero())
+        } else {
+            let cache_size = to_cache_size(segment.task_size, &mut segment_scale);
+            let src_task = rg_builder.add().init(segment.render_task(
+                cache_size, &raster.border, segment_scale, gpu_buffer,
+            ));
+            rg_builder.add_dependency(task_id, src_task);
+            let (stretch_size, spacing) = segment.repetition(cache_size);
+            let mut pattern = Pattern::texture(src_task, false);
+            pattern.shader_input.0 = crate::pattern::TEXTURED_SHADER_MODE_TEXTURE_ALPHA;
+            (pattern, stretch_size, spacing)
+        };
+        if stretch_size.width <= 0.0 || stretch_size.height <= 0.0 {
+            continue;
+        }
+        let needs_repetition = stretch_size.width < segment.pattern_rect.width()
+            || stretch_size.height < segment.pattern_rect.height();
+        let pattern_rect = if needs_repetition {
+            pattern = crate::pattern::repeat::repeated_pattern(
+                &RepeatedPattern {
+                    stretch_size, spacing,
+                    src_task_id: pattern.texture_input.task_id(),
+                    src_is_opaque: false,
+                },
+                gpu_buffer,
+            );
+            segment.pattern_rect
+        } else {
+            LayoutRect::from_origin_and_size(segment.pattern_rect.min, stretch_size)
+        };
+        let aa_flags = if transform.is_2d_axis_aligned() {
+            EdgeMask::empty()
+        } else {
+            segment.edge_flags
+        };
+        let prim = create_quad_primitive(
+            &visible_bounds, &pattern_rect, &device_rect,
+            transform.as_2d_scale_offset(), !aa_flags, &pattern,
+        );
+        let address = gpu_buffer.push(&prim);
+        let device_bounds = transform.as_2d_scale_offset()
+            .map(|t| t.map_rect(&visible_bounds))
+            .unwrap_or(device_rect);
+        let mut quad_flags = quad_flags;
+        if can_use_aa_segments(&device_bounds, &visible_bounds, pattern.kind) {
+            quad_flags |= QuadFlags::USE_AA_SEGMENTS;
+        }
+        cmd_buffers.get_mut(cmd_buffer).add_cmd(&PrimitiveCommand::quad(
+            pattern.kind, pattern.shader_input, pattern.texture_input.task_ids,
+            device_bounds, address, transform_id, quad_flags, aa_flags, pattern.blend_mode,
+        ));
+    }
+    (device_rect, task_id)
+}
+
+fn prepare_clip_task(
+    clip: &QuadClip,
+    masked_prim_task_id: RenderTaskId,
+    mask_tiles: &[QuadMaskTile],
     task_rect: &DeviceRect,
     prim_local_coverage_rect: &LayoutRect,
     prim_spatial_node_index: SpatialNodeIndex,
     raster_spatial_node_index: SpatialNodeIndex,
     device_pixel_scale: DevicePixelScale,
-    clip_store: &ClipStore,
     spatial_tree: &SpatialTree,
     gpu_buffer: &mut GpuBufferBuilderF,
     transforms: &mut TransformPalette,
     rg_builder: &mut RenderTaskGraphBuilder,
     sub_tasks: &mut SubTaskRange,
+    cmd_buffers: &mut CommandBufferList,
 ) {
-    let (clip_address, fast_path) = match clip_item.kind {
-        ClipItemKind::RoundedRectangle { radius, mode } => {
-            let radius = clamped_radius(&radius, clip_instance.clip_rect.size());
-            let (fast_path, clip_address) = if radius.can_use_fast_path_in(&clip_instance.clip_rect) {
-                let mut writer = gpu_buffer.write_blocks(3);
-                writer.push_one(clip_instance.clip_rect);
-                writer.push_one([
-                    radius.bottom_right.width,
-                    radius.top_right.width,
-                    radius.bottom_left.width,
-                    radius.top_left.width,
-                ]);
-                writer.push_one([mode as i32 as f32, 0.0, 0.0, 0.0]);
-                let clip_address = writer.finish();
-
-                (true, clip_address)
-            } else {
-                let mut writer = gpu_buffer.write_blocks(4);
-                writer.push_one(clip_instance.clip_rect);
-                writer.push_one([
-                    radius.top_left.width,
-                    radius.top_left.height,
-                    radius.top_right.width,
-                    radius.top_right.height,
-                ]);
-                writer.push_one([
-                    radius.bottom_left.width,
-                    radius.bottom_left.height,
-                    radius.bottom_right.width,
-                    radius.bottom_right.height,
-                ]);
-                writer.push_one([mode as i32 as f32, 0.0, 0.0, 0.0]);
-                let clip_address = writer.finish();
-
-                (false, clip_address)
-            };
-
-            (clip_address, fast_path)
+    if let QuadClipShape::Border { key } = clip.shape {
+        let (rect, task_id) = prepare_border_mask(
+            clip, key.border(), LayoutSideOffsets::from_au(key.widths), task_rect,
+            raster_spatial_node_index, device_pixel_scale, spatial_tree, gpu_buffer,
+            rg_builder, cmd_buffers, transforms,
+        );
+        rg_builder.add_dependency(masked_prim_task_id, task_id);
+        let quad_address = write_device_prim_blocks(
+            gpu_buffer, &rect, &rect, ColorF::WHITE, RenderTaskId::INVALID,
+            &[QuadSegment { rect: rect.to_untyped(), task_id }], ScaleOffset::identity(),
+        );
+        rg_builder.push_sub_task(sub_tasks, SubTask::ImageClip(ImageClipSubTask {
+            quad_address,
+            quad_transform_id: GpuTransformId::IDENTITY,
+            src_task: task_id,
+            quad_flags: QuadFlags::IS_MASK | QuadFlags::APPLY_RENDER_TASK_CLIP,
+            needs_scissor_rect: false,
+        }));
+        return;
+    }
+    let (clip_address, fast_path, superellipse) = match clip.shape {
+        QuadClipShape::RoundedRectangle { radius, inset, mode } => {
+            write_rounded_rect_clip_blocks(
+                gpu_buffer,
+                clip.rect,
+                &radius,
+                inset,
+                mode,
+            )
         }
-        ClipItemKind::Rectangle { mode, .. } => {
+        QuadClipShape::Rectangle { mode, .. } => {
             let mut writer = gpu_buffer.write_blocks(3);
-            writer.push_one(clip_instance.clip_rect);
+            writer.push_one(clip.rect);
             writer.push_one([0.0, 0.0, 0.0, 0.0]);
             writer.push_one([mode as i32 as f32, 0.0, 0.0, 0.0]);
             let clip_address = writer.finish();
 
-            (clip_address, true)
+            (clip_address, true, false)
         }
-        ClipItemKind::Image { .. } => {
+        QuadClipShape::Mask { .. } | QuadClipShape::Border { .. } => {
             let transform_id = transforms.gpu.get_id_with_post_scale(
-                clip_instance.spatial_node_index,
+                clip.spatial_node,
                 raster_spatial_node_index,
                 device_pixel_scale.get(),
                 spatial_tree,
@@ -1804,15 +2028,15 @@ pub fn prepare_clip_task(
                 quad_flags |= QuadFlags::APPLY_RENDER_TASK_CLIP;
             }
 
-            for tile in clip_store.visible_mask_tiles(&clip_instance) {
+            for tile in mask_tiles {
                 let prim_address = write_layout_prim_blocks(
                     gpu_buffer,
-                    &tile.tile_rect,
-                    &tile.tile_rect,
+                    &tile.rect,
+                    &tile.rect,
                     pattern.base_color,
-                    pattern.texture_input.task_id,
+                    pattern.texture_input.task_id(),
                     &[QuadSegment {
-                        rect: tile.tile_rect.to_untyped(),
+                        rect: tile.rect.to_untyped(),
                         task_id: tile.task_id,
                     }],
                 );
@@ -1834,9 +2058,53 @@ pub fn prepare_clip_task(
             // TODO(gw): How to efficiently handle if the image-mask rect doesn't cover local prim rect?
             return;
         }
+        QuadClipShape::Path { ref path, fill_rule, origin } => {
+            let path_rect = path.aabb().translate(origin.to_vector());
+            let transform = path_clip_transform(
+                clip,
+                origin,
+                task_rect,
+                raster_spatial_node_index,
+                device_pixel_scale,
+                spatial_tree,
+            );
+
+            let rect = match transform {
+                Some(transform) => {
+                    rg_builder.push_sub_task(
+                        sub_tasks,
+                        SubTask::PathClip(PathClipSubTask {
+                            path: path.clone(),
+                            fill_rule,
+                            transform,
+                        }),
+                    );
+
+                    if clip.rect.contains_box(&path_rect) {
+                        return;
+                    }
+
+                    // The path is also clipped by its rect.
+                    clip.rect
+                }
+                None => {
+                    // There is no transform to rasterize the path with, so
+                    // only clip to its bounds.
+                    clip.rect.intersection(&path_rect).unwrap_or(LayoutRect::zero())
+                }
+            };
+
+            let mut writer = gpu_buffer.write_blocks(3);
+            writer.push_one(rect);
+            writer.push_one([0.0, 0.0, 0.0, 0.0]);
+            writer.push_one([ClipMode::Clip as i32 as f32, 0.0, 0.0, 0.0]);
+            let clip_address = writer.finish();
+
+            (clip_address, true, false)
+        }
     };
 
-    let clip_spatial_node = spatial_tree.get_spatial_node(clip_instance.spatial_node_index);
+    let clip_spatial_node = spatial_tree.get_spatial_node(clip.spatial_node);
     let raster_spatial_node = spatial_tree.get_spatial_node(raster_spatial_node_index);
     let raster_clip = raster_spatial_node.coordinate_system_id == clip_spatial_node.coordinate_system_id;
 
@@ -1852,7 +2120,7 @@ pub fn prepare_clip_task(
         let clip_transform_id = transforms.gpu.get_id_with_pre_scale(
             device_pixel_scale.inverse().get(),
             raster_spatial_node_index,
-            clip_instance.spatial_node_index,
+            clip.spatial_node,
             spatial_tree,
         );
         let pattern_transform = ScaleOffset::identity();
@@ -1862,7 +2130,7 @@ pub fn prepare_clip_task(
             &task_rect,
             &task_rect,
             pattern.base_color,
-            pattern.texture_input.task_id,
+            pattern.texture_input.task_id(),
             &[],
             pattern_transform,
         );
@@ -1880,7 +2148,7 @@ pub fn prepare_clip_task(
 
         // Conservatively inflate the clip's primitive to ensure that it covers potential
         // anti-aliasing pixels of the original primitive. 2.0 matches AA_PIXEL_RADIUS in
-        // quad.glsl.
+        // ps_quad.glsl.
         let rect = prim_local_coverage_rect.inflate(2.0, 2.0);
 
         let quad_address = write_layout_prim_blocks(
@@ -1892,17 +2160,17 @@ pub fn prepare_clip_task(
             &[],
         );
 
-        let clip_spatial_node = spatial_tree.get_spatial_node(clip_instance.spatial_node_index);
+        let clip_spatial_node = spatial_tree.get_spatial_node(clip.spatial_node);
         let clip_transform_id = if prim_spatial_node.coordinate_system_id < clip_spatial_node.coordinate_system_id {
             transforms.gpu.get_id(
-                clip_instance.spatial_node_index,
+                clip.spatial_node,
                 prim_spatial_node_index,
                 spatial_tree,
             )
         } else {
             transforms.gpu.get_id(
                 prim_spatial_node_index,
-                clip_instance.spatial_node_index,
+                clip.spatial_node,
                 spatial_tree,
             )
         };
@@ -1935,41 +2203,88 @@ pub fn prepare_clip_task(
             clip_space,
             needs_scissor_rect,
             rounded_rect_fast_path: fast_path,
+            rounded_rect_superellipse: superellipse,
         }),
     );
 }
 
+/// The transform from the space of a path clip's path to the local device
+/// pixels of the render task it is applied to, if any.
+fn path_clip_transform(
+    clip: &QuadClip,
+    origin: LayoutPoint,
+    task_rect: &DeviceRect,
+    raster_spatial_node_index: SpatialNodeIndex,
+    device_pixel_scale: DevicePixelScale,
+    spatial_tree: &SpatialTree,
+) -> Option<PathTransform> {
+    let clip_to_raster = if spatial_tree.can_get_relative_transform(clip.spatial_node, raster_spatial_node_index) {
+        spatial_tree
+            .get_relative_transform(clip.spatial_node, raster_spatial_node_index)
+            .into_transform()
+    } else if spatial_tree.can_get_relative_transform(raster_spatial_node_index, clip.spatial_node) {
+        spatial_tree
+            .get_relative_transform(raster_spatial_node_index, clip.spatial_node)
+            .into_transform()
+            .inverse()?
+    } else {
+        return None;
+    };
+
+    let transform = LayoutTransform::translation(origin.x, origin.y, 0.0)
+        .then(&clip_to_raster)
+        .then_scale(device_pixel_scale.0, device_pixel_scale.0, 1.0)
+        .then_translate(euclid::vec3(-task_rect.min.x, -task_rect.min.y, 0.0))
+        .with_destination::<DevicePixel>();
+
+    Some(PathTransform::new(&transform))
+}
+
+fn can_use_aa_segments(
+    device_bounds: &DeviceRect,
+    local_bounds: &LayoutRect,
+    pattern_kind: PatternKind,
+) -> bool {
+    device_bounds.width() > MIN_AA_SEGMENTS_SIZE
+        && device_bounds.height() > MIN_AA_SEGMENTS_SIZE
+        && local_bounds.width() > MIN_AA_SEGMENTS_SIZE
+        && local_bounds.height() > MIN_AA_SEGMENTS_SIZE
+        && !pattern_kind.requires_backdrop_readback()
+}
+
 fn create_quad_primitive(
-    local_rect: &LayoutRect,
-    local_clip_rect: &LayoutRect,
+    local_bounds: &LayoutRect,
+    local_pattern_rect: &LayoutRect,
     device_clip_rect: &DeviceRect,
     local_to_device: Option<&ScaleOffset>,
     round_edges: EdgeMask,
     pattern: &Pattern,
 ) -> QuadPrimitive {
-    let mut prim_rect;
-    let mut prim_clip_rect;
+    let mut bounds;
+    let pattern_rect;
     let pattern_transform;
     if let Some(local_to_device) = local_to_device {
-        prim_rect = local_to_device.map_rect(local_rect);
-        prim_clip_rect = local_to_device
-                .map_rect(&local_clip_rect)
-                .intersection_unchecked(device_clip_rect)
-                .to_untyped();
-        prim_rect = round_edges.select(prim_rect.round(), prim_rect);
-        prim_clip_rect = round_edges.select(prim_clip_rect.round(), prim_clip_rect);
+        bounds = local_to_device
+            .map_rect(&local_bounds)
+            .intersection_unchecked(device_clip_rect)
+            .to_untyped();
+        // Capture the pattern rect before rounding: rounding is only meant to
+        // snap vertex coverage to the device grid, not to move the samples.
+        pattern_rect = local_to_device.map_rect(local_pattern_rect);
+        bounds = round_edges.select(bounds.round(), bounds);
 
         pattern_transform = local_to_device.inverse();
     } else {
-        prim_rect = local_rect.to_untyped();
-        prim_clip_rect = local_clip_rect.to_untyped();
+        bounds = local_bounds.to_untyped();
+        pattern_rect = local_pattern_rect.to_untyped();
         pattern_transform = ScaleOffset::identity();
     };
 
     QuadPrimitive {
-        bounds: prim_rect,
-        clip: prim_clip_rect,
-        input_task: pattern.texture_input.task_id,
+        // Fold the clip rect into the bounds: a single coverage rect.
+        bounds,
+        pattern_rect,
+        input_task: pattern.texture_input.task_id(),
         pattern_scale_offset: pattern_transform,
         color: pattern.base_color.premultiplied(),
     }
@@ -1982,37 +2297,38 @@ fn create_quad_primitive(
 /// written in layout space.
 fn write_prim_blocks(
     builder: &mut GpuBufferBuilderF,
-    local_rect: &LayoutRect,
-    local_clip_rect: &LayoutRect,
+    local_bounds: &LayoutRect,
+    local_pattern_rect: &LayoutRect,
     device_clip_rect: &DeviceRect,
     local_to_device: Option<&ScaleOffset>,
     round_edges: EdgeMask,
     pattern: &Pattern,
 ) -> GpuBufferAddress {
-    let mut prim_rect;
-    let mut prim_clip_rect;
+    let mut bounds;
+    let pattern_rect;
     let pattern_transform;
     if let Some(local_to_device) = local_to_device {
-        prim_rect = local_to_device.map_rect(&local_rect);
-        prim_clip_rect = local_to_device
-                .map_rect(&local_clip_rect)
+        pattern_rect = local_to_device.map_rect(local_pattern_rect);
+        bounds = local_to_device
+                .map_rect(&local_bounds)
                 .intersection_unchecked(&device_clip_rect)
                 .to_untyped();
-        prim_rect = round_edges.select(prim_rect.round(), prim_rect);
-        prim_clip_rect = round_edges.select(prim_rect.round(), prim_clip_rect);
+        // Capture the pattern rect before rounding: rounding is only meant to
+        // snap vertex coverage to the device grid, not to move the samples.
+        bounds = round_edges.select(bounds.round(), bounds);
         pattern_transform = local_to_device.inverse();
     } else {
-        prim_rect = local_rect.to_untyped();
-        prim_clip_rect = local_clip_rect.to_untyped();
+        pattern_rect = local_pattern_rect.to_untyped();
+        bounds = local_bounds.to_untyped();
         pattern_transform = ScaleOffset::identity();
     };
 
     write_prim_blocks_impl(
         builder,
-        prim_rect,
-        prim_clip_rect,
+        bounds,
+        pattern_rect,
         pattern.base_color,
-        pattern.texture_input.task_id,
+        pattern.texture_input.task_id(),
         &[],
         pattern_transform,
     )
@@ -2021,8 +2337,8 @@ fn write_prim_blocks(
 /// Write the gpu blocks for a primitive in device space.
 pub fn write_device_prim_blocks(
     builder: &mut GpuBufferBuilderF,
-    prim_rect: &DeviceRect,
-    clip_rect: &DeviceRect,
+    bounds: &DeviceRect,
+    pattern_rect: &DeviceRect,
     pattern_base_color: ColorF,
     pattern_texture_input: RenderTaskId,
     segments: &[QuadSegment],
@@ -2030,8 +2346,8 @@ pub fn write_device_prim_blocks(
 ) -> GpuBufferAddress {
     write_prim_blocks_impl(
         builder,
-        prim_rect.to_untyped(),
-        clip_rect.to_untyped(),
+        bounds.to_untyped(),
+        pattern_rect.to_untyped(),
         pattern_base_color,
         pattern_texture_input,
         segments,
@@ -2042,16 +2358,16 @@ pub fn write_device_prim_blocks(
 /// Write the gpu blocks for a primitive in layout space.
 pub fn write_layout_prim_blocks(
     builder: &mut GpuBufferBuilderF,
-    prim_rect: &LayoutRect,
-    clip_rect: &LayoutRect,
+    bounds: &LayoutRect,
+    pattern_rect: &LayoutRect,
     pattern_base_color: ColorF,
     pattern_texture_input: RenderTaskId,
     segments: &[QuadSegment],
 ) -> GpuBufferAddress {
     write_prim_blocks_impl(
         builder,
-        prim_rect.to_untyped(),
-        clip_rect.to_untyped(),
+        bounds.cast_unit(),
+        pattern_rect.cast_unit(),
         pattern_base_color,
         pattern_texture_input,
         segments,
@@ -2061,8 +2377,9 @@ pub fn write_layout_prim_blocks(
 
 fn write_prim_blocks_impl(
     builder: &mut GpuBufferBuilderF,
-    prim_rect: LayoutOrDeviceRect,
-    clip_rect: LayoutOrDeviceRect,
+    // The coverage rect: the caller has already folded every clip into this.
+    bounds: LayoutOrDeviceRect,
+    pattern_rect: LayoutOrDeviceRect,
     pattern_base_color: ColorF,
     pattern_texture_input: RenderTaskId,
     segments: &[QuadSegment],
@@ -2071,8 +2388,8 @@ fn write_prim_blocks_impl(
     let mut writer = builder.write_blocks(5 + segments.len() * 2);
 
     writer.push(&QuadPrimitive {
-        bounds: prim_rect,
-        clip: clip_rect,
+        bounds,
+        pattern_rect,
         input_task: pattern_texture_input,
         pattern_scale_offset,
         color: pattern_base_color.premultiplied(),
@@ -2094,15 +2411,16 @@ pub fn add_to_batch<F>(
     quad_flags: QuadFlags,
     edge_flags: EdgeMask,
     segment_index: u8,
-    src_task_id: RenderTaskId,
+    src_task_ids: [RenderTaskId; 3],
     z_id: ZBufferId,
     blend_mode: BlendMode,
+    readback: Option<RenderTaskId>,
     render_tasks: &RenderTaskGraph,
     gpu_buffer_builder: &mut GpuBufferBuilder,
     mut f: F,
 ) where F: FnMut(BatchKey, PrimitiveInstanceData) {
 
-    // See the corresponfing #defines in ps_quad.glsl
+    // See the corresponding #defines in ps_quad.glsl
     #[repr(u8)]
     enum PartIndex {
         Center = 0,
@@ -2113,18 +2431,21 @@ pub fn add_to_batch<F>(
         All = 5,
     }
 
-    let texture = match src_task_id {
-        RenderTaskId::INVALID => TextureSource::Invalid,
-        _ =>  match render_tasks.resolve_texture(src_task_id) {
-            Some(texture) => texture,
-            None => {
-                // If a valid render task does not yield a texture source, render
-                // nothing. This can happen, for example when a stacking context
-                // could not be snapshotted.
-                return;
-            },
-        }
-    };
+    let mut textures = [TextureSource::Invalid; 3];
+    for (i, src_task_id) in src_task_ids.iter().enumerate() {
+        textures[i] = match *src_task_id {
+            RenderTaskId::INVALID => TextureSource::Invalid,
+            _ =>  match render_tasks.resolve_texture(*src_task_id) {
+                Some(texture) => texture,
+                None => {
+                    // If a valid render task does not yield a texture source, render
+                    // nothing. This can happen, for example when a stacking context
+                    // could not be snapshotted.
+                    return;
+                },
+            }
+        };
+    }
 
 
     // See QuadHeader in ps_quad.glsl
@@ -2136,9 +2457,10 @@ pub fn add_to_batch<F>(
     });
     let prim_address_i = writer.finish();
 
-    let textures = BatchTextures::prim_textured(
-        texture,
-        TextureSource::Invalid,
+    let textures = BatchTextures::composite_yuv(
+        textures[0],
+        textures[1],
+        textures[2],
     );
 
     let prim_blend_mode = if quad_flags.contains(QuadFlags::IS_OPAQUE)
@@ -2151,16 +2473,20 @@ pub fn add_to_batch<F>(
 
     let edge_flags_bits = edge_flags.bits();
 
+    let readback = readback.unwrap_or(RenderTaskId::INVALID);
+
     let prim_batch_key = BatchKey {
         blend_mode: prim_blend_mode,
         kind: BatchKind::Quad(kind),
         textures,
+        readback,
     };
 
     let aa_batch_key = BatchKey {
         blend_mode,
         kind: BatchKind::Quad(kind),
         textures,
+        readback,
     };
 
     let mut instance = QuadInstance {
@@ -2240,6 +2566,19 @@ pub struct QuadTileInfo {
     pub kind: QuadTileKind,
 }
 
+/// A `ClipMode::Clip` region registered with the tile classifier.
+#[cfg_attr(feature = "capture", derive(Serialize))]
+#[derive(Copy, Clone, Debug)]
+struct ClipInRegion {
+    rect: DeviceRect,
+    // Whether tiles straddling the region's boundary require a clip mask. This is
+    // false when the clip is already applied via the primitive's local clip rect
+    // (i.e. it is in the same coordinate system as the primitive), in which case
+    // the pattern shader clips those tiles directly and no mask is needed. Tiles
+    // fully outside the region are always culled regardless of this flag.
+    needs_mask: bool,
+}
+
 impl Default for QuadTileInfo {
     fn default() -> Self {
         QuadTileInfo {
@@ -2255,7 +2594,7 @@ impl Default for QuadTileInfo {
 pub struct QuadTileClassifier {
     buffer: [QuadTileInfo; MAX_TILES_PER_QUAD_X * MAX_TILES_PER_QUAD_Y],
     mask_regions: Vec<DeviceRect>,
-    clip_in_regions: Vec<DeviceRect>,
+    clip_in_regions: Vec<ClipInRegion>,
     clip_out_regions: Vec<DeviceRect>,
     rect: DeviceRect,
     x_tiles: usize,
@@ -2287,7 +2626,7 @@ impl QuadTileClassifier {
             .min(MAX_TILES_PER_QUAD_X as f32)
             .max(1.0)
             .ceil() as usize;
-        let y_tiles = (rect.width() / MIN_QUAD_SPLIT_SIZE)
+        let y_tiles = (rect.height() / MIN_QUAD_SPLIT_SIZE)
             .min(MAX_TILES_PER_QUAD_Y as f32)
             .max(1.0)
             .ceil() as usize;
@@ -2352,10 +2691,14 @@ impl QuadTileClassifier {
         &mut self,
         clip_rect: DeviceRect,
         clip_mode: ClipMode,
+        applied_as_local_clip: bool,
     ) {
         match clip_mode {
             ClipMode::Clip => {
-                self.clip_in_regions.push(clip_rect);
+                self.clip_in_regions.push(ClipInRegion {
+                    rect: clip_rect,
+                    needs_mask: !applied_as_local_clip,
+                });
             }
             ClipMode::ClipOut => {
                 self.clip_out_regions.push(clip_rect);
@@ -2376,13 +2719,19 @@ impl QuadTileClassifier {
         let tiles = &mut self.buffer[0 .. tile_count];
 
         for info in tiles.iter_mut() {
-            // If a clip region contains the entire tile, it's clipped
+            // A clip-in region culls tiles that fall entirely outside it. Tiles
+            // that straddle its boundary require a mask, unless the clip is
+            // already applied via the primitive's local clip rect (in which case
+            // the pattern shader clips them directly). Tiles fully contained by
+            // the region are unaffected by it.
             for clip_region in &self.clip_in_regions {
                 match info.kind {
                     QuadTileKind::Clipped => {},
-                    QuadTileKind::Pattern { .. } => {
-                        if !clip_region.intersects(&info.rect) {
+                    QuadTileKind::Pattern { ref mut has_mask } => {
+                        if !clip_region.rect.intersects(&info.rect) {
                             info.kind = QuadTileKind::Clipped;
+                        } else if clip_region.needs_mask && !clip_region.rect.contains_box(&info.rect) {
+                            *has_mask = true;
                         }
                     }
                 }
@@ -2520,7 +2869,7 @@ fn quad_classify_2() {
     let mut qc = qc_new(0.0, 0.0, 768.0, 768.0);
 
     let rect = DeviceRect::new(DevicePoint::new(0.0, 0.0), DevicePoint::new(768.0, 768.0));
-    qc.add_clip_rect(rect, ClipMode::Clip);
+    qc.add_clip_rect(rect, ClipMode::Clip, false);
 
     qc_verify(qc, &[
         P,
@@ -2534,9 +2883,12 @@ fn quad_classify_3() {
     let mut qc = qc_new(0.0, 0.0, 768.0, 768.0);
 
     let rect = DeviceRect::new(DevicePoint::new(230.0, 230.0), DevicePoint::new(460.0, 460.0));
-    qc.add_clip_rect(rect, ClipMode::Clip);
+    qc.add_clip_rect(rect, ClipMode::Clip, false);
 
-    qc_verify(qc, &[P]);
+    qc_verify(qc, &[
+        M,
+        M,
+    ]);
 }
 
 #[test]
@@ -2544,12 +2896,12 @@ fn quad_classify_4() {
     let mut qc = qc_new(0.0, 0.0, 768.0, 768.0);
 
     let rect = DeviceRect::new(DevicePoint::new(230.0, 230.0), DevicePoint::new(537.0, 537.0));
-    qc.add_clip_rect(rect, ClipMode::Clip);
+    qc.add_clip_rect(rect, ClipMode::Clip, false);
 
     qc_verify(qc, &[
-        P,
-        P,
-        P,
+        M,
+        M, P, M,
+        M,
     ]);
 }
 
@@ -2558,7 +2910,7 @@ fn quad_classify_5() {
     let mut qc = qc_new(0.0, 0.0, 768.0, 768.0);
 
     let rect = DeviceRect::new(DevicePoint::new(230.0, 230.0), DevicePoint::new(537.0, 537.0));
-    qc.add_clip_rect(rect, ClipMode::ClipOut);
+    qc.add_clip_rect(rect, ClipMode::ClipOut, false);
 
     qc_verify(qc, &[
         M,
@@ -2572,7 +2924,7 @@ fn quad_classify_6() {
     let mut qc = qc_new(0.0, 0.0, 768.0, 768.0);
 
     let rect = DeviceRect::new(DevicePoint::new(40.0, 40.0), DevicePoint::new(60.0, 60.0));
-    qc.add_clip_rect(rect, ClipMode::ClipOut);
+    qc.add_clip_rect(rect, ClipMode::ClipOut, false);
 
     qc_verify(qc, &[
         M,
@@ -2632,13 +2984,13 @@ fn quad_classify_10() {
     qc.add_mask_region(mask_rect);
 
     let clip_rect = DeviceRect::new(DevicePoint::new(120.0, 220.0), DevicePoint::new(714.0, 1015.0));
-    qc.add_clip_rect(clip_rect, ClipMode::Clip);
+    qc.add_clip_rect(clip_rect, ClipMode::Clip, false);
 
     qc_verify(qc, &[
-        M, P,
-        M, P,
-        P,
-        P,
+        M,
+        M,
+        M, P, M,
+        M,
     ]);
 }
 
@@ -2650,10 +3002,10 @@ fn quad_classify_11() {
     qc.add_mask_region(mask_rect);
 
     let clip_rect = DeviceRect::new(DevicePoint::new(120.0, 220.0), DevicePoint::new(714.0, 1015.0));
-    qc.add_clip_rect(clip_rect, ClipMode::Clip);
+    qc.add_clip_rect(clip_rect, ClipMode::Clip, false);
 
     let clip_out_rect = DeviceRect::new(DevicePoint::new(130.0, 200.0), DevicePoint::new(714.0, 609.0));
-    qc.add_clip_rect(clip_out_rect, ClipMode::ClipOut);
+    qc.add_clip_rect(clip_out_rect, ClipMode::ClipOut, false);
 
     qc_verify(qc, &[
         M,
@@ -2663,15 +3015,47 @@ fn quad_classify_11() {
     ]);
 }
 
+// A straddling clip that is not applied as the local clip rect masks the
+// boundary tiles.
+#[test]
+fn quad_classify_13() {
+    let mut qc = qc_new(0.0, 0.0, 768.0, 768.0);
+
+    let rect = DeviceRect::new(DevicePoint::new(128.0, 128.0), DevicePoint::new(640.0, 640.0));
+    qc.add_clip_rect(rect, ClipMode::Clip, false);
+
+    qc_verify(qc, &[
+        M,
+        M, P, M,
+        M,
+    ]);
+}
+
+// The same straddling clip, but applied as the local clip rect: the boundary
+// tiles are clipped by the shader and don't need a mask.
+#[test]
+fn quad_classify_14() {
+    let mut qc = qc_new(0.0, 0.0, 768.0, 768.0);
+
+    let rect = DeviceRect::new(DevicePoint::new(128.0, 128.0), DevicePoint::new(640.0, 640.0));
+    qc.add_clip_rect(rect, ClipMode::Clip, true);
+
+    qc_verify(qc, &[
+        P,
+        P,
+        P,
+    ]);
+}
+
 #[test]
 fn quad_classify_12() {
     let mut qc = qc_new(100.0, 200.0, 1024.0, 1024.0);
 
     let clip_out_rect = DeviceRect::new(DevicePoint::new(130.0, 200.0), DevicePoint::new(714.0, 609.0));
-    qc.add_clip_rect(clip_out_rect, ClipMode::ClipOut);
+    qc.add_clip_rect(clip_out_rect, ClipMode::ClipOut, false);
 
     let clip_rect = DeviceRect::new(DevicePoint::new(120.0, 220.0), DevicePoint::new(714.0, 1015.0));
-    qc.add_clip_rect(clip_rect, ClipMode::Clip);
+    qc.add_clip_rect(clip_rect, ClipMode::Clip, false);
 
     let mask_rect = DeviceRect::new(DevicePoint::new(90.0, 180.0), DevicePoint::new(510.0, 710.0));
     qc.add_mask_region(mask_rect);

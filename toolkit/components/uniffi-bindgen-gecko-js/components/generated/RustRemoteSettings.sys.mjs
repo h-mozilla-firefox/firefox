@@ -37,6 +37,7 @@ export var UnitTestObjs = {
 
 
 
+
 /**
  * Attachment metadata that can be optionally attached to a [Record]. The [location] should
  * included in calls to [Client::get_attachment].
@@ -220,14 +221,6 @@ RemoteSettingsServer.Prod = class extends RemoteSettingsServer{
     }
 }
 /**
- * ProdV2
- */
-RemoteSettingsServer.ProdV2 = class extends RemoteSettingsServer{
-   constructor() {
-            super();
-    }
-}
-/**
  * Stage
  */
 RemoteSettingsServer.Stage = class extends RemoteSettingsServer{
@@ -236,25 +229,9 @@ RemoteSettingsServer.Stage = class extends RemoteSettingsServer{
     }
 }
 /**
- * StageV2
- */
-RemoteSettingsServer.StageV2 = class extends RemoteSettingsServer{
-   constructor() {
-            super();
-    }
-}
-/**
  * Dev
  */
 RemoteSettingsServer.Dev = class extends RemoteSettingsServer{
-   constructor() {
-            super();
-    }
-}
-/**
- * DevV2
- */
-RemoteSettingsServer.DevV2 = class extends RemoteSettingsServer{
    constructor() {
             super();
     }
@@ -285,16 +262,10 @@ export class FfiConverterTypeRemoteSettingsServer extends FfiConverterArrayBuffe
             case 1:
                 return new RemoteSettingsServer.Prod();
             case 2:
-                return new RemoteSettingsServer.ProdV2();
-            case 3:
                 return new RemoteSettingsServer.Stage();
-            case 4:
-                return new RemoteSettingsServer.StageV2();
-            case 5:
+            case 3:
                 return new RemoteSettingsServer.Dev();
-            case 6:
-                return new RemoteSettingsServer.DevV2();
-            case 7:
+            case 4:
                 return new RemoteSettingsServer.Custom({
                     url: FfiConverterString.read(dataStream)
                 });
@@ -309,28 +280,16 @@ export class FfiConverterTypeRemoteSettingsServer extends FfiConverterArrayBuffe
             dataStream.writeInt32(1);
             return;
         }
-        if (value instanceof RemoteSettingsServer.ProdV2) {
+        if (value instanceof RemoteSettingsServer.Stage) {
             dataStream.writeInt32(2);
             return;
         }
-        if (value instanceof RemoteSettingsServer.Stage) {
+        if (value instanceof RemoteSettingsServer.Dev) {
             dataStream.writeInt32(3);
             return;
         }
-        if (value instanceof RemoteSettingsServer.StageV2) {
-            dataStream.writeInt32(4);
-            return;
-        }
-        if (value instanceof RemoteSettingsServer.Dev) {
-            dataStream.writeInt32(5);
-            return;
-        }
-        if (value instanceof RemoteSettingsServer.DevV2) {
-            dataStream.writeInt32(6);
-            return;
-        }
         if (value instanceof RemoteSettingsServer.Custom) {
-            dataStream.writeInt32(7);
+            dataStream.writeInt32(4);
             FfiConverterString.write(dataStream, value.url);
             return;
         }
@@ -343,19 +302,10 @@ export class FfiConverterTypeRemoteSettingsServer extends FfiConverterArrayBuffe
         if (value instanceof RemoteSettingsServer.Prod) {
             return totalSize;
         }
-        if (value instanceof RemoteSettingsServer.ProdV2) {
-            return totalSize;
-        }
         if (value instanceof RemoteSettingsServer.Stage) {
             return totalSize;
         }
-        if (value instanceof RemoteSettingsServer.StageV2) {
-            return totalSize;
-        }
         if (value instanceof RemoteSettingsServer.Dev) {
-            return totalSize;
-        }
-        if (value instanceof RemoteSettingsServer.DevV2) {
             return totalSize;
         }
         if (value instanceof RemoteSettingsServer.Custom) {
@@ -554,6 +504,7 @@ export class RemoteSettingsContext {
             osVersion= null, 
             formFactor= null, 
             country= null, 
+            distribution= null, 
             customTargettingAttributes= null
         } = {
             channel: undefined, 
@@ -564,6 +515,7 @@ export class RemoteSettingsContext {
             osVersion: undefined, 
             formFactor: undefined, 
             country: undefined, 
+            distribution: undefined, 
             customTargettingAttributes: undefined
         }
     ) {
@@ -632,6 +584,14 @@ export class RemoteSettingsContext {
             throw e;
         }
         try {
+            FfiConverterOptionalString.checkType(distribution)
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart("distribution");
+            }
+            throw e;
+        }
+        try {
             FfiConverterOptionalMapStringString.checkType(customTargettingAttributes)
         } catch (e) {
             if (e instanceof UniFFITypeError) {
@@ -686,11 +646,17 @@ export class RemoteSettingsContext {
          */
         this.country = country;
         /**
+         * Exposed as `env.distribution`.  When unset, the env value is `"default"`, matching the
+         * Gecko client which reads the `distribution.id` pref with that fallback.
+         * @type {?string}
+         */
+        this.distribution = distribution;
+        /**
          * Extra attributes to add to the env for JEXL filtering.
          * 
          * Use this for prototyping / testing new features.  In the long-term, new fields should be
          * added to the official list and supported by both the Rust and Gecko clients.
-         * @type {?object}
+         * @type {?Map}
          */
         this.customTargettingAttributes = customTargettingAttributes;
     }
@@ -705,6 +671,7 @@ export class RemoteSettingsContext {
             && this.osVersion == other.osVersion
             && this.formFactor == other.formFactor
             && this.country == other.country
+            && this.distribution == other.distribution
             && this.customTargettingAttributes == other.customTargettingAttributes
         )
     }
@@ -722,6 +689,7 @@ export class FfiConverterTypeRemoteSettingsContext extends FfiConverterArrayBuff
             osVersion: FfiConverterOptionalString.read(dataStream),
             formFactor: FfiConverterOptionalString.read(dataStream),
             country: FfiConverterOptionalString.read(dataStream),
+            distribution: FfiConverterOptionalString.read(dataStream),
             customTargettingAttributes: FfiConverterOptionalMapStringString.read(dataStream),
         });
     }
@@ -734,6 +702,7 @@ export class FfiConverterTypeRemoteSettingsContext extends FfiConverterArrayBuff
         FfiConverterOptionalString.write(dataStream, value.osVersion);
         FfiConverterOptionalString.write(dataStream, value.formFactor);
         FfiConverterOptionalString.write(dataStream, value.country);
+        FfiConverterOptionalString.write(dataStream, value.distribution);
         FfiConverterOptionalMapStringString.write(dataStream, value.customTargettingAttributes);
     }
 
@@ -747,6 +716,7 @@ export class FfiConverterTypeRemoteSettingsContext extends FfiConverterArrayBuff
         totalSize += FfiConverterOptionalString.computeSize(value.osVersion);
         totalSize += FfiConverterOptionalString.computeSize(value.formFactor);
         totalSize += FfiConverterOptionalString.computeSize(value.country);
+        totalSize += FfiConverterOptionalString.computeSize(value.distribution);
         totalSize += FfiConverterOptionalMapStringString.computeSize(value.customTargettingAttributes);
         return totalSize
     }
@@ -817,6 +787,14 @@ export class FfiConverterTypeRemoteSettingsContext extends FfiConverterArrayBuff
         } catch (e) {
             if (e instanceof UniFFITypeError) {
                 e.addItemDescriptionPart(".country");
+            }
+            throw e;
+        }
+        try {
+            FfiConverterOptionalString.checkType(value.distribution);
+        } catch (e) {
+            if (e instanceof UniFFITypeError) {
+                e.addItemDescriptionPart(".distribution");
             }
             throw e;
         }
@@ -1571,7 +1549,7 @@ export class FfiConverterTypeRemoteSettingsError extends FfiConverterArrayBuffer
 /**
  * Remote Settings sync status.
  */
-export const SyncStatus = Object.freeze({
+export const SyncStatus = Object.freeze(/** @lends SyncStatus */ {
     /**
      * Sync completed and new data was stored.
      */
@@ -1947,7 +1925,7 @@ export class RemoteSettingsClientInterface {
      * See [Self::get_records] for an explanation of when this makes network requests, error
      * handling, and how the `sync_if_empty` param works.
      * @param {boolean} syncIfEmpty
-     * @returns {Promise<?object>}}
+     * @returns {Promise<?Map>}}
      */
     async getRecordsMap(
         syncIfEmpty = false) {
@@ -2001,7 +1979,7 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
     async collectionName() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            75, // uniffi_remote_settings_fn_method_remotesettingsclient_collection_name
+            216, // uniffi_remote_settings_fn_method_remotesettingsclient_collection_name
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
         )
         return handleRustResult(
@@ -2029,7 +2007,7 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
        
         FfiConverterTypeRemoteSettingsRecord.checkType(record);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            76, // uniffi_remote_settings_fn_method_remotesettingsclient_get_attachment
+            217, // uniffi_remote_settings_fn_method_remotesettingsclient_get_attachment
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
             FfiConverterTypeRemoteSettingsRecord.lower(record),
         )
@@ -2047,7 +2025,7 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
     async getLastModifiedTimestamp() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            77, // uniffi_remote_settings_fn_method_remotesettingsclient_get_last_modified_timestamp
+            218, // uniffi_remote_settings_fn_method_remotesettingsclient_get_last_modified_timestamp
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
         )
         return handleRustResult(
@@ -2082,7 +2060,7 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
        
         FfiConverterBoolean.checkType(syncIfEmpty);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            78, // uniffi_remote_settings_fn_method_remotesettingsclient_get_records
+            219, // uniffi_remote_settings_fn_method_remotesettingsclient_get_records
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
             FfiConverterBoolean.lower(syncIfEmpty),
         )
@@ -2099,14 +2077,14 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
      * See [Self::get_records] for an explanation of when this makes network requests, error
      * handling, and how the `sync_if_empty` param works.
      * @param {boolean} syncIfEmpty
-     * @returns {Promise<?object>}}
+     * @returns {Promise<?Map>}}
      */
     async getRecordsMap(
         syncIfEmpty = false) {
        
         FfiConverterBoolean.checkType(syncIfEmpty);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            79, // uniffi_remote_settings_fn_method_remotesettingsclient_get_records_map
+            220, // uniffi_remote_settings_fn_method_remotesettingsclient_get_records_map
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
             FfiConverterBoolean.lower(syncIfEmpty),
         )
@@ -2123,7 +2101,7 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
     async resetStorage() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            80, // uniffi_remote_settings_fn_method_remotesettingsclient_reset_storage
+            221, // uniffi_remote_settings_fn_method_remotesettingsclient_reset_storage
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
         )
         return handleRustResult(
@@ -2139,7 +2117,7 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
     async shutdown() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            81, // uniffi_remote_settings_fn_method_remotesettingsclient_shutdown
+            222, // uniffi_remote_settings_fn_method_remotesettingsclient_shutdown
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
         )
         return handleRustResult(
@@ -2155,7 +2133,7 @@ export class RemoteSettingsClient extends RemoteSettingsClientInterface {
     async sync() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            82, // uniffi_remote_settings_fn_method_remotesettingsclient_sync
+            223, // uniffi_remote_settings_fn_method_remotesettingsclient_sync
             FfiConverterTypeRemoteSettingsClient.lowerReceiver(this),
         )
         return handleRustResult(
@@ -2189,11 +2167,11 @@ export class FfiConverterTypeRemoteSettingsClient extends FfiConverter {
     }
 
     static read(dataStream) {
-        return this.lift(dataStream.readPointer(12));
+        return this.lift(dataStream.readPointer(18));
     }
 
     static write(dataStream, value) {
-        dataStream.writePointer(12, this.lower(value));
+        dataStream.writePointer(18, this.lower(value));
     }
 
     static computeSize(value) {
@@ -2339,7 +2317,7 @@ export class RemoteSettingsService extends RemoteSettingsServiceInterface {
         FfiConverterString.checkType(storageDir);
         FfiConverterTypeRemoteSettingsConfig.checkType(config);
         const result = UniFFIScaffolding.callSync(
-            83, // uniffi_remote_settings_fn_constructor_remotesettingsservice_new
+            224, // uniffi_remote_settings_fn_constructor_remotesettingsservice_new
             FfiConverterString.lower(storageDir),
             FfiConverterTypeRemoteSettingsConfig.lower(config),
         )
@@ -2357,7 +2335,7 @@ export class RemoteSettingsService extends RemoteSettingsServiceInterface {
     clientUrl() {
        
         const result = UniFFIScaffolding.callSync(
-            84, // uniffi_remote_settings_fn_method_remotesettingsservice_client_url
+            225, // uniffi_remote_settings_fn_method_remotesettingsservice_client_url
             FfiConverterTypeRemoteSettingsService.lowerReceiver(this),
         )
         return handleRustResult(
@@ -2379,7 +2357,7 @@ export class RemoteSettingsService extends RemoteSettingsServiceInterface {
        
         FfiConverterString.checkType(collectionName);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            85, // uniffi_remote_settings_fn_method_remotesettingsservice_make_client
+            226, // uniffi_remote_settings_fn_method_remotesettingsservice_make_client
             FfiConverterTypeRemoteSettingsService.lowerReceiver(this),
             FfiConverterString.lower(collectionName),
         )
@@ -2400,7 +2378,7 @@ export class RemoteSettingsService extends RemoteSettingsServiceInterface {
     async sync() {
        
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            86, // uniffi_remote_settings_fn_method_remotesettingsservice_sync
+            227, // uniffi_remote_settings_fn_method_remotesettingsservice_sync
             FfiConverterTypeRemoteSettingsService.lowerReceiver(this),
         )
         return handleRustResult(
@@ -2425,7 +2403,7 @@ export class RemoteSettingsService extends RemoteSettingsServiceInterface {
        
         FfiConverterTypeRemoteSettingsConfig.checkType(config);
         const result = await UniFFIScaffolding.callAsyncWrapper(
-            87, // uniffi_remote_settings_fn_method_remotesettingsservice_update_config
+            228, // uniffi_remote_settings_fn_method_remotesettingsservice_update_config
             FfiConverterTypeRemoteSettingsService.lowerReceiver(this),
             FfiConverterTypeRemoteSettingsConfig.lower(config),
         )
@@ -2460,17 +2438,15 @@ export class FfiConverterTypeRemoteSettingsService extends FfiConverter {
     }
 
     static read(dataStream) {
-        return this.lift(dataStream.readPointer(13));
+        return this.lift(dataStream.readPointer(19));
     }
 
     static write(dataStream, value) {
-        dataStream.writePointer(13, this.lower(value));
+        dataStream.writePointer(19, this.lower(value));
     }
 
     static computeSize(value) {
         return 8;
     }
 }
-
-
 

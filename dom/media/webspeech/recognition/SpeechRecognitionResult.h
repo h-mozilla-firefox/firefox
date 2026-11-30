@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef mozilla_dom_SpeechRecognitionResult_h
-#define mozilla_dom_SpeechRecognitionResult_h
+#ifndef DOM_MEDIA_WEBSPEECH_RECOGNITION_SPEECHRECOGNITIONRESULT_H_
+#define DOM_MEDIA_WEBSPEECH_RECOGNITION_SPEECHRECOGNITIONRESULT_H_
 
 #include "SpeechRecognitionAlternative.h"
 #include "js/TypeDecls.h"
@@ -19,7 +19,7 @@ class SpeechRecognitionResult final : public nsISupports,
  public:
   explicit SpeechRecognitionResult(SpeechRecognition* aParent);
 
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(SpeechRecognitionResult)
 
   nsISupports* GetParentObject() const;
@@ -38,12 +38,15 @@ class SpeechRecognitionResult final : public nsISupports,
 
   nsTArray<RefPtr<SpeechRecognitionAlternative>> mItems;
 
+  void SetFinal(bool aIsFinal) { mIsFinal = aIsFinal; }
+
  private:
   ~SpeechRecognitionResult();
 
   RefPtr<SpeechRecognition> mParent;
+  bool mIsFinal = true;  // Default to true for backwards compatibility
 };
 
 }  // namespace mozilla::dom
 
-#endif
+#endif  // DOM_MEDIA_WEBSPEECH_RECOGNITION_SPEECHRECOGNITIONRESULT_H_

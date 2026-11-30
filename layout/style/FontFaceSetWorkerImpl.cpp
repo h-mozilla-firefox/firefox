@@ -9,6 +9,7 @@
 #include "mozilla/dom/WorkerPrivate.h"
 #include "mozilla/dom/WorkerRef.h"
 #include "mozilla/dom/WorkerRunnable.h"
+#include "mozilla/dom/WorkerScope.h"
 #include "nsContentPolicyUtils.h"
 #include "nsFontFaceLoader.h"
 #include "nsIWebNavigation.h"
@@ -44,6 +45,7 @@ bool FontFaceSetWorkerImpl::Initialize(WorkerPrivate* aWorkerPrivate) {
   {
     RecursiveMutexAutoLock lock(mMutex);
     mWorkerRef = new ThreadSafeWorkerRef(workerRef);
+    mClientInfo = aWorkerPrivate->GlobalScope()->GetClientInfo();
   }
 
   class InitRunnable final : public WorkerMainThreadRunnable {
@@ -100,12 +102,10 @@ void FontFaceSetWorkerImpl::InitializeOnMainThread() {
   // that of that docshell. This matches the behaviour from
   // WorkerScriptLoader::LoadScript.
   if (topWorkerPrivate->IsDedicatedWorker()) {
-    nsCOMPtr<nsPIDOMWindowInner> window = topWorkerPrivate->GetWindow();
-    if (window) {
-      nsCOMPtr<nsIDocShell> docShell = window->GetDocShell();
-      if (docShell) {
-        docShell->GetDefaultLoadFlags(&loadFlags);
-        docShell->GetLoadType(&loadType);
+    if (nsCOMPtr<nsPIDOMWindowInner> window = topWorkerPrivate->GetWindow()) {
+      if (nsCOMPtr<nsIDocShell> docShell = window->GetDocShell()) {
+        loadFlags = docShell->GetDefaultLoadFlags();
+        loadType = docShell->GetLoadType();
       }
     }
   }
@@ -246,6 +246,10 @@ nsresult FontFaceSetWorkerImpl::StartLoad(gfxUserFontEntry* aUserFontEntry,
     return NS_ERROR_FAILURE;
   }
 
+  if (NS_WARN_IF(!mClientInfo)) {
+    return NS_ERROR_CONTENT_BLOCKED;
+  }
+
   nsresult rv;
 
   nsCOMPtr<nsIStreamLoader> streamLoader;
@@ -257,7 +261,7 @@ nsresult FontFaceSetWorkerImpl::StartLoad(gfxUserFontEntry* aUserFontEntry,
   rv = FontLoaderUtils::BuildChannel(
       getter_AddRefs(channel), src.mURI->get(), CORS_ANONYMOUS,
       dom::ReferrerPolicy::_empty /* not used */, aUserFontEntry, &src,
-      mWorkerRef->Private(), loadGroup, nullptr);
+      mWorkerRef->Private(), *mClientInfo, loadGroup, nullptr);
   NS_ENSURE_SUCCESS(rv, rv);
 
   auto fontLoader =

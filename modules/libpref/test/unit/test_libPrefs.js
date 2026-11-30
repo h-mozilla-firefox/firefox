@@ -75,6 +75,9 @@ add_task(async function run_test() {
     ps.unlockPref(null);
   }, Cr.NS_ERROR_INVALID_ARG);
   do_check_throws(function () {
+    ps.clearUserBranch(null);
+  }, Cr.NS_ERROR_INVALID_ARG);
+  do_check_throws(function () {
     ps.deleteBranch(null);
   }, Cr.NS_ERROR_INVALID_ARG);
   do_check_throws(function () {
@@ -145,6 +148,19 @@ add_task(async function run_test() {
   Assert.ok(!ps.prefHasUserValue("UserPref.existing.int"));
   ps.clearUserPref("UserPref.existing.char");
   Assert.ok(!ps.prefHasUserValue("UserPref.existing.char"));
+
+  // clearUserBranch should remove all the prefs on the branch, but not other
+  // branches
+  ps.setBoolPref("UserPref.existing.bool", true);
+  ps.setIntPref("UserPref.existing.int", 23);
+  ps.setCharPref("UserPref.existing.char", "hey");
+  ps.setBoolPref("UserOtherPref.existing.bool", true);
+
+  ps.clearUserBranch("UserPref.");
+  Assert.ok(!ps.prefHasUserValue("UserPref.existing.bool"));
+  Assert.ok(!ps.prefHasUserValue("UserPref.existing.int"));
+  Assert.ok(!ps.prefHasUserValue("UserPref.existing.char"));
+  Assert.equal(ps.getBoolPref("UserOtherPref.existing.bool"), true);
 
   //* *************************************************************************//
   // Large value test
@@ -326,13 +342,8 @@ add_task(async function run_test() {
   ps.setCharPref("ReadPref.char", "hello");
 
   // save those prefs in a file
-  let savePrefFile = do_get_cwd();
-  savePrefFile.append("data");
+  let savePrefFile = do_get_tempdir();
   savePrefFile.append("savePref.js");
-
-  if (savePrefFile.exists()) {
-    savePrefFile.remove(false);
-  }
   savePrefFile.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o666);
   ps.savePrefFile(savePrefFile);
   ps.resetPrefs();

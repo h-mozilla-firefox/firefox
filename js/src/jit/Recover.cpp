@@ -22,6 +22,7 @@
 #include "js/ScalarType.h"
 #include "util/DifferentialTesting.h"
 #include "vm/BigIntType.h"
+#include "vm/BoundFunctionObject.h"
 #include "vm/EqualityOperations.h"
 #include "vm/Interpreter.h"
 #include "vm/Iteration.h"
@@ -40,18 +41,19 @@ bool MNode::writeRecoverData(CompactBufferWriter& writer) const {
   MOZ_CRASH("This instruction is not serializable");
 }
 
-void RInstruction::readRecoverData(CompactBufferReader& reader,
-                                   RInstructionStorage* raw) {
+uint32_t RInstruction::readRecoverData(CompactBufferReader& reader,
+                                       RInstructionStorage* raw) {
   uint32_t op = reader.readUnsigned();
   switch (Opcode(op)) {
 #define MATCH_OPCODES_(op)                                                  \
-  case Recover_##op:                                                        \
+  case Recover_##op: {                                                      \
     static_assert(sizeof(R##op) <= sizeof(RInstructionStorage),             \
                   "storage space must be big enough to store R" #op);       \
     static_assert(alignof(R##op) <= alignof(RInstructionStorage),           \
                   "storage space must be aligned adequate to store R" #op); \
-    new (raw->addr()) R##op(reader);                                        \
-    break;
+    auto* ins = new (raw->addr()) R##op(reader);                            \
+    return ins->numOperands();                                              \
+  }
 
     RECOVER_OPCODE_LIST(MATCH_OPCODES_)
 #undef MATCH_OPCODES_
@@ -127,8 +129,8 @@ bool RResumePoint::recover(JSContext* cx, SnapshotIterator& iter) const {
 }
 
 bool MBitNot::writeRecoverData(CompactBufferWriter& writer) const {
-  // 64-bit int bitnots exist only when compiling wasm; they exist neither for
-  // JS nor asm.js.  So we don't expect them here.
+  // 64-bit int bitnots exist only when compiling wasm; they do not exist
+  // for JS.  So we don't expect them here.
   MOZ_ASSERT(type() != MIRType::Int64);
   MOZ_ASSERT(canRecoverOnBailout());
   writer.writeUnsigned(uint32_t(RInstruction::Recover_BitNot));
@@ -277,6 +279,35 @@ bool RUrsh::recover(JSContext* cx, SnapshotIterator& iter) const {
   }
 
   iter.storeInstructionResult(result);
+  return true;
+}
+
+bool MRotate::writeRecoverData(CompactBufferWriter& writer) const {
+  MOZ_ASSERT(canRecoverOnBailout());
+  writer.writeUnsigned(uint32_t(RInstruction::Recover_Rotate));
+  writer.writeByte(isLeftRotate_);
+  return true;
+}
+
+RRotate::RRotate(CompactBufferReader& reader) {
+  isLeftRotate_ = reader.readByte();
+}
+
+bool RRotate::recover(JSContext* cx, SnapshotIterator& iter) const {
+  RootedValue operand(cx, iter.read());
+
+  // Our Int32 operand may have overflowed to double. This instruction
+  // is generated from bit shifts that convert their operands to int32,
+  // so we should do the same conversion here.
+  int32_t inputInt32;
+  MOZ_ALWAYS_TRUE(JS::ToInt32(cx, operand, &inputInt32));
+  uint32_t input = uint32_t(inputInt32);
+  int32_t c = iter.read().toInt32();
+  MOZ_ASSERT(c >= 1 && c <= 31);
+
+  uint32_t result = isLeftRotate_ ? ((input << c) | (input >> (32 - c)))
+                                  : ((input >> c) | (input << (32 - c)));
+  iter.storeInstructionResult(Int32Value(int32_t(result)));
   return true;
 }
 
@@ -1895,7 +1926,7 @@ RTypeOfName::RTypeOfName(CompactBufferReader& reader) {}
 bool RTypeOfName::recover(JSContext* cx, SnapshotIterator& iter) const {
   // Int32 because |type| is computed from MTypeOf.
   int32_t type = iter.readInt32();
-  MOZ_ASSERT(JSTYPE_UNDEFINED <= type && type < JSTYPE_LIMIT);
+  MOZ_RELEASE_ASSERT(JSTYPE_UNDEFINED <= type && type < JSTYPE_LIMIT);
 
   JSString* name = TypeName(JSType(type), *cx->runtime()->commonNames);
   iter.storeInstructionResult(StringValue(name));
@@ -1958,6 +1989,21 @@ bool RToFloat16::recover(JSContext* cx, SnapshotIterator& iter) const {
   return true;
 }
 
+bool MUnsignedToDouble::writeRecoverData(CompactBufferWriter& writer) const {
+  MOZ_ASSERT(canRecoverOnBailout());
+  writer.writeUnsigned(uint32_t(RInstruction::Recover_UnsignedToDouble));
+  return true;
+}
+
+RUnsignedToDouble::RUnsignedToDouble(CompactBufferReader& reader) {}
+
+bool RUnsignedToDouble::recover(JSContext* cx, SnapshotIterator& iter) const {
+  double num = iter.readNumber();
+
+  iter.storeInstructionResult(NumberValue(JS::ToUint32(num)));
+  return true;
+}
+
 bool MTruncateToInt32::writeRecoverData(CompactBufferWriter& writer) const {
   MOZ_ASSERT(canRecoverOnBailout());
   writer.writeUnsigned(uint32_t(RInstruction::Recover_TruncateToInt32));
@@ -1975,6 +2021,23 @@ bool RTruncateToInt32::recover(JSContext* cx, SnapshotIterator& iter) const {
   }
 
   iter.storeInstructionResult(Int32Value(trunc));
+  return true;
+}
+
+bool MCanonicalizeNaN::writeRecoverData(CompactBufferWriter& writer) const {
+  MOZ_ASSERT(canRecoverOnBailout());
+  writer.writeUnsigned(uint32_t(RInstruction::Recover_CanonicalizeNaN));
+  return true;
+}
+
+RCanonicalizeNaN::RCanonicalizeNaN(CompactBufferReader& reader) {}
+
+bool RCanonicalizeNaN::recover(JSContext* cx, SnapshotIterator& iter) const {
+  // NaN values are canoncalized when reading from the frame.
+  Value value = iter.read();
+  MOZ_RELEASE_ASSERT(value.isNumber());
+
+  iter.storeInstructionResult(value);
   return true;
 }
 
@@ -2175,6 +2238,28 @@ bool RNewDateObject::recover(JSContext* cx, SnapshotIterator& iter) const {
   return true;
 }
 
+bool MNewBoundFunction::writeRecoverData(CompactBufferWriter& writer) const {
+  MOZ_ASSERT(canRecoverOnBailout());
+  writer.writeUnsigned(uint32_t(RInstruction::Recover_NewBoundFunction));
+  return true;
+}
+
+RNewBoundFunction::RNewBoundFunction(CompactBufferReader& reader) {}
+
+bool RNewBoundFunction::recover(JSContext* cx, SnapshotIterator& iter) const {
+  Rooted<BoundFunctionObject*> templateObj(
+      cx, &iter.readObject()->as<BoundFunctionObject>());
+
+  JSObject* resultObject =
+      BoundFunctionObject::createWithTemplate(cx, templateObj);
+  if (!resultObject) {
+    return false;
+  }
+
+  iter.storeInstructionResult(ObjectValue(*resultObject));
+  return true;
+}
+
 bool MLambda::writeRecoverData(CompactBufferWriter& writer) const {
   MOZ_ASSERT(canRecoverOnBailout());
   writer.writeUnsigned(uint32_t(RInstruction::Recover_Lambda));
@@ -2271,32 +2356,6 @@ bool RNewCallObject::recover(JSContext* cx, SnapshotIterator& iter) const {
   return true;
 }
 
-bool MObjectKeys::canRecoverOnBailout() const {
-  // Only claim that this operation can be recovered on bailout if some other
-  // optimization already marked it as such.
-  return isRecoveredOnBailout();
-}
-
-bool MObjectKeys::writeRecoverData(CompactBufferWriter& writer) const {
-  MOZ_ASSERT(canRecoverOnBailout());
-  writer.writeUnsigned(uint32_t(RInstruction::Recover_ObjectKeys));
-  return true;
-}
-
-RObjectKeys::RObjectKeys(CompactBufferReader& reader) {}
-
-bool RObjectKeys::recover(JSContext* cx, SnapshotIterator& iter) const {
-  Rooted<JSObject*> obj(cx, iter.readObject());
-
-  JSObject* resultKeys = ObjectKeys(cx, obj);
-  if (!resultKeys) {
-    return false;
-  }
-
-  iter.storeInstructionResult(ObjectValue(*resultKeys));
-  return true;
-}
-
 bool MObjectKeysFromIterator::writeRecoverData(
     CompactBufferWriter& writer) const {
   MOZ_ASSERT(canRecoverOnBailout());
@@ -2333,8 +2392,9 @@ RObjectState::RObjectState(CompactBufferReader& reader) {
 bool RObjectState::recover(JSContext* cx, SnapshotIterator& iter) const {
   JSObject* object = iter.readObject();
   NativeObject* nativeObject = &object->as<NativeObject>();
-  MOZ_ASSERT(!Watchtower::watchesPropertyValueChange(nativeObject));
-  MOZ_ASSERT(nativeObject->slotSpan() == numSlots());
+  MOZ_RELEASE_ASSERT(!Watchtower::watchesPropertyValueChange(nativeObject));
+  MOZ_RELEASE_ASSERT(!nativeObject->inDictionaryMode());
+  MOZ_RELEASE_ASSERT(nativeObject->slotSpan() == numSlots());
 
   for (size_t i = 0; i < numSlots(); i++) {
     Value val = iter.read();
@@ -2362,8 +2422,9 @@ bool RArrayState::recover(JSContext* cx, SnapshotIterator& iter) const {
   // Int32 because |initLength| is computed from MConstant.
   uint32_t initLength = iter.readInt32();
 
-  MOZ_ASSERT(object->getDenseInitializedLength() == 0,
-             "initDenseElement call below relies on this");
+  MOZ_RELEASE_ASSERT(object->getDenseInitializedLength() == 0,
+                     "initDenseElement call below relies on this");
+  MOZ_RELEASE_ASSERT(initLength <= object->getDenseCapacity());
   object->setDenseInitializedLength(initLength);
 
   for (size_t index = 0; index < numElements(); index++) {
@@ -2453,6 +2514,10 @@ bool RSubstr::recover(JSContext* cx, SnapshotIterator& iter) const {
   // sequence, so instead use |readNumber| here and then release-assert the
   // number is exactly representable as an Int32.
   int32_t length = mozilla::ReleaseAssertedCast<int32_t>(iter.readNumber());
+
+  MOZ_RELEASE_ASSERT(0 <= begin && uint32_t(begin) <= str->length());
+  MOZ_RELEASE_ASSERT(0 <= length &&
+                     uint32_t(length) <= str->length() - uint32_t(begin));
 
   JSString* result = SubstringKernel(cx, str, begin, length);
   if (!result) {
@@ -2598,6 +2663,8 @@ bool RCreateInlinedArgumentsObject::recover(JSContext* cx,
   RootedObject callObject(cx, iter.readObject());
   RootedFunction callee(cx, &iter.readObject()->as<JSFunction>());
 
+  MOZ_RELEASE_ASSERT(numActuals_ <= ArgumentsObject::MaxInlinedArgs);
+
   JS::RootedValueArray<ArgumentsObject::MaxInlinedArgs> argsArray(cx);
   for (uint32_t i = 0; i < numActuals_; i++) {
     argsArray[i].set(iter.read());
@@ -2629,7 +2696,7 @@ bool RRest::recover(JSContext* cx, SnapshotIterator& iter) const {
 
   // Int32 because |numActuals| is computed from MArgumentsLength.
   uint32_t numActuals = iter.readInt32();
-  MOZ_ASSERT(numActuals == frame->numActualArgs());
+  MOZ_RELEASE_ASSERT(numActuals == frame->numActualArgs());
 
   uint32_t numFormals = numFormals_;
 

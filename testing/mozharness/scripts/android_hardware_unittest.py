@@ -328,10 +328,6 @@ class AndroidHardwareTest(
 
         cmd.extend([f"--tag={t}" for t in self.test_tags])
 
-        try_options, try_tests = self.try_args(self.test_suite)
-        if try_options:
-            cmd.extend(try_options)
-
         if user_paths:
             # reftest on android-hw uses a subset (reftest-qr) of tests,
             # but scheduling only knows about 'reftest'
@@ -352,7 +348,6 @@ class AndroidHardwareTest(
                 self.query_tests_args(
                     self.config["suite_definitions"][self.test_suite].get("tests"),
                     None,
-                    try_tests,
                 )
             )
 
@@ -498,6 +493,10 @@ class AndroidHardwareTest(
                     config=self.config,
                     log_obj=self.log_obj,
                     error_list=[],
+                    test_summary_file=self.query_test_summary_file(
+                        self.query_abs_dirs()["abs_blob_upload_dir"],
+                        self.config["suite_definitions"][suite_category],
+                    ),
                 )
 
                 if "reftest" in suite_category:
@@ -509,9 +508,12 @@ class AndroidHardwareTest(
                     )
                     parser.formatter = ref_formatter.ReftestFormatter()
 
-                self.run_command(final_cmd, cwd=cwd, env=env, output_parser=parser)
-                tbpl_status, log_level, summary = parser.evaluate_parser(0, summary)
-                parser.append_tinderboxprint_line(self.test_suite)
+                try:
+                    self.run_command(final_cmd, cwd=cwd, env=env, output_parser=parser)
+                    tbpl_status, log_level, summary = parser.evaluate_parser(0, summary)
+                    parser.append_tinderboxprint_line(self.test_suite)
+                finally:
+                    parser.finish()
 
                 self.info("##### %s log ends" % self.test_suite)
 

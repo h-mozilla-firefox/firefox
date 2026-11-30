@@ -260,6 +260,8 @@ skip-if = [
   "os == 'android'",
 ]
 
+["test_caret_browsing_focus_move.html"]
+
 ["test_dynamic_toolbar_max_height.html"]
 support-files = ["file_dynamic_toolbar_max_height.html"]
 
@@ -269,12 +271,13 @@ support-files = ["file_dynamic_toolbar_max_height.html"]
 
 ["test_emulate_forced_colors.html"]
 
+["test_emulate_prefers_contrast.html"]
+
 ["test_emulate_prefers_reduced_motion.html"]
 
 ["test_event_target_radius.html"]
 support-files = ["helper_bug1733509.html"]
 skip-if = [
-  "os == 'linux' && os_version == '24.04' && arch == 'x86_64' && display == 'x11'", # Bug 1968682
   "xorigin", # JavaScript error: resource://specialpowers/SpecialPowersChild.sys.mjs, line 73: SecurityError: Permission denied to access property "windowUtils" on cross-origin object
 ]
 
@@ -296,9 +299,21 @@ support-files = [
   "file_getBoxQuads_convertPointRectQuad_frame2.html",
 ]
 
+["test_hit_test_no_display_list_build.html"]
+
 ["test_interactive_widget.html"]
 run-if = [
   "os == 'android'",
+]
+
+["test_keyboard_scroll_from_fixed_pos.html"]
+
+["test_keyboard_scroll_handoff.html"]
+
+["test_keyboard_scroll_handoff_oopif.html"]
+support-files = [
+  "window_keyboard_scroll_handoff_oopif.html",
+  "file_keyboard_scroll_handoff_oopif.html",
 ]
 
 ["test_mozPaintCount.html"]
@@ -324,16 +339,10 @@ support-files = ["preserve3d_sorting_hit_testing2_iframe.html"]
 
 ["test_re_enable_apz_on_blur.html"]
 support-files = ["helper_re_enable_apz_on_blur.html"]
-skip-if = [
-  "os == 'win'",
-]
 
 ["test_refreshDriver_hasPendingTick.html"]
 
 ["test_reftests_with_caret.html"]
-skip-if = [
-  "tsan", # Bug 1612707
-]
 support-files = [
   "bug106855-1.html",
   "bug106855-2.html",
@@ -600,6 +609,10 @@ support-files = [
   "chrome/blue-32x32.png",
   "caret-empty-contenteditable-overflow-click.html",
   "caret-empty-contenteditable-overflow-click-ref.html",
+  "caret-atomic-inline-with-non-initial-baseline.html",
+  "caret-atomic-inline-with-non-initial-baseline-ref.html",
+  "caret-atomic-inline-with-non-initial-baseline-vertical-rl.html",
+  "caret-atomic-inline-with-non-initial-baseline-vertical-rl-ref.html",
 ]
 
 ["test_resize_flush.html"]
@@ -627,6 +640,11 @@ support-files = [
 ]
 
 ["test_synthmousemove_after_dnd.html"]
+
+["test_synthmousemove_after_navigation.html"]
+support-files = [
+  "file_synthmousemove_after_navigation.html",
+]
 
 ["test_transformed_scrolling_repaints.html"]
 

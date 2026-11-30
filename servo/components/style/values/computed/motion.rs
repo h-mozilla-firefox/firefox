@@ -4,6 +4,7 @@
 
 //! Computed types for CSS values that are related to motion path.
 
+use crate::Zero;
 use crate::derives::*;
 use crate::values::computed::basic_shape::BasicShape;
 use crate::values::computed::url::ComputedUrl;
@@ -11,7 +12,6 @@ use crate::values::computed::{Angle, LengthPercentage, Position};
 use crate::values::generics::motion::{
     GenericOffsetPath, GenericOffsetPathFunction, GenericOffsetPosition, GenericRayFunction,
 };
-use crate::Zero;
 
 /// The computed value of ray() function.
 pub type RayFunction = GenericRayFunction<Angle, Position>;
@@ -48,7 +48,6 @@ fn is_auto_zero_angle(auto: &bool, angle: &Angle) -> bool {
     ToTyped,
 )]
 #[repr(C)]
-#[typed(todo_derive_fields)]
 pub struct OffsetRotate {
     /// If auto is false, this is a fixed angle which indicates a
     /// constant clockwise rotation transformation applied to it by this

@@ -2,17 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
-
 plugins {
+    id 'com.android.library'
     alias(libs.plugins.dependency.analysis)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.parcelize)
+    alias(libs.plugins.ksp)
 }
-
-apply plugin: 'com.android.library'
-apply plugin: 'kotlin-android'
-apply plugin: 'kotlin-parcelize'
-
-apply plugin: 'com.google.devtools.ksp'
 
 android {
     defaultConfig {
@@ -29,7 +25,14 @@ android {
     }
 
     buildFeatures {
+        compose = true
         viewBinding = true
+    }
+
+    buildTypes {
+        release {
+            consumerProguardFiles 'proguard-rules-consumer.pro'
+        }
     }
 
     namespace = 'mozilla.components.feature.addons'
@@ -37,6 +40,7 @@ android {
 
 dependencies {
     implementation project(':components:browser-state')
+    implementation project(':components:compose-base')
     implementation project(':components:concept-engine')
     implementation project(':components:concept-fetch')
     implementation project(':components:concept-menu')
@@ -51,13 +55,20 @@ dependencies {
     implementation libs.androidx.activity
     implementation libs.androidx.appcompat
     implementation libs.androidx.cardview
-    implementation libs.androidx.core.ktx
+    implementation platform(libs.androidx.compose.bom)
+    implementation libs.androidx.compose.material3
+    implementation libs.androidx.compose.ui
+    implementation libs.androidx.compose.ui.tooling.preview
+    implementation libs.androidx.core
+    implementation libs.androidx.lifecycle.runtime
     implementation libs.androidx.recyclerview
     implementation libs.androidx.room.runtime
     implementation libs.google.material
     ksp libs.androidx.room.compiler
     implementation libs.androidx.work.runtime
     implementation libs.kotlinx.coroutines
+
+    debugImplementation libs.androidx.compose.ui.tooling
 
     testImplementation project(':components:browser-engine-gecko')
     testImplementation project(':components:support-test')

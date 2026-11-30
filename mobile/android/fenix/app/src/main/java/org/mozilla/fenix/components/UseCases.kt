@@ -6,6 +6,8 @@ package org.mozilla.fenix.components
 
 import android.content.Context
 import android.os.StrictMode
+import android.util.Size
+import androidx.annotation.VisibleForTesting
 import mozilla.components.browser.state.store.BrowserStore
 import mozilla.components.concept.engine.Engine
 import mozilla.components.concept.fetch.Client
@@ -35,21 +37,20 @@ import mozilla.components.support.utils.DefaultDownloadFileUtils
 import org.mozilla.fenix.HomeActivity
 import org.mozilla.fenix.R
 import org.mozilla.fenix.components.bookmarks.BookmarksUseCase
+import org.mozilla.fenix.components.bookmarks.LastSavedFolderCache
 import org.mozilla.fenix.components.share.DefaultShareSheetLauncher
 import org.mozilla.fenix.components.share.ShareSheetLauncher
 import org.mozilla.fenix.components.usecases.FenixBrowserUseCases
 import org.mozilla.fenix.components.usecases.ShareUseCases
-import org.mozilla.fenix.ext.settings
+import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.home.mars.MARSUseCases
 import org.mozilla.fenix.pbmlock.PrivateBrowsingLockUseCases
 import org.mozilla.fenix.perf.StrictModeManager
-import org.mozilla.fenix.perf.lazyMonitored
 import org.mozilla.fenix.settings.downloads.DownloadLocationManager
 import org.mozilla.fenix.wallpapers.WallpapersUseCases
 
 /**
- * Component group for all use cases. Use cases are provided by feature
- * modules and can be triggered by UI interactions.
+ * Component group for all use cases. Use cases are provided by feature modules and can be triggered by UI interactions.
  */
 @Suppress("LongParameterList")
 class UseCases(
@@ -61,33 +62,26 @@ class UseCases(
     private val topSitesStorage: Lazy<TopSitesStorage>,
     private val bookmarksStorage: Lazy<BookmarksStorage>,
     private val historyStorage: Lazy<HistoryStorage>,
+    private val lastSavedFolderCache: Lazy<LastSavedFolderCache>,
     private val syncedTabsCommands: Lazy<SyncedTabsCommands>,
     adsClientProvider: Lazy<MozAdsClientProvider>,
     appStore: Lazy<AppStore>,
     client: Lazy<Client>,
     strictMode: Lazy<StrictModeManager>,
 ) {
-    /**
-     * Use cases that provide engine interactions for a given browser session.
-     */
-    val sessionUseCases by lazyMonitored { SessionUseCases(store.value) }
+    /** Use cases that provide engine interactions for a given browser session. */
+    val sessionUseCases by lazy { SessionUseCases(store.value) }
 
-    /**
-     * Use cases that provide tab management.
-     */
-    val tabsUseCases: TabsUseCases by lazyMonitored { TabsUseCases(store.value) }
+    /** Use cases that provide tab management. */
+    val tabsUseCases: TabsUseCases by lazy { TabsUseCases(store.value) }
 
-    /**
-     * Use cases for managing custom tabs.
-     */
-    val customTabsUseCases: CustomTabsUseCases by lazyMonitored {
+    /** Use cases for managing custom tabs. */
+    val customTabsUseCases: CustomTabsUseCases by lazy {
         CustomTabsUseCases(store.value, sessionUseCases.loadUrl)
     }
 
-    /**
-     * Use cases that provide search engine integration.
-     */
-    val searchUseCases by lazyMonitored {
+    /** Use cases that provide search engine integration. */
+    val searchUseCases by lazy {
         SearchUseCases(
             store.value,
             tabsUseCases,
@@ -95,71 +89,76 @@ class UseCases(
         )
     }
 
-    /**
-     * Use cases that provide settings management.
-     */
-    val settingsUseCases by lazyMonitored { SettingsUseCases(engine.value, store.value) }
+    /** Use cases that provide settings management. */
+    val settingsUseCases by lazy { SettingsUseCases(engine.value, store.value) }
 
-    val appLinksUseCases by lazyMonitored { AppLinksUseCases(context.applicationContext) }
+    val appLinksUseCases by lazy { AppLinksUseCases(context.applicationContext) }
 
-    val webAppUseCases by lazyMonitored {
+    val webAppUseCases by lazy {
         WebAppUseCases(context, store.value, shortcutManager.value)
     }
 
-    val downloadUseCases by lazyMonitored {
+    val downloadUseCases by lazy {
         DownloadsUseCases(
             store = store.value,
-            downloadFileUtils = DefaultDownloadFileUtils(
-                context = context.applicationContext,
-                downloadLocation = {
-                    DownloadLocationManager(context.applicationContext).defaultLocation
-                },
-            ),
+            downloadFileUtils =
+                DefaultDownloadFileUtils(
+                    context = context.applicationContext,
+                    downloadLocation = {
+                        DownloadLocationManager(context.components.settings, context.contentResolver).defaultLocation
+                    },
+                ),
         )
     }
 
-    val contextMenuUseCases by lazyMonitored { ContextMenuUseCases(store.value) }
+    val contextMenuUseCases by lazy { ContextMenuUseCases(store.value) }
 
-    val trackingProtectionUseCases by lazyMonitored { TrackingProtectionUseCases(store.value, engine.value) }
+    val trackingProtectionUseCases by lazy { TrackingProtectionUseCases(store.value, engine.value) }
 
-    /**
-     * Use cases that provide top sites management.
-     */
-    val topSitesUseCase by lazyMonitored { TopSitesUseCases(topSitesStorage.value) }
+    /** Use cases that provide top sites management. */
+    val topSitesUseCase by lazy { TopSitesUseCases(topSitesStorage.value) }
 
-    /**
-     * Use cases that handle locale management.
-     */
-    val localeUseCases by lazyMonitored { LocaleUseCases(store.value) }
+    /** Use cases that handle locale management. */
+    val localeUseCases by lazy { LocaleUseCases(store.value) }
 
-    /**
-     * Use cases that provide bookmark management.
-     */
-    val bookmarksUseCases by lazyMonitored { BookmarksUseCase(bookmarksStorage.value, historyStorage.value) }
-
-    val wallpaperUseCases by lazyMonitored {
-        // Required to even access context.filesDir property and to retrieve current locale
-        val (rootStorageDirectory, currentLocale) = strictMode.value.allowViolation(StrictMode::allowThreadDiskReads) {
-            val rootStorageDirectory = context.filesDir
-            val currentLocale = LocaleManager.getCurrentLocale(context)?.toLanguageTag()
-                ?: LocaleManager.getSystemDefault().toLanguageTag()
-            rootStorageDirectory to currentLocale
-        }
-        WallpapersUseCases(context, appStore.value, client.value, rootStorageDirectory, currentLocale)
+    /** Use cases that provide bookmark management. */
+    val bookmarksUseCases by lazy {
+        BookmarksUseCase(bookmarksStorage.value, historyStorage.value, lastSavedFolderCache.value)
     }
 
-    val closeSyncedTabsUseCases by lazyMonitored { CloseTabsUseCases(syncedTabsCommands.value) }
+    val wallpaperUseCases by lazy {
+        // Required to even access context.filesDir property and to retrieve current locale
+        val (rootStorageDirectory, currentLocale) =
+            strictMode.value.allowViolation(StrictMode::allowThreadDiskReads) {
+                val rootStorageDirectory = context.filesDir
+                val currentLocale =
+                    LocaleManager.getCurrentLocale(context)?.toLanguageTag()
+                        ?: LocaleManager.getSystemDefault().toLanguageTag()
+                rootStorageDirectory to currentLocale
+            }
+        WallpapersUseCases(
+            context.components.settings,
+            rootStorageDirectory,
+            appStore.value,
+            client.value,
+            rootStorageDirectory,
+            currentLocale,
+            getDisplaySize = { displaySize(context) },
+        )
+    }
 
-    val marsUseCases by lazyMonitored { MARSUseCases(client.value) }
+    val closeSyncedTabsUseCases by lazy { CloseTabsUseCases(syncedTabsCommands.value) }
 
-    val mozAdsUseCases by lazyMonitored {
+    val marsUseCases by lazy { MARSUseCases(client.value) }
+
+    val mozAdsUseCases by lazy {
         MozAdsUseCases(
             adsClientProvider = adsClientProvider,
             crashReporter = crashReporter.value,
         )
     }
 
-    val fenixBrowserUseCases by lazyMonitored {
+    val fenixBrowserUseCases by lazy {
         FenixBrowserUseCases(
             appStore = appStore.value,
             tabsUseCases = tabsUseCases,
@@ -170,26 +169,33 @@ class UseCases(
         )
     }
 
-    val shareSheetLauncher: ShareSheetLauncher by lazyMonitored {
+    val shareSheetLauncher: ShareSheetLauncher by lazy {
         DefaultShareSheetLauncher(
             applicationContext = context.applicationContext,
             homeActivityClass = HomeActivity::class.java,
+            crashReporter = crashReporter.value,
         )
     }
 
-    /**
-     * Use cases for sharing content via the system share sheet or the in-app
-     * share fragment.
-     */
-    val shareUseCases by lazyMonitored {
+    /** Use cases for sharing content via the system share sheet or the in-app share fragment. */
+    val shareUseCases by lazy {
         ShareUseCases(
             browserStore = store.value,
             shareSheetLauncher = shareSheetLauncher,
-            settings = context.settings(),
+            settings = context.components.settings,
         )
     }
 
-    val privateBrowsingLockUseCases by lazyMonitored {
+    val privateBrowsingLockUseCases by lazy {
         PrivateBrowsingLockUseCases(appStore.value)
+    }
+
+    companion object {
+        /** The size, in pixels, of the display a full screen wallpaper has to cover. */
+        @VisibleForTesting
+        internal fun displaySize(context: Context): Size {
+            val metrics = context.resources.displayMetrics
+            return Size(metrics.widthPixels, metrics.heightPixels)
+        }
     }
 }

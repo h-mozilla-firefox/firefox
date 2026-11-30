@@ -4,13 +4,14 @@
 
 //! The context within which style is calculated.
 
+use crate::FxHashMap;
 #[cfg(feature = "servo")]
 use crate::animation::DocumentAnimationSet;
 use crate::bloom::StyleBloom;
 use crate::computed_value_flags::ComputedValueFlags;
 use crate::data::{EagerPseudoStyles, ElementData};
 use crate::derives::*;
-use crate::dom::{SendElement, TElement};
+use crate::dom::{ElementContext, SendElement, TElement};
 #[cfg(feature = "gecko")]
 use crate::gecko_bindings::structs;
 use crate::parallel::{STACK_SAFETY_MARGIN_KB, STYLE_THREAD_STACK_SIZE_KB};
@@ -19,18 +20,18 @@ use crate::properties::ComputedValues;
 use crate::properties::PropertyId;
 use crate::rule_cache::RuleCache;
 use crate::rule_tree::{RuleCascadeFlags, StrongRuleNode};
-use crate::selector_parser::{SnapshotMap, EAGER_PSEUDO_COUNT};
+use crate::selector_parser::{EAGER_PSEUDO_COUNT, SnapshotMap};
 use crate::shared_lock::StylesheetGuards;
 use crate::sharing::StyleSharingCache;
 use crate::stylist::Stylist;
 use crate::thread_state::{self, ThreadState};
 use crate::traversal::DomTraversal;
 use crate::traversal_flags::TraversalFlags;
+use crate::values::computed::TreeCountingResult;
 use app_units::Au;
-use euclid::default::Size2D;
 use euclid::Scale;
-#[cfg(feature = "servo")]
-use rustc_hash::FxHashMap;
+use euclid::default::Size2D;
+use selectors::OpaqueElement;
 use selectors::context::SelectorCaches;
 #[cfg(feature = "gecko")]
 use servo_arc::Arc;
@@ -41,6 +42,7 @@ use style_traits::CSSPixel;
 use style_traits::DevicePixel;
 #[cfg(feature = "servo")]
 use style_traits::SpeculativePainter;
+use style_traits::dom::OpaqueNode;
 #[cfg(feature = "servo")]
 use stylo_atoms::Atom;
 
@@ -492,7 +494,8 @@ impl<E: TElement> SequentialTask<E> {
     }
 }
 
-/// A list of SequentialTasks that get executed on Drop.
+/// A list of SequentialTasks, run by `driver::traverse_dom` once the traversal
+/// is done.
 pub struct SequentialTaskList<E>(Vec<SequentialTask<E>>)
 where
     E: TElement;
@@ -522,10 +525,10 @@ where
     E: TElement,
 {
     fn drop(&mut self) {
-        debug_assert!(thread_state::get().contains(ThreadState::LAYOUT));
-        for task in self.0.drain(..) {
-            task.execute()
-        }
+        debug_assert!(
+            self.0.is_empty(),
+            "Sequential tasks are run by driver::traverse_dom"
+        );
     }
 }
 
@@ -593,6 +596,43 @@ impl StackLimitChecker {
     }
 }
 
+/// Caches to speed up evalution of tree-counting functions. Separate caches
+/// for index and count are used so that they can be populated in a single
+/// traversal of an element's siblings.
+///
+/// TODO(Bug 2046399) - Consider directly using the SelectorCaches instead.
+#[derive(Default)]
+pub struct TreeCountingCaches {
+    /// A cache of element sibling-index() values.
+    pub sibling_index: FxHashMap<OpaqueElement, u32>,
+    /// A cache of element sibling-count() values, keyed by the element's parent node.
+    pub sibling_count: FxHashMap<OpaqueNode, u32>,
+}
+
+impl TreeCountingCaches {
+    /// Look up the tree-counting function values for the given element. If the element and
+    /// its parent node are not cached, the values are computed and stored.
+    pub fn get_or_compute(&mut self, element_context: &dyn ElementContext) -> TreeCountingResult {
+        let (Some(target), Some(parent)) = (
+            element_context.opaque_element(),
+            element_context.opaque_parent(),
+        ) else {
+            return TreeCountingResult::default();
+        };
+
+        // Lookup from the index and count caches
+        let cached_index = self.sibling_index.get(&target).copied();
+        let cached_count = self.sibling_count.get(&parent).copied();
+        if let (Some(index), Some(count)) = (cached_index, cached_count) {
+            return TreeCountingResult::new(index, count);
+        }
+
+        // Compute the sibling index and sibling count for the element,
+        // inserting into the caches as it traverses through its siblings.
+        element_context.get_tree_counting_result(self)
+    }
+}
+
 /// A thread-local style context.
 ///
 /// This context contains data that needs to be used during restyling, but is
@@ -605,13 +645,12 @@ pub struct ThreadLocalStyleContext<E: TElement> {
     pub rule_cache: RuleCache,
     /// The bloom filter used to fast-reject selector-matching.
     pub bloom_filter: StyleBloom<E>,
+    /// The DOM depth of the element we're currently styling.
+    pub current_dom_depth: usize,
     /// A set of tasks to be run (on the parent thread) in sequential mode after
     /// the rest of the styling is complete. This is useful for
-    /// infrequently-needed non-threadsafe operations.
-    ///
-    /// It's important that goes after the style sharing cache and the bloom
-    /// filter, to ensure they're dropped before we execute the tasks, which
-    /// could create another ThreadLocalStyleContext for style computation.
+    /// infrequently-needed non-threadsafe operations. The traversal driver runs
+    /// them once every thread-local context has been dropped.
     pub tasks: SequentialTaskList<E>,
     /// Statistics about the traversal.
     pub statistics: PerThreadTraversalStatistics,
@@ -620,6 +659,14 @@ pub struct ThreadLocalStyleContext<E: TElement> {
     pub stack_limit_checker: StackLimitChecker,
     /// Collection of caches (And cache-likes) for speeding up expensive selector matches.
     pub selector_caches: SelectorCaches,
+    /// Caches for speeding up tree-counting function evaluations.
+    pub tree_counting_caches: TreeCountingCaches,
+}
+
+impl<E: TElement> Default for ThreadLocalStyleContext<E> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<E: TElement> ThreadLocalStyleContext<E> {
@@ -629,12 +676,14 @@ impl<E: TElement> ThreadLocalStyleContext<E> {
             sharing_cache: StyleSharingCache::new(),
             rule_cache: RuleCache::new(),
             bloom_filter: StyleBloom::new(),
+            current_dom_depth: 0,
             tasks: SequentialTaskList(Vec::new()),
             statistics: PerThreadTraversalStatistics::default(),
             stack_limit_checker: StackLimitChecker::new(
                 (STYLE_THREAD_STACK_SIZE_KB - STACK_SAFETY_MARGIN_KB) * 1024,
             ),
             selector_caches: SelectorCaches::default(),
+            tree_counting_caches: TreeCountingCaches::default(),
         }
     }
 }

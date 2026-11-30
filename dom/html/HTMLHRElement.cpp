@@ -13,8 +13,7 @@ NS_IMPL_NS_NEW_HTML_ELEMENT(HR)
 
 namespace mozilla::dom {
 
-HTMLHRElement::HTMLHRElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+HTMLHRElement::HTMLHRElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : nsGenericHTMLElement(std::move(aNodeInfo)) {}
 
 HTMLHRElement::~HTMLHRElement() = default;
@@ -164,8 +163,7 @@ void HTMLHRElement::MapAttributesIntoRule(MappedDeclarationsBuilder& aBuilder) {
   MapCommonAttributesInto(aBuilder);
 }
 
-NS_IMETHODIMP_(bool)
-HTMLHRElement::IsAttributeMapped(const nsAtom* aAttribute) const {
+bool HTMLHRElement::IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const {
   static const MappedAttributeEntry attributes[] = {
       {nsGkAtoms::align}, {nsGkAtoms::width},   {nsGkAtoms::size},
       {nsGkAtoms::color}, {nsGkAtoms::noshade}, {nullptr},

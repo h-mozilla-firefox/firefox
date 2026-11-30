@@ -1438,7 +1438,7 @@ void TestJSONTimeOutput() {
 #define TEST(in, out)                                     \
   do {                                                    \
     mozilla::baseprofiler::SpliceableJSONWriter writer(   \
-        mozilla::MakeUnique<StringWriteFunc>(),           \
+        std::make_unique<StringWriteFunc>(),              \
         FailureLatchInfallibleSource::Singleton());       \
     writer.Start();                                       \
     writer.TimeDoubleMsProperty("time_ms", (in));         \
@@ -1494,6 +1494,43 @@ void TestJSONTimeOutput() {
 #undef TEST
 
   printf("TestJSONTimeOutput done\n");
+}
+
+void TestStreamPayloadHelperTimeDuration() {
+  printf("TestStreamPayloadHelperTimeDuration...\n");
+
+  using MS = mozilla::MarkerSchema;
+  using mozilla::TimeDuration;
+  using mozilla::detail::StreamPayloadHelper;
+
+#define TEST(fmt, td, out)                                      \
+  do {                                                          \
+    mozilla::baseprofiler::SpliceableJSONWriter writer(         \
+        std::make_unique<StringWriteFunc>(),                    \
+        FailureLatchInfallibleSource::Singleton());             \
+    writer.Start();                                             \
+    StreamPayloadHelper<TimeDuration, MS::Format::fmt>::Stream( \
+        writer, mozilla::MakeStringSpan("v"), (td));            \
+    writer.End();                                               \
+    CheckJSON(writer, "{\"v\":" out "}", __LINE__);             \
+  } while (false)
+
+  // Milliseconds / Duration / Seconds all serialize as milliseconds.
+  TEST(Milliseconds, TimeDuration::FromMilliseconds(5000), "5000");
+  TEST(Duration, TimeDuration::FromMilliseconds(5000), "5000");
+  TEST(Seconds, TimeDuration::FromMilliseconds(500), "500");
+
+  // Microseconds: value in μs.
+  TEST(Microseconds, TimeDuration::FromMicroseconds(5), "5");
+  TEST(Microseconds, TimeDuration::FromMilliseconds(2), "2000");
+
+  // Nanoseconds: value in ns.
+  TEST(Nanoseconds, TimeDuration::FromMicroseconds(5), "5000");
+  TEST(Nanoseconds, TimeDuration::FromMilliseconds(1), "1000000");
+
+#undef TEST
+
+  printf("TestStreamPayloadHelperTimeDuration done\n");
 }
 
 template <uint8_t byte, uint8_t... tail>
@@ -3080,7 +3117,7 @@ static void TestChunkedBufferSingle() {
   // ProfileBufferChunk that can contain 128 bytes.
   ProfileChunkedBuffer cbSingle(
       ProfileChunkedBuffer::ThreadSafety::WithoutMutex,
-      MakeUnique<ProfileBufferChunkManagerSingle>(chunkMinSize));
+      std::make_unique<ProfileBufferChunkManagerSingle>(chunkMinSize));
 
   MOZ_RELEASE_ASSERT(cbSingle.BufferLength().isSome());
   const ProfileChunkedBuffer::Length bufferBytes = *cbSingle.BufferLength();
@@ -3470,8 +3507,9 @@ void TestModuloBuffer() {
   TestModuloBuffer(mbByLength, MBSize);
 
   // MB taking ownership of a provided UniquePtr to a buffer.
-  auto uniqueBuffer = MakeUnique<uint8_t[]>(MBSize);
-  MB mbByUniquePtr(MakeUnique<uint8_t[]>(MBSize), MakePowerOfTwo32<MBSize>());
+  auto uniqueBuffer = std::make_unique<uint8_t[]>(MBSize);
+  MB mbByUniquePtr(std::make_unique<uint8_t[]>(MBSize),
+                   MakePowerOfTwo32<MBSize>());
   TestModuloBuffer(mbByUniquePtr, MBSize);
 
   // MB using part of a buffer on the stack. The buffer is three times the
@@ -3855,6 +3893,7 @@ void TestProfilerDependencies() {
   TestPowerOfTwo();
   TestLEB128();
   TestJSONTimeOutput();
+  TestStreamPayloadHelperTimeDuration();
   TestChunk();
   TestChunkManagerSingle();
   TestChunkManagerWithLocalLimit();
@@ -4151,7 +4190,8 @@ void TestProfiler() {
     MOZ_RELEASE_ASSERT(profileSV.find("\"display\":[") != svnpos);
     MOZ_RELEASE_ASSERT(profileSV.find("\"marker-chart\"") != svnpos);
     MOZ_RELEASE_ASSERT(profileSV.find("\"marker-table\"") != svnpos);
-    MOZ_RELEASE_ASSERT(profileSV.find("\"format\":\"string\"") != svnpos);
+    MOZ_RELEASE_ASSERT(profileSV.find("\"format\":\"unique-string\"") !=
+                       svnpos);
     // TODO: Add more checks for what's expected in the profile. Some of them
     // are done in gtest's.
 
@@ -4445,8 +4485,7 @@ void StreamMarkers(const mozilla::ProfileChunkedBuffer& aBuffer,
 
 void PrintMarkers(const mozilla::ProfileChunkedBuffer& aBuffer) {
   mozilla::baseprofiler::SpliceableJSONWriter writer(
-      mozilla::MakeUnique<mozilla::baseprofiler::OStreamJSONWriteFunc>(
-          std::cout),
+      std::make_unique<mozilla::baseprofiler::OStreamJSONWriteFunc>(std::cout),
       FailureLatchInfallibleSource::Singleton());
   mozilla::baseprofiler::UniqueJSONStrings uniqueStrings{
       FailureLatchInfallibleSource::Singleton()};
@@ -4607,28 +4646,24 @@ void TestMarkerNoPayload() {
   printf("TestMarkerNoPayload done\n");
 }
 
+// User-defined marker type with text. BaseMarkerType requires static data
+// members, so it cannot be defined inside the function where it is used.
+struct MarkerTypeTestMinimal
+    : public mozilla::BaseMarkerType<MarkerTypeTestMinimal> {
+  static constexpr const char* Name = "test-minimal";
+  using MS = mozilla::MarkerSchema;
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr const char* TooltipLabel = "tooltip for test-minimal";
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"text", MS::InputType::CString, "Text", MS::Format::String},
+  };
+};
+
 void TestUserMarker() {
   printf("TestUserMarker...\n");
-
-  // User-defined marker type with text.
-  // It's fine to define it right in the function where it's used.
-  struct MarkerTypeTestMinimal {
-    static constexpr Span<const char> MarkerTypeName() {
-      return MakeStringSpan("test-minimal");
-    }
-    static void StreamJSONMarkerData(
-        mozilla::baseprofiler::SpliceableJSONWriter& aWriter,
-        const std::string& aText) {
-      aWriter.StringProperty("text", aText);
-    }
-    static mozilla::MarkerSchema MarkerTypeDisplay() {
-      using MS = mozilla::MarkerSchema;
-      MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-      schema.SetTooltipLabel("tooltip for test-minimal");
-      schema.AddKeyLabelFormat("text", "Text", MS::Format::String);
-      return schema;
-    }
-  };
 
   mozilla::ProfileBufferChunkManagerSingle chunkManager(1024);
   mozilla::ProfileChunkedBuffer buffer(

@@ -7,6 +7,7 @@
 
 #include <unordered_map>
 
+#include "mozilla/Mutex.h"
 #include "mozilla/gfx/FileHandleWrapper.h"
 #include "mozilla/layers/Fence.h"
 
@@ -44,6 +45,11 @@ class FenceD3D11 final : public Fence {
 
   // Check if ID3D11Device suppors ID3D11Fence creation.
   static bool IsSupported(ID3D11Device* aDevice);
+  // Like IsSupported, but ignores gfx.direct3d11.fences-enabled.
+  static bool IsSupportedByDevice(ID3D11Device* aDevice);
+  static bool WaitD3D11Fence(RefPtr<Fence>& aFence, ID3D11Device* aDevice);
+  static void WaitD3D11Fences(const std::vector<RefPtr<Fence>>& aFences,
+                              ID3D11Device* aDevice);
 
   RefPtr<FenceD3D11> CloneFromHandle();
 
@@ -74,13 +80,16 @@ class FenceD3D11 final : public Fence {
   FenceD3D11(const OwnsFence aOwnsFence, const RefPtr<ID3D11Device> aDevice,
              const RefPtr<ID3D11Fence> aSignalFence,
              const RefPtr<gfx::FileHandleWrapper>& aHandle);
-  virtual ~FenceD3D11();
+  virtual ~FenceD3D11() = default;
 
   uint64_t mFenceValue = 0;
+
+  Mutex mMutex{"FenceD3D11::mMutex"};
   // Fences that are used for waiting.
   // They are opened for each D3D11 device that the fence is waited on.
   // XXX change to LRU cache
-  std::unordered_map<const ID3D11Device*, RefPtr<ID3D11Fence>> mWaitFenceMap;
+  std::unordered_map<const ID3D11Device*, RefPtr<ID3D11Fence>> mWaitFenceMap
+      MOZ_GUARDED_BY(mMutex);
 };
 
 }  // namespace layers

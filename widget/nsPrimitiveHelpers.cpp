@@ -19,14 +19,15 @@
 
 #include "nsPrimitiveHelpers.h"
 
-#include "mozilla/UniquePtr.h"
-#include "nsComponentManagerUtils.h"
+#include <memory>
+
 #include "nsCOMPtr.h"
-#include "nsXPCOM.h"
+#include "nsComponentManagerUtils.h"
 #include "nsISupportsPrimitives.h"
 #include "nsITransferable.h"
 #include "nsLinebreakConverter.h"
 #include "nsReadableUtils.h"
+#include "nsXPCOM.h"
 
 //
 // CreatePrimitiveForData
@@ -46,7 +47,8 @@ void nsPrimitiveHelpers ::CreatePrimitiveForData(const nsACString& aFlavor,
 
   if (aFlavor.EqualsLiteral(kNativeHTMLMime) ||
       aFlavor.EqualsLiteral(kRTFMime) ||
-      aFlavor.EqualsLiteral(kCustomTypesMime)) {
+      aFlavor.EqualsLiteral(kCustomTypesMime) ||
+      StringBeginsWith(aFlavor, nsLiteralCString(kWebCustomFormatPrefix))) {
     nsCOMPtr<nsISupportsCString> primitive =
         do_CreateInstance(NS_SUPPORTS_CSTRING_CONTRACTID);
     if (primitive) {
@@ -60,11 +62,7 @@ void nsPrimitiveHelpers ::CreatePrimitiveForData(const nsACString& aFlavor,
     if (primitive) {
       if (aDataLen % 2) {
         // Account for odd number of bytes.
-        auto buffer = mozilla::MakeUnique<char[]>(aDataLen + 1);
-        if (!MOZ_LIKELY(buffer)) {
-          return;
-        }
-
+        auto buffer = std::make_unique<char[]>(aDataLen + 1);
         memcpy(buffer.get(), aDataBuff, aDataLen);
         buffer[aDataLen] = 0;
 
@@ -129,7 +127,8 @@ void nsPrimitiveHelpers::CreateDataFromPrimitive(const nsACString& aFlavor,
   *aDataBuff = nullptr;
   *aDataLen = 0;
 
-  if (aFlavor.EqualsLiteral(kCustomTypesMime)) {
+  if (aFlavor.EqualsLiteral(kCustomTypesMime) ||
+      StringBeginsWith(aFlavor, nsLiteralCString(kWebCustomFormatPrefix))) {
     nsCOMPtr<nsISupportsCString> plainText(do_QueryInterface(aPrimitive));
     if (plainText) {
       nsAutoCString data;

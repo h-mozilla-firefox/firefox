@@ -89,13 +89,16 @@ nrappkit copyright:
 
 #include "test_nr_socket.h"
 
+#include <cstdint>
+#include <memory>
+
 #include "mozilla/RefPtr.h"
 
 namespace mozilla {
 
 static int test_nat_socket_create(void* obj, nr_transport_addr* addr,
                                   nr_socket** sockp) {
-  RefPtr<NrSocketBase> sock = new TestNrSocket(static_cast<TestNat*>(obj));
+  RefPtr sock = MakeRefPtr<TestNrSocket>(static_cast<TestNat*>(obj));
 
   int r, _status;
 
@@ -238,7 +241,8 @@ int TestNrSocket::create(nr_transport_addr* addr) {
 
   r_log(LOG_GENERIC, LOG_DEBUG, "TestNrSocket %p create %s", this,
         addr->as_string);
-  return NrSocketBase::CreateSocket(addr, &internal_socket_, nullptr);
+  return NrSocketBase::CreateSocket(addr, &internal_socket_,
+                                    nat_->proxy_config_);
 }
 
 int TestNrSocket::getaddr(nr_transport_addr* addrp) {
@@ -520,7 +524,7 @@ int TestNrSocket::connect(const nr_transport_addr* addr) {
     // If we are simulating STUN redirects for |addr|, we need to pretend that
     // the TCP connection worked, since |addr| probably does not actually point
     // at something that exists.
-    connect_fake_stun_address_.reset(new nr_transport_addr);
+    connect_fake_stun_address_ = std::make_unique<nr_transport_addr>();
     nr_transport_addr_copy(connect_fake_stun_address_.get(), addr);
 
     // We dispatch this, otherwise nICEr can trip over its shoelaces
@@ -1065,7 +1069,7 @@ bool TestNrSocket::maybe_send_fake_response(const void* msg, size_t len,
   nr_stun_form_error_response(request.get(), response.get(), 300,
                               (char*)"Try alternate");
 
-  int port = 0;
+  uint16_t port = 0;
   if (nr_transport_addr_get_port(to, &port)) {
     MOZ_CRASH();
   }
@@ -1074,8 +1078,14 @@ bool TestNrSocket::maybe_send_fake_response(const void* msg, size_t len,
     r_log(LOG_GENERIC, LOG_DEBUG,
           "TestNrSocket attempting to add alternate server %s", address.get());
     nr_transport_addr addr;
-    if (NS_WARN_IF(nr_str_port_to_transport_addr(address.Data(), port,
+    if (NS_WARN_IF(nr_str_port_to_transport_addr(address.Data(), nullptr, port,
                                                  IPPROTO_UDP, &addr))) {
+      continue;
+    }
+    // TODO: ALTERNATE-SERVER is defined as an IP address only; FQDNs would
+    // need ALTERNATE-DOMAIN (RFC 5389).
+    // See https://bugzilla.mozilla.org/show_bug.cgi?id=1710634
+    if (addr.fqdn[0] != '\0') {
       continue;
     }
     if (nr_stun_message_add_alternate_server_attribute(response.get(), &addr)) {
@@ -1093,19 +1103,19 @@ bool TestNrSocket::maybe_send_fake_response(const void* msg, size_t len,
     // aren't _actually_ going to do that though, so we select a bogus address
     // for the response to come from. TEST-NET is a fairly reasonable thing to
     // use for this.
-    int port = 0;
+    uint16_t port = 0;
     if (nr_transport_addr_get_port(to, &port)) {
       MOZ_CRASH();
     }
     switch (to->ip_version) {
       case NR_IPV4:
-        if (nr_str_port_to_transport_addr("198.51.100.1", port, to->protocol,
-                                          &response_from)) {
+        if (nr_str_port_to_transport_addr("198.51.100.1", nullptr, port,
+                                          to->protocol, &response_from)) {
           MOZ_CRASH();
         }
         break;
       case NR_IPV6:
-        if (nr_str_port_to_transport_addr("::ffff:198.51.100.1", port,
+        if (nr_str_port_to_transport_addr("::ffff:198.51.100.1", nullptr, port,
                                           to->protocol, &response_from)) {
           MOZ_CRASH();
         }

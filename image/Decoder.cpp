@@ -8,13 +8,13 @@
 #include "IDecodingTask.h"
 #include "ISurfaceProvider.h"
 #include "gfxPlatform.h"
+#include "mozilla/ProfilerLabels.h"
+#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Point.h"
-#include "mozilla/ProfilerLabels.h"
 #include "nsComponentManagerUtils.h"
 #include "nsProxyRelease.h"
 #include "nsServiceManagerUtils.h"
-#include "mozilla/StaticPrefs_gfx.h"
 
 using mozilla::gfx::IntPoint;
 using mozilla::gfx::IntRect;
@@ -485,6 +485,11 @@ void Decoder::PostIsAnimated(FrameTimeout aFirstFrameTimeout) {
 
 void Decoder::PostFrameCount(uint32_t aFrameCount) {
   mImageMetadata.SetFrameCount(aFrameCount);
+}
+
+void Decoder::PostEmbeddableJPEGColorSpace(
+    EmbeddableJPEGColorSpace aColorSpace) {
+  mImageMetadata.SetEmbeddableJPEGColorSpace(aColorSpace);
 }
 
 void Decoder::PostFrameStop(Opacity aFrameOpacity) {

@@ -6,7 +6,7 @@
 
 // Bug 1948378: remove this exception when the eslint import plugin fully
 // supports exports in package.json files
-// eslint-disable-next-line import/no-unresolved
+// eslint-disable-next-line import-x/no-unresolved
 import { testRule } from "stylelint-test-rule-node";
 import stylelint from "stylelint";
 import useDesignTokens from "../rules/use-design-tokens.mjs";
@@ -57,7 +57,7 @@ testRule({
       description: "Using box-shadow-popup token is valid.",
     },
     {
-      code: ".a { box-shadow: var(--tab-box-shadow); }",
+      code: ".a { box-shadow: var(--tab-box-shadow-selected); }",
       description: "Using box-shadow-tab token is valid.",
     },
     // allowed CSS values

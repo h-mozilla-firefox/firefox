@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "FuzzingInterface.h"
 #include "FuzzingBufferReader.h"
+#include "FuzzingInterface.h"
 #include "mozilla/webrender/webrender_ffi.h"
 
 static int testInitMoz2D(int* argc, char*** argv) { return 0; }
@@ -60,6 +60,7 @@ static int testMoz2DRenderCallback(const uint8_t* buf, size_t size) {
   UniquePtr<uint8_t[]> outBuffer(new uint8_t[outLength]);
 
   wr_moz2d_render_cb(mozilla::wr::ByteSlice{blobBuffer.get(), blobLength},
+                     mozilla::wr::IdNamespace{0},
                      static_cast<mozilla::wr::ImageFormat>(imageFormat),
                      &renderRect, &visibleRect, tileSize,
                      tileSize ? &tileOffset : nullptr,

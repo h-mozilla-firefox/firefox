@@ -23,6 +23,7 @@
 #include "gc/ArenaList.h"
 #include "gc/Barrier.h"
 #include "gc/BufferAllocator.h"
+#include "gc/ChunkPool.h"
 #include "gc/FinalizationObservers.h"
 #include "gc/FindSCCs.h"
 #include "gc/GCMarker.h"
@@ -43,6 +44,7 @@
 
 namespace js {
 
+class AutoLockGC;
 class DebugScriptMap;
 class RegExpZone;
 class WeakRefObject;
@@ -65,6 +67,18 @@ struct UniqueIdGCPolicy {
 // Maps a Cell* to a unique, 64bit id.
 using UniqueIdMap = GCHashMap<Cell*, uint64_t, PointerHasher<Cell*>,
                               SystemAllocPolicy, UniqueIdGCPolicy>;
+
+// For unique symbols, a map from shared symbols in the atoms zone to their
+// corresponding local symbol. Owned by a zone. The keys are weak and entries
+// are removed if the zone's local symbol dies. Local symbols hold the shared
+// symbol alive through its header pointer.
+//
+// This is used to get the existing local symbol when a unique symbol is wrapped
+// into a zone. For non-unique symbols the atom reference bitmap is used to
+// track zones' references to shared symbols.
+using LocalSymbolMap =
+    GCHashMap<HeapPtr<JS::Symbol*>, HeapPtr<JS::Symbol*>,
+              DefaultHasher<HeapPtr<JS::Symbol*>>, ZoneAllocPolicy>;
 
 template <typename T>
 class ZoneAllCellIter;
@@ -401,6 +415,41 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
  public:
   js::gc::ArenaLists arenas;
 
+  // Chunks which have had some, but not all, of their arenas allocated live
+  // in the available chunk lists. When all available arenas in a chunk have
+  // been allocated, the chunk is removed from the available list and moved
+  // to the fullChunks pool.
+  js::GCLockData<js::gc::ChunkPool> availableChunks_;
+
+  // When all arenas in a chunk are used, it is moved to the fullChunks pool
+  // so as to reduce the cost of operations on the available lists.
+  js::GCLockData<js::gc::ChunkPool> fullChunks_;
+
+  // The chunk currently being allocated from. If non-null this has
+  // isCurrentChunk set to true. Can be accessed without taking the GC lock.
+  js::MainThreadOrGCTaskData<js::gc::ArenaChunk*> currentChunk_;
+
+  // Bitmap for arenas in the current chunk that have been freed by background
+  // sweeping but not yet merged into the chunk's freeCommittedArenas.
+  js::GCLockData<js::gc::ChunkArenaBitmap> pendingFreeCommittedArenas;
+
+  js::gc::ChunkPool& fullChunks(const js::AutoLockGC& lock) {
+    return fullChunks_.ref();
+  }
+  js::gc::ChunkPool& availableChunks(const js::AutoLockGC& lock) {
+    return availableChunks_.ref();
+  }
+  const js::gc::ChunkPool& fullChunks(const js::AutoLockGC& lock) const {
+    return fullChunks_.ref();
+  }
+  const js::gc::ChunkPool& availableChunks(const js::AutoLockGC& lock) const {
+    return availableChunks_.ref();
+  }
+
+  template <typename F>
+  inline void forEachNonEmptyChunk(js::gc::GCRuntime* gc,
+                                   const js::AutoLockGC& lock, F&& func);
+
   js::gc::BufferAllocator bufferAllocator;
 
   // Per-zone data for use by an embedder.
@@ -438,15 +487,18 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
   // here in order to allow JSScript to access them during finalize (see bug
   // 1568245; this change in 1575350). The tables are initialized lazily by
   // JSScript.
-  js::UniquePtr<js::ScriptCountsMap> scriptCountsMap;
-  js::UniquePtr<js::ScriptLCovMap> scriptLCovMap;
+  js::UniquePtr<JS::WeakCache<js::ScriptCountsMap>> scriptCountsMap;
+  js::UniquePtr<JS::WeakCache<js::ScriptLCovMap>> scriptLCovMap;
   js::MainThreadData<js::DebugScriptMap*> debugScriptMap;
 #ifdef MOZ_VTUNE
-  js::UniquePtr<js::ScriptVTuneIdMap> scriptVTuneIdMap;
+  js::UniquePtr<JS::WeakCache<js::ScriptVTuneIdMap>> scriptVTuneIdMap;
 #endif
 #ifdef JS_CACHEIR_SPEW
-  js::UniquePtr<js::ScriptFinalWarmUpCountMap> scriptFinalWarmUpCountMap;
+  js::UniquePtr<JS::WeakCache<js::ScriptFinalWarmUpCountMap>>
+      scriptFinalWarmUpCountMap;
 #endif
+
+  js::UniquePtr<JS::WeakCache<js::ProfileStringMap>> profilerStrings;
 
   js::MainThreadData<js::StringStats> previousGCStringStats;
   js::MainThreadData<js::StringStats> stringStats;
@@ -489,11 +541,14 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
 
   js::MainThreadData<js::UniquePtr<js::RegExpZone>> regExps_;
 
-  // Bitmap of atoms marked by this zone.
-  js::MainThreadOrGCTaskData<js::SparseBitmap> markedAtoms_;
+  // Bitmap of atoms referenced by this zone.
+  js::MainThreadOrGCTaskData<js::SparseBitmap> referencedAtoms_;
 
   // Set of atoms recently used by this Zone. Purged on GC.
   js::MainThreadOrGCTaskData<js::UniquePtr<js::AtomCacheHashTable>> atomCache_;
+
+  // Set of local symbols used by this Zone.
+  js::MainThreadOrGCTaskData<js::gc::LocalSymbolMap> localSymbolMap_;
 
   // Cache storing allocated external strings. Purged on GC.
   js::MainThreadOrGCTaskData<js::ExternalStringCache> externalStringCache_;
@@ -521,13 +576,8 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
   // metadata builder.
   js::MainThreadOrIonCompileData<size_t> numRealmsWithAllocMetadataBuilder_{0};
 
-  // Last time at which JIT code was discarded for this zone. This is only set
-  // when JitScripts and Baseline code are discarded as well.
-  js::MainThreadData<mozilla::TimeStamp> lastDiscardedCodeTime_;
-
   js::MainThreadData<bool> gcScheduled_;
   js::MainThreadData<bool> gcScheduledSaved_;
-  js::MainThreadData<bool> gcPreserveCode_;
   js::MainThreadData<bool> keepPropMapTables_;
   js::MainThreadData<bool> wasCollected_;
 
@@ -601,31 +651,25 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
   // Circumvent https://github.com/llvm/llvm-project/issues/36032
   static constexpr JitDiscardOptions DefaultJitDiscardOptions() { return {}; }
 
-  void maybeDiscardJitCode(JS::GCContext* gcx);
+  // Discard JIT code, except for realms we're preserving JIT code for.
+  // See GCRuntime::maybeDiscardJitCodeForGC.
+  void discardJitCode(JS::GCContext* gcx, const JitDiscardOptions& options =
+                                              DefaultJitDiscardOptions());
 
-  // Discard JIT code regardless of isPreservingCode().
-  void forceDiscardJitCode(
-      JS::GCContext* gcx,
-      const JitDiscardOptions& options = DefaultJitDiscardOptions());
-
-  void resetAllocSitesAndInvalidate(bool resetNurserySites,
-                                    bool resetPretenuredSites);
+  void discardJitCodeForAllRealms(JS::GCContext* gcx);
 
   void traceWeakJitScripts(JSTracer* trc);
 
   bool registerObjectWithWeakPointers(JSObject* obj);
   void sweepObjectsWithWeakPointers(JSTracer* trc);
 
-  void addSizeOfIncludingThis(mozilla::MallocSizeOf mallocSizeOf,
-                              size_t* zoneObject, JS::CodeSizes* code,
-                              size_t* regexpZone, size_t* jitZone,
-                              size_t* cacheIRStubs, size_t* objectFusesArg,
-                              size_t* uniqueIdMap, size_t* initialPropMapTable,
-                              size_t* shapeTables, size_t* atomsMarkBitmaps,
-                              size_t* compartmentObjects,
-                              size_t* crossCompartmentWrappersTables,
-                              size_t* compartmentsPrivateData,
-                              size_t* scriptCountsMapArg);
+  void addSizeOfIncludingThis(
+      mozilla::MallocSizeOf mallocSizeOf, size_t* zoneObject,
+      JS::CodeSizes* code, size_t* regexpZone, size_t* jitZone,
+      size_t* objectFusesArg, size_t* uniqueIdMap, size_t* initialPropMapTable,
+      size_t* shapeTables, size_t* atomReferenceBitmaps,
+      size_t* compartmentObjects, size_t* crossCompartmentWrappersTables,
+      size_t* compartmentsPrivateData, size_t* scriptCountsMapArg);
 
   // Iterate over all cells in the zone. See the definition of ZoneCellIter
   // in gc/GC-inl.h for the possible arguments and documentation.
@@ -651,12 +695,9 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
   void unscheduleGC() { gcScheduled_ = false; }
   bool isGCScheduled() { return gcScheduled_; }
 
-  void setPreservingCode(bool preserving) { gcPreserveCode_ = preserving; }
-  bool isPreservingCode() const { return gcPreserveCode_; }
-
-  mozilla::TimeStamp lastDiscardedCodeTime() const {
-    return lastDiscardedCodeTime_;
-  }
+#ifdef DEBUG
+  bool isAnyRealmPreservingCode();
+#endif
 
   void changeGCState(js::gc::GCRuntime* gc, GCState prev, GCState next);
 
@@ -697,12 +738,12 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
   }
   static constexpr size_t offsetOfJitZone() { return offsetof(Zone, jitZone_); }
 
-  js::jit::JitZone* getJitZone(JSContext* cx) {
+  js::jit::JitZone* getOrCreateJitZone(JSContext* cx) {
     return jitZone_ ? jitZone_ : createJitZone(cx);
   }
   js::jit::JitZone* jitZone() { return jitZone_; }
 
-  bool ensureJitZoneExists(JSContext* cx) { return !!getJitZone(cx); }
+  bool ensureJitZoneExists(JSContext* cx) { return getOrCreateJitZone(cx); }
 
   bool preserveWrapper(JSObject* obj) {
     MOZ_ASSERT(preservedWrappersCount_ <= preservedWrappersCapacity_);
@@ -774,8 +815,10 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
   void sweepCompartments(JS::GCContext* gcx, bool keepAtleastOne,
                          bool destroyingRuntime);
 
-  // Remove dead weak maps from gcWeakMapList_ and remove entries from the
-  // remaining weak maps whose keys are dead.
+  void maybeWriteCoverageAndSpew();
+
+  // Remove dead weak maps from the zone weak map lists and remove entries from
+  // the remaining weak maps whose keys are dead.
   void sweepWeakMaps(JSTracer* trc);
 
   // Trace all weak maps in this zone. Used to update edges after a moving GC.
@@ -838,13 +881,19 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
 
   void dropStringWrappersOnGC();
 
+  js::gc::LocalSymbolMap& localSymbolMap() { return localSymbolMap_.ref(); }
+  void traceIncomingSymbolEdgesForZoneGC(JSTracer* trc,
+                                         js::gc::EdgeSelector whichEdges);
+  void traceWeakLocalSymbolEdges(JSTracer* trc);
+#ifdef DEBUG
+  bool hasLocalSymbol(JS::Symbol* symbol);
+#endif
+
   void traceWeakCCWEdges(JSTracer* trc);
   static void fixupAllCrossCompartmentWrappersAfterMovingGC(JSTracer* trc);
 
   void prepareForMovingGC();
   void fixupAfterMovingGC();
-
-  void fixupScriptMapsAfterMovingGC(JSTracer* trc);
 
   void setNurseryAllocFlags(bool allocObjects, bool allocStrings,
                             bool allocBigInts, bool allocGetterSetters);
@@ -928,7 +977,7 @@ class Zone : public js::ZoneAllocator, public js::gc::GraphNodeBase<JS::Zone> {
 
   js::RegExpZone& regExps() { return *regExps_.ref(); }
 
-  js::SparseBitmap& markedAtoms() { return markedAtoms_.ref(); }
+  js::SparseBitmap& referencedAtoms() { return referencedAtoms_.ref(); }
 
   // The atom cache is "allocate-on-demand". This function can return nullptr if
   // the allocation failed.

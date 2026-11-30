@@ -10,7 +10,6 @@ import { CSSTransition } from "react-transition-group";
 
 function SectionsMgmtPanel({
   pocketEnabled,
-  onSubpanelToggle,
   togglePanel,
   showPanel,
   novaEnabled,
@@ -184,13 +183,6 @@ function SectionsMgmtPanel({
     [dispatch, sectionPersonalization]
   );
 
-  // Notify parent menu when subpanel opens/closes
-  useEffect(() => {
-    if (onSubpanelToggle) {
-      onSubpanelToggle(showPanel);
-    }
-  }, [showPanel, onSubpanelToggle]);
-
   useEffect(() => {
     if (showPanel) {
       updateCachedData();
@@ -302,9 +294,7 @@ function SectionsMgmtPanel({
   let arrowIconSrc;
   if (novaEnabled) {
     const isRTL = typeof document !== "undefined" && document.dir === "rtl";
-    // @backward-compat { version 151 } Switch to chrome://global/skin/icons/shaft-arrow-${dir}.svg
-    // once Firefox 151 reaches Release (icons not available in toolkit until then).
-    arrowIconSrc = `chrome://newtab/content/data/content/assets/shaft-arrow-${isRTL ? "right" : "left"}.svg`;
+    arrowIconSrc = `chrome://global/skin/icons/shaft-arrow-${isRTL ? "right" : "left"}.svg`;
   }
 
   const panelBody = (
@@ -356,6 +346,7 @@ function SectionsMgmtPanel({
                     type="ghost"
                     className="arrow-button"
                     iconSrc={arrowIconSrc}
+                    data-l10n-id="newtab-customize-panel-back-button"
                     onClick={togglePanel}
                   ></moz-button>
                   <h2 data-l10n-id="newtab-section-mangage-topics-title"></h2>

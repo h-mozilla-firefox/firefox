@@ -5,17 +5,22 @@
 #ifndef GFXFCPLATFORMFONTLIST_H_
 #define GFXFCPLATFORMFONTLIST_H_
 
+#include <fontconfig/fontconfig.h>
+
+#include "ft2build.h"
 #include "gfxFT2FontBase.h"
 #include "gfxPlatformFontList.h"
 #include "mozilla/FontPropertyTypes.h"
 #include "mozilla/RefPtr.h"
 #include "nsClassHashtable.h"
-
-#include <fontconfig/fontconfig.h>
-#include "ft2build.h"
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_MULTIPLE_MASTERS_H
+
+#ifdef MOZ_FONTATIONS
+#  include "mozilla/MemoryMappedFile.h"
+#  include "mozilla/gfx/fontations_glue_generated.h"
+#endif
 
 #if defined(MOZ_SANDBOX) && defined(XP_LINUX)
 #  include "mozilla/SandboxBroker.h"
@@ -63,26 +68,23 @@ struct default_delete<FcObjectSet> {
 
 class gfxFontconfigFontEntry final : public gfxFT2FontEntryBase {
   friend class gfxFcPlatformFontList;
-  using FTUserFontData = mozilla::gfx::FTUserFontData;
 
  public:
   // used for system fonts with explicit patterns
   explicit gfxFontconfigFontEntry(const nsACString& aFaceName,
-                                  FcPattern* aFontPattern,
-                                  bool aIgnoreFcCharmap);
+                                  FcPattern* aFontPattern);
 
   // used for data fonts where the fontentry takes ownership
   // of the font data and the FT_Face
   explicit gfxFontconfigFontEntry(const nsACString& aFaceName,
-                                  WeightRange aWeight, StretchRange aStretch,
+                                  WeightRange aWeight, WidthRange aWidth,
                                   SlantStyleRange aStyle,
                                   RefPtr<mozilla::gfx::SharedFTFace>&& aFace);
 
   // used for @font-face local system fonts with explicit patterns
   explicit gfxFontconfigFontEntry(const nsACString& aFaceName,
                                   FcPattern* aFontPattern, WeightRange aWeight,
-                                  StretchRange aStretch,
-                                  SlantStyleRange aStyle);
+                                  WidthRange aWidth, SlantStyleRange aStyle);
 
   gfxFontEntry* Clone() const override;
 
@@ -91,21 +93,13 @@ class gfxFontconfigFontEntry final : public gfxFT2FontEntryBase {
   FcPattern* GetPattern() { return mFontPattern; }
 
   nsresult ReadCMAP(FontInfoData* aFontInfoData = nullptr) override;
-  bool TestCharacterMap(uint32_t aCh) override;
 
   mozilla::gfx::SharedFTFace* GetFTFace();
-  FTUserFontData* GetUserFontData() override;
+  FontData* GetUserFontData() override;
 
   FT_MM_Var* GetMMVar() override;
 
-  bool HasVariations() override;
-  void GetVariationAxes(nsTArray<gfxFontVariationAxis>& aAxes) override;
-  void GetVariationInstances(
-      nsTArray<gfxFontVariationInstance>& aInstances) override;
-
-  bool HasFontTable(uint32_t aTableTag) override;
   nsresult CopyFontTable(uint32_t aTableTag, nsTArray<uint8_t>&) override;
-  hb_blob_t* GetFontTable(uint32_t aTableTag) override;
   FontTableCache* GetFontTableCache(bool aCreate) override {
     return mFontTableCache;
   };
@@ -117,10 +111,22 @@ class gfxFontconfigFontEntry final : public gfxFT2FontEntryBase {
 
   gfxFont* CreateFontInstance(const gfxFontStyle* aFontStyle) override;
 
+  bool HasVariationsInternal() override;
+  void GetVariationAxesInternal(nsTArray<gfxFontVariationAxis>& aAxes) override;
+  void GetVariationInstancesInternal(
+      nsTArray<gfxFontVariationInstance>& aInstances) override;
+
+  bool HasFontTableInternal(uint32_t aTableTag) override;
+  hb_blob_t* GetFontTableInternal(uint32_t aTableTag) override;
+
   void GetUserFontFeatures(FcPattern* aPattern);
 
   // pattern for a single face of a family
   RefPtr<FcPattern> mFontPattern;
+
+#ifdef MOZ_FONTATIONS
+  void InitSkrifaFontFace() override MOZ_REQUIRES(mLock);
+#endif
 
   // FTFace - initialized when needed. Once mFTFaceInitialized is true,
   // the face can be accessed without locking.
@@ -136,13 +142,6 @@ class gfxFontconfigFontEntry final : public gfxFT2FontEntryBase {
   // Font table cache, created only if we fail to create a hb_face_t that wraps
   // the complete font data.
   mozilla::Atomic<FontTableCache*> mFontTableCache;
-
-  // Whether TestCharacterMap should check the actual cmap rather than asking
-  // fontconfig about character coverage.
-  // We do this for app-bundled (rather than system) fonts, as they may
-  // include color glyphs that fontconfig would overlook, and for fonts
-  // loaded via @font-face.
-  bool mIgnoreFcCharmap;
 
   // Whether the face supports variations. For system-installed fonts, we
   // query fontconfig for this (so they will only work if fontconfig is
@@ -161,18 +160,17 @@ class gfxFontconfigFontEntry final : public gfxFT2FontEntryBase {
     already_AddRefed<mozilla::gfx::UnscaledFontFontconfig> Lookup(
         const std::string& aFile, uint32_t aIndex);
 
-    void Add(
-        const RefPtr<mozilla::gfx::UnscaledFontFontconfig>& aUnscaledFont) {
-      mUnscaledFonts[kNumEntries - 1] = aUnscaledFont;
-      MoveToFront(kNumEntries - 1);
-    }
+    void Add(const RefPtr<mozilla::gfx::UnscaledFontFontconfig>& aUnscaledFont);
 
    private:
-    void MoveToFront(size_t aIndex);
-
+    // Each mUnscaledFonts entry has a corresponding mGenerations entry. Every
+    // time mUnscaledFonts is either modified or read, mLastGeneration is
+    // incremented and the last modified or read font generation is set to this.
     static const size_t kNumEntries = 3;
     mozilla::ThreadSafeWeakPtr<mozilla::gfx::UnscaledFontFontconfig>
         mUnscaledFonts[kNumEntries];
+    mozilla::Atomic<int32_t> mGenerations[kNumEntries];
+    mozilla::Atomic<int32_t> mLastGeneration{0};
   };
 
   UnscaledFontCache mUnscaledFontCache;
@@ -272,22 +270,19 @@ class gfxFcPlatformFontList final : public gfxPlatformFontList {
 
   void ReadSystemFontList(mozilla::dom::SystemFontList*);
 
-  gfxFontEntry* CreateFontEntry(
+  already_AddRefed<gfxFontEntry> CreateFontEntry(
       mozilla::fontlist::Face* aFace,
       const mozilla::fontlist::Family* aFamily) override;
 
-  gfxFontEntry* LookupLocalFont(FontVisibilityProvider* aFontVisibilityProvider,
-                                const nsACString& aFontName,
-                                WeightRange aWeightForEntry,
-                                StretchRange aStretchForEntry,
-                                SlantStyleRange aStyleForEntry) override;
+  already_AddRefed<gfxFontEntry> LookupLocalFont(
+      FontVisibilityProvider* aFontVisibilityProvider,
+      const nsACString& aFontName, WeightRange aWeightForEntry,
+      WidthRange aWidthForEntry, SlantStyleRange aStyleForEntry) override;
 
-  gfxFontEntry* MakePlatformFont(const nsACString& aFontName,
-                                 WeightRange aWeightForEntry,
-                                 StretchRange aStretchForEntry,
-                                 SlantStyleRange aStyleForEntry,
-                                 const uint8_t* aFontData,
-                                 uint32_t aLength) override;
+  already_AddRefed<gfxFontEntry> MakePlatformFont(
+      const nsACString& aFontName, WeightRange aWeightForEntry,
+      WidthRange aWidthForEntry, SlantStyleRange aStyleForEntry,
+      FontData* aFontData) override;
 
   bool FindAndAddFamiliesLocked(
       FontVisibilityProvider* aFontVisibilityProvider,
@@ -362,8 +357,8 @@ class gfxFcPlatformFontList final : public gfxPlatformFontList {
 
   FontVisibility GetVisibilityForFamily(const nsACString& aName) const;
 
-  gfxFontFamily* CreateFontFamily(const nsACString& aName,
-                                  FontVisibility aVisibility) const override;
+  already_AddRefed<gfxFontFamily> CreateFontFamily(
+      const nsACString& aName, FontVisibility aVisibility) const override;
 
   // helper method for finding an appropriate lang string
   bool TryLangForGroup(const nsACString& aOSLang, nsAtom* aLangGroup,
@@ -377,10 +372,11 @@ class gfxFcPlatformFontList final : public gfxPlatformFontList {
 
   // to avoid enumerating all fonts, maintain a mapping of local font
   // names to family
-  nsTHashMap<nsCString, RefPtr<FcPattern>> mLocalNames;
+  nsTHashMap<nsCString, RefPtr<FcPattern>> mLocalNames MOZ_GUARDED_BY(mLock);
 
   // caching generic/lang ==> font family list
-  nsClassHashtable<nsCStringHashKey, PrefFontList> mGenericMappings;
+  nsClassHashtable<nsCStringHashKey, PrefFontList> mGenericMappings
+      MOZ_GUARDED_BY(mLock);
 
   // Caching family lookups as found by FindAndAddFamilies after resolving
   // substitutions. The gfxFontFamily objects cached here are owned by the
@@ -388,7 +384,8 @@ class gfxFcPlatformFontList final : public gfxPlatformFontList {
   // font list is rebuilt (e.g. due to a fontconfig configuration change),
   // these pointers will be invalidated. InitFontList() flushes the cache
   // in this case.
-  nsTHashMap<nsCStringHashKey, nsTArray<FamilyAndGeneric>> mFcSubstituteCache;
+  nsTHashMap<nsCStringHashKey, nsTArray<FamilyAndGeneric>> mFcSubstituteCache
+      MOZ_GUARDED_BY(mLock);
 
   nsCOMPtr<nsITimer> mCheckFontUpdatesTimer;
   RefPtr<FcConfig> mLastConfig;
@@ -419,16 +416,16 @@ class gfxFcPlatformFontList final : public gfxPlatformFontList {
 
   // Cache for most recently used language code in FindAndAddFamiliesLocked,
   // and the result of checking whether to use lang-specific lookups.
-  RefPtr<nsAtom> mPrevLanguage;
-  nsCString mSampleLang;
-  bool mUseCustomLookups = false;
+  RefPtr<nsAtom> mPrevLanguage MOZ_GUARDED_BY(mLock);
+  nsCString mSampleLang MOZ_GUARDED_BY(mLock);
+  bool mUseCustomLookups MOZ_GUARDED_BY(mLock) = false;
 
   // By default, font prefs under Linux are set to simply lookup
   // via fontconfig the appropriate font for serif/sans-serif/monospace.
   // Rather than check each time a font pref is used, check them all at startup
   // and set a boolean to flag the case that non-default user font prefs exist
   // Note: langGroup == x-math is handled separately
-  bool mAlwaysUseFontconfigGenerics;
+  mozilla::Atomic<bool> mAlwaysUseFontconfigGenerics;
 
   static FT_Library sFTLibrary;
 };

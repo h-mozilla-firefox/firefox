@@ -11,7 +11,7 @@ namespace mozilla::dom {
 
 class XULTextElement final : public nsXULElement {
  public:
-  explicit XULTextElement(already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+  explicit XULTextElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
       : nsXULElement(std::move(aNodeInfo)) {}
 
   bool Disabled() { return IsDisabled(); }
@@ -20,13 +20,15 @@ class XULTextElement final : public nsXULElement {
   }
   void GetValue(DOMString& aValue) const { GetAttr(nsGkAtoms::value, aValue); }
   MOZ_CAN_RUN_SCRIPT void SetValue(const nsAString& aValue) {
-    SetAttr(kNameSpaceID_None, nsGkAtoms::value, aValue, true);
+    SetAttr(kNameSpaceID_None, nsGkAtoms::value, aValue, true,
+            IsKnownNewAttr::No);
   }
   void GetAccessKey(DOMString& aValue) const {
     GetAttr(nsGkAtoms::accesskey, aValue);
   }
   MOZ_CAN_RUN_SCRIPT void SetAccessKey(const nsAString& aValue) {
-    SetAttr(kNameSpaceID_None, nsGkAtoms::accesskey, aValue, true);
+    SetAttr(kNameSpaceID_None, nsGkAtoms::accesskey, aValue, true,
+            IsKnownNewAttr::No);
   }
 
   nsChangeHint GetAttributeChangeHint(const nsAtom* aAttribute,

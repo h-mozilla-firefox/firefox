@@ -10,15 +10,6 @@ const { SidebarTestUtils } = ChromeUtils.importESModule(
 SidebarTestUtils.init(this);
 SidebarTestUtils.restoreStateAtCleanup(window);
 
-add_setup(async () => {
-  // withSidebarTree opens the legacy bookmarks sidebar panel and inspects its
-  // tree view, so opt out of the updated bookmarks panel here.
-  // TODO(Bug 2039395): adapt this test to the new bookmarks sidear panel and remove this sidebar.updateBookmarks.enabled pushPrefEnv)
-  await SpecialPowers.pushPrefEnv({
-    set: [["sidebar.updatedBookmarks.enabled", false]],
-  });
-});
-
 registerCleanupFunction(() => {
   Services.prefs.clearUserPref(
     "browser.toolbarbuttons.introduced.sidebar-button"
@@ -290,64 +281,6 @@ async function check_themes() {
     );
   }
 }
-add_task(async function test_old_sidebar_colors() {
-  await SpecialPowers.pushPrefEnv({
-    set: [["sidebar.revamp", false]],
-  });
-  await check_themes();
-  await SpecialPowers.popPrefEnv();
-});
-
-add_task(async function test_old_sidebar_border_color() {
-  await SpecialPowers.pushPrefEnv({
-    set: [["sidebar.revamp", false]],
-  });
-  const extension = ExtensionTestUtils.loadExtension({
-    manifest: {
-      theme: {
-        colors: {
-          sidebar_border: LIGHT_SALMON,
-        },
-      },
-    },
-  });
-
-  await extension.startup();
-
-  const sidebarHeader = document.getElementById("sidebar-header");
-  const sidebarHeaderCS = window.getComputedStyle(sidebarHeader);
-
-  is(
-    sidebarHeaderCS.borderBottomColor,
-    hexToCSS(LIGHT_SALMON),
-    "Sidebar header border should be colored properly"
-  );
-
-  if (AppConstants.platform !== "linux") {
-    const sidebarSplitter = document.getElementById("sidebar-splitter");
-    const sidebarSplitterCS = window.getComputedStyle(sidebarSplitter);
-
-    is(
-      sidebarSplitterCS.borderInlineEndColor,
-      hexToCSS(LIGHT_SALMON),
-      "Sidebar splitter should be colored properly"
-    );
-
-    SidebarController.reversePosition();
-
-    is(
-      sidebarSplitterCS.borderInlineStartColor,
-      hexToCSS(LIGHT_SALMON),
-      "Sidebar splitter should be colored properly after switching sides"
-    );
-
-    SidebarController.reversePosition();
-  }
-
-  await extension.unload();
-  await SpecialPowers.popPrefEnv();
-});
-
 add_task(async function test_support_sidebar_colors() {
   await SpecialPowers.pushPrefEnv({
     set: [["sidebar.revamp", true]],
@@ -377,11 +310,11 @@ add_task(async function test_support_sidebar_border_color() {
 
   await extension.startup();
 
-  const sidebarPanel = document.getElementById("sidebar");
+  const sidebarPanel = document.getElementById("sidebar-box");
   const sidebarPanelCS = window.getComputedStyle(sidebarPanel);
 
   is(
-    sidebarPanelCS.outlineColor,
+    sidebarPanelCS.borderBlockStartColor,
     hexToCSS(LIGHT_SALMON),
     "The card border of the history sidebar panel should be colored properly"
   );

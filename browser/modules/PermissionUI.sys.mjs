@@ -70,59 +70,19 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
+  DownloadUtils: "resource://gre/modules/DownloadUtils.sys.mjs",
+  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
+  PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   SitePermissions: "resource:///modules/SitePermissions.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
+  PERMISSION_UI_FEATURE_ID:
+    "resource:///modules/PermissionPromptTargeting.sys.mjs",
+  evalPermissionPromptTargeting:
+    "resource:///modules/PermissionPromptTargeting.sys.mjs",
+  isValidLogoUrl: "resource:///modules/PermissionPromptTargeting.sys.mjs",
 });
-
-// Lazy getter for site categories from pref
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "siteCategories",
-  "permissions.desktop-notification.telemetry.siteCategories",
-  "{}",
-  null,
-  val => {
-    // Parse the JSON pref into a Map
-    // Format: {"domain1":"category1","domain2":"category2",...}
-    try {
-      let obj = JSON.parse(val);
-      return new Map(Object.entries(obj));
-    } catch (e) {
-      console.error("Failed to parse site categories pref:", e);
-      return new Map();
-    }
-  }
-);
-
-/**
- * Get the site category for telemetry based on the domain.
- *
- * @param {nsIPrincipal} principal - The principal of the requesting site
- * @returns {string} The category name or "other" if not in the known list
- */
-function getSiteCategory(principal) {
-  try {
-    // Check the full host first for specific subdomain matches
-    // (e.g., "mail.google.com" should match before falling back to "google.com")
-    let host = principal.URI.host;
-    if (lazy.siteCategories.has(host)) {
-      return lazy.siteCategories.get(host);
-    }
-
-    // Fall back to baseDomain (eTLD+1) for general domain matches
-    // (e.g., "example.com" from "sub.example.com")
-    let baseDomain = principal.baseDomain;
-    if (lazy.siteCategories.has(baseDomain)) {
-      return lazy.siteCategories.get(baseDomain);
-    }
-
-    return "other";
-  } catch (e) {
-    return "other";
-  }
-}
 
 XPCOMUtils.defineLazyServiceGetter(
   lazy,
@@ -135,6 +95,12 @@ XPCOMUtils.defineLazyServiceGetter(
   "ContentPrefService2",
   "@mozilla.org/content-pref/service;1",
   Ci.nsIContentPrefService2
+);
+XPCOMUtils.defineLazyServiceGetter(
+  lazy,
+  "SiteCategory",
+  "@mozilla.org/site-category;1",
+  Ci.nsISiteCategory
 );
 
 ChromeUtils.defineLazyGetter(lazy, "gBrandBundle", function () {
@@ -150,7 +116,10 @@ ChromeUtils.defineLazyGetter(lazy, "gBrowserBundle", function () {
 });
 
 ChromeUtils.defineLazyGetter(lazy, "gFluentStrings", function () {
-  return new Localization(["browser/permissions.ftl"], true /* aSync */);
+  return new Localization(
+    ["branding/brand.ftl", "browser/permissions.ftl"],
+    true /* aSync */
+  );
 });
 
 import { SITEPERMS_ADDON_PROVIDER_PREF } from "resource://gre/modules/addons/siteperms-addon-utils.sys.mjs";
@@ -449,6 +418,19 @@ class PermissionPrompt {
   }
 
   /**
+   * Async pre-show hook. Called by prompt() after it has decided the prompt
+   * (or post-prompt) will actually be shown, but before any of the UI getters
+   * (message, promptActions, popupOptions, hintText) are read. Subclasses that
+   * need to resolve asynchronous state the UI depends on override this and
+   * return a promise; prompt() awaits it. The default is a synchronous no-op
+   * that returns nothing, so prompt() stays fully synchronous for every prompt
+   * that doesn't override it.
+   *
+   * @returns {?Promise} A promise to await before showing, or nothing.
+   */
+  onBeforeShowAsync() {}
+
+  /**
    * If the prompt was shown to the user, this callback will be called just
    * after it's been shown.
    */
@@ -472,7 +454,7 @@ class PermissionPrompt {
    * is associated with does not belong to a browser window with the
    * PopupNotifications global set, the prompt request is ignored.
    */
-  prompt() {
+  async prompt() {
     // We ignore requests from non-nsIStandardURLs
     let requestingURI = this.principal.URI;
     if (!(requestingURI instanceof Ci.nsIStandardURL)) {
@@ -524,6 +506,13 @@ class PermissionPrompt {
       !this.request.hasValidTransientUserGestureActivation
     ) {
       if (this.postPromptEnabled) {
+        // Let subclasses resolve async state before postPrompt() reads the UI
+        // getters. Only awaited when a subclass returns a promise (see the
+        // onBeforeShowAsync() default no-op).
+        let beforeShow = this.onBeforeShowAsync();
+        if (beforeShow) {
+          await beforeShow;
+        }
         this.postPrompt();
       }
       this.cancel();
@@ -534,6 +523,14 @@ class PermissionPrompt {
     if (!chromeWin.PopupNotifications) {
       this.cancel();
       return;
+    }
+
+    // Let subclasses resolve async state before we read the UI getters below.
+    // Only awaited when a subclass returns a promise, so prompts that don't
+    // override onBeforeShowAsync() stay fully synchronous through to show().
+    let beforeShow = this.onBeforeShowAsync();
+    if (beforeShow) {
+      await beforeShow;
     }
 
     // Transform the PermissionPrompt actions into PopupNotification actions.
@@ -564,7 +561,14 @@ class PermissionPrompt {
                 promptAction.action,
                 scope
               );
-            } else {
+            } else if (this.browser.contentPrincipal.equals(this.principal)) {
+              // Browser-scoped permissions are only ever keyed to a tab's
+              // top-level document. A delegated request from a cross-origin
+              // subframe carries that subframe's own principal, and an entry
+              // stored under it would outlive the frame, be readable under a
+              // different first party, and be invisible to every path that
+              // lists or revokes permissions. Grant the request in flight and
+              // store nothing, so the next one prompts again.
               lazy.SitePermissions.setForPrincipal(
                 this.principal,
                 this.permissionKey,
@@ -595,6 +599,13 @@ class PermissionPrompt {
       };
       if (promptAction.dismiss) {
         action.dismiss = promptAction.dismiss;
+      }
+
+      // Deny actions are not a clickjacking target (an attacker has nothing
+      // to gain by tricking a user into denying a permission), so they fire
+      // immediately without the security delay. See bug 2035581.
+      if (promptAction.action === lazy.SitePermissions.BLOCK) {
+        action.disableSecurityDelay = true;
       }
 
       popupNotificationActions.push(action);
@@ -1284,6 +1295,12 @@ class LoopbackNetworkPermissionPrompt extends LNAPermissionPromptBase {
  * @return {PermissionPrompt} (see documentation in header)
  */
 class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
+  // Nimbus state resolved at prompt-shown time (see #resolveTreatment).
+  // #treatment null means "render the default copy"; #exposureQualified false
+  // means "record no exposure".
+  #treatment = null;
+  #exposureQualified = false;
+
   constructor(request) {
     super();
     this.request = request;
@@ -1298,11 +1315,6 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
       "postPromptEnabled",
       "permissions.desktop-notification.postPrompt.enabled"
     );
-    XPCOMUtils.defineLazyPreferenceGetter(
-      this,
-      "notNowEnabled",
-      "permissions.desktop-notification.notNow.enabled"
-    );
   }
 
   get type() {
@@ -1313,6 +1325,86 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
     return "desktop-notification";
   }
 
+  /**
+   * Resolve an in-tree Fluent id (from browser/permissions.ftl) to its value
+   * and optional accesskey attribute. Returns null when the id is unset or
+   * cannot be resolved, so callers fall back to a raw string or the default.
+   *
+   * @param {string} id - Fluent message id.
+   * @param {object} [args] - Fluent variables.
+   * @returns {?{value: string, accessKey: ?string}}
+   */
+  #resolveL10n(id, args) {
+    if (!id) {
+      return null;
+    }
+    try {
+      let [message] = lazy.gFluentStrings.formatMessagesSync([{ id, args }]);
+      if (!message) {
+        return null;
+      }
+      let accessKey = message.attributes?.find(
+        attr => attr.name === "accesskey"
+      )?.value;
+      return { value: message.value, accessKey };
+    } catch (e) {
+      console.error(
+        `Failed to resolve notification prompt l10n id "${id}":`,
+        e
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Relabel the Allow / (always-)block CTAs from the Nimbus treatment, in place.
+   * Shared by the modal prompt and the quiet post-prompt so both surfaces show
+   * the same labels. Each label may come from a Fluent id (*L10nId, resolved
+   * in-tree, with the accesskey taken from the message's .accesskey attribute)
+   * or a raw string; the id takes precedence. We only relabel (never touch
+   * action/scope/callback), so the permission semantics are unchanged. Per
+   * product, the block label is left at its default in private browsing, where
+   * the wording ("Block" vs "Always Block") reflects the real
+   * session-vs-persistent BLOCK semantics.
+   *
+   * @param {object} allowAction - The Allow action to relabel.
+   * @param {object} blockAction - The (always-)block action to relabel.
+   */
+  #applyTreatmentLabels(allowAction, blockAction) {
+    if (!this.#treatment) {
+      return;
+    }
+    let t = this.#treatment;
+
+    let primary = this.#resolveL10n(t.primaryCtaLabelL10nId) ?? {
+      value: t.primaryCtaLabel,
+      accessKey: t.primaryCtaAccessKey,
+    };
+    if (primary.value) {
+      allowAction.label = primary.value;
+      if (primary.accessKey) {
+        allowAction.accessKey = primary.accessKey;
+      }
+    }
+
+    // Leave the block label at its default in private browsing: there the
+    // wording ("Block") reflects the session-scoped BLOCK semantics rather than
+    // the persistent "Always Block", so we don't let the treatment relabel it.
+    if (lazy.PrivateBrowsingUtils.isBrowserPrivate(this.browser)) {
+      return;
+    }
+    let secondary = this.#resolveL10n(t.secondaryCtaLabelL10nId) ?? {
+      value: t.secondaryCtaLabel,
+      accessKey: t.secondaryCtaAccessKey,
+    };
+    if (secondary.value) {
+      blockAction.label = secondary.value;
+      if (secondary.accessKey) {
+        blockAction.accessKey = secondary.accessKey;
+      }
+    }
+  }
+
   get popupOptions() {
     let learnMoreURL =
       Services.urlFormatter.formatURLPref("app.support.baseURL") + "push";
@@ -1321,6 +1413,9 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
       learnMoreURL,
       displayURI: false,
       name: this.getPrincipalName(),
+      // Render the experiment logo as the prompt icon. #resolveTreatment stores
+      // an invalid logo as null, which falls back to the default icon.
+      popupIconURL: this.#treatment?.logoUrl,
     };
   }
 
@@ -1333,54 +1428,61 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
   }
 
   get message() {
+    // The headline must contain "<>", the token PopupNotifications swaps for
+    // the site name. This prompt sets displayURI: false, so the headline is the
+    // only place the origin appears; like every other permission prompt, it
+    // must name the requesting site. A treatment headline (raw or resolved from
+    // a Fluent id, which may inject "<>" via the $host variable) that omits the
+    // token falls back to the default copy rather than show a consent prompt
+    // with no origin.
+    let resolved = this.#resolveL10n(this.#treatment?.headlineL10nId, {
+      host: "<>",
+    });
+    let candidate = resolved?.value || this.#treatment?.headline;
+
+    if (candidate?.includes("<>")) {
+      return candidate;
+    }
+
     return lazy.gBrowserBundle.formatStringFromName(
       "webNotifications.receiveFromSite3",
       ["<>"]
     );
   }
 
+  get hintText() {
+    return (
+      this.#resolveL10n(this.#treatment?.bodyL10nId)?.value ||
+      this.#treatment?.body ||
+      undefined
+    );
+  }
+
   get promptActions() {
     // Capture the site category now, while this.principal is still valid
-    let siteCategory = getSiteCategory(this.principal);
+    let siteCategory = lazy.SiteCategory.getCategory(this.principal);
 
-    let actions = [
-      {
-        label: lazy.gBrowserBundle.GetStringFromName("webNotifications.allow2"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "webNotifications.allow2.accesskey"
-        ),
-        action: lazy.SitePermissions.ALLOW,
-        scope: lazy.SitePermissions.SCOPE_PERSISTENT,
-        callback: () => {
-          Glean.webNotificationPermission.promptInteraction.record({
-            site_category: siteCategory,
-            action: "allow",
-            is_persistent: true,
-          });
-        },
+    let allowAction = {
+      label: lazy.gBrowserBundle.GetStringFromName("webNotifications.allow2"),
+      accessKey: lazy.gBrowserBundle.GetStringFromName(
+        "webNotifications.allow2.accesskey"
+      ),
+      action: lazy.SitePermissions.ALLOW,
+      scope: lazy.SitePermissions.SCOPE_PERSISTENT,
+      callback: () => {
+        Glean.webNotificationPermission.promptInteraction.record({
+          site_category: siteCategory,
+          action: "allow",
+          is_persistent: true,
+        });
       },
-    ];
-    if (this.notNowEnabled) {
-      actions.push({
-        label: lazy.gBrowserBundle.GetStringFromName("webNotifications.notNow"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "webNotifications.notNow.accesskey"
-        ),
-        action: lazy.SitePermissions.BLOCK,
-        callback: () => {
-          Glean.webNotificationPermission.promptInteraction.record({
-            site_category: siteCategory,
-            action: "block",
-            is_persistent: false,
-          });
-        },
-      });
-    }
+    };
+    let actions = [allowAction];
 
     let isBrowserPrivate = lazy.PrivateBrowsingUtils.isBrowserPrivate(
       this.browser
     );
-    actions.push({
+    let blockAction = {
       label: isBrowserPrivate
         ? lazy.gBrowserBundle.GetStringFromName("webNotifications.block")
         : lazy.gBrowserBundle.GetStringFromName("webNotifications.alwaysBlock"),
@@ -1402,35 +1504,38 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
           is_persistent: true,
         });
       },
-    });
+    };
+    actions.push(blockAction);
+
+    this.#applyTreatmentLabels(allowAction, blockAction);
+
     return actions;
   }
 
   get postPromptActions() {
     // Capture the site category now, while this.principal is still valid
-    let siteCategory = getSiteCategory(this.principal);
+    let siteCategory = lazy.SiteCategory.getCategory(this.principal);
 
-    let actions = [
-      {
-        label: lazy.gBrowserBundle.GetStringFromName("webNotifications.allow2"),
-        accessKey: lazy.gBrowserBundle.GetStringFromName(
-          "webNotifications.allow2.accesskey"
-        ),
-        action: lazy.SitePermissions.ALLOW,
-        callback: () => {
-          Glean.webNotificationPermission.promptInteraction.record({
-            site_category: siteCategory,
-            action: "allow",
-            is_persistent: true,
-          });
-        },
+    let allowAction = {
+      label: lazy.gBrowserBundle.GetStringFromName("webNotifications.allow2"),
+      accessKey: lazy.gBrowserBundle.GetStringFromName(
+        "webNotifications.allow2.accesskey"
+      ),
+      action: lazy.SitePermissions.ALLOW,
+      callback: () => {
+        Glean.webNotificationPermission.promptInteraction.record({
+          site_category: siteCategory,
+          action: "allow",
+          is_persistent: true,
+        });
       },
-    ];
+    };
+    let actions = [allowAction];
 
     let isBrowserPrivate = lazy.PrivateBrowsingUtils.isBrowserPrivate(
       this.browser
     );
-    actions.push({
+    let blockAction = {
       label: isBrowserPrivate
         ? lazy.gBrowserBundle.GetStringFromName("webNotifications.block")
         : lazy.gBrowserBundle.GetStringFromName("webNotifications.alwaysBlock"),
@@ -1449,13 +1554,144 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
           is_persistent: true,
         });
       },
-    });
+    };
+    actions.push(blockAction);
+
+    this.#applyTreatmentLabels(allowAction, blockAction);
+
     return actions;
+  }
+
+  /**
+   * Resolve the Nimbus enrollment for this prompt, distinguishing two concerns:
+   *
+   *  - this.#exposureQualified: the user is enrolled (experiment or rollout) AND
+   *    the activationTargeting expression passed. This drives the exposure event
+   *    and fires for BOTH branches, including an empty-content control branch, so
+   *    control and treatment are comparable among the same qualified population.
+   *
+   *  - this.#treatment: the copy/logo overrides to render, set only when the
+   *    qualified enrollment actually provides content. A qualified control branch
+   *    with no content stays null and renders the default prompt.
+   *
+   * Both stay falsy for unenrolled users or when targeting fails (default prompt,
+   * no exposure). The async targeting eval is why prompt() awaits this before
+   * super.prompt() reads the synchronous message/promptActions/popupOptions.
+   */
+  async #resolveTreatment() {
+    this.#treatment = null;
+    this.#exposureQualified = false;
+
+    // Bail unless the user is enrolled in an experiment or rollout for this
+    // feature: getEnrollmentMetadata() returns null otherwise. This is a cheap
+    // synchronous check that keeps resolution a no-op (default prompt, no
+    // exposure) for everyone not in the experiment.
+    let feature = lazy.NimbusFeatures[lazy.PERMISSION_UI_FEATURE_ID];
+    if (!feature.getEnrollmentMetadata()) {
+      return;
+    }
+
+    let vars = feature.getAllVariables() ?? {};
+
+    let applies = await lazy.evalPermissionPromptTargeting(
+      vars.activationTargeting,
+      lazy.SiteCategory.getCategory(this.principal)
+    );
+    if (!applies) {
+      return;
+    }
+    this.#exposureQualified = true;
+
+    let hasContent =
+      vars.headline ||
+      vars.body ||
+      vars.primaryCtaLabel ||
+      vars.secondaryCtaLabel ||
+      vars.logoUrl ||
+      vars.useSiteFavicon ||
+      vars.headlineL10nId ||
+      vars.bodyL10nId ||
+      vars.primaryCtaLabelL10nId ||
+      vars.secondaryCtaLabelL10nId;
+    if (hasContent) {
+      this.#treatment = {
+        ...vars,
+        logoUrl: await this.#resolveLogoUrl(vars),
+      };
+    }
+  }
+
+  /**
+   * Resolve the prompt icon from the treatment, in this order: a valid Nimbus
+   * logoUrl (chrome:// or resource:// only), else the requesting site's
+   * own favicon when useSiteFavicon is set, else null (default icon).
+   *
+   * The favicon prefers the persistent page-icon: cache when the site has a
+   * cached favicon (the common case, and the same lookup the site permissions
+   * manager uses). It only falls back to the tab's live in-memory icon when
+   * nothing is cached such as a first-time private-browsing visit, where the
+   * cache is empty but the tab has already loaded the icon. If neither resolves,
+   * returns null and the default favicon is shown.
+   *
+   * @param {object} vars - The Nimbus feature variables.
+   * @returns {Promise<?string>} The icon URL, or null to show the default icon.
+   */
+  async #resolveLogoUrl(vars) {
+    if (lazy.isValidLogoUrl(vars.logoUrl)) {
+      return vars.logoUrl;
+    }
+    if (!vars.useSiteFavicon) {
+      return null;
+    }
+
+    // Primary: page-icon: keyed on the requesting page's URI spec. Only use it
+    // when a favicon is actually cached, so we don't render the default globe
+    // when the live tab icon (below) could show the real one.
+    let pageURI = this.principal.URI;
+    let cachedFavicon = await lazy.PlacesUtils.favicons
+      .getFaviconForPage(pageURI)
+      .catch(() => null);
+    if (cachedFavicon) {
+      return `page-icon:${pageURI.spec}`;
+    }
+
+    // Fallback: the tab's already-loaded icon, populated on page load even when
+    // the persistent cache is empty (first-time private visit). setIcon() only
+    // stores local-scheme URLs (data:/chrome:/resource:) in mIconURL, so this
+    // never makes the consent prompt fetch a remote URL. Require the requester
+    // to be same-origin with the tab's top-level document: mIconURL is that
+    // top-level icon, and we must not render one origin's icon next to another
+    // origin's name in a consent prompt.
+    if (
+      this.browser.mIconURL &&
+      this.browser.contentPrincipal.equals(this.principal)
+    ) {
+      return this.browser.mIconURL;
+    }
+    return null;
+  }
+
+  /**
+   * Resolve the treatment here (rather than in prompt()) so it runs only after
+   * the base prompt() has decided the prompt will actually be shown, and before
+   * it reads the synchronous message/promptActions/popupOptions/hintText
+   * getters. Any failure falls back to the default prompt; we must not let a
+   * rejection escape, since prompt() is ultimately called fire-and-forget from
+   * ContentPermissionPrompt.
+   */
+  async onBeforeShowAsync() {
+    try {
+      await this.#resolveTreatment();
+    } catch (e) {
+      console.error("Failed to resolve notification prompt treatment:", e);
+      this.#treatment = null;
+      this.#exposureQualified = false;
+    }
   }
 
   prompt() {
     // Capture site category early (before this.principal becomes invalid)
-    let siteCategory = getSiteCategory(this.principal);
+    let siteCategory = lazy.SiteCategory.getCategory(this.principal);
 
     // Determine the blocking reason (check most specific to least specific)
     let blockReason = null;
@@ -1483,10 +1719,15 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
 
   postPrompt() {
     Glean.webNotificationPermission.iconShown.record({
-      site_category: getSiteCategory(this.principal),
+      site_category: lazy.SiteCategory.getCategory(this.principal),
     });
 
-    // Call parent postPrompt()
+    if (this.#exposureQualified) {
+      lazy.NimbusFeatures[lazy.PERMISSION_UI_FEATURE_ID].recordExposureEvent({
+        once: true,
+      });
+    }
+
     return super.postPrompt();
   }
 
@@ -1503,14 +1744,27 @@ class DesktopNotificationPermissionPrompt extends PermissionPromptForRequest {
 
       // Record icon_clicked telemetry when user clicks the post-prompt icon
       Glean.webNotificationPermission.iconClicked.record({
-        site_category: getSiteCategory(this.principal),
+        site_category: lazy.SiteCategory.getCategory(this.principal),
       });
     }
 
     Glean.webNotificationPermission.promptShown.record({
-      site_category: getSiteCategory(this.principal),
+      site_category: lazy.SiteCategory.getCategory(this.principal),
       trigger,
     });
+
+    // Record the Nimbus exposure for any enrolled user who passed targeting and
+    // is being shown the prompt, regardless of whether content was overridden.
+    // This fires for the empty-content control branch too, so it is comparable
+    // to the treatment branch. onShown covers the modal; the post-prompt records
+    // its own exposure in postPrompt(). onShown can re-fire for an already-shown
+    // notification (e.g. on tab switch), so once: true dedupes to a single
+    // exposure per enrollment.
+    if (this.#exposureQualified) {
+      lazy.NimbusFeatures[lazy.PERMISSION_UI_FEATURE_ID].recordExposureEvent({
+        once: true,
+      });
+    }
   }
 }
 
@@ -2185,6 +2439,380 @@ class StorageAccessPermissionPrompt extends PermissionPromptForRequest {
   }
 }
 
+// How long the success message stays up before the prompt goes away by itself.
+// WCAG 2.2 "Timing Adjustable" asks for at least five seconds for a message
+// that disappears on its own. A failed download is only ever surfaced here, so
+// that prompt stays up until the user dismisses it.
+const MODEL_DOWNLOAD_COMPLETE_TIMEOUT_MS = 5000;
+const MODEL_DOWNLOAD_NOTIFICATION_ID = "speech-recognition-model-download";
+const MODEL_DOWNLOAD_PROGRESS_NOTIFICATION_ID =
+  "speech-recognition-model-download-progress";
+const MODEL_DOWNLOAD_PROGRESS_TOPIC = "ml-model-download-progress";
+
+class SpeechRecognitionModelDownloadPermissionPrompt extends PermissionPromptForRequest {
+  #sizeMB;
+  #progressToken;
+  #cancelMessage;
+  #okMessage;
+  #downloadStartedAt;
+  #notification;
+  #renderedPercent;
+  #requestSettled = false;
+  #observingProgress = false;
+  // Feeds DownloadUtils' hysteresis on the time estimate, so it does not jump
+  // around between updates. Infinity means "no estimate yet".
+  #lastSec = Infinity;
+
+  constructor(request) {
+    super();
+    this.request = request;
+    let types = request.types.QueryInterface(Ci.nsIArray);
+    let perm = types.queryElementAt(0, Ci.nsIContentPermissionType);
+    this.#sizeMB = perm.options.queryElementAt(0, Ci.nsISupportsString).data;
+    this.#progressToken = perm.options.queryElementAt(
+      1,
+      Ci.nsISupportsString
+    ).data;
+  }
+
+  get type() {
+    return MODEL_DOWNLOAD_NOTIFICATION_ID;
+  }
+
+  // No permissionKey on purpose: consenting to a download is a one-shot
+  // decision, never written to the permission manager, so a grant cannot be
+  // persisted and there is no "Remember this decision" checkbox.
+  get popupOptions() {
+    return {
+      displayURI: false,
+      checkbox: { show: false },
+    };
+  }
+
+  get notificationID() {
+    return MODEL_DOWNLOAD_NOTIFICATION_ID;
+  }
+
+  get anchorID() {
+    return "default-notification-icon";
+  }
+
+  get message() {
+    return lazy.gFluentStrings.formatValueSync(
+      "speech-recognition-model-download-message",
+      { sizeMB: this.#sizeMB }
+    );
+  }
+
+  get promptActions() {
+    let [allowMessage, notNowMessage, cancelMessage, okMessage] =
+      lazy.gFluentStrings
+        .formatMessagesSync([
+          { id: "speech-recognition-model-download-allow" },
+          { id: "speech-recognition-model-download-not-now" },
+          { id: "speech-recognition-model-download-cancel" },
+          { id: "speech-recognition-model-download-ok" },
+        ])
+        .map(msg =>
+          msg.attributes.reduce(
+            (acc, { name, value }) => ({ ...acc, [name]: value }),
+            {}
+          )
+        );
+    this.#cancelMessage = cancelMessage;
+    this.#okMessage = okMessage;
+
+    return [
+      {
+        label: allowMessage.label,
+        accessKey: allowMessage.accesskey,
+        action: lazy.SitePermissions.ALLOW,
+        callback: () => {
+          this.#showProgress(allowMessage);
+          this.allow();
+        },
+      },
+      {
+        label: notNowMessage.label,
+        accessKey: notNowMessage.accesskey,
+        action: lazy.SitePermissions.BLOCK,
+        callback: () => {
+          this.cancel();
+        },
+      },
+    ];
+  }
+
+  allow(choices) {
+    if (this.#requestSettled) {
+      return;
+    }
+    this.#requestSettled = true;
+    super.allow(choices);
+  }
+
+  cancel() {
+    if (this.#requestSettled) {
+      return;
+    }
+    this.#requestSettled = true;
+    super.cancel();
+  }
+
+  observe(subject, topic) {
+    if (topic != MODEL_DOWNLOAD_PROGRESS_TOPIC) {
+      return;
+    }
+
+    let props = subject.QueryInterface(Ci.nsIPropertyBag2);
+
+    // The topic carries the progress of every model download in the browser,
+    // not just ours: the token tells them apart.
+    if (props.getPropertyAsAString("token") != this.#progressToken) {
+      return;
+    }
+
+    this.#updateProgress({
+      progress: props.getPropertyAsInt32("progress"),
+      totalLoaded: props.getPropertyAsInt64("totalLoaded"),
+      total: props.getPropertyAsInt64("total"),
+      done: props.getPropertyAsBool("done"),
+      ok: props.getPropertyAsBool("ok"),
+    });
+  }
+
+  /**
+   * The <popupnotification> element showing the progress notification, or null
+   * if it isn't in the document.
+   */
+  #notificationElement() {
+    let browser = this.#notification?.browser;
+    return (
+      browser?.documentGlobal?.document.getElementById(
+        `${MODEL_DOWNLOAD_PROGRESS_NOTIFICATION_ID}-notification`
+      ) ?? null
+    );
+  }
+
+  #showProgress(allowMessage) {
+    let browser = this.browser;
+    let popupNotifications = browser.documentGlobal.PopupNotifications;
+    let message = lazy.gFluentStrings.formatValueSync(
+      "speech-recognition-model-download-progress-message"
+    );
+    let mainAction = {
+      label: allowMessage.label,
+      accessKey: allowMessage.accesskey,
+      disabled: true,
+      callback: () => {},
+    };
+    let cancelAction = {
+      label: this.#cancelMessage.label,
+      accessKey: this.#cancelMessage.accesskey,
+      disableSecurityDelay: true,
+      callback: () => {
+        if (this.#observingProgress) {
+          Cc["@mozilla.org/ml-modelhub;1"]
+            .getService(Ci.nsIMLModelHub)
+            .cancelDownload(this.#progressToken);
+        }
+      },
+    };
+
+    this.#downloadStartedAt = ChromeUtils.now();
+    this.#renderedPercent = null;
+    this.#lastSec = Infinity;
+    this.#notification = popupNotifications.show(
+      browser,
+      MODEL_DOWNLOAD_PROGRESS_NOTIFICATION_ID,
+      message,
+      this.anchorID,
+      mainAction,
+      [cancelAction],
+      {
+        displayURI: false,
+        escAction: "secondarybuttoncommand",
+        hideClose: true,
+        persistent: true,
+        eventCallback: topic => {
+          if (topic == "swapping") {
+            return true;
+          }
+          if (topic == "removed") {
+            this.#stopObservingProgress();
+            this.#notification = null;
+          }
+          return false;
+        },
+      }
+    );
+
+    this.#resetProgressUI();
+    this.#applyProgressUI();
+
+    Services.obs.addObserver(this, MODEL_DOWNLOAD_PROGRESS_TOPIC);
+    this.#observingProgress = true;
+    this.#updateProgress({ progress: 0, totalLoaded: 0, total: 0 });
+  }
+
+  /**
+   * Shows the progress content. Applied again if the element is re-rendered
+   * while the download is running, for example because the tab moved to another
+   * window, which uses that window's element.
+   */
+  #applyProgressUI() {
+    let notificationEl = this.#notificationElement();
+    if (!notificationEl) {
+      return;
+    }
+
+    notificationEl.toggleAttribute("model-download-in-progress", true);
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-content"
+    ).hidden = false;
+  }
+
+  /**
+   * Relabels the secondary button. _refreshPanel() rebuilds the button from
+   * the action, so the action has to change; the attributes update the button
+   * that is already rendered.
+   */
+  #setSecondaryLabel(notificationEl, message) {
+    let secondaryAction = this.#notification.secondaryActions[0];
+    secondaryAction.label = message.label;
+    secondaryAction.accessKey = message.accesskey;
+    notificationEl.setAttribute("secondarybuttonlabel", secondaryAction.label);
+    notificationEl.setAttribute(
+      "secondarybuttonaccesskey",
+      secondaryAction.accessKey
+    );
+  }
+
+  #resetProgressUI() {
+    let notificationEl = this.#notificationElement();
+    if (!notificationEl) {
+      return;
+    }
+
+    notificationEl.toggleAttribute("model-download-in-progress", false);
+    notificationEl.toggleAttribute("model-download-succeeded", false);
+    notificationEl.toggleAttribute("model-download-failed", false);
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-content"
+    ).hidden = true;
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress"
+    ).value = 0;
+    notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-status"
+    ).textContent = "";
+  }
+
+  #updateProgress(progress) {
+    // The window showing the prompt can be gone by the time the next progress
+    // notification arrives.
+    let notificationEl = this.#notificationElement();
+    if (!notificationEl) {
+      return;
+    }
+
+    // A fresh element, because the tab moved to another window, see
+    // #applyProgressUI().
+    if (!notificationEl.hasAttribute("model-download-in-progress")) {
+      this.#applyProgressUI();
+      notificationEl = this.#notificationElement();
+    }
+
+    // The download reports progress for every chunk it receives, which is far
+    // more often than the whole percent the bar is drawn at changes: only touch
+    // the DOM when it does.
+    let percent = Math.floor(
+      Math.max(0, Math.min(100, progress.progress ?? 0))
+    );
+    if (percent == this.#renderedPercent && !progress.done) {
+      return;
+    }
+    this.#renderedPercent = percent;
+
+    let progressEl = notificationEl.querySelector(
+      "#speech-recognition-model-download-progress"
+    );
+    let statusEl = notificationEl.querySelector(
+      "#speech-recognition-model-download-progress-status"
+    );
+
+    progressEl.value = percent;
+    this.#setProgressStatus(statusEl, progress);
+
+    if (!progress.done) {
+      return;
+    }
+
+    this.#stopObservingProgress();
+
+    let message = lazy.gFluentStrings.formatValueSync(
+      progress.ok
+        ? "speech-recognition-model-download-complete-message"
+        : "speech-recognition-model-download-failed-message"
+    );
+    this.#notification.message = message;
+    notificationEl.setAttribute("label", message);
+    progressEl.value = progress.ok ? 100 : percent;
+    statusEl.textContent = "";
+
+    notificationEl.toggleAttribute(
+      progress.ok ? "model-download-succeeded" : "model-download-failed",
+      true
+    );
+
+    // There is nothing left to accept or cancel: the secondary button becomes
+    // the acknowledgement. Escape uses that same action.
+    this.#setSecondaryLabel(notificationEl, this.#okMessage);
+
+    // A failed download stays up until it is dismissed, a successful one also
+    // goes away by itself.
+    if (progress.ok) {
+      lazy.setTimeout(
+        () => this.#notification?.remove(),
+        MODEL_DOWNLOAD_COMPLETE_TIMEOUT_MS
+      );
+    }
+  }
+
+  /**
+   * Writes the line below the progress bar, in the same shape the downloads
+   * panel uses: "7s left — 59 of 141 MB (12.4 MB/sec)".
+   */
+  #setProgressStatus(statusEl, progress) {
+    if (progress.total <= 0) {
+      statusEl.textContent = "";
+      return;
+    }
+
+    // Averaged over the download rather than taken between two notifications:
+    // chunks arrive far too often for an instantaneous rate to sit still.
+    let elapsedSeconds = (ChromeUtils.now() - this.#downloadStartedAt) / 1000;
+    let speed = elapsedSeconds > 0 ? progress.totalLoaded / elapsedSeconds : -1;
+
+    let [status, lastSec] = lazy.DownloadUtils.getDownloadStatus(
+      progress.totalLoaded,
+      progress.total,
+      speed,
+      this.#lastSec
+    );
+    this.#lastSec = lastSec;
+    statusEl.textContent = status;
+  }
+
+  #stopObservingProgress() {
+    if (!this.#observingProgress) {
+      return;
+    }
+    this.#observingProgress = false;
+    Services.obs.removeObserver(this, MODEL_DOWNLOAD_PROGRESS_TOPIC);
+  }
+}
+
 export const PermissionUI = {
   PermissionPromptForRequest,
   GeolocationPermissionPrompt,
@@ -2196,5 +2824,5 @@ export const PermissionUI = {
   StorageAccessPermissionPrompt,
   LoopbackNetworkPermissionPrompt,
   LocalNetworkPermissionPrompt,
-  getSiteCategory,
+  SpeechRecognitionModelDownloadPermissionPrompt,
 };

@@ -2,11 +2,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import { AUTH_ERRORS } from "moz-src:///toolkit/components/ipprotection/IPPAuthProvider.sys.mjs";
+
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   IPPChannelFilter:
     "moz-src:///toolkit/components/ipprotection/IPPChannelFilter.sys.mjs",
+  IPPMode:
+    "moz-src:///toolkit/components/ipprotection/IPPChannelFilter.sys.mjs",
+  IPPLifecycleHelper:
+    "moz-src:///toolkit/components/ipprotection/IPPLifecycleHelper.sys.mjs",
   IPPNetworkUtils:
     "moz-src:///toolkit/components/ipprotection/IPPNetworkUtils.sys.mjs",
   IPPNetworkErrorObserver:
@@ -36,6 +44,46 @@ ChromeUtils.defineLazyGetter(
       .clearTimeout
 );
 
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "timeout",
+  "browser.ipProtection.guardian.timeout",
+  Temporal.Duration.from({ seconds: 30 }).total("milliseconds")
+);
+
+// How long an activation stays in ACTIVATING waiting for the service to
+// become ready.
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "serviceWaitTimeout",
+  "browser.ipProtection.serviceWaitTimeout",
+  Temporal.Duration.from({ seconds: 90 }).total("milliseconds")
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "retryAfter",
+  "browser.ipProtection.guardian.retryAfter",
+  500
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "attemptTimeout",
+  "browser.ipProtection.guardian.attemptTimeout",
+  Temporal.Duration.from({ seconds: 10 }).total("milliseconds")
+);
+
+// Floor for scheduled rotations. A freshly fetched pass that is already due for
+// rotation would otherwise schedule with a zero delay, and since a successful
+// rotation reschedules the next one, that spins into a tight rotation loop.
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "minRotationInterval",
+  "browser.ipProtection.guardian.minRotationInterval",
+  Temporal.Duration.from({ seconds: 1 }).total("milliseconds")
+);
+
 export const ERRORS = Object.freeze({
   GENERIC: "generic-error",
   NETWORK: "network-error",
@@ -43,16 +91,64 @@ export const ERRORS = Object.freeze({
   TIMEOUT: "timeout-error", // Activation took too long and was aborted
   MISSING_PROMISE: "missing-activation-promise", // Expected promise was not returned
   MISSING_ABORT: "missing-abort-controller", // Expected abort controller was not returned
+  MISSING_PASS: "missing-pass", // A rotation completed without a pass or an error
   PASS_UNAVAILABLE: "pass-unavailable", // No pass was returned from the server
   SERVER_NOT_FOUND: "server-not-found", // No server was found for the location
+  SERVERLIST_UNAVAILABLE: "serverlist-unavailable", // The server list could not be fetched
   CANCELED: "activation-canceled", // Activation was canceled
+  VPN_UNAVAILABLE: "vpn-unavailable", // VPN unavailable in local region
+  NOT_READY: "not-ready-error", // Activation was requested outside of the ready state
+  QUOTA_EXHAUSTED: "quota-exhausted", // The bandwidth limit has been reached
+  CONNECTION_FAILED: "connection-failed", // The proxy connection never came up
+
+  /**
+   * Maps an auth provider error onto this vocabulary. Causes without a name of
+   * our own pass through unchanged.
+   *
+   * @param {import("./IPPAuthProvider.sys.mjs").AuthError} error
+   * @returns {string}
+   */
+  from(error) {
+    switch (error) {
+      case AUTH_ERRORS.NETWORK_ERROR:
+        return ERRORS.NETWORK;
+      case AUTH_ERRORS.SERVER_ERROR:
+        return ERRORS.CATASTROPHIC;
+      case AUTH_ERRORS.REGION_UNAVAILABLE:
+        return ERRORS.VPN_UNAVAILABLE;
+      case AUTH_ERRORS.QUOTA_EXCEEDED:
+        return ERRORS.QUOTA_EXHAUSTED;
+      default:
+        return error;
+    }
+  },
 });
+
+const MAX_STACK_FRAMES = 8;
+const MAX_SOURCE_LENGTH = 500; // Glean's event extra limit.
+
+/**
+ * The privileged frames of a stack as "function@filename:line:column",
+ * innermost first. Dropping the directories keeps any URL out of telemetry.
+ *
+ * @param {string} stack - a newline separated SpiderMonkey stack.
+ * @returns {string} up to eight frames, newline separated.
+ */
+function stackSource(stack) {
+  return stack
+    .split("\n")
+    .filter(frame => /(?:moz-src|resource|chrome):\/\//.test(frame))
+    .slice(0, MAX_STACK_FRAMES)
+    .map(frame => frame.replace(/@.*\//, "@"))
+    .join("\n")
+    .slice(0, MAX_SOURCE_LENGTH);
+}
 
 const LOG_PREF = "browser.ipProtection.log";
 
 ChromeUtils.defineLazyGetter(lazy, "logConsole", function () {
   return console.createInstance({
-    prefix: "IPPProxyManager",
+    prefix: "IPP_ProxyManager",
     maxLogLevel: Services.prefs.getBoolPref(LOG_PREF, false) ? "Debug" : "Warn",
   });
 });
@@ -137,6 +233,7 @@ class IPPProxyManagerSingleton extends EventTarget {
   #state = IPPProxyStates.NOT_READY;
 
   #activatingPromise = null;
+  #waitingForService = false;
   #activationAbortController = null;
 
   #pass = null;
@@ -155,6 +252,7 @@ class IPPProxyManagerSingleton extends EventTarget {
   /** @type {string | null} */
   #errorType = null;
   #refreshUsageAbortController = null;
+  #observingOfflineStatus = false;
 
   constructor() {
     super();
@@ -162,6 +260,7 @@ class IPPProxyManagerSingleton extends EventTarget {
     this.setErrorState = this.#setErrorState.bind(this);
     this.handleProxyErrorEvent = this.#handleProxyErrorEvent.bind(this);
     this.handleEvent = this.#handleEvent.bind(this);
+    this.observeOfflineStatus = this.#observeOfflineStatus.bind(this);
   }
 
   init() {
@@ -169,6 +268,13 @@ class IPPProxyManagerSingleton extends EventTarget {
       "IPProtectionService:StateChanged",
       this.handleEvent
     );
+    if (!this.#observingOfflineStatus) {
+      Services.obs.addObserver(
+        this.observeOfflineStatus,
+        "network:offline-status-changed"
+      );
+      this.#observingOfflineStatus = true;
+    }
 
     if (!this.#usage) {
       this.#usage = lazy.IPPStartupCache.usageInfo;
@@ -189,10 +295,19 @@ class IPPProxyManagerSingleton extends EventTarget {
       "IPProtectionService:StateChanged",
       this.handleEvent
     );
+    if (this.#observingOfflineStatus) {
+      Services.obs.removeObserver(
+        this.observeOfflineStatus,
+        "network:offline-status-changed"
+      );
+      this.#observingOfflineStatus = false;
+    }
 
     if (
+      this.#activatingPromise ||
       this.#state === IPPProxyStates.ACTIVE ||
-      this.#state === IPPProxyStates.ACTIVATING
+      this.#state === IPPProxyStates.ACTIVATING ||
+      this.#state === IPPProxyStates.ERROR
     ) {
       this.stop(false);
     }
@@ -203,7 +318,7 @@ class IPPProxyManagerSingleton extends EventTarget {
 
     this.#pass = null;
     this.#usage = null;
-    this.#connection = null;
+    this.#cancelChannelFilter();
   }
 
   /**
@@ -234,9 +349,101 @@ class IPPProxyManagerSingleton extends EventTarget {
     return this.#connection?.isolationKey;
   }
 
+  get mode() {
+    return this.#connection?.mode ?? null;
+  }
+
+  /**
+   * Whether the proxy is up in the mode a user-started connection gets. A
+   * narrower connection, such as one kept up only for the sites that always
+   * use the VPN, does not count.
+   *
+   * @returns {boolean}
+   */
+  get isDefaultModeActive() {
+    return (
+      this.state === IPPProxyStates.ACTIVE &&
+      this.mode === lazy.IPPMode.getDefault()
+    );
+  }
+
+  /**
+   * Resolves once an activation can do its work, so one requested too early
+   * waits instead of being thrown away. A cached READY does not count: it is
+   * carried over from the previous session.
+   *
+   * @param {AbortSignal} abortSignal
+   * @returns {?Promise<void>}
+   *  Null when the service is ready now.
+   * @throws {string}
+   *  ERRORS.NOT_READY when the service has settled on needing the user.
+   */
+  #waitForService(abortSignal) {
+    const canActivateNow = () =>
+      lazy.IPPStartupCache.isStartupCompleted &&
+      lazy.IPProtectionService.state === lazy.IPProtectionStates.READY;
+    let mayBecomeReady = () =>
+      !lazy.IPPStartupCache.isStartupCompleted ||
+      (lazy.IPProtectionService.state ===
+        lazy.IPProtectionStates.UNINITIALIZED &&
+        lazy.IPProtectionService.featureEnabled);
+    if (AppConstants.platform === "android") {
+      // TODO: Change the expected behavior in GeckoView's
+      // IPProtectionControllerTest.
+      mayBecomeReady = () => !lazy.IPPStartupCache.isStartupCompleted;
+    }
+
+    if (canActivateNow()) {
+      return null;
+    }
+    if (!mayBecomeReady()) {
+      throw ERRORS.NOT_READY;
+    }
+
+    const { promise, resolve, reject } = Promise.withResolvers();
+
+    const recheck = () => {
+      if (canActivateNow()) {
+        resolve();
+      } else if (!mayBecomeReady()) {
+        reject(ERRORS.NOT_READY);
+      }
+    };
+
+    // Startup completing can make an activation possible, or rule it out, with
+    // no state change of its own to report.
+    const aborted = () => reject(abortSignal.reason);
+
+    lazy.IPProtectionService.addEventListener(
+      "IPProtectionService:StateChanged",
+      recheck
+    );
+    lazy.IPProtectionService.addEventListener(
+      "IPProtectionService:StartupCompleted",
+      recheck
+    );
+    abortSignal.addEventListener("abort", aborted, { once: true });
+
+    lazy.logConsole.info("Holding traffic until the service is ready");
+    this.#waitingForService = true;
+    return promise.finally(() => {
+      this.#waitingForService = false;
+      lazy.IPProtectionService.removeEventListener(
+        "IPProtectionService:StateChanged",
+        recheck
+      );
+      lazy.IPProtectionService.removeEventListener(
+        "IPProtectionService:StartupCompleted",
+        recheck
+      );
+      abortSignal.removeEventListener("abort", aborted);
+    });
+  }
+
   get hasValidProxyPass() {
     return !!this.#pass?.isValid();
   }
+
   /**
    * Gets the current usage info.
    * This will be updated on every new ProxyPass fetch,
@@ -248,14 +455,23 @@ class IPPProxyManagerSingleton extends EventTarget {
     return this.#usage;
   }
 
-  createChannelFilter() {
-    if (!this.#connection) {
-      this.#connection = lazy.IPPChannelFilter.create();
+  channelFilter() {
+    return this.#connection;
+  }
+
+  /**
+   * @param {import("./IPPChannelFilter.sys.mjs").IPPProxyMode} [mode]
+   */
+  #createChannelFilter(mode) {
+    this.#connection ??= lazy.IPPChannelFilter.create();
+    this.#connection.mode =
+      mode === undefined ? lazy.IPPMode.getDefault() : lazy.IPPMode.from(mode);
+    if (!this.#connection.active) {
       this.#connection.start();
     }
   }
 
-  cancelChannelFilter() {
+  #cancelChannelFilter() {
     if (this.#connection) {
       this.#connection.stop();
       this.#connection = null;
@@ -277,41 +493,55 @@ class IPPProxyManagerSingleton extends EventTarget {
    * True if started by user action, false if system action
    * @param {boolean} inPrivateBrowsing
    * True if started from a private browsing window
-   * @param {string} [country]
-   * Optional ISO 3166-1 alpha-2 country code to route through. When
-   * omitted, the recommended (anycast) location is used.
+   * @param {string|Promise<string|undefined>} [country]
+   * Optional ISO 3166-1 alpha-2 country code to route through, or a promise
+   * for one. When omitted, the recommended (anycast) location is used.
+   * @param {import("./IPPChannelFilter.sys.mjs").IPPProxyMode} [mode]
+   * Mode for this connection. When omitted, browser.ipProtection.mode decides.
    * @returns {Promise<{started: boolean, error?: string}>}
    * Started is true if successfully connected, error contains the error message if it fails.
    */
-  async start(userAction = true, inPrivateBrowsing = false, country) {
-    if (this.#state === IPPProxyStates.ACTIVATING) {
-      if (!this.#activatingPromise) {
-        throw new Error(ERRORS.MISSING_PROMISE);
-      }
-
+  async start(userAction = true, inPrivateBrowsing = false, country, mode) {
+    if (this.#activatingPromise) {
       return this.#activatingPromise;
     }
 
-    if (
-      this.#state === IPPProxyStates.NOT_READY ||
-      this.#state === IPPProxyStates.ERROR ||
-      this.#state === IPPProxyStates.PAUSED
-    ) {
-      return { started: false };
+    if (this.#state === IPPProxyStates.PAUSED) {
+      return { started: false, error: ERRORS.QUOTA_EXHAUSTED };
     }
 
-    this.#activationAbortController = new AbortController();
-    const abortSignal = this.#activationAbortController.signal;
+    if (this.#state === IPPProxyStates.ERROR) {
+      if (!userAction) {
+        return { started: false, error: this.#errorType ?? ERRORS.GENERIC };
+      }
+      // A user retry tears the failed connection down; the next state
+      // announced is ACTIVATING, not an idle READY in between.
+      this.#stopInternal();
+    }
 
-    // Abort the activation if it takes more than 30 seconds, or if the user cancels it.
-    lazy.setTimeout(
+    const abortController = new AbortController();
+    const abortSignal = abortController.signal;
+    let serviceReady;
+    try {
+      serviceReady = this.#waitForService(abortSignal);
+    } catch (error) {
+      // Settles a retry out of ERROR, which would stay in ERROR.
+      this.updateState();
+      return { started: false, error };
+    }
+    this.#activationAbortController = abortController;
+
+    // Abort the activation if it exceeds the guardian timeout, or if the user
+    // cancels it.
+    const timeoutId = lazy.setTimeout(
       () => {
-        this.#activationAbortController?.abort(ERRORS.TIMEOUT);
+        abortController.abort(ERRORS.TIMEOUT);
       },
-      Temporal.Duration.from({ seconds: 30 }).total("milliseconds")
+      serviceReady ? lazy.serviceWaitTimeout : lazy.timeout
     );
 
-    this.#setState(IPPProxyStates.ACTIVATING);
+    // Before the first await, so it holds traffic for the whole activation.
+    this.#createChannelFilter(mode);
 
     const { promise: abortPromise, reject } = Promise.withResolvers();
     abortSignal.addEventListener(
@@ -322,23 +552,30 @@ class IPPProxyManagerSingleton extends EventTarget {
       { once: true }
     );
 
-    this.#activatingPromise = Promise.race([
-      this.#startInternal(abortSignal, country),
+    const clearActivation = () => {
+      this.#activatingPromise = null;
+      this.#activationAbortController = null;
+    };
+
+    const activating = Promise.race([
+      this.#startInternal(abortSignal, country, serviceReady),
       abortPromise,
     ])
       .then(
         started => {
-          if (
-            this.#state === IPPProxyStates.ERROR ||
-            this.#state === IPPProxyStates.PAUSED
-          ) {
-            return { started: false };
+          clearActivation();
+          if (this.#state === IPPProxyStates.PAUSED) {
+            this.updateState();
+            return { started: false, error: ERRORS.QUOTA_EXHAUSTED };
+          }
+          if (this.#state === IPPProxyStates.ERROR) {
+            return { started: false, error: this.#errorType ?? ERRORS.GENERIC };
           }
           // Proxy failed to start but no error was given.
           if (!started) {
-            this.cancelChannelFilter();
+            this.#cancelChannelFilter();
             this.updateState();
-            return { started: false };
+            return { started: false, error: ERRORS.GENERIC };
           }
           this.#setState(IPPProxyStates.ACTIVE);
           Glean.ipprotection.started.record({
@@ -348,44 +585,62 @@ class IPPProxyManagerSingleton extends EventTarget {
           return { started: true };
         },
         error => {
-          this.#activationAbortController = null;
-          this.cancelChannelFilter();
-          this.#setErrorState(error);
+          clearActivation();
+          if (error === ERRORS.NOT_READY) {
+            this.#cancelChannelFilter();
+            this.updateState();
+          } else if (error === ERRORS.CANCELED) {
+            this.#cancelChannelFilter();
+            this.#setErrorState(error);
+          } else if (userAction) {
+            this.#connection?.fail();
+            this.#cancelChannelFilter();
+            this.#setErrorState(error);
+          } else {
+            // Nobody checks a system activation's result, so keep holding
+            // traffic in ERROR until stop() rather than retrying from READY.
+            this.#setErrorState(error);
+          }
           return { started: false, error };
         }
       )
-      .finally(() => {
-        this.#activatingPromise = null;
-        this.#activationAbortController = null;
-      });
-    return this.#activatingPromise;
+      .finally(() => lazy.clearTimeout(timeoutId));
+
+    this.#activatingPromise = activating;
+    // A StateChanged listener can drain microtasks, so the activation may
+    // already be settled and cleared by the time dispatching returns.
+    this.#setState(IPPProxyStates.ACTIVATING);
+    return activating;
   }
 
-  async #startInternal(abortSignal, country) {
+  async #startInternal(abortSignal, country, serviceReady) {
+    await serviceReady;
+
     // Check network status before attempting connection
     if (lazy.IPPNetworkUtils.isOffline) {
       throw ERRORS.NETWORK;
     }
 
-    await lazy.IPProtectionServerlist.maybeFetchList();
+    try {
+      await lazy.IPProtectionServerlist.maybeFetchList();
+    } catch (e) {
+      lazy.logConsole.error("Serverlist fetch failed:", e);
+      throw ERRORS.SERVERLIST_UNAVAILABLE;
+    }
 
     const notReady = await lazy.IPProtectionService.authProvider.aboutToStart();
     if (notReady) {
-      throw notReady.error || ERRORS.GENERIC;
+      throw ERRORS.from(notReady.error) || ERRORS.GENERIC;
     }
 
-    // Check if we aborted before starting the channel filter.
     if (abortSignal?.aborted) {
-      return false;
+      throw abortSignal.reason ?? ERRORS.CANCELED;
     }
-
-    this.createChannelFilter();
 
     // If the current proxy pass is valid, no need to re-authenticate.
     // Throws an error if the proxy pass is not available.
     if (this.#pass == null || this.#pass.shouldRotate()) {
-      const { pass, usage, error, status } =
-        await this.#getPassAndUsage(abortSignal);
+      const { pass, usage, error } = await this.#getPassAndUsage(abortSignal);
       if (usage) {
         this.#setUsage(usage);
         if (usage.quotaExhausted) {
@@ -395,15 +650,15 @@ class IPPProxyManagerSingleton extends EventTarget {
       }
 
       if (error || !pass) {
-        if (status === 500) {
-          throw ERRORS.CATASTROPHIC;
-        }
-        throw ERRORS.PASS_UNAVAILABLE;
+        throw typeof error === "string"
+          ? ERRORS.from(error)
+          : ERRORS.PASS_UNAVAILABLE;
       }
       this.#pass = pass;
     }
     this.#schedulePassRotation(this.#pass);
 
+    country = await country;
     const location = country
       ? lazy.IPProtectionServerlist.getLocation(country)
       : lazy.IPProtectionServerlist.getRecommendedLocation();
@@ -414,7 +669,7 @@ class IPPProxyManagerSingleton extends EventTarget {
 
     lazy.logConsole.debug("Server:", server?.hostname);
 
-    this.#connection.initialize(this.#pass.asBearerToken(), server);
+    this.#connection.initialize(this.#pass, server);
 
     this.networkErrorObserver.start();
     this.networkErrorObserver.addIsolationKey(this.#connection.isolationKey);
@@ -426,7 +681,7 @@ class IPPProxyManagerSingleton extends EventTarget {
       return true;
     }
 
-    return false;
+    throw ERRORS.CONNECTION_FAILED;
   }
 
   /**
@@ -436,15 +691,13 @@ class IPPProxyManagerSingleton extends EventTarget {
    * True if started by user action, false if system action
    */
   async stop(userAction = true) {
-    if (this.#state === IPPProxyStates.ACTIVATING) {
-      if (!this.#activatingPromise) {
-        throw new Error(ERRORS.MISSING_PROMISE);
-      }
+    if (this.#activatingPromise) {
       if (!this.#activationAbortController) {
         throw new Error(ERRORS.MISSING_ABORT);
       }
-      this.#activationAbortController?.abort(ERRORS.CANCELED);
-      await this.#activatingPromise.then(() => this.stop(userAction));
+      const activating = this.#activatingPromise;
+      this.#activationAbortController.abort(ERRORS.CANCELED);
+      await activating.then(() => this.stop(userAction));
       return;
     }
 
@@ -456,16 +709,7 @@ class IPPProxyManagerSingleton extends EventTarget {
       return;
     }
 
-    if (this.#connection) {
-      this.cancelChannelFilter();
-
-      lazy.clearTimeout(this.#rotationTimer);
-      this.#rotationTimer = 0;
-
-      this.#rotation?.controller.abort();
-
-      this.networkErrorObserver.stop();
-    }
+    this.#stopInternal();
 
     lazy.logConsole.info("Stopped");
 
@@ -477,6 +721,7 @@ class IPPProxyManagerSingleton extends EventTarget {
       userAction,
       duration: String(sessionLength),
     });
+
     this.updateState();
     if (
       userAction &&
@@ -488,6 +733,52 @@ class IPPProxyManagerSingleton extends EventTarget {
   }
 
   /**
+   * Tears the connection down without announcing a state, for callers that
+   * move to the next state themselves.
+   */
+  #stopInternal() {
+    if (this.#connection) {
+      this.#cancelChannelFilter();
+
+      lazy.clearTimeout(this.#rotationTimer);
+      this.#rotationTimer = 0;
+
+      this.#rotation?.controller.abort();
+
+      this.networkErrorObserver.stop();
+    }
+    this.#errorType = null;
+  }
+
+  /**
+   * Change the mode of the active connection. Only channels opened from now on
+   * are affected.
+   *
+   * @param {import("./IPPChannelFilter.sys.mjs").IPPProxyMode} mode
+   * @returns {{changed: boolean, error?: string}}
+   */
+  setMode(mode) {
+    if (this.#state !== IPPProxyStates.ACTIVE) {
+      return { changed: false, error: ERRORS.NOT_READY };
+    }
+
+    this.#connection.mode = lazy.IPPMode.from(mode);
+    lazy.logConsole.debug("Switched to mode:", this.#connection.mode);
+
+    this.dispatchEvent(
+      new CustomEvent("IPPProxyManager:ModeChanged", {
+        bubbles: true,
+        composed: true,
+        detail: {
+          mode: this.#connection.mode,
+        },
+      })
+    );
+
+    return { changed: true };
+  }
+
+  /**
    * Switch the active proxy connection to a server in a different country.
    *
    * @param {string} country - country code
@@ -495,7 +786,7 @@ class IPPProxyManagerSingleton extends EventTarget {
    */
   switch(country) {
     if (this.#state !== IPPProxyStates.ACTIVE) {
-      return { switched: false };
+      return { switched: false, error: ERRORS.NOT_READY };
     }
 
     const location = country
@@ -511,7 +802,7 @@ class IPPProxyManagerSingleton extends EventTarget {
     lazy.logConsole.debug("Switching to server:", server?.hostname);
 
     this.#connection.suspend();
-    this.#connection.initialize(this.#pass.asBearerToken(), server);
+    this.#connection.initialize(this.#pass, server);
 
     this.networkErrorObserver.addIsolationKey(this.#connection.isolationKey);
 
@@ -532,9 +823,11 @@ class IPPProxyManagerSingleton extends EventTarget {
       this.#usageRefreshAbortController = null;
     }
     lazy.IPPStartupCache.storeUsageInfo(null);
+    // An activation waiting for the service refuses on its own once the
+    // service settles; stopping it here would record a cancellation instead.
     if (
       this.#state === IPPProxyStates.ACTIVE ||
-      this.#state === IPPProxyStates.ACTIVATING ||
+      (this.#state === IPPProxyStates.ACTIVATING && !this.#waitingForService) ||
       this.#state === IPPProxyStates.PAUSED ||
       this.#state === IPPProxyStates.ERROR
     ) {
@@ -559,7 +852,7 @@ class IPPProxyManagerSingleton extends EventTarget {
     if (wasActive) {
       this.#connection?.suspend();
     } else {
-      this.cancelChannelFilter();
+      this.#cancelChannelFilter();
     }
 
     Glean.ipprotection.paused.record({
@@ -569,9 +862,12 @@ class IPPProxyManagerSingleton extends EventTarget {
     this.#setState(IPPProxyStates.PAUSED);
   }
 
-  async #handleEvent(_event) {
-    if (lazy.IPProtectionService.state !== lazy.IPProtectionStates.READY) {
+  async #handleEvent(event) {
+    const { state, prevState } = event.detail;
+    if (state !== lazy.IPProtectionStates.READY) {
       await this.reset();
+    } else if (prevState !== lazy.IPProtectionStates.READY) {
+      this.refreshUsage();
     }
     this.updateState();
   }
@@ -581,7 +877,7 @@ class IPPProxyManagerSingleton extends EventTarget {
    * Throws an error on failures.
    *
    * @param {AbortSignal} [abortSignal=null] - a signal to indicate the fetch should be aborted, will then throw an AbortError
-   * @returns {Promise<{pass: ProxyPass | null, usage: ProxyUsage | null, error: string | null}>}
+   * @returns {Promise<{pass?: ProxyPass | null, usage?: ProxyUsage | null, error?: import("./IPPAuthProvider.sys.mjs").AuthError, status?: number}>}
    */
   async #getPassAndUsage(abortSignal = null) {
     let { status, error, pass, usage } =
@@ -593,19 +889,67 @@ class IPPProxyManagerSingleton extends EventTarget {
     });
 
     // Handle quota exceeded as a special case - return null pass with usage
-    if (status === 429 && error === "quota_exceeded") {
+    if (error === AUTH_ERRORS.QUOTA_EXCEEDED) {
       lazy.logConsole.info("Quota exceeded", {
         usage: usage ? `${usage.remaining} / ${usage.max}` : "unknown",
       });
       return { pass: null, usage, error, status };
     }
 
-    // All other error cases
-    if (error || status != 200) {
-      return { error: error || `Status: ${status}`, status };
+    if (error) {
+      return { error, status };
     }
 
     return { pass, usage, status };
+  }
+
+  /**
+   * Attempts getting a new ProxyPass and usage info, retrying on transient errors
+   * until the abort signal is triggered.
+   *
+   * @param {AbortSignal} abortSignal
+   * @returns {Promise<object|null>}
+   */
+  async #attemptPassRotation(abortSignal) {
+    let delay = lazy.retryAfter;
+    while (!abortSignal.aborted) {
+      let result;
+      const attemptController = new AbortController();
+      const attemptTimer = lazy.setTimeout(
+        () => attemptController.abort(ERRORS.TIMEOUT),
+        lazy.attemptTimeout
+      );
+      const attemptSignal = AbortSignal.any([
+        abortSignal,
+        attemptController.signal,
+      ]);
+      try {
+        result = await this.#getPassAndUsage(attemptSignal);
+      } catch (e) {
+        if (abortSignal.aborted) {
+          return null;
+        }
+        // A per-attempt timeout (attemptSignal aborted) or an offline error is
+        // transient: back off and retry within the overall budget instead of
+        // failing the whole rotation.
+        if (!attemptSignal.aborted && !lazy.IPPNetworkUtils.isOffline) {
+          throw e;
+        }
+      } finally {
+        lazy.clearTimeout(attemptTimer);
+      }
+      if (result && !(result.status >= 500 && result.status <= 599)) {
+        return result;
+      }
+      await scheduleCallback(
+        () => {
+          delay *= 2;
+        },
+        Temporal.Now.instant().add({ milliseconds: delay }),
+        abortSignal
+      );
+    }
+    return null;
   }
 
   /**
@@ -621,10 +965,12 @@ class IPPProxyManagerSingleton extends EventTarget {
 
     const now = Temporal.Now.instant();
     const rotationTimePoint = pass.rotationTimePoint;
-    let msUntilRotation = now.until(rotationTimePoint).total("milliseconds");
-    if (msUntilRotation <= 0) {
-      msUntilRotation = 0;
-    }
+    // Floor the delay: an already-due pass would otherwise schedule immediately
+    // and, since a successful rotation reschedules, spin into a tight loop.
+    let msUntilRotation = Math.max(
+      now.until(rotationTimePoint).total("milliseconds"),
+      lazy.minRotationInterval
+    );
 
     lazy.logConsole.debug(
       `ProxyPass will rotate in ${now.until(rotationTimePoint).total("minutes")} minutes`
@@ -634,11 +980,12 @@ class IPPProxyManagerSingleton extends EventTarget {
       if (!this.#connection?.active) {
         return;
       }
-      lazy.logConsole.debug(`Starting scheduled ProxyPass rotation`);
-      let newPass = await this.rotateProxyPass();
-      if (newPass) {
-        this.#schedulePassRotation(newPass);
+      if (lazy.IPPLifecycleHelper.isSuspended) {
+        // Asleep/backgrounded: the wake handler will rotate once network is back.
+        return;
       }
+      lazy.logConsole.debug(`Starting scheduled ProxyPass rotation`);
+      await this.rotateProxyPass();
     }, msUntilRotation);
   }
 
@@ -653,11 +1000,15 @@ class IPPProxyManagerSingleton extends EventTarget {
       return this.#rotation.promise;
     }
     const controller = new AbortController();
+    const timeoutId = lazy.setTimeout(() => {
+      controller.abort(ERRORS.TIMEOUT);
+    }, lazy.timeout);
     let { promise, resolve } = Promise.withResolvers();
     this.#rotation = { promise, controller };
     let resumed = false;
     using scopeGuard = new DisposableStack();
     scopeGuard.defer(() => {
+      lazy.clearTimeout(timeoutId);
       if (!resumed) {
         this.#connection?.abortPendingChannels();
       }
@@ -669,12 +1020,15 @@ class IPPProxyManagerSingleton extends EventTarget {
       this.#connection.suspend();
     }
 
-    const { pass, usage, error } = await this.#getPassAndUsage(
-      controller.signal
-    );
-    if (controller.signal.aborted) {
+    let result = await this.#attemptPassRotation(controller.signal);
+    if (controller.signal.aborted || !result) {
+      if (controller.signal.reason === ERRORS.TIMEOUT) {
+        this.#setErrorState(ERRORS.TIMEOUT);
+      }
       return null;
     }
+
+    const { pass, usage, error } = result;
     if (usage) {
       this.#setUsage(usage);
       if (usage.quotaExhausted) {
@@ -690,17 +1044,20 @@ class IPPProxyManagerSingleton extends EventTarget {
 
     if (!pass) {
       lazy.logConsole.debug("Failed to rotate token!");
-      this.#setErrorState("missing_pass");
+      this.#setErrorState(ERRORS.MISSING_PASS);
       return null;
     }
     // Inject the new token in the current connection
     if (this.#connection?.active) {
-      this.#connection.replaceAuthTokenAndResume(pass.asBearerToken());
+      this.#connection.replaceAuthTokenAndResume(pass);
       this.networkErrorObserver.addIsolationKey(this.#connection.isolationKey);
       resumed = true;
     }
     lazy.logConsole.debug("Successfully rotated token!");
     this.#pass = pass;
+    // The freshly rotated token supersedes any pending scheduled rotation;
+    // cancel it and schedule the next one for this pass.
+    this.#schedulePassRotation(pass);
     resolve(pass);
     return promise;
   }
@@ -758,6 +1115,16 @@ class IPPProxyManagerSingleton extends EventTarget {
     return null;
   }
 
+  /**
+   * Fails an active connection when the user switches to offline mode, so it
+   * doesn't keep appearing connected.
+   */
+  #observeOfflineStatus() {
+    if (Services.io.offline && this.#state === IPPProxyStates.ACTIVE) {
+      this.#setErrorState(ERRORS.NETWORK);
+    }
+  }
+
   updateState() {
     // State must remain as error until the connection is stopped.
     if (this.#state === IPPProxyStates.ERROR && this.#connection?.active) {
@@ -768,7 +1135,9 @@ class IPPProxyManagerSingleton extends EventTarget {
     this.#errorType = null;
 
     if (lazy.IPProtectionService.state !== lazy.IPProtectionStates.READY) {
-      this.#setState(IPPProxyStates.NOT_READY);
+      if (!this.#activatingPromise) {
+        this.#setState(IPPProxyStates.NOT_READY);
+      }
       return;
     }
 
@@ -777,8 +1146,14 @@ class IPPProxyManagerSingleton extends EventTarget {
       return;
     }
 
-    // State must remain active if the connection is active.
-    if (this.#connection?.active) {
+    // An activation in flight reports its own outcome: neither the filter nor
+    // a pass outliving an earlier connection says it succeeded.
+    if (this.#activatingPromise) {
+      return;
+    }
+
+    // A filter with no pass behind it holds traffic; it carries no connection.
+    if (this.#connection?.active && this.#pass) {
       this.#setState(IPPProxyStates.ACTIVE);
       return;
     }
@@ -793,10 +1168,15 @@ class IPPProxyManagerSingleton extends EventTarget {
    */
   #setErrorState(error) {
     this.#rotation?.controller.abort();
+    this.#connection?.fail();
 
-    this.#errorType = error;
-    if (this.#state === IPPProxyStates.ACTIVE) {
-      // If the proxy is active, switch to the error state.
+    const isString = typeof error === "string";
+    // Keep the kind in a local: updateState() below clears #errorType.
+    const errorType = isString ? ERRORS.from(error) : ERRORS.GENERIC;
+    this.#errorType = errorType;
+
+    if (this.#state === IPPProxyStates.ACTIVE || this.#connection?.active) {
+      // If the proxy is active or holding traffic, switch to the error state.
       // Stop will need to be called to move out of the error state.
       this.#setState(IPPProxyStates.ERROR);
     } else {
@@ -805,7 +1185,14 @@ class IPPProxyManagerSingleton extends EventTarget {
     }
 
     lazy.logConsole.error(error);
-    Glean.ipprotection.error.record({ source: "ProxyManager" });
+    // A provider can report an error it never threw, which carries no stack.
+    const stack = isString
+      ? ""
+      : stackSource(error?.stack ?? new Error().stack);
+    Glean.ipprotection.error.record({
+      source: stack || "ProxyManager",
+      reason: errorType,
+    });
   }
 
   /**
@@ -861,6 +1248,7 @@ class IPPProxyManagerSingleton extends EventTarget {
       return;
     }
 
+    const prevState = this.#state;
     this.#state = state;
 
     this.dispatchEvent(
@@ -869,6 +1257,7 @@ class IPPProxyManagerSingleton extends EventTarget {
         composed: true,
         detail: {
           state,
+          prevState,
         },
       })
     );

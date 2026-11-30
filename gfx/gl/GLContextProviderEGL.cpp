@@ -29,18 +29,14 @@
 #  ifdef MOZ_WIDGET_ANDROID
 #    include <android/native_window.h>
 #    include <android/native_window_jni.h>
+
 #    include "mozilla/jni/Utils.h"
 #    include "mozilla/widget/AndroidCompositorWidget.h"
 #  endif
 
-#  define GLES2_LIB "libGLESv2.so"
-#  define GLES2_LIB2 "libGLESv2.so.2"
-
 #elif defined(XP_WIN)
 #  include "mozilla/widget/WinCompositorWidget.h"
 #  include "nsIFile.h"
-
-#  define GLES2_LIB "libGLESv2.dll"
 
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN 1
@@ -51,33 +47,35 @@
 #  error "Platform not recognized"
 #endif
 
-#include "gfxCrashReporterUtils.h"
-#include "gfxFailure.h"
-#include "gfxPlatform.h"
-#include "gfxUtils.h"
 #include "GLBlitHelper.h"
 #include "GLContextEGL.h"
 #include "GLContextProvider.h"
 #include "GLLibraryEGL.h"
 #include "GLLibraryLoader.h"
+#include "ScopedGLHelpers.h"
+#include "gfxCrashReporterUtils.h"
+#include "gfxFailure.h"
+#include "gfxPlatform.h"
+#include "gfxUtils.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/StaticPrefs_gl.h"
 #include "mozilla/gfx/BuildConstants.h"
 #include "mozilla/gfx/Logging.h"
+#include "mozilla/gfx/gfxVars.h"
 #include "mozilla/layers/CompositorOptions.h"
 #include "mozilla/widget/CompositorWidget.h"
 #include "nsDebug.h"
 #include "nsIWidget.h"
 #include "nsThreadUtils.h"
-#include "ScopedGLHelpers.h"
 
 #if defined(MOZ_WIDGET_GTK)
 #  include "mozilla/widget/GtkCompositorWidget.h"
 #  if defined(MOZ_WAYLAND)
 #    include <gdk/gdkwayland.h>
 #    include <wayland-egl.h>
+
 #    include "mozilla/WidgetUtilsGtk.h"
 #    include "mozilla/widget/nsWaylandDisplay.h"
 #  endif
@@ -187,11 +185,11 @@ static EGLSurface CreateSurfaceFromNativeWindow(
     gfxCriticalNote << "Failed to obtain native window from Surface";
     return EGL_NO_SURFACE;
   }
-  const auto& display = egl.mLib->fGetDisplay(EGL_DEFAULT_DISPLAY);
-  newSurface = egl.mLib->fCreateWindowSurface(display, config, nativeWindow, 0);
+  newSurface =
+      egl.mLib->fCreateWindowSurface(egl.mDisplay, config, nativeWindow, 0);
   ANativeWindow_release(nativeWindow);
 #else
-  newSurface = egl.fCreateWindowSurface(config, window, 0);
+  newSurface = egl.fCreateWindowSurface(config, window, nullptr);
 #endif
   if (!newSurface) {
     const auto err = egl.mLib->fGetError();
@@ -207,11 +205,12 @@ static EGLSurface CreateSurfaceFromNativeWindow(
  */
 class GLContextEGLFactory {
  public:
-  static already_AddRefed<GLContext> Create(EGLNativeWindowType aWindow,
-                                            bool aHardwareWebRender);
-  static already_AddRefed<GLContext> CreateImpl(EGLNativeWindowType aWindow,
-                                                bool aHardwareWebRender,
-                                                bool aUseGles);
+  static already_AddRefed<GLContext> Create(
+      EGLNativeWindowType aWindow, bool aHardwareWebRender,
+      const std::shared_ptr<EglDisplay>& aEgl = nullptr);
+  static already_AddRefed<GLContext> CreateImpl(
+      EGLNativeWindowType aWindow, bool aHardwareWebRender, bool aUseGles,
+      const std::shared_ptr<EglDisplay>& aEgl);
 
  private:
   GLContextEGLFactory() = default;
@@ -219,14 +218,19 @@ class GLContextEGLFactory {
 };
 
 already_AddRefed<GLContext> GLContextEGLFactory::CreateImpl(
-    EGLNativeWindowType aWindow, bool aHardwareWebRender, bool aUseGles) {
+    EGLNativeWindowType aWindow, bool aHardwareWebRender, bool aUseGles,
+    const std::shared_ptr<EglDisplay>& aEgl) {
   nsCString failureId;
-  const auto lib = GLLibraryEGL::Get(&failureId);
-  if (!lib) {
-    gfxCriticalNote << "Failed[3] to load EGL library: " << failureId.get();
-    return nullptr;
+  auto egl = aEgl;
+  if (!egl) {
+    const auto lib = GLLibraryEGL::Get(&failureId);
+    if (!lib) {
+      gfxCriticalNote << "Failed[3] to load EGL library: " << failureId.get();
+      return nullptr;
+    }
+    egl = lib->CreateDisplay(EGLCreateDisplayFlags{.mForceAccel = true},
+                             &failureId);
   }
-  const auto egl = lib->CreateDisplay(true, false, &failureId);
   if (!egl) {
     gfxCriticalNote << "Failed[3] to create EGL library  display: "
                     << failureId.get();
@@ -306,7 +310,8 @@ already_AddRefed<GLContext> GLContextEGLFactory::CreateImpl(
 }
 
 already_AddRefed<GLContext> GLContextEGLFactory::Create(
-    EGLNativeWindowType aWindow, bool aHardwareWebRender) {
+    EGLNativeWindowType aWindow, bool aHardwareWebRender,
+    const std::shared_ptr<EglDisplay>& aEgl) {
   bool preferGles;
 #if defined(MOZ_WIDGET_ANDROID)
   preferGles = true;
@@ -315,25 +320,17 @@ already_AddRefed<GLContext> GLContextEGLFactory::Create(
 #endif  // defined(MOZ_WIDGET_ANDROID)
 
   RefPtr<GLContext> glContext =
-      CreateImpl(aWindow, aHardwareWebRender, preferGles);
+      CreateImpl(aWindow, aHardwareWebRender, preferGles, aEgl);
 #if !defined(MOZ_WIDGET_ANDROID)
   if (!glContext) {
-    glContext = CreateImpl(aWindow, aHardwareWebRender, !preferGles);
+    glContext = CreateImpl(aWindow, aHardwareWebRender, !preferGles, aEgl);
   }
 #endif  // !defined(MOZ_WIDGET_ANDROID)
   return glContext.forget();
 }
 
-/* static */
 EGLSurface GLContextEGL::CreateEGLSurfaceForCompositorWidget(
     widget::CompositorWidget* aCompositorWidget, const EGLConfig aConfig) {
-  nsCString discardFailureId;
-  const auto egl = DefaultEglDisplay(&discardFailureId);
-  if (!egl) {
-    gfxCriticalNote << "Failed to load EGL library 6!";
-    return EGL_NO_SURFACE;
-  }
-
   MOZ_ASSERT(aCompositorWidget);
   EGLNativeWindowType window =
       GET_NATIVE_WINDOW_FROM_COMPOSITOR_WIDGET(aCompositorWidget);
@@ -341,8 +338,7 @@ EGLSurface GLContextEGL::CreateEGLSurfaceForCompositorWidget(
     gfxCriticalNote << "window is null";
     return EGL_NO_SURFACE;
   }
-
-  return mozilla::gl::CreateSurfaceFromNativeWindow(*egl, window, aConfig);
+  return mozilla::gl::CreateSurfaceFromNativeWindow(*mEgl, window, aConfig);
 }
 
 GLContextEGL::GLContextEGL(const std::shared_ptr<EglDisplay> egl,
@@ -569,6 +565,49 @@ bool GLContextEGL::HasKhrPartialUpdate() const {
   return mEgl->IsExtensionSupported(EGLExtension::KHR_partial_update);
 }
 
+EGLint GLContextEGL::GetBindToTextureTargetANGLE() const {
+  if (mBindToTextureTargetANGLE) {
+    return *mBindToTextureTargetANGLE;
+  }
+
+  if (!mEgl->IsExtensionSupported(
+          mozilla::gl::EGLExtension::ANGLE_iosurface_client_buffer)) {
+    gfxCriticalErrorOnce()
+        << "Extension EGL_ANGLE_iosurface_client_buffer not supported";
+    mBindToTextureTargetANGLE.emplace(LOCAL_EGL_TEXTURE_2D);
+    return LOCAL_EGL_TEXTURE_2D;
+  }
+
+  EGLint eglTarget;
+  if (!mEgl->fGetConfigAttrib(
+          mSurfaceConfig, LOCAL_EGL_BIND_TO_TEXTURE_TARGET_ANGLE, &eglTarget)) {
+    const EGLint err = mEgl->mLib->fGetError();
+    gfxCriticalErrorOnce()
+        << "Querying EGL_BIND_TO_TEXTURE_TARGET_ANGLE failed: "
+        << gfx::hexa(err);
+    mBindToTextureTargetANGLE.emplace(LOCAL_EGL_TEXTURE_2D);
+    return LOCAL_EGL_TEXTURE_2D;
+  }
+  mBindToTextureTargetANGLE.emplace(eglTarget);
+  return eglTarget;
+}
+
+GLenum GLContextEGL::GetPreferredMacIOSurfaceTextureTarget() const {
+  const auto eglTarget = GetBindToTextureTargetANGLE();
+  switch (eglTarget) {
+    case LOCAL_EGL_TEXTURE_2D:
+      return LOCAL_GL_TEXTURE_2D;
+      break;
+    case LOCAL_EGL_TEXTURE_RECTANGLE_ANGLE:
+      return LOCAL_GL_TEXTURE_RECTANGLE_ARB;
+      break;
+    default:
+      gfxCriticalErrorOnce() << "Unexpected EGL_BIND_TO_TEXTURE_TARGET_ANGLE: "
+                             << gfx::hexa(eglTarget);
+      return LOCAL_GL_TEXTURE_2D;
+  }
+}
+
 GLint GLContextEGL::GetBufferAge() const {
   EGLSurface surface =
       mSurfaceOverride != EGL_NO_SURFACE ? mSurfaceOverride : mSurface;
@@ -581,8 +620,6 @@ GLint GLContextEGL::GetBufferAge() const {
 
   return 0;
 }
-
-#define LOCAL_EGL_CONTEXT_PROVOKING_VERTEX_DONT_CARE_MOZ 0x6000
 
 RefPtr<GLContextEGL> GLContextEGL::CreateGLContext(
     const std::shared_ptr<EglDisplay> egl, const GLContextDesc& desc,
@@ -639,14 +676,6 @@ RefPtr<GLContextEGL> GLContextEGL::CreateGLContext(
   if (!debugFlags && flags & CreateContextFlags::NO_VALIDATION &&
       egl->IsExtensionSupported(EGLExtension::KHR_create_context_no_error)) {
     required_attribs.push_back(LOCAL_EGL_CONTEXT_OPENGL_NO_ERROR_KHR);
-    required_attribs.push_back(LOCAL_EGL_TRUE);
-  }
-
-  if (flags & CreateContextFlags::PROVOKING_VERTEX_DONT_CARE &&
-      egl->IsExtensionSupported(
-          EGLExtension::MOZ_create_context_provoking_vertex_dont_care)) {
-    required_attribs.push_back(
-        LOCAL_EGL_CONTEXT_PROVOKING_VERTEX_DONT_CARE_MOZ);
     required_attribs.push_back(LOCAL_EGL_TRUE);
   }
 
@@ -822,7 +851,7 @@ EGLSurface GLContextEGL::CreateWaylandOffscreenSurface(
   if (!eglwindow) return nullptr;
 
   const auto surface = egl.fCreateWindowSurface(
-      config, reinterpret_cast<EGLNativeWindowType>(eglwindow), 0);
+      config, reinterpret_cast<EGLNativeWindowType>(eglwindow), nullptr);
   if (surface) {
     MOZ_DIAGNOSTIC_ASSERT(!sWaylandOffscreenGLSurfaces.Contains(surface));
     sWaylandOffscreenGLSurfaces.LookupOrInsert(
@@ -974,6 +1003,27 @@ static bool CreateConfigScreen(EglDisplay& egl, EGLConfig* const aConfig,
 #endif
   return false;
 }
+
+#ifdef MOZ_WIDGET_ANDROID
+/* static */
+already_AddRefed<GLContext> GLContextProviderEGL::CreateForCompositorANGLE(
+    bool aHardwareWebRender, nsACString* const out_failureId) {
+  const auto lib = GLLibraryEGL::Get(out_failureId);
+  if (!lib) {
+    return nullptr;
+  }
+  const auto egl = lib->CreateDisplayForWebRenderAndroidGLES(out_failureId);
+  if (!egl) {
+    return nullptr;
+  }
+  RefPtr<GLContext> gl =
+      GLContextEGLFactory::Create(nullptr, aHardwareWebRender, egl);
+  if (!gl) {
+    *out_failureId = "FEATURE_FAILURE_WR_ANGLE_CONTEXT"_ns;
+  }
+  return gl.forget();
+}
+#endif
 
 already_AddRefed<GLContext> GLContextProviderEGL::CreateForCompositorWidget(
     CompositorWidget* aCompositorWidget, bool aHardwareWebRender,
@@ -1220,15 +1270,45 @@ already_AddRefed<GLContext> GLContextProviderEGL::CreateHeadless(
     const GLContextCreateDesc& desc, nsACString* const out_failureId) {
   bool useSoftwareDisplay =
       static_cast<bool>(desc.flags & CreateContextFlags::FORBID_HARDWARE);
-  const auto display = useSoftwareDisplay
-                           ? CreateSoftwareEglDisplay(out_failureId)
-                           : DefaultEglDisplay(out_failureId);
+  const bool useHighPowerDisplay =
+      (desc.flags & CreateContextFlags::HIGH_POWER) &&
+      StaticPrefs::gl_allow_high_power();
+
+  std::shared_ptr<EglDisplay> display;
+  if (useSoftwareDisplay) {
+    display = CreateSoftwareEglDisplay(out_failureId);
+  } else if (useHighPowerDisplay) {
+    display = CreateHighPowerEglDisplay(out_failureId);
+  } else {
+    display = DefaultEglDisplay(out_failureId);
+  }
   if (!display) {
     return nullptr;
   }
   auto ret = GLContextEGL::CreateWithoutSurface(display, desc, out_failureId);
   return ret.forget();
 }
+
+#ifdef MOZ_WIDGET_ANDROID
+/* static */
+already_AddRefed<GLContext> GLContextProviderEGL::CreateHeadlessNative(
+    const GLContextCreateDesc& desc, nsACString* const out_failureId) {
+  if (desc.flags & CreateContextFlags::FORBID_HARDWARE) {
+    *out_failureId = "FEATURE_FAILURE_NATIVE_EGL_SOFTWARE_UNSUPPORTED"_ns;
+    return nullptr;
+  }
+  const auto lib = GLLibraryEGL::GetNative(out_failureId);
+  if (!lib) {
+    return nullptr;
+  }
+  const auto display = lib->DefaultDisplay(out_failureId);
+  if (!display) {
+    return nullptr;
+  }
+  auto ret = GLContextEGL::CreateWithoutSurface(display, desc, out_failureId);
+  return ret.forget();
+}
+#endif
 
 // Don't want a global context on Android as 1) share groups across 2 threads
 // fail on many Tegra drivers (bug 759225) and 2) some mobile devices have a

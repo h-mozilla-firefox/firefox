@@ -23,6 +23,7 @@
 #include "gc/GCContext-inl.h"
 #include "gc/ObjectKind-inl.h"
 #include "gc/TraceMethods-inl.h"
+#include "vm/JSAtomUtils-inl.h"
 #include "vm/JSContext-inl.h"
 #include "wasm/WasmInstance-inl.h"
 
@@ -47,10 +48,8 @@ const char* js::BindingKindString(BindingKind kind) {
       return "synthetic";
     case BindingKind::PrivateMethod:
       return "private method";
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
     case BindingKind::Using:
       return "using";
-#endif
   }
   MOZ_CRASH("Bad BindingKind");
 }
@@ -111,6 +110,7 @@ static bool AddToEnvironmentMap(JSContext* cx, const JSClass* clasp,
   PropertyFlags propFlags = {PropertyFlag::Enumerable};
   switch (bindKind) {
     case BindingKind::Const:
+    case BindingKind::Using:
     case BindingKind::NamedLambdaCallee:
       // Non-writable.
       break;
@@ -134,7 +134,7 @@ SharedShape* js::CreateEnvironmentShape(JSContext* cx, BindingIter& bi,
     BindingLocation loc = bi.location();
     if (loc.kind() == BindingLocation::Kind::Environment) {
       JSAtom* name = bi.name();
-      MOZ_ASSERT(AtomIsMarked(cx->zone(), name));
+      MOZ_ASSERT(ZoneHasRef(cx->zone(), name));
       id = NameToId(name->asPropertyName());
       if (!AddToEnvironmentMap(cx, cls, id, bi.kind(), loc.slot(), &map,
                                &mapLength, &objectFlags)) {
@@ -149,9 +149,9 @@ SharedShape* js::CreateEnvironmentShape(JSContext* cx, BindingIter& bi,
                                                map, mapLength, objectFlags);
 }
 
-SharedShape* js::CreateEnvironmentShapeForSyntheticModule(
+static SharedShape* CreateEnvironmentShapeForModuleExports(
     JSContext* cx, const JSClass* cls, uint32_t numSlots,
-    Handle<ModuleObject*> module) {
+    const ExportNameVector& exportNames) {
   Rooted<SharedPropMap*> map(cx);
   uint32_t mapLength = 0;
 
@@ -161,8 +161,8 @@ SharedShape* js::CreateEnvironmentShapeForSyntheticModule(
   RootedId id(cx);
   uint32_t slotIndex = numSlots;
 
-  auto addProperty = [&](PropertyName* name) {
-    id = NameToId(name);
+  auto addProperty = [&](JSAtom* name) {
+    id = AtomToId(name);
     return SharedPropMap::addPropertyWithKnownSlot(
         cx, cls, &map, &mapLength, id, propFlags, slotIndex, &objectFlags);
   };
@@ -173,9 +173,8 @@ SharedShape* js::CreateEnvironmentShapeForSyntheticModule(
   }
   slotIndex++;
 
-  // Add synthetic exports.
-  for (JSAtom* exportName : module->syntheticExportNames()) {
-    if (!addProperty(exportName->asPropertyName())) {
+  for (JSAtom* exportName : exportNames) {
+    if (!addProperty(exportName)) {
       return nullptr;
     }
     slotIndex++;
@@ -185,6 +184,21 @@ SharedShape* js::CreateEnvironmentShapeForSyntheticModule(
   return SharedShape::getInitialOrPropMapShape(cx, cls, cx->realm(),
                                                TaggedProto(nullptr), numFixed,
                                                map, mapLength, objectFlags);
+}
+
+SharedShape* js::CreateEnvironmentShapeForSyntheticModule(
+    JSContext* cx, const JSClass* cls, uint32_t numSlots,
+    Handle<ModuleObject*> module) {
+  return CreateEnvironmentShapeForModuleExports(cx, cls, numSlots,
+                                                module->syntheticExportNames());
+}
+
+SharedShape* js::CreateEnvironmentShapeForWasmModule(
+    JSContext* cx, const JSClass* cls, uint32_t numSlots,
+    Handle<ExportNameVector> exportNames) {
+  // TODO(Bug 2079881): *namespace* is a valid wasm export name that will
+  // be shadowed by us using *namespace* to represent ~NAMESPACE~.
+  return CreateEnvironmentShapeForModuleExports(cx, cls, numSlots, exportNames);
 }
 
 template <class DataT>
@@ -777,6 +791,7 @@ WasmFunctionScope* WasmFunctionScope::create(JSContext* cx,
   wasm::StackResults unusedStackResults;
   if (!instance->instance().debug().debugGetLocalTypes(
           funcIndex, &locals, &argsLength, &unusedStackResults)) {
+    ReportOutOfMemory(cx);
     return nullptr;
   }
   uint32_t namesCount = locals.length();
@@ -949,9 +964,7 @@ void BaseAbstractBindingIter<NameT>::init(
          /* varStart= */ 0,
          /* letStart= */ 0,
          /* constStart= */ 0,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
          /* usingStart= */ data.length,
-#endif
          /* syntheticStart= */ data.length,
          /* privageMethodStart= */ data.length,
          /* flags= */ CanHaveEnvironmentSlots | flags,
@@ -969,8 +982,7 @@ void BaseAbstractBindingIter<NameT>::init(
     //          synthetic - [data.length, data.length)
     //    private methods - [data.length, data.length)
     //
-    // If ENABLE_EXPLICIT_RESOURCE_MANAGEMENT is set, the consts range is split
-    // into the following:
+    // The consts range is further split into the following:
     //             consts - [slotInfo.constStart, slotInfo.usingStart)
     //             usings - [slotInfo.usingStart, data.length)
     init(/* positionalFormalStart= */ 0,
@@ -978,9 +990,7 @@ void BaseAbstractBindingIter<NameT>::init(
          /* varStart= */ 0,
          /* letStart= */ 0,
          /* constStart= */ slotInfo.constStart,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
          /* usingStart= */ slotInfo.usingStart,
-#endif
          /* syntheticStart= */ data.length,
          /* privateMethodStart= */ data.length,
          /* flags= */ CanHaveFrameSlots | CanHaveEnvironmentSlots | flags,
@@ -1015,9 +1025,7 @@ void BaseAbstractBindingIter<NameT>::init(
        /* varStart= */ 0,
        /* letStart= */ 0,
        /* constStart= */ 0,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
        /* usingStart= */ 0,
-#endif
        /* syntheticStart= */ 0,
        /* privateMethodStart= */ slotInfo.privateMethodStart,
        /* flags= */ CanHaveFrameSlots | CanHaveEnvironmentSlots,
@@ -1056,9 +1064,7 @@ void BaseAbstractBindingIter<NameT>::init(
        /* varStart= */ slotInfo.varStart,
        /* letStart= */ length,
        /* constStart= */ length,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
        /* usingStart= */ length,
-#endif
        /* syntheticStart= */ length,
        /* privateMethodStart= */ length,
        /* flags= */ flags,
@@ -1089,9 +1095,7 @@ void BaseAbstractBindingIter<NameT>::init(VarScope::AbstractData<NameT>& data,
        /* varStart= */ 0,
        /* letStart= */ length,
        /* constStart= */ length,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
        /* usingStart= */ length,
-#endif
        /* syntheticStart= */ length,
        /* privateMethodStart= */ length,
        /* flags= */ CanHaveFrameSlots | CanHaveEnvironmentSlots,
@@ -1122,9 +1126,7 @@ void BaseAbstractBindingIter<NameT>::init(
        /* varStart= */ 0,
        /* letStart= */ slotInfo.letStart,
        /* constStart= */ slotInfo.constStart,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
        /* usingStart= */ data.length,
-#endif
        /* syntheticStart= */ data.length,
        /* privateMethoodStart= */ data.length,
        /* flags= */ CannotHaveSlots,
@@ -1168,9 +1170,7 @@ void BaseAbstractBindingIter<NameT>::init(EvalScope::AbstractData<NameT>& data,
        /* varStart= */ 0,
        /* letStart= */ length,
        /* constStart= */ length,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
        /* usingStart= */ length,
-#endif
        /* syntheticStart= */ length,
        /* privateMethodStart= */ length,
        /* flags= */ flags,
@@ -1197,8 +1197,7 @@ void BaseAbstractBindingIter<NameT>::init(
   //          synthetic - [data.length, data.length)
   //    private methods - [data.length, data.length)
   //
-  // If ENABLE_EXPLICIT_RESOURCE_MANAGEMENT is set, the consts range is split
-  // into the following:
+  // The consts range is further split into the following:
   //             consts - [slotInfo.constStart, slotInfo.usingStart)
   //             usings - [slotInfo.usingStart, data.length)
   init(
@@ -1207,9 +1206,7 @@ void BaseAbstractBindingIter<NameT>::init(
       /* varStart= */ slotInfo.varStart,
       /* letStart= */ slotInfo.letStart,
       /* constStart= */ slotInfo.constStart,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
       /* usingStart= */ slotInfo.usingStart,
-#endif
       /* syntheticStart= */ data.length,
       /* privateMethodStart= */ data.length,
       /* flags= */ CanHaveFrameSlots | CanHaveEnvironmentSlots,
@@ -1240,9 +1237,7 @@ void BaseAbstractBindingIter<NameT>::init(
        /* varStart= */ 0,
        /* letStart= */ length,
        /* constStart= */ length,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
        /* usingStart= */ length,
-#endif
        /* syntheticStart= */ length,
        /* privateMethodStart= */ length,
        /* flags= */ CanHaveFrameSlots | CanHaveEnvironmentSlots,
@@ -1273,9 +1268,7 @@ void BaseAbstractBindingIter<NameT>::init(
        /* varStart= */ 0,
        /* letStart= */ length,
        /* constStart= */ length,
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
        /* usingStart= */ length,
-#endif
        /* syntheticStart= */ length,
        /* privateMethodStart= */ length,
        /* flags= */ CanHaveFrameSlots | CanHaveEnvironmentSlots,

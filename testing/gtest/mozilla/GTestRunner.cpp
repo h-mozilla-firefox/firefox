@@ -11,6 +11,7 @@
 #include "nsString.h"
 #include "testing/TestHarness.h"
 #include "prenv.h"
+#include "prtime.h"
 #ifdef ANDROID
 #  include <android/log.h>
 #endif
@@ -59,7 +60,7 @@ class MozillaPrinter : public EmptyTestEventListener {
                    ",\"source\":\"gtest\",\"name\":\"gtest\",\"tests\":{}");
   }
 
-  virtual void OnTestProgramEnd(const UnitTest& aUnitTest) override {
+  virtual void OnTestProgramEnd(const UnitTest& /*aUnitTest*/) override {
     MOZ_LOG_ACTION("suite_end", ",\"source\":\"gtest\"");
     if (mLogFile) {
       fclose(mLogFile);
@@ -254,6 +255,11 @@ int RunGTestFunc(int* argc, char** argv) {
   // storage, making it hard to test instrumentation).
   Preferences::SetInt("telemetry.fog.test.activity_limit", -1);
   Preferences::SetInt("telemetry.fog.test.inactivity_limit", -1);
+  // Slow down early "events" pings to make testing easier.
+  Preferences::SetBool("telemetry.fog.test.decelerate_early_events", true);
+  // Prevent idle-daily from firing during tests.
+  Preferences::SetInt("idle.lastDailyNotification",
+                      int32_t(PR_Now() / PR_USEC_PER_SEC));
   const nsCString empty;
   RefPtr<FOG>(FOG::GetSingleton())->InitializeFOG(empty, empty, false);
 

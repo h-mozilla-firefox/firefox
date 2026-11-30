@@ -8,12 +8,12 @@ Transform the repackage signing task into an actual task description.
 import os
 from typing import Optional
 
+from mozilla_taskgraph.util.attributes import copy_attributes_from_dependent_job
 from taskgraph.transforms.base import TransformSequence
 from taskgraph.util.dependencies import get_primary_dependency
 from taskgraph.util.schema import Schema
 
 from gecko_taskgraph.transforms.task import TaskDescriptionSchema
-from gecko_taskgraph.util.attributes import copy_attributes_from_dependent_job
 from gecko_taskgraph.util.scriptworker import get_signing_type_per_platform
 
 
@@ -98,8 +98,7 @@ def make_repackage_signing_description(config, jobs):
         dependencies.update({
             k: v
             for k, v in signing_dependencies.items()
-            if k != "docker-image"
-            and not k.startswith("shippable-l10n-signing-linux64")
+            if k != "docker-image" and not k.startswith("l10n-signing-linux64")
         })
 
         description = (

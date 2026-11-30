@@ -6,6 +6,7 @@
 #include "mozilla/net/HttpBaseChannel.h"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 #include "HttpBaseChannel.h"
@@ -14,43 +15,47 @@
 #include "ReferrerInfo.h"
 #include "mozIRemoteLazyInputStream.h"
 #include "mozIThirdPartyUtil.h"
-#include "mozilla/LoadInfo.h"
 #include "mozilla/AntiTrackingUtils.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/BinarySearch.h"
 #include "mozilla/CompactPair.h"
+#include "mozilla/Components.h"
 #include "mozilla/ConsoleReportCollector.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/InputStreamLengthHelper.h"
+#include "mozilla/LoadInfo.h"
+#include "mozilla/MathAlgorithms.h"
 #include "mozilla/Mutex.h"
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/PermissionManager.h"
-#include "mozilla/Components.h"
+#include "mozilla/RemoteLazyInputStreamChild.h"
 #include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/StaticPrefs_fission.h"
+#include "mozilla/StaticPrefs_javascript.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StaticPrefs_security.h"
-#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/Telemetry.h"
 #include "mozilla/Tokenizer.h"
 #include "mozilla/browser/NimbusFeatures.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
+#include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/FetchPriority.h"
 #include "mozilla/dom/LoadURIOptionsBinding.h"
-#include "mozilla/dom/nsHTTPSOnlyUtils.h"
-#include "mozilla/dom/nsMixedContentBlocker.h"
+#include "mozilla/dom/ParentProcessChannelHandle.h"
 #include "mozilla/dom/Performance.h"
 #include "mozilla/dom/PerformanceStorage.h"
 #include "mozilla/dom/PolicyContainer.h"
 #include "mozilla/dom/ProcessIsolation.h"
 #include "mozilla/dom/RequestBinding.h"
 #include "mozilla/dom/WindowGlobalParent.h"
+#include "mozilla/dom/nsHTTPSOnlyUtils.h"
+#include "mozilla/dom/nsMixedContentBlocker.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
+#include "mozilla/net/ChannelClassifierUtils.h"
 #include "mozilla/net/OpaqueResponseUtils.h"
-#include "mozilla/net/UrlClassifierCommon.h"
-#include "mozilla/net/UrlClassifierFeatureFactory.h"
-#include "mozilla/StaticPrefs_javascript.h"
+#include "mozilla/net/SFV.h"
 #include "nsBufferedStreams.h"
 #include "nsCOMPtr.h"
 #include "nsCRT.h"
@@ -61,8 +66,8 @@
 #include "nsEscape.h"
 #include "nsGlobalWindowInner.h"
 #include "nsGlobalWindowOuter.h"
-#include "nsHttpChannel.h"
 #include "nsHTTPCompressConv.h"
+#include "nsHttpChannel.h"
 #include "nsHttpHandler.h"
 #include "nsICacheInfoChannel.h"
 #include "nsICachingChannel.h"
@@ -70,16 +75,16 @@
 #include "nsIConsoleService.h"
 #include "nsIContentPolicy.h"
 #include "nsICookieService.h"
+#include "nsIDNSService.h"
 #include "nsIDOMWindowUtils.h"
 #include "nsIDocShell.h"
-#include "nsIDNSService.h"
 #include "nsIEncodedChannel.h"
 #include "nsIHttpHeaderVisitor.h"
-#include "nsILoadGroupChild.h"
 #include "nsIMIMEInputStream.h"
 #include "nsIMultiplexInputStream.h"
 #include "nsIMutableArray.h"
 #include "nsINetworkInterceptController.h"
+#include "nsIOService.h"
 #include "nsIObserverService.h"
 #include "nsIPrincipal.h"
 #include "nsIProtocolProxyService.h"
@@ -97,6 +102,7 @@
 #include "nsNetUtil.h"
 #include "nsPIDOMWindow.h"
 #include "nsProxyRelease.h"
+#include "nsQueryObject.h"
 #include "nsReadableUtils.h"
 #include "nsRedirectHistoryEntry.h"
 #include "nsServerTiming.h"
@@ -105,10 +111,6 @@
 #include "nsString.h"
 #include "nsThreadUtils.h"
 #include "nsURLHelper.h"
-#include "mozilla/RemoteLazyInputStreamChild.h"
-#include "mozilla/net/SFV.h"
-#include "mozilla/dom/ContentChild.h"
-#include "nsQueryObject.h"
 
 using mozilla::dom::ForceMediaDocument;
 using mozilla::dom::RequestMode;
@@ -227,6 +229,7 @@ HttpBaseChannel::HttpBaseChannel()
   StoreAllowAltSvc(true);
   StoreResponseTimeoutEnabled(true);
   StoreAllRedirectsSameOrigin(true);
+  StoreAllRedirectsSameOriginIgnoringInternal(true);
   StoreAllRedirectsPassTimingAllowCheck(true);
   StoreUpgradableToSecure(true);
   StoreIsUserAgentHeaderModified(false);
@@ -394,6 +397,9 @@ nsresult HttpBaseChannel::Init(nsIURI* aURI, uint32_t aCaps,
 
   RefPtr<mozilla::dom::BrowsingContext> browsingContext;
   mLoadInfo->GetBrowsingContext(getter_AddRefs(browsingContext));
+  if (!browsingContext) {
+    mLoadInfo->GetAssociatedBrowsingContext(getter_AddRefs(browsingContext));
+  }
 
   const nsCString& languageOverride =
       browsingContext ? browsingContext->Top()->GetLanguageOverride()
@@ -536,15 +542,14 @@ HttpBaseChannel::SetDocshellUserAgentOverride() {
     return NS_OK;
   }
 
-  nsAutoString customUserAgent;
+  nsAutoCString customUserAgent;
   bc->GetCustomUserAgent(customUserAgent);
   if (customUserAgent.IsEmpty() || customUserAgent.IsVoid()) {
     return NS_OK;
   }
 
-  NS_ConvertUTF16toUTF8 utf8CustomUserAgent(customUserAgent);
   nsresult rv = SetRequestHeaderInternal(
-      "User-Agent"_ns, utf8CustomUserAgent, false,
+      "User-Agent"_ns, customUserAgent, false,
       nsHttpHeaderArray::eVarietyRequestEnforceDefault);
   if (NS_FAILED(rv)) {
     return rv;
@@ -765,7 +770,7 @@ NS_IMETHODIMP
 HttpBaseChannel::SetContentDispositionFilename(
     const nsAString& aContentDispositionFilename) {
   mContentDispositionFilename =
-      MakeUnique<nsString>(aContentDispositionFilename);
+      std::make_unique<nsString>(aContentDispositionFilename);
 
   // For safety reasons ensure the filename doesn't contain null characters and
   // replace them with underscores. We may later pass the extension to system
@@ -838,6 +843,26 @@ HttpBaseChannel::Open(nsIInputStream** aStream) {
   return NS_ImplementChannelOpen(this, aStream);
 }
 
+NS_IMETHODIMP
+HttpBaseChannel::GetParentProcessChannelHandle(
+    mozilla::dom::ParentProcessChannelHandle** aValue) {
+  *aValue = do_AddRef(mParentProcessChannelHandle).take();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+HttpBaseChannel::SetParentProcessChannelHandle(
+    mozilla::dom::ParentProcessChannelHandle* aValue) {
+  if (XRE_IsParentProcess()) {
+    MOZ_ASSERT_UNREACHABLE(
+        "SetParentProcessChannelHandle in the parent process would leak");
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+
+  mParentProcessChannelHandle = aValue;
+  return NS_OK;
+}
+
 //-----------------------------------------------------------------------------
 // HttpBaseChannel::nsIUploadChannel
 //-----------------------------------------------------------------------------
@@ -862,7 +887,6 @@ HttpBaseChannel::SetUploadStream(nsIInputStream* stream,
 
   if (stream) {
     nsAutoCString method;
-    bool hasHeaders = false;
 
     // This method and ExplicitSetUploadStream mean different things by "empty
     // content type string".  This method means "no header", but
@@ -885,10 +909,8 @@ HttpBaseChannel::SetUploadStream(nsIInputStream* stream,
         mimeStream->VisitHeaders(visitor);
 
         return ExplicitSetUploadStream(stream, contentType, contentLength,
-                                       method, hasHeaders);
+                                       method);
       }
-
-      hasHeaders = true;
     } else {
       method = "PUT"_ns;
 
@@ -896,13 +918,11 @@ HttpBaseChannel::SetUploadStream(nsIInputStream* stream,
           NS_FAILED(CallQueryInterface(stream, getter_AddRefs(mimeStream))),
           "nsIMIMEInputStream should not be set with an explicit content type");
     }
-    return ExplicitSetUploadStream(stream, contentType, contentLength, method,
-                                   hasHeaders);
+    return ExplicitSetUploadStream(stream, contentType, contentLength, method);
   }
 
   // if stream is null, ExplicitSetUploadStream returns error.
   // So we need special case for GET method.
-  StoreUploadStreamHasHeaders(false);
   SetRequestMethod("GET"_ns);  // revert to GET request
   mUploadStream = nullptr;
   return NS_OK;
@@ -970,6 +990,19 @@ static nsresult NormalizeUploadStream(nsIInputStream* aUploadStream,
   *aReplacementStream = nullptr;
   *aReadyPromise = nullptr;
 
+  // If the stream is cloneable, seekable and non-async, we can allow it.  It
+  // must be cloneable, as nsHttpTransaction reads a clone of it rather than the
+  // channel's own stream, and seekable, so that the channel can rewind it for a
+  // 307/308 redirect or an auth retry.  Async input streams can cause issues,
+  // as various consumers of input streams expect the payload to be synchronous
+  // and `Available()` to be the length of the stream, which is not true for
+  // asynchronous streams.
+  nsCOMPtr<nsIAsyncInputStream> async = do_QueryInterface(aUploadStream);
+  nsCOMPtr<nsISeekableStream> seekable = do_QueryInterface(aUploadStream);
+  if (NS_InputStreamIsCloneable(aUploadStream) && seekable && !async) {
+    return NS_OK;
+  }
+
   // Unwrap RemoteLazyInputStream and normalize the contents as we're in the
   // parent process.
   if (nsCOMPtr<mozIRemoteLazyInputStream> lazyStream =
@@ -1030,12 +1063,16 @@ static nsresult NormalizeUploadStream(nsIInputStream* aUploadStream,
       nsresult rv = NormalizeUploadStream(data, getter_AddRefs(replacement),
                                           aReadyPromise);
       NS_ENSURE_SUCCESS(rv, rv);
-      if (replacement) {
-        // This buffer size should be kept in sync with HTMLFormSubmission.
-        rv = NS_NewBufferedInputStream(aReplacementStream, replacement.forget(),
-                                       8192);
-        NS_ENSURE_SUCCESS(rv, rv);
+      // The wrapped stream is usable as-is, so this one only refuses to clone
+      // because it has been read from, and rebuilding it would lose the data
+      // it has buffered.
+      if (!replacement) {
+        return NS_ERROR_INVALID_ARG;
       }
+      // This buffer size should be kept in sync with HTMLFormSubmission.
+      rv = NS_NewBufferedInputStream(aReplacementStream, replacement.forget(),
+                                     8192);
+      NS_ENSURE_SUCCESS(rv, rv);
       return NS_OK;
     }
   }
@@ -1069,20 +1106,24 @@ static nsresult NormalizeUploadStream(nsIInputStream* aUploadStream,
       }
     }
 
-    // If any of the inner streams needed to be replaced, replace the entire
-    // nsIMultiplexInputStream.
-    if (replace) {
-      nsresult rv;
-      nsCOMPtr<nsIMultiplexInputStream> replacement =
-          do_CreateInstance("@mozilla.org/io/multiplex-input-stream;1", &rv);
-      NS_ENSURE_SUCCESS(rv, rv);
-      for (auto& stream : streams) {
-        rv = replacement->AppendStream(stream);
-        NS_ENSURE_SUCCESS(rv, rv);
-      }
-
-      MOZ_ALWAYS_SUCCEEDS(CallQueryInterface(replacement, aReplacementStream));
+    // Every inner stream is usable as-is, so the multiplex stream only refuses
+    // to clone because it has been read from.
+    if (!replace) {
+      return NS_ERROR_INVALID_ARG;
     }
+
+    // An inner stream needed to be replaced, so replace the entire
+    // nsIMultiplexInputStream.
+    nsresult rv;
+    nsCOMPtr<nsIMultiplexInputStream> replacement =
+        do_CreateInstance("@mozilla.org/io/multiplex-input-stream;1", &rv);
+    NS_ENSURE_SUCCESS(rv, rv);
+    for (auto& stream : streams) {
+      rv = replacement->AppendStream(stream);
+      NS_ENSURE_SUCCESS(rv, rv);
+    }
+
+    MOZ_ALWAYS_SUCCEEDS(CallQueryInterface(replacement, aReplacementStream));
 
     // Wait for all inner promises to settle before resolving the final promise.
     if (!promises.IsEmpty()) {
@@ -1107,24 +1148,28 @@ static nsresult NormalizeUploadStream(nsIInputStream* aUploadStream,
     return NS_OK;
   }
 
-  // If the stream is cloneable, seekable and non-async, we can allow it.  Async
-  // input streams can cause issues, as various consumers of input streams
-  // expect the payload to be synchronous and `Available()` to be the length of
-  // the stream, which is not true for asynchronous streams.
-  nsCOMPtr<nsIAsyncInputStream> async = do_QueryInterface(aUploadStream);
-  nsCOMPtr<nsISeekableStream> seekable = do_QueryInterface(aUploadStream);
-  if (NS_InputStreamIsCloneable(aUploadStream) && seekable && !async) {
-    return NS_OK;
-  }
-
   // Asynchronously copy our non-normalized stream into a StorageStream so that
   // it is seekable, cloneable, and synchronous once the copy completes.
 
   NS_WARNING("Upload Stream is being copied into StorageStream");
 
+  // nsStorageStream requires a power-of-two segment size.
+  static constexpr uint32_t kMinCopySegmentSize = 4 * 1024;
+  static constexpr uint32_t kMaxCopySegmentSize = 1u << 31;
+  const uint32_t maxCopySegmentSize = RoundUpPow2(
+      std::clamp(StaticPrefs::network_http_upload_copy_max_segment_size(),
+                 kMinCopySegmentSize, kMaxCopySegmentSize));
+  uint32_t segmentSize = maxCopySegmentSize;
+  int64_t length;
+  if (InputStreamLengthHelper::GetSyncLength(aUploadStream, &length) &&
+      length >= 0) {
+    segmentSize = RoundUpPow2(
+        std::clamp<int64_t>(length, kMinCopySegmentSize, maxCopySegmentSize));
+  }
+
   nsCOMPtr<nsIStorageStream> storageStream;
-  nsresult rv =
-      NS_NewStorageStream(4096, UINT32_MAX, getter_AddRefs(storageStream));
+  nsresult rv = NS_NewStorageStream(segmentSize, UINT32_MAX,
+                                    getter_AddRefs(storageStream));
   NS_ENSURE_SUCCESS(rv, rv);
 
   nsCOMPtr<nsIOutputStream> sink;
@@ -1141,7 +1186,7 @@ static nsresult NormalizeUploadStream(nsIInputStream* aUploadStream,
   if (!NS_InputStreamIsBuffered(aUploadStream)) {
     nsCOMPtr<nsIInputStream> bufferedSource;
     rv = NS_NewBufferedInputStream(getter_AddRefs(bufferedSource),
-                                   source.forget(), 4096);
+                                   source.forget(), segmentSize);
     NS_ENSURE_SUCCESS(rv, rv);
     source = bufferedSource.forget();
   }
@@ -1150,8 +1195,9 @@ static nsresult NormalizeUploadStream(nsIInputStream* aUploadStream,
   nsCOMPtr<nsIEventTarget> target =
       do_GetService(NS_STREAMTRANSPORTSERVICE_CONTRACTID);
   RefPtr<GenericPromise::Private> ready = new GenericPromise::Private(__func__);
-  rv = NS_AsyncCopy(source, sink, target, NS_ASYNCCOPY_VIA_READSEGMENTS, 4096,
-                    NormalizeCopyComplete, do_AddRef(ready).take());
+  rv =
+      NS_AsyncCopy(source, sink, target, NS_ASYNCCOPY_VIA_READSEGMENTS,
+                   segmentSize, NormalizeCopyComplete, do_AddRef(ready).take());
   if (NS_WARN_IF(NS_FAILED(rv))) {
     ready.get()->Release();
     return rv;
@@ -1180,6 +1226,13 @@ HttpBaseChannel::CloneUploadStream(int64_t* aContentLength,
     return NS_OK;
   }
 
+  // Teeing an async pipe would buffer an upload of unbounded size in memory,
+  // so report no clone.
+  if (LoadUploadStreamIsStreaming()) {
+    *aContentLength = -1;
+    return NS_OK;
+  }
+
   nsCOMPtr<nsIInputStream> clonedStream;
   nsresult rv =
       NS_CloneInputStream(mUploadStream, getter_AddRefs(clonedStream));
@@ -1199,23 +1252,14 @@ NS_IMETHODIMP
 HttpBaseChannel::ExplicitSetUploadStream(nsIInputStream* aStream,
                                          const nsACString& aContentType,
                                          int64_t aContentLength,
-                                         const nsACString& aMethod,
-                                         bool aStreamHasHeaders) {
+                                         const nsACString& aMethod) {
   // Ensure stream is set and method is valid
   NS_ENSURE_TRUE(aStream, NS_ERROR_FAILURE);
-
-  {
-    DebugOnly<nsCOMPtr<nsIMIMEInputStream>> mimeStream;
-    MOZ_ASSERT(
-        !aStreamHasHeaders || NS_FAILED(CallQueryInterface(
-                                  aStream, getter_AddRefs(mimeStream.value))),
-        "nsIMIMEInputStream should not include headers");
-  }
 
   nsresult rv = SetRequestMethod(aMethod);
   NS_ENSURE_SUCCESS(rv, rv);
 
-  if (!aStreamHasHeaders && !aContentType.IsVoid()) {
+  if (!aContentType.IsVoid()) {
     if (aContentType.IsEmpty()) {
       SetEmptyRequestHeader("Content-Type"_ns);
     } else {
@@ -1223,9 +1267,7 @@ HttpBaseChannel::ExplicitSetUploadStream(nsIInputStream* aStream,
     }
   }
 
-  StoreUploadStreamHasHeaders(aStreamHasHeaders);
-
-  return InternalSetUploadStream(aStream, aContentLength, !aStreamHasHeaders);
+  return InternalSetUploadStream(aStream, aContentLength, true);
 }
 
 nsresult HttpBaseChannel::InternalSetUploadStream(
@@ -1249,6 +1291,27 @@ nsresult HttpBaseChannel::InternalSetUploadStream(
 
     mUploadStream = aUploadStream;
     ExplicitSetUploadStreamLength(aContentLength, aSetContentLengthHeader);
+    return NS_OK;
+  }
+
+  // For streaming uploads (JS ReadableStream body), the stream is an async
+  // pipe fed by FetchStreamReader. It cannot be normalized (buffered into a
+  // StorageStream) because it's consumed incrementally. Skip normalization
+  // entirely and use the pipe as-is.
+  if (LoadUploadStreamIsStreaming()) {
+    // A seekable streaming body, such as a Blob's stream, can be rewound here
+    // for a redirect or auth retry, so nsHttpTransaction must be able to read
+    // a clone of it.
+    nsCOMPtr<nsISeekableStream> seekable = do_QueryInterface(aUploadStream);
+    if (XRE_IsParentProcess() && seekable &&
+        !NS_InputStreamIsCloneable(aUploadStream)) {
+      return NS_ERROR_INVALID_ARG;
+    }
+
+    mUploadStream = aUploadStream;
+    // mReqContentLength stays 0: the length genuinely is not known yet.
+    // nsHttpTransaction::Init consults RequestBodyIsStreaming() so that it
+    // does not mistake that for "no body".
     return NS_OK;
   }
 
@@ -1326,14 +1389,6 @@ void HttpBaseChannel::ExplicitSetUploadStreamLength(
   nsAutoCString contentLengthStr;
   contentLengthStr.AppendInt(aContentLength);
   SetRequestHeader(header, contentLengthStr, false);
-}
-
-NS_IMETHODIMP
-HttpBaseChannel::GetUploadStreamHasHeaders(bool* hasHeaders) {
-  NS_ENSURE_ARG(hasHeaders);
-
-  *hasHeaders = LoadUploadStreamHasHeaders();
-  return NS_OK;
 }
 
 bool HttpBaseChannel::MaybeWaitForUploadStreamNormalization(
@@ -1846,7 +1901,7 @@ NS_IMETHODIMP
 HttpBaseChannel::IsThirdPartyTrackingResource(bool* aIsTrackingResource) {
   MOZ_ASSERT(
       !(mFirstPartyClassificationFlags && mThirdPartyClassificationFlags));
-  *aIsTrackingResource = UrlClassifierCommon::IsTrackingClassificationFlag(
+  *aIsTrackingResource = ChannelClassifierUtils::IsTrackingClassificationFlag(
       mThirdPartyClassificationFlags,
       mLoadInfo->GetOriginAttributes().IsPrivateBrowsing());
   return NS_OK;
@@ -1858,7 +1913,7 @@ HttpBaseChannel::IsThirdPartySocialTrackingResource(
   MOZ_ASSERT(!mFirstPartyClassificationFlags ||
              !mThirdPartyClassificationFlags);
   *aIsThirdPartySocialTrackingResource =
-      UrlClassifierCommon::IsSocialTrackingClassificationFlag(
+      ChannelClassifierUtils::IsSocialTrackingClassificationFlag(
           mThirdPartyClassificationFlags);
   return NS_OK;
 }
@@ -1985,12 +2040,6 @@ nsresult HttpBaseChannel::SetReferrerInfoInternal(
     return NS_ERROR_NOT_INITIALIZED;
   }
 
-  if (aClone) {
-    // Record the telemetry once we set the referrer info to the channel
-    // successfully.
-    referrerInfo->RecordTelemetry(this);
-  }
-
   if (aCompute) {
     rv = referrerInfo->ComputeReferrer(this);
     if (NS_WARN_IF(NS_FAILED(rv))) {
@@ -2075,7 +2124,7 @@ nsresult HttpBaseChannel::SetRequestHeaderInternal(
     StoreIsUserAgentHeaderModified(true);
   }
 
-  return mRequestHead.SetHeader(aHeader, flatValue, aMerge);
+  return mRequestHead.SetHeader(aHeader, flatValue, aMerge, aVariety);
 }
 
 NS_IMETHODIMP
@@ -2209,6 +2258,12 @@ HttpBaseChannel::GetAllowSTS(bool* value) {
 
 NS_IMETHODIMP
 HttpBaseChannel::SetAllowSTS(bool value) {
+  // This controls whether the parent process honors HSTS for this channel, so
+  // it must not be settable from a content process.
+  if (!XRE_IsParentProcess()) {
+    MOZ_ASSERT(value == true, "allowSTS = false is parent process only");
+    return NS_OK;
+  }
   ENSURE_CALLED_BEFORE_CONNECT();
   StoreAllowSTS(value);
   return NS_OK;
@@ -2360,7 +2415,7 @@ HttpBaseChannel::RedirectTo(nsIURI* targetURI) {
   // We may want to rewrite origin allowance, hence we need an
   // artificial response head.
   if (!mResponseHead) {
-    mResponseHead.reset(new nsHttpResponseHead());
+    mResponseHead = std::make_unique<nsHttpResponseHead>();
   }
   return NS_OK;
 }
@@ -2458,7 +2513,7 @@ HttpBaseChannel::GetProtocolVersion(nsACString& aProtocolVersion) {
         NS_SUCCEEDED(mSecurityInfo->GetNegotiatedNPN(protocol)) &&
         !protocol.IsEmpty()) {
       // The negotiated protocol was not empty so we can use it.
-      aProtocolVersion = protocol;
+      aProtocolVersion = std::move(protocol);
       return NS_OK;
     }
   }
@@ -3305,6 +3360,14 @@ void WarnWrongMIMEOfScript(HttpBaseChannel* aChannel, nsIURI* aURI,
     return;
   }
 
+  // Worklets check the MIME type against the module type themselves, and
+  // report any mismatch as an error.
+  nsContentPolicyType internalType = aLoadInfo->InternalContentPolicyType();
+  if (internalType == nsIContentPolicy::TYPE_INTERNAL_AUDIOWORKLET ||
+      internalType == nsIContentPolicy::TYPE_INTERNAL_PAINTWORKLET) {
+    return;
+  }
+
   bool succeeded;
   MOZ_ALWAYS_SUCCEEDS(aChannel->GetRequestSucceeded(&succeeded));
   if (!succeeded) {
@@ -3356,13 +3419,22 @@ bool HttpBaseChannel::ShouldFilterOpaqueResponse(
     OpaqueResponseFilterFetch aFilterType) const {
   MOZ_ASSERT(ShouldBlockOpaqueResponse());
 
-  if (!mLoadInfo || ConfiguredFilterFetchResponseBehaviour() != aFilterType) {
+  if (!mLoadInfo) {
+    return false;
+  }
+
+  auto contentPolicy = mLoadInfo->InternalContentPolicyType();
+  if (contentPolicy == nsIContentPolicy::TYPE_PING) {
+    return true;
+  }
+
+  if (ConfiguredFilterFetchResponseBehaviour() != aFilterType) {
     return false;
   }
 
   // We should filter a response in the parent if it is opaque and is the result
   // of a fetch() function from the Fetch specification.
-  return mLoadInfo->InternalContentPolicyType() == nsIContentPolicy::TYPE_FETCH;
+  return contentPolicy == nsIContentPolicy::TYPE_FETCH;
 }
 
 bool HttpBaseChannel::ShouldBlockOpaqueResponse() const {
@@ -3419,12 +3491,6 @@ bool HttpBaseChannel::ShouldBlockOpaqueResponse() const {
     return false;
   }
 
-  // Ignore the request from object or embed elements
-  if (mLoadInfo->GetIsFromObjectOrEmbed()) {
-    LOGORB("No block: Request From <object> or <embed>");
-    return false;
-  }
-
   // Exclude no_cors System XHR
   if (extContentPolicyType == ExtContentPolicy::TYPE_XMLHTTPREQUEST) {
     if (securityMode ==
@@ -3447,13 +3513,6 @@ bool HttpBaseChannel::ShouldBlockOpaqueResponse() const {
   uint32_t httpsOnlyStatus = mLoadInfo->GetHttpsOnlyStatus();
   if (httpsOnlyStatus & nsILoadInfo::HTTPS_ONLY_BYPASS_ORB) {
     LOGORB("No block: HTTPS_ONLY_BYPASS_ORB");
-    return false;
-  }
-
-  bool isInDevToolsContext;
-  mLoadInfo->GetIsInDevToolsContext(&isInDevToolsContext);
-  if (isInDevToolsContext) {
-    LOGORB("No block: Request created by devtools");
     return false;
   }
 
@@ -3501,6 +3560,37 @@ OpaqueResponse HttpBaseChannel::BlockOrFilterOpaqueResponse(
   return OpaqueResponse::Block;
 }
 
+dom::NoCorsMediaRequestState HttpBaseChannel::NoCorsMediaRequestState() {
+  MOZ_ASSERT(XRE_IsParentProcess());
+
+  if (!mLoadInfo->GetIsMediaRequest()) {
+    return dom::NoCorsMediaRequestState::NotAvailable;
+  }
+
+  RefPtr<dom::WindowGlobalParent> wgp =
+      dom::WindowGlobalParent::GetByInnerWindowId(
+          mLoadInfo->GetInnerWindowID());
+  if (!wgp || wgp->IsDiscarded()) {
+    return dom::NoCorsMediaRequestState::NotAvailable;
+  }
+
+  return wgp->NoCorsMediaRequestState(mURI);
+}
+
+void HttpBaseChannel::RecordSubsequentNoCorsRequestState() {
+  MOZ_ASSERT(XRE_IsParentProcess());
+  MOZ_ASSERT(mLoadInfo->GetIsMediaRequest());
+
+  RefPtr<dom::WindowGlobalParent> wgp =
+      dom::WindowGlobalParent::GetByInnerWindowId(
+          mLoadInfo->GetInnerWindowID());
+  if (!wgp || wgp->IsDiscarded()) {
+    return;
+  }
+
+  wgp->RecordSubsequentNoCorsRequestState(mURI);
+}
+
 // The specification for ORB is currently being written:
 // https://whatpr.org/fetch/1442.html#orb-algorithm
 // The `opaque-response-safelist check` is implemented in:
@@ -3517,12 +3607,11 @@ HttpBaseChannel::PerformOpaqueResponseSafelistCheckBeforeSniff() {
     return OpaqueResponse::Allow;
   }
 
-  // Regardless of if ORB is enabled or not, we check if we should filter the
-  // response in the parent. This way data won't reach a content process that
-  // will create a filtered `Response` object. This is enabled when
-  // 'browser.opaqueResponseBlocking.filterFetchResponse' is
-  // `OpaqueResponseFilterFetch::All`.
-  // See https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
+  // Filter opaque ping responses in the parent regardless of prefs, and opaque
+  // fetch responses when 'browser.opaqueResponseBlocking.filterFetchResponse'
+  // is `OpaqueResponseFilterFetch::All`, so their bodies don't reach content
+  // processes. See
+  // https://fetch.spec.whatwg.org/#concept-filtered-response-opaque
   if (ShouldFilterOpaqueResponse(OpaqueResponseFilterFetch::All)) {
     mListener = new OpaqueResponseFilter(mListener);
 
@@ -3599,14 +3688,8 @@ HttpBaseChannel::PerformOpaqueResponseSafelistCheckBeforeSniff() {
   // Step 4
   // If it's a media subsequent request, we assume that it will only be made
   // after a successful initial request.
-  bool isMediaRequest;
-  mLoadInfo->GetIsMediaRequest(&isMediaRequest);
-  if (isMediaRequest) {
-    bool isMediaInitialRequest;
-    mLoadInfo->GetIsMediaInitialRequest(&isMediaInitialRequest);
-    if (!isMediaInitialRequest) {
-      return OpaqueResponse::Allow;
-    }
+  if (NoCorsMediaRequestState() == dom::NoCorsMediaRequestState::Subsequent) {
+    return OpaqueResponse::Allow;
   }
 
   // Step 5
@@ -3667,9 +3750,7 @@ OpaqueResponse HttpBaseChannel::PerformOpaqueResponseSafelistCheckAfterSniff(
   MOZ_ASSERT(mCachedOpaqueResponseBlockingPref);
 
   // Step 9
-  bool isMediaRequest;
-  mLoadInfo->GetIsMediaRequest(&isMediaRequest);
-  if (isMediaRequest) {
+  if (NoCorsMediaRequestState() != dom::NoCorsMediaRequestState::NotAvailable) {
     return BlockOrFilterOpaqueResponse(
         mORB, u"after sniff: media request"_ns,
         OpaqueResponseBlockedTelemetryReason::eAfterSniffMedia,
@@ -3723,7 +3804,7 @@ void HttpBaseChannel::BlockOpaqueResponseAfterSniff(
   MOZ_DIAGNOSTIC_ASSERT(mORB);
   LogORBError(aReason, aTelemetryReason);
   RefPtr<OpaqueResponseBlocker> orb(mORB);
-  orb->BlockResponse(this, NS_BINDING_ABORTED);
+  orb->BlockResponse(this, NS_ERROR_DOM_NETWORK_ERR);
 }
 
 void HttpBaseChannel::AllowOpaqueResponseAfterSniff() {
@@ -3748,8 +3829,8 @@ void HttpBaseChannel::SetChannelBlockedByOpaqueResponse() {
   }
 }
 
-NS_IMETHODIMP
-HttpBaseChannel::SetCookieHeaders(const nsTArray<nsCString>& aCookieHeaders) {
+nsresult HttpBaseChannel::SetCookieHeaders(
+    const nsTArray<nsCString>& aCookieHeaders) {
   if (mLoadFlags & LOAD_ANONYMOUS) return NS_OK;
 
   // The loadGroup of the channel in the parent process could be null in the
@@ -3965,6 +4046,13 @@ HttpBaseChannel::HTTPUpgrade(const nsACString& aProtocolName,
   NS_ENSURE_ARG(!aProtocolName.IsEmpty());
   NS_ENSURE_ARG_POINTER(aListener);
 
+  // The protocol name is emitted verbatim into the Upgrade request header, so
+  // reject anything that could inject additional headers or requests (e.g. an
+  // embedded CRLF from a compromised child process).
+  if (!nsHttp::IsReasonableHeaderValue(aProtocolName)) {
+    return NS_ERROR_ILLEGAL_VALUE;
+  }
+
   mUpgradeProtocol = aProtocolName;
   mUpgradeProtocolCallback = aListener;
   return NS_OK;
@@ -4118,13 +4206,6 @@ HttpBaseChannel::GetTrrSkipReason(nsITRRSkipReason::value* aTrrSkipReason) {
 }
 
 NS_IMETHODIMP
-HttpBaseChannel::GetIsLoadedBySocketProcess(bool* aResult) {
-  NS_ENSURE_ARG_POINTER(aResult);
-  *aResult = LoadLoadedBySocketProcess();
-  return NS_OK;
-}
-
-NS_IMETHODIMP
 HttpBaseChannel::GetTlsFlags(uint32_t* aTlsFlags) {
   NS_ENSURE_ARG_POINTER(aTlsFlags);
 
@@ -4135,16 +4216,6 @@ HttpBaseChannel::GetTlsFlags(uint32_t* aTlsFlags) {
 NS_IMETHODIMP
 HttpBaseChannel::SetTlsFlags(uint32_t aTlsFlags) {
   mTlsFlags = aTlsFlags;
-  return NS_OK;
-}
-
-NS_IMETHODIMP
-HttpBaseChannel::GetApiRedirectToURI(nsIURI** aResult) {
-  if (!mAPIRedirectTo) {
-    return NS_ERROR_NOT_AVAILABLE;
-  }
-  NS_ENSURE_ARG_POINTER(aResult);
-  *aResult = do_AddRef(mAPIRedirectTo->first()).take();
   return NS_OK;
 }
 
@@ -4386,7 +4457,7 @@ HttpBaseChannel::GetEntityID(nsACString& aEntityID) {
   entityID.Append(lastmod);
   // NOTE: Appending lastmod as the last part avoids having to escape it
 
-  aEntityID = entityID;
+  aEntityID = std::move(entityID);
 
   return NS_OK;
 }
@@ -4445,6 +4516,27 @@ void HttpBaseChannel::ClearConsoleReports() {
 
 bool HttpBaseChannel::IsNavigation() {
   return LoadForceMainDocumentChannel() || (mLoadFlags & LOAD_DOCUMENT_URI);
+}
+
+nsIPrincipal* HttpBaseChannel::GetAltDataBindingPrincipal() {
+  if (!mLoadInfo) {
+    return nullptr;
+  }
+
+  nsIPrincipal* principal = mLoadInfo->GetLoadingPrincipal();
+  if (!principal) {
+    principal = mLoadInfo->TriggeringPrincipal();
+  }
+  return principal;
+}
+
+nsresult HttpBaseChannel::GetAltDataBindingOrigin(nsACString& aOrigin) {
+  aOrigin.Truncate();
+  nsIPrincipal* principal = GetAltDataBindingPrincipal();
+  if (!principal) {
+    return NS_ERROR_FAILURE;
+  }
+  return principal->GetOrigin(aOrigin);
 }
 
 bool HttpBaseChannel::BypassServiceWorker() const {
@@ -4568,7 +4660,7 @@ already_AddRefed<nsILoadInfo> HttpBaseChannel::CloneLoadInfoForRedirect(
         this, getter_AddRefs(redirectPrincipal));
     nsCOMPtr<nsIPrincipal> nullPrincipalToInherit =
         NullPrincipal::CreateWithInheritedAttributes(redirectPrincipal);
-    newLoadInfo->SetPrincipalToInherit(nullPrincipalToInherit);
+    newLoadInfo->SetTrustedPrincipalToInherit(nullPrincipalToInherit);
   }
 
   bool isTopLevelDoc = newLoadInfo->GetExternalContentPolicyType() ==
@@ -4578,26 +4670,27 @@ already_AddRefed<nsILoadInfo> HttpBaseChannel::CloneLoadInfoForRedirect(
     // re-compute the origin attributes of the loadInfo if it's top-level load.
     nsCOMPtr<nsILoadContext> loadContext;
     NS_QueryNotificationCallbacks(this, loadContext);
-    OriginAttributes docShellAttrs;
+    OriginAttributes attrs;
     if (loadContext) {
-      loadContext->GetOriginAttributes(docShellAttrs);
+      loadContext->GetOriginAttributes(attrs);
     }
 
-    OriginAttributes attrs = newLoadInfo->GetOriginAttributes();
+    OriginAttributes channelAttrs = newLoadInfo->GetOriginAttributes();
+
+    // Preserve the container from the channel attributes, as it could
+    // legitimately differ from the loadContext.
+    attrs.mUserContextId = channelAttrs.mUserContextId;
 
     MOZ_ASSERT(
-        docShellAttrs.mUserContextId == attrs.mUserContextId,
-        "docshell and necko should have the same userContextId attribute.");
-    MOZ_ASSERT(
-        docShellAttrs.mPrivateBrowsingId == attrs.mPrivateBrowsingId,
+        attrs.mPrivateBrowsingId == channelAttrs.mPrivateBrowsingId,
         "docshell and necko should have the same privateBrowsingId attribute.");
-    MOZ_ASSERT(docShellAttrs.mGeckoViewSessionContextId ==
-                   attrs.mGeckoViewSessionContextId,
+    MOZ_ASSERT(attrs.mGeckoViewSessionContextId ==
+                   channelAttrs.mGeckoViewSessionContextId,
                "docshell and necko should have the same "
                "geckoViewSessionContextId attribute");
 
-    attrs = std::move(docShellAttrs);
     attrs.SetFirstPartyDomain(true, aNewURI);
+
     newLoadInfo->SetOriginAttributes(attrs);
 
     // re-compute the upgrade insecure requests bit for document navigations
@@ -4932,6 +5025,8 @@ HttpBaseChannel::CloneReplacementChannelConfig(bool aPreserveMethod,
     config.timedChannelInfo->initiatorType() = mInitiatorType;
     config.timedChannelInfo->allRedirectsSameOrigin() =
         LoadAllRedirectsSameOrigin();
+    config.timedChannelInfo->allRedirectsSameOriginIgnoringInternal() =
+        LoadAllRedirectsSameOriginIgnoringInternal();
     config.timedChannelInfo->allRedirectsPassTimingAllowCheck() =
         LoadAllRedirectsPassTimingAllowCheck();
     // Execute the timing allow check to determine whether
@@ -4980,7 +5075,7 @@ HttpBaseChannel::CloneReplacementChannelConfig(bool aPreserveMethod,
       config.uploadStream = mUploadStream;
     }
     config.uploadStreamLength = mReqContentLength;
-    config.uploadStreamHasHeaders = LoadUploadStreamHasHeaders();
+    config.uploadStreamIsStreaming = LoadUploadStreamIsStreaming();
 
     nsAutoCString contentType;
     nsresult rv = mRequestHead.GetHeader(nsHttp::Content_Type, contentType);
@@ -5081,6 +5176,8 @@ HttpBaseChannel::CloneReplacementChannelConfig(bool aPreserveMethod,
 
     newTimedChannel->SetAllRedirectsSameOrigin(
         config.timedChannelInfo->allRedirectsSameOrigin());
+    newTimedChannel->SetAllRedirectsSameOriginIgnoringInternal(
+        config.timedChannelInfo->allRedirectsSameOriginIgnoringInternal());
 
     if (config.timedChannelInfo->timingAllowCheckForPrincipal()) {
       newTimedChannel->SetAllRedirectsPassTimingAllowCheck(
@@ -5121,9 +5218,14 @@ HttpBaseChannel::CloneReplacementChannelConfig(bool aPreserveMethod,
       // because ExplicitSetUploadStream treats the former as "no header" and
       // the latter as "header with empty string value".
       const nsACString& method = config.method ? *config.method : VoidCString();
-      uploadChannel2->ExplicitSetUploadStream(config.uploadStream, ctype,
-                                              config.uploadStreamLength, method,
-                                              config.uploadStreamHasHeaders);
+      if (config.uploadStreamIsStreaming) {
+        RefPtr<HttpBaseChannel> baseChan = do_QueryObject(httpChannel);
+        if (baseChan) {
+          baseChan->SetUploadStreamIsStreaming(true);
+        }
+      }
+      uploadChannel2->ExplicitSetUploadStream(
+          config.uploadStream, ctype, config.uploadStreamLength, method);
     } else if (nsCOMPtr<nsIUploadChannel> uploadChannel =
                    do_QueryInterface(httpChannel)) {
       MOZ_ASSERT(false,
@@ -5153,7 +5255,7 @@ HttpBaseChannel::ReplacementChannelConfig::ReplacementChannelConfig(
   timedChannelInfo = aInit.timedChannelInfo();
   uploadStream = aInit.uploadStream();
   uploadStreamLength = aInit.uploadStreamLength();
-  uploadStreamHasHeaders = aInit.uploadStreamHasHeaders();
+  uploadStreamIsStreaming = aInit.uploadStreamIsStreaming();
   contentType = aInit.contentType();
   contentLength = aInit.contentLength();
 }
@@ -5170,7 +5272,7 @@ HttpBaseChannel::ReplacementChannelConfig::Serialize() {
   config.uploadStream() =
       uploadStream ? RemoteLazyInputStream::WrapStream(uploadStream) : nullptr;
   config.uploadStreamLength() = uploadStreamLength;
-  config.uploadStreamHasHeaders() = uploadStreamHasHeaders;
+  config.uploadStreamIsStreaming() = uploadStreamIsStreaming;
   config.contentType() = contentType;
   config.contentLength() = contentLength;
 
@@ -5239,10 +5341,25 @@ nsresult HttpBaseChannel::SetupReplacementChannel(nsIURI* newURI,
     newTimedChannel->SetAllRedirectsSameOrigin(
         config.timedChannelInfo->allRedirectsSameOrigin() &&
         sameOriginWithOriginalUri);
+    // Internal redirects (e.g. a service worker serving a response from a
+    // different URL) are not real cross-origin network hops, so they must not
+    // count as cross-origin for canvas/CSS/media tainting.
+    newTimedChannel->SetAllRedirectsSameOriginIgnoringInternal(
+        config.timedChannelInfo->allRedirectsSameOriginIgnoringInternal() &&
+        (redirectType == ReplacementReason::InternalRedirect ||
+         sameOriginWithOriginalUri));
   }
 
   newChannel->SetLoadGroup(mLoadGroup);
   newChannel->SetNotificationCallbacks(mCallbacks);
+
+  // Console reports that could not be flushed yet, because the document being
+  // loaded does not exist, must follow the load to the redirected channel.
+  nsCOMPtr<nsIConsoleReportCollector> reporter = do_QueryInterface(newChannel);
+  if (reporter) {
+    FlushConsoleReports(reporter);
+  }
+
   // TODO: create tests for cross-origin redirect in bug 1662896.
   if (sameOriginWithOriginalUri) {
     newChannel->SetContentDisposition(mContentDispositionHint);
@@ -5263,7 +5380,6 @@ nsresult HttpBaseChannel::SetupReplacementChannel(nsIURI* newURI,
     }
   }
 
-  // convey the LoadAllowSTS() flags
   rv = httpChannel->SetAllowSTS(LoadAllowSTS());
   MOZ_ASSERT(NS_SUCCEEDED(rv));
 
@@ -5681,6 +5797,22 @@ HttpBaseChannel::SetAllRedirectsSameOrigin(bool aAllRedirectsSameOrigin) {
 }
 
 NS_IMETHODIMP
+HttpBaseChannel::GetAllRedirectsSameOriginIgnoringInternal(
+    bool* aAllRedirectsSameOriginIgnoringInternal) {
+  *aAllRedirectsSameOriginIgnoringInternal =
+      LoadAllRedirectsSameOriginIgnoringInternal();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+HttpBaseChannel::SetAllRedirectsSameOriginIgnoringInternal(
+    bool aAllRedirectsSameOriginIgnoringInternal) {
+  StoreAllRedirectsSameOriginIgnoringInternal(
+      aAllRedirectsSameOriginIgnoringInternal);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 HttpBaseChannel::GetAllRedirectsPassTimingAllowCheck(bool* aPassesCheck) {
   *aPassesCheck = LoadAllRedirectsPassTimingAllowCheck();
   return NS_OK;
@@ -6072,6 +6204,14 @@ IMPL_TIMING_ATTR(TransactionPending)
 
 #undef IMPL_TIMING_ATTR
 
+void HttpBaseChannel::MaybeReportTimingDataForRedirect(
+    nsISupports* aNewChannel) {
+  nsCOMPtr<nsITimedChannel> newTimedChannel = do_QueryInterface(aNewChannel);
+  if (!newTimedChannel) {
+    MaybeReportTimingData();
+  }
+}
+
 void HttpBaseChannel::MaybeReportTimingData() {
   // There is no point in continuing, since the performance object in the parent
   // isn't the same as the one in the child which will be reporting resource
@@ -6200,13 +6340,12 @@ bool HttpBaseChannel::EnsureRequestContextID() {
   // Find the loadgroup at the end of the chain in order
   // to make sure all channels derived from the load group
   // use the same connection scope.
-  nsCOMPtr<nsILoadGroupChild> childLoadGroup = do_QueryInterface(mLoadGroup);
-  if (!childLoadGroup) {
+  if (!mLoadGroup) {
     return false;
   }
 
   nsCOMPtr<nsILoadGroup> rootLoadGroup;
-  childLoadGroup->GetRootLoadGroup(getter_AddRefs(rootLoadGroup));
+  mLoadGroup->GetRootLoadGroup(getter_AddRefs(rootLoadGroup));
   if (!rootLoadGroup) {
     return false;
   }
@@ -6483,8 +6622,7 @@ HttpBaseChannel::GetNativeServerTiming(
 
 NS_IMETHODIMP
 HttpBaseChannel::CancelByURLClassifier(nsresult aErrorCode) {
-  MOZ_ASSERT(
-      UrlClassifierFeatureFactory::IsClassifierBlockingErrorCode(aErrorCode));
+  MOZ_ASSERT(ChannelClassifierUtils::IsClassifierBlockingErrorCode(aErrorCode));
   return Cancel(aErrorCode);
 }
 
@@ -6656,13 +6794,27 @@ void HttpBaseChannel::MaybeFlushConsoleReports() {
 void HttpBaseChannel::DoDiagnosticAssertWhenOnStopNotCalledOnDestroy() {}
 
 bool HttpBaseChannel::Http3Allowed() const {
+  // Direct or MASQUE proxy is always h3-eligible. An HTTPS CONNECT proxy is too
+  // when the outer-proxy Happy Eyeballs feature is on (h3 discovered via the
+  // proxy host's HTTPS RR).
+  nsProxyInfo* proxyInfo = static_cast<nsProxyInfo*>(mProxyInfo.get());
   bool allowedProxyInfo =
-      mProxyInfo ? (static_cast<nsProxyInfo*>(mProxyInfo.get())->IsDirect() ||
-                    static_cast<nsProxyInfo*>(mProxyInfo.get())->IsHttp3Proxy())
+      mProxyInfo ? (proxyInfo->IsDirect() || proxyInfo->IsHttp3Proxy() ||
+                    (proxyInfo->IsHTTPS() &&
+                     StaticPrefs::network_http_happy_eyeballs_proxy_enabled()))
                  : true;
-  // TODO: When mUpgradeProtocolCallback is not null, we should allow HTTP/3 for
-  // connect-udp.
-  return !mUpgradeProtocolCallback && allowedProxyInfo &&
+  // An upgrade (WebSocket / WebTransport) normally forbids HTTP/3, because
+  // extended CONNECT can't be issued before the peer's SETTINGS are known. A
+  // MASQUE proxy is the exception: its outer hop *is* HTTP/3 (CONNECT-UDP) and
+  // the upgrade rides the inner tunnel, so forbidding h3 here leaves nothing
+  // but a TCP attempt against a QUIC-only port, which can never connect. Only
+  // Happy Eyeballs dispatches the upgrade onto that tunnel, so the exception is
+  // tied to the same pref.
+  bool upgradeAllowsHttp3 =
+      !mUpgradeProtocolCallback ||
+      (mProxyInfo && proxyInfo->IsHttp3Proxy() &&
+       StaticPrefs::network_http_happy_eyeballs_proxy_enabled());
+  return upgradeAllowsHttp3 && allowedProxyInfo &&
          !(mCaps & NS_HTTP_BE_CONSERVATIVE) && !LoadBeConservative() &&
          LoadAllowHttp3();
 }
@@ -6673,7 +6825,7 @@ HttpBaseChannel::MaybeCloneResponseHeadForCachedResource() {
     return nullptr;
   }
 
-  return MakeUnique<nsHttpResponseHead>(*mResponseHead);
+  return std::make_unique<nsHttpResponseHead>(*mResponseHead);
 }
 
 void HttpBaseChannel::SetDummyChannelForCachedResource(
@@ -6682,9 +6834,9 @@ void HttpBaseChannel::SetDummyChannelForCachedResource(
   MOZ_ASSERT(!mResponseHead,
              "SetDummyChannelForCachedResource should only be called once");
   if (aMaybeResponseHead) {
-    mResponseHead = MakeUnique<nsHttpResponseHead>(*aMaybeResponseHead);
+    mResponseHead = std::make_unique<nsHttpResponseHead>(*aMaybeResponseHead);
   } else {
-    mResponseHead = MakeUnique<nsHttpResponseHead>();
+    mResponseHead = std::make_unique<nsHttpResponseHead>();
   }
 }
 
@@ -6736,7 +6888,7 @@ NS_IMETHODIMP HttpBaseChannel::GetDocumentCharacterSet(
 }
 
 void HttpBaseChannel::SetConnectionInfo(nsHttpConnectionInfo* aCI) {
-  mConnectionInfo = aCI ? aCI->Clone() : nullptr;
+  mConnectionInfo = aCI;
 }
 
 NS_IMETHODIMP
@@ -6903,9 +7055,11 @@ void HttpBaseChannel::LogORBError(
   mLoadInfo->GetLoadingDocument(getter_AddRefs(doc));
 
   nsAutoCString uri;
-  nsresult rv = nsContentUtils::AnonymizeURI(mURI, uri);
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return;
+  if (mURI->SchemeIs("data")) {
+    uri.AssignLiteral("data:...");
+  } else {
+    nsCOMPtr<nsIURI> exposableURI = net::nsIOService::CreateExposableURI(mURI);
+    exposableURI->GetSpec(uri);
   }
 
   uint64_t contentWindowId;

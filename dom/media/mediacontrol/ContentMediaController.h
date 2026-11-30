@@ -5,8 +5,10 @@
 #ifndef DOM_MEDIA_MEDIACONTROL_CONTENTMEDIACONTROLLER_H_
 #define DOM_MEDIA_MEDIACONTROL_CONTENTMEDIACONTROLLER_H_
 
+#include "AudioFocusInterrupt.h"
 #include "MediaControlKeySource.h"
 #include "MediaStatusManager.h"
+#include "mozilla/dom/AudioSessionBinding.h"
 
 namespace mozilla::dom {
 
@@ -28,6 +30,21 @@ class ContentMediaControlKeyReceiver {
                               const MediaControlActionParams& aParams = {}) = 0;
 
   virtual bool IsPlaying() const = 0;
+
+  // Audio-focus interrupt verbs. These are distinct from the user Pause/Play
+  // media-key path: an interrupt suspends every potentially audible receiver
+  // and a later resume resumes only what the interrupt suspended. Default no-op
+  // so that receivers which do not participate in interrupt handling need no
+  // change. A permanent interrupt is never resumed, so the receiver gives up
+  // its claim on the pause, including one an earlier transient interrupt left,
+  // and the page can undo it like an ordinary pause.
+  virtual void SuspendForInterrupt(AudioSessionInterruptKind aKind) {}
+  virtual void ResumeFromInterrupt() {}
+
+  // Dispatch an audio-focus interrupt. ContentMediaController overrides this to
+  // fan the interrupt out to its potentially audible receivers; leaf receivers
+  // rely on the suspend/resume verbs above and leave this as a no-op.
+  virtual void HandleAudioFocusInterrupt(AudioFocusInterruptAction aAction) {}
 };
 
 /**
@@ -52,7 +69,8 @@ class ContentMediaAgent : public IMediaInfoUpdater {
                                   MediaPlaybackState aState) override;
   void NotifyMediaAudibleChanged(
       uint64_t aBrowsingContextId, MediaAudibleState aState,
-      ControlType aType = ControlType::eControllable) override;
+      ControlType aType = ControlType::eControllable,
+      AudioSessionType aSessionType = AudioSessionType::Playback) override;
   void SetIsInPictureInPictureMode(uint64_t aBrowsingContextId,
                                    bool aIsInPictureInPictureMode) override;
   void SetDeclaredPlaybackState(uint64_t aBrowsingContextId,
@@ -107,6 +125,14 @@ class ContentMediaController final : public ContentMediaAgent,
   void HandleMediaKey(MediaControlKey aKey,
                       const MediaControlActionParams& aParams = {}) override;
 
+  // Dispatch an audio-focus interrupt to every potentially audible receiver in
+  // both the controllable and uncontrollable buckets.
+  void HandleAudioFocusInterrupt(AudioFocusInterruptAction aAction) override;
+
+  bool IsAudioInterruptedByPlatform() const {
+    return mAudioInterruptedByPlatform;
+  }
+
  private:
   ~ContentMediaController() = default;
 
@@ -117,6 +143,11 @@ class ContentMediaController final : public ContentMediaAgent,
 
   nsTArray<RefPtr<ContentMediaControlKeyReceiver>> mControllableReceivers;
   nsTArray<RefPtr<ContentMediaControlKeyReceiver>> mUncontrollableReceivers;
+
+  // True while the platform has transiently interrupted the tab's audio: no
+  // audible sound may start while set, even with user activation; cleared when
+  // the interrupt ends or becomes permanent.
+  bool mAudioInterruptedByPlatform = false;
 };
 
 }  // namespace mozilla::dom

@@ -2,23 +2,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "nsTimerImpl.h"
 #include "TimerThread.h"
 
 #include "GeckoProfiler.h"
-#include "nsThreadUtils.h"
-
+#include "mozilla/ArenaAllocator.h"
+#include "mozilla/ChaosMode.h"
+#include "mozilla/OperatorNewExtensions.h"
+#include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_timer.h"
+#include "mozilla/glean/XpcomMetrics.h"
 #include "nsIObserverService.h"
 #include "nsIPropertyBag2.h"
-#include "mozilla/Services.h"
-#include "mozilla/ChaosMode.h"
-#include "mozilla/ArenaAllocator.h"
-#include "mozilla/OperatorNewExtensions.h"
-#include "mozilla/StaticPrefs_timer.h"
-
-#include "mozilla/glean/XpcomMetrics.h"
-
-#include <bit>
+#include "nsThreadUtils.h"
+#include "nsTimerImpl.h"
 
 using namespace mozilla;
 
@@ -320,70 +316,60 @@ void TimerEventAllocator::Free(void* aPtr) {
 
 }  // namespace
 
-struct TimerMarker {
-  static constexpr Span<const char> MarkerTypeName() {
-    return MakeStringSpan("Timer");
+struct TimerMarker : public BaseMarkerType<TimerMarker> {
+  static constexpr const char* Name = "Timer";
+  // Call sites pass the timer's own name, so ETW must keep that name.
+  static constexpr bool ETWStoreName = true;
+  using MS = MarkerSchema;
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"delay", MS::InputType::TimeDuration, "Delay", MS::Format::Milliseconds},
+      {"ttype", MS::InputType::CString, "Timer Type", MS::Format::UniqueString},
+      {"canceled", MS::InputType::Boolean, "Canceled"},
+      {"threadId", MS::InputType::Int64, nullptr, MS::Format::String,
+       MS::PayloadFlags::Hidden},
+  };
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr const char* ChartLabel =
+      "{marker.data.canceled ? '❌ ' : ''}{marker.data.delay}";
+  static constexpr const char* TableLabel = ChartLabel;
+  // The string property for the timer type is not written when the type is
+  // one shot, as that's the type used almost all the time, and that would
+  // consume space in the profiler buffer and then in the profile JSON,
+  // getting in the way of capturing long power profiles.
+  // Bug 1815677 might make this cheap to capture.
+  static const char* TimerTypeString(uint8_t aType) {
+    switch (aType) {
+      case nsITimer::TYPE_REPEATING_SLACK:
+        return "repeating slack";
+      case nsITimer::TYPE_REPEATING_PRECISE:
+        return "repeating precise";
+      case nsITimer::TYPE_REPEATING_PRECISE_CAN_SKIP:
+        return "repeating precise can skip";
+      case nsITimer::TYPE_REPEATING_SLACK_LOW_PRIORITY:
+        return "repeating slack low priority";
+      case nsITimer::TYPE_ONE_SHOT_LOW_PRIORITY:
+        return "low priority";
+      default:
+        return "";
+    }
   }
   static void StreamJSONMarkerData(baseprofiler::SpliceableJSONWriter& aWriter,
-                                   uint32_t aDelay, uint8_t aType,
+                                   TimeDuration aDelay, uint8_t aType,
                                    MarkerThreadId aThreadId, bool aCanceled) {
-    aWriter.IntProperty("delay", aDelay);
-    if (!aThreadId.IsUnspecified()) {
-      // Tech note: If `ToNumber()` returns a uint64_t, the conversion to
-      // int64_t is "implementation-defined" before C++20. This is
-      // acceptable here, because this is a one-way conversion to a unique
-      // identifier that's used to visually separate data by thread on the
-      // front-end.
-      aWriter.IntProperty(
-          "threadId", static_cast<int64_t>(aThreadId.ThreadId().ToNumber()));
+    StreamJSONMarkerDataImpl(aWriter, aDelay);
+
+    const auto ttype = MakeStringSpan(TimerTypeString(aType));
+    if (ttype.Length()) {
+      aWriter.UniqueStringProperty("ttype", ttype);
     }
+
     if (aCanceled) {
       aWriter.BoolProperty("canceled", true);
     }
 
-    // The string property for the timer type is not written when the type is
-    // one shot, as that's the type used almost all the time, and that would
-    // consume space in the profiler buffer and then in the profile JSON,
-    // getting in the way of capturing long power profiles.
-    // Bug 1815677 might make this cheap to capture.
-    if (aType != nsITimer::TYPE_ONE_SHOT) {
-      if (aType == nsITimer::TYPE_REPEATING_SLACK) {
-        aWriter.StringProperty("ttype", "repeating slack");
-      } else if (aType == nsITimer::TYPE_REPEATING_PRECISE) {
-        aWriter.StringProperty("ttype", "repeating precise");
-      } else if (aType == nsITimer::TYPE_REPEATING_PRECISE_CAN_SKIP) {
-        aWriter.StringProperty("ttype", "repeating precise can skip");
-      } else if (aType == nsITimer::TYPE_REPEATING_SLACK_LOW_PRIORITY) {
-        aWriter.StringProperty("ttype", "repeating slack low priority");
-      } else if (aType == nsITimer::TYPE_ONE_SHOT_LOW_PRIORITY) {
-        aWriter.StringProperty("ttype", "low priority");
-      }
-    }
-  }
-  static MarkerSchema MarkerTypeDisplay() {
-    using MS = MarkerSchema;
-    MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyLabelFormat("delay", "Delay", MS::Format::Milliseconds);
-    schema.AddKeyLabelFormat("ttype", "Timer Type", MS::Format::String);
-    schema.AddKeyLabelFormat("canceled", "Canceled", MS::Format::String);
-    // Show a red 'X' as a prefix on the marker chart for canceled timers.
-    schema.SetChartLabel(
-        "{marker.data.canceled ? '❌ ' : ''}{marker.data.delay}");
-    schema.SetTableLabel(
-        "{marker.data.canceled ? '❌ ' : ''}{marker.data.delay}");
-    return schema;
-  }
-};
-
-struct AddRemoveTimerMarker {
-  static constexpr Span<const char> MarkerTypeName() {
-    return MakeStringSpan("AddRemoveTimer");
-  }
-  static void StreamJSONMarkerData(baseprofiler::SpliceableJSONWriter& aWriter,
-                                   const ProfilerString8View& aTimerName,
-                                   uint32_t aDelay, MarkerThreadId aThreadId) {
-    aWriter.StringProperty("name", aTimerName);
-    aWriter.IntProperty("delay", aDelay);
     if (!aThreadId.IsUnspecified()) {
       // Tech note: If `ToNumber()` returns a uint64_t, the conversion to
       // int64_t is "implementation-defined" before C++20. This is
@@ -394,13 +380,58 @@ struct AddRemoveTimerMarker {
           "threadId", static_cast<int64_t>(aThreadId.ThreadId().ToNumber()));
     }
   }
-  static MarkerSchema MarkerTypeDisplay() {
-    using MS = MarkerSchema;
-    MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyLabelFormat("name", "Name", MS::Format::String);
-    schema.AddKeyLabelFormat("delay", "Delay", MS::Format::Milliseconds);
-    schema.SetTableLabel("{marker.data.name} - {marker.data.delay}");
-    return schema;
+  static void TranslateMarkerInputToSchema(void* aContext, TimeDuration aDelay,
+                                           uint8_t aType,
+                                           MarkerThreadId aThreadId,
+                                           bool aCanceled) {
+    ETW::OutputMarkerSchema(
+        aContext, TimerMarker{}, aDelay,
+        mozilla::ProfilerString8View::WrapNullTerminatedString(
+            TimerTypeString(aType)),
+        aCanceled, static_cast<int64_t>(aThreadId.ThreadId().ToNumber()));
+  }
+};
+
+struct AddRemoveTimerMarker : public BaseMarkerType<AddRemoveTimerMarker> {
+  static constexpr const char* Name = "AddRemoveTimer";
+  // Call sites pass "PostTimerEvent", "AddTimer" or "RemoveTimer", so ETW must
+  // keep that name.
+  static constexpr bool ETWStoreName = true;
+  using MS = MarkerSchema;
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"name", MS::InputType::CString, "Name", MS::Format::String},
+      {"delay", MS::InputType::TimeDuration, "Delay", MS::Format::Milliseconds},
+      {"threadId", MS::InputType::Int64, nullptr, MS::Format::String,
+       MS::PayloadFlags::Hidden},
+  };
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr const char* TableLabel =
+      "{marker.data.name} - {marker.data.delay}";
+
+  static void TranslateMarkerInputToSchema(
+      void* aContext, const ProfilerString8View& aTimerName,
+      TimeDuration aDelay, MarkerThreadId aThreadId) {
+    ETW::OutputMarkerSchema(
+        aContext, AddRemoveTimerMarker{}, aTimerName, aDelay,
+        static_cast<int64_t>(aThreadId.ThreadId().ToNumber()));
+  }
+  static void StreamJSONMarkerData(baseprofiler::SpliceableJSONWriter& aWriter,
+                                   const ProfilerString8View& aTimerName,
+                                   TimeDuration aDelay,
+                                   MarkerThreadId aThreadId) {
+    StreamJSONMarkerDataImpl(aWriter, aTimerName, aDelay);
+    if (!aThreadId.IsUnspecified()) {
+      // Tech note: If `ToNumber()` returns a uint64_t, the conversion to
+      // int64_t is "implementation-defined" before C++20. This is
+      // acceptable here, because this is a one-way conversion to a unique
+      // identifier that's used to visually separate data by thread on the
+      // front-end.
+      aWriter.IntProperty(
+          "threadId", static_cast<int64_t>(aThreadId.ThreadId().ToNumber()));
+    }
   }
 };
 
@@ -448,7 +479,7 @@ nsTimerEvent::Run() {
                           : MarkerTiming::IntervalUntilNowFrom(
                                 mTimer->mTimeout - mTimer->mDelay),
                       MarkerThreadId(mTimerThreadId)),
-        TimerMarker{}, mTimer->mDelay.ToMilliseconds(), mTimer->mType,
+        TimerMarker{}, mTimer->mDelay, mTimer->mType,
         MarkerThreadId::CurrentThread(), false);
     // This marker is meant to help understand the behavior of the timer thread.
     profiler_add_marker(
@@ -457,7 +488,7 @@ nsTimerEvent::Run() {
                           ? MarkerTiming::IntervalUntilNowFrom(mInitTime)
                           : MarkerTiming::InstantNow(),
                       MarkerThreadId(mTimerThreadId)),
-        AddRemoveTimerMarker{}, mTimer->mName, mTimer->mDelay.ToMilliseconds(),
+        AddRemoveTimerMarker{}, mTimer->mName, mTimer->mDelay,
         MarkerThreadId::CurrentThread());
   }
 
@@ -482,7 +513,7 @@ nsresult TimerThread::Init() {
     if (NS_FAILED(rv)) {
       mThread = nullptr;
     } else {
-      RefPtr<TimerObserverRunnable> r = new TimerObserverRunnable(this);
+      RefPtr r = MakeRefPtr<TimerObserverRunnable>(this);
       if (NS_IsMainThread()) {
         r->Run();
       } else {
@@ -583,11 +614,6 @@ TimerThread::WakeupTime TimerThread::ComputeWakeupTimeFromTimers() const {
   // the same wake-up with mTimers[0] and use its timeout as our target wake-up
   // time.
 
-  const TimeDuration minTimerDelay = TimeDuration::FromMilliseconds(
-      StaticPrefs::timer_minimum_firing_delay_tolerance_ms());
-  const TimeDuration maxTimerDelay = TimeDuration::FromMilliseconds(
-      StaticPrefs::timer_maximum_firing_delay_tolerance_ms());
-
   // bundleWakeup is when we should wake up in order to be able to fire all of
   // the timers in our selected bundle. It will always be the timeout of the
   // last timer in the bundle.
@@ -596,9 +622,7 @@ TimerThread::WakeupTime TimerThread::ComputeWakeupTimeFromTimers() const {
   // cutoffTime is the latest that we can wake up for the timers currently
   // accepted into the bundle. This needs to be updated as we go through the
   // list because later timers may have more strict delay tolerances.
-  TimeStamp cutoffTime =
-      bundleWakeup + ComputeAcceptableFiringDelay(mTimers[0].mDelay,
-                                                  minTimerDelay, maxTimerDelay);
+  TimeStamp cutoffTime = bundleWakeup + mTimers[0].mFiringDelay;
 
   const size_t timerCount = mTimers.Length();
   for (size_t entryIndex = 1; entryIndex < timerCount; ++entryIndex) {
@@ -618,30 +642,13 @@ TimerThread::WakeupTime TimerThread::ComputeWakeupTimeFromTimers() const {
     // This timer can be included in the bundle. Update bundleWakeup and
     // cutoffTime.
     bundleWakeup = curTimerDue;
-    const TimeDuration timerDelay = ComputeAcceptableFiringDelay(
-        curEntry.mDelay, minTimerDelay, maxTimerDelay);
-    cutoffTime = std::min(curTimerDue + timerDelay, cutoffTime);
+    cutoffTime = std::min(curTimerDue + curEntry.mFiringDelay, cutoffTime);
     MOZ_ASSERT(bundleWakeup <= cutoffTime);
   }
 
-  MOZ_ASSERT(bundleWakeup - mTimers[0].mTimeout <=
-             ComputeAcceptableFiringDelay(mTimers[0].mDelay, minTimerDelay,
-                                          maxTimerDelay));
+  MOZ_ASSERT(bundleWakeup - mTimers[0].mTimeout <= mTimers[0].mFiringDelay);
 
   return {bundleWakeup, cutoffTime - bundleWakeup};
-}
-
-TimeDuration TimerThread::ComputeAcceptableFiringDelay(
-    TimeDuration timerDuration, TimeDuration minDelay,
-    TimeDuration maxDelay) const {
-  // Use the timer's duration divided by this value as a base for how much
-  // firing delay a timer can accept. 8 was chosen specifically because it is a
-  // power of two which means that this division turns nicely into a shift.
-  constexpr int64_t timerDurationDivider = 8;
-  static_assert(
-      std::has_single_bit(static_cast<uint64_t>(timerDurationDivider)));
-  const TimeDuration tmp = timerDuration / timerDurationDivider;
-  return std::clamp(tmp, minDelay, maxDelay);
 }
 
 uint64_t TimerThread::FireDueTimers(TimeDuration aAllowedEarlyFiring) {
@@ -736,11 +743,7 @@ void TimerThread::Wait(TimeDuration aWaitFor, TimeDuration aTolerance)
   mNotified = false;
   {
     AUTO_PROFILER_MARKER("TimerThread::Wait", OTHER);
-#if defined(XP_WIN)
     mMonitor.Wait(aWaitFor, aTolerance);
-#else
-    mMonitor.Wait(aWaitFor);
-#endif
   }
   mWaiting = false;
 }
@@ -790,7 +793,8 @@ TimerThread::Run() {
 
       // Determine when we should wake up.
       const auto [wakeupTime, wakeupTolerance] = ComputeWakeupTimeFromTimers();
-      mIntendedWakeupTime = wakeupTime;
+      mLatestIntendedWakeupTime =
+          wakeupTime.IsNull() ? TimeStamp{} : wakeupTime + wakeupTolerance;
       waitTolerance = wakeupTolerance;
 
       // About to sleep - let's make note of how many timers we processed and
@@ -799,6 +803,7 @@ TimerThread::Run() {
 
 #if TIMER_THREAD_STATISTICS
       CollectTimersFiredStatistics(timersFiredThisWakeup);
+      mIntendedWakeupTime = wakeupTime;
 #endif
 
       // Determine how long to sleep for. Grab TimeStamp::Now() at the last
@@ -817,7 +822,10 @@ TimerThread::Run() {
                   ("waiting for %f\n", waitFor.ToMilliseconds()));
       }
     } else {
+      mLatestIntendedWakeupTime = TimeStamp{};
+#if TIMER_THREAD_STATISTICS
       mIntendedWakeupTime = TimeStamp{};
+#endif
       // Sleep for 0.1 seconds while not firing timers.
       // NOTE: Re-evaluate this behavior. Why do we wake up ten times a second
       // to do nothing?
@@ -870,15 +878,11 @@ nsresult TimerThread::AddTimer(nsTimerImpl* aTimer,
   //   systems there could be a significant delay compared to notifying, which
   //   is almost immediate; and some users of 0-delay depend on it being this
   //   fast!
-  const TimeDuration minTimerDelay = TimeDuration::FromMilliseconds(
-      StaticPrefs::timer_minimum_firing_delay_tolerance_ms());
-  const TimeDuration maxTimerDelay = TimeDuration::FromMilliseconds(
-      StaticPrefs::timer_maximum_firing_delay_tolerance_ms());
-  const TimeDuration firingDelay = ComputeAcceptableFiringDelay(
-      aTimer->mDelay, minTimerDelay, maxTimerDelay);
+  const TimeDuration firingDelay = aTimer->AcceptableFiringDelay();
+  // The thread may sleep until the end of the window it handed to the monitor.
   const bool firingBeforeNextWakeup =
-      mIntendedWakeupTime.IsNull() ||
-      (aTimer->mTimeout + firingDelay < mIntendedWakeupTime);
+      mLatestIntendedWakeupTime.IsNull() ||
+      (aTimer->mTimeout + firingDelay < mLatestIntendedWakeupTime);
   const bool wakeUpTimerThread =
       mWaiting && (firingBeforeNextWakeup || aTimer->mDelay.IsZero());
 
@@ -909,7 +913,7 @@ nsresult TimerThread::AddTimer(nsTimerImpl* aTimer,
             MarkerStack::MaybeCapture(
                 aTimer->mName.Equals("nonfunction:JS") ||
                 StringHead(aTimer->mName, prefix.Length()) == prefix)),
-        AddRemoveTimerMarker{}, aTimer->mName, aTimer->mDelay.ToMilliseconds(),
+        AddRemoveTimerMarker{}, aTimer->mName, aTimer->mDelay,
         MarkerThreadId::CurrentThread());
   }
 
@@ -953,7 +957,7 @@ nsresult TimerThread::RemoveTimer(nsTimerImpl* aTimer,
             MarkerStack::MaybeCapture(
                 aTimer->mName.Equals("nonfunction:JS") ||
                 StringHead(aTimer->mName, prefix.Length()) == prefix)),
-        AddRemoveTimerMarker{}, aTimer->mName, aTimer->mDelay.ToMilliseconds(),
+        AddRemoveTimerMarker{}, aTimer->mName, aTimer->mDelay,
         MarkerThreadId::CurrentThread());
     // This adds a marker with the timer name as the marker name, to make it
     // obvious which timers are being used. This marker will be useful to
@@ -962,8 +966,8 @@ nsresult TimerThread::RemoveTimer(nsTimerImpl* aTimer,
                         MarkerOptions(MarkerTiming::IntervalUntilNowFrom(
                                           aTimer->mTimeout - aTimer->mDelay),
                                       MarkerThreadId(mProfilerThreadId)),
-                        TimerMarker{}, aTimer->mDelay.ToMilliseconds(),
-                        aTimer->mType, MarkerThreadId::CurrentThread(), true);
+                        TimerMarker{}, aTimer->mDelay, aTimer->mType,
+                        MarkerThreadId::CurrentThread(), true);
   }
 
   return NS_OK;

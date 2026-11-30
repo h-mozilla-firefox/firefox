@@ -3,16 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "ProxyAutoConfig.h"
-#include "nsICancelable.h"
-#include "nsIDNSListener.h"
-#include "nsIDNSRecord.h"
-#include "nsIDNSService.h"
-#include "nsINamed.h"
-#include "nsThreadUtils.h"
-#include "nsIConsoleService.h"
-#include "nsIURLParser.h"
-#include "nsJSUtils.h"
-#include "jsfriendapi.h"
+
 #include "js/CallAndConstruct.h"          // JS_CallFunctionName
 #include "js/CompilationAndEvaluation.h"  // JS::Compile
 #include "js/ContextOptions.h"
@@ -22,19 +13,24 @@
 #include "js/SourceText.h"  // JS::Source{Ownership,Text}
 #include "js/Utility.h"
 #include "js/Warnings.h"  // JS::SetWarningReporter
-#include "prnetdb.h"
-#include "nsITimer.h"
+#include "jsfriendapi.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/SpinEventLoopUntil.h"
-#include "mozilla/ipc/Endpoint.h"
-#include "mozilla/net/DNS.h"
-#include "mozilla/net/SocketProcessChild.h"
-#include "mozilla/net/SocketProcessParent.h"
-#include "mozilla/net/ProxyAutoConfigChild.h"
-#include "mozilla/net/ProxyAutoConfigParent.h"
 #include "mozilla/Utf8.h"  // mozilla::Utf8Unit
-#include "nsServiceManagerUtils.h"
+#include "mozilla/net/DNS.h"
+#include "nsICancelable.h"
+#include "nsIConsoleService.h"
+#include "nsIDNSListener.h"
+#include "nsIDNSRecord.h"
+#include "nsIDNSService.h"
+#include "nsINamed.h"
+#include "nsITimer.h"
+#include "nsIURLParser.h"
+#include "nsJSUtils.h"
 #include "nsNetCID.h"
+#include "nsServiceManagerUtils.h"
+#include "nsThreadUtils.h"
+#include "prnetdb.h"
 
 #if defined(XP_MACOSX)
 #  include "nsMacUtilsImpl.h"
@@ -51,7 +47,7 @@ namespace net {
 // the same context but are implemented as c++ helpers. alert(msg) is similarly
 // defined.
 //
-// Per ProxyAutoConfig::Init, this data must be ASCII.
+// This data must be ASCII.
 
 static const char sAsciiPacUtils[] =
 #include "ascii_pac_utils.inc"
@@ -140,21 +136,6 @@ class PACResolver final : public nsIDNSListener,
 NS_IMPL_ISUPPORTS(PACResolver, nsIDNSListener, nsITimerCallback, nsINamed)
 
 static void PACLogToConsole(nsString& aMessage) {
-  if (XRE_IsSocketProcess()) {
-    auto task = [message(aMessage)]() {
-      SocketProcessChild* child = SocketProcessChild::GetSingleton();
-      if (child) {
-        (void)child->SendOnConsoleMessage(message);
-      }
-    };
-    if (NS_IsMainThread()) {
-      task();
-    } else {
-      NS_DispatchToMainThread(NS_NewRunnableFunction("PACLogToConsole", task));
-    }
-    return;
-  }
-
   nsCOMPtr<nsIConsoleService> consoleService =
       do_GetService(NS_CONSOLESERVICE_CONTRACTID);
   if (!consoleService) return;
@@ -562,8 +543,8 @@ nsresult ProxyAutoConfig::SetupJS() {
     options.setSkipFilenameValidation(true);
     options.setFileAndLine(this->mPACURI.get(), 1);
 
-    // Per ProxyAutoConfig::Init, compile as UTF-8 if the full data is UTF-8,
-    // and otherwise inflate Latin-1 to UTF-16 and compile that.
+    // Compile as UTF-8 if the full data is UTF-8, and otherwise inflate Latin-1
+    // to UTF-16 and compile that.
     const char* scriptData = this->mConcatenatedPACData.get();
     size_t scriptLength = this->mConcatenatedPACData.Length();
     if (mozilla::IsUtf8(mozilla::Span(scriptData, scriptLength))) {
@@ -868,74 +849,6 @@ bool ProxyAutoConfig::MyIPAddress(const JS::CallArgs& aArgs) {
 
   aArgs.rval().setString(dottedDecimalString);
   return true;
-}
-
-RemoteProxyAutoConfig::RemoteProxyAutoConfig() = default;
-
-RemoteProxyAutoConfig::~RemoteProxyAutoConfig() = default;
-
-nsresult RemoteProxyAutoConfig::Init(nsIThread* aPACThread) {
-  MOZ_ASSERT(NS_IsMainThread());
-
-  RefPtr<SocketProcessParent> socketProcessParent =
-      SocketProcessParent::GetSingleton();
-  if (!socketProcessParent) {
-    return NS_ERROR_NOT_AVAILABLE;
-  }
-
-  ipc::Endpoint<PProxyAutoConfigParent> parent;
-  ipc::Endpoint<PProxyAutoConfigChild> child;
-  nsresult rv = PProxyAutoConfig::CreateEndpoints(
-      ipc::EndpointProcInfo::Current(),
-      socketProcessParent->OtherEndpointProcInfo(), &parent, &child);
-  if (NS_FAILED(rv)) {
-    return rv;
-  }
-
-  (void)socketProcessParent->SendInitProxyAutoConfigChild(std::move(child));
-  mProxyAutoConfigParent = new ProxyAutoConfigParent();
-  return aPACThread->Dispatch(
-      NS_NewRunnableFunction("ProxyAutoConfigParent::ProxyAutoConfigParent",
-                             [proxyAutoConfigParent(mProxyAutoConfigParent),
-                              endpoint{std::move(parent)}]() mutable {
-                               proxyAutoConfigParent->Init(std::move(endpoint));
-                             }));
-}
-
-nsresult RemoteProxyAutoConfig::ConfigurePAC(const nsACString& aPACURI,
-                                             const nsACString& aPACScriptData,
-                                             bool aIncludePath,
-                                             uint32_t aExtraHeapSize,
-                                             nsISerialEventTarget*) {
-  (void)mProxyAutoConfigParent->SendConfigurePAC(aPACURI, aPACScriptData,
-                                                 aIncludePath, aExtraHeapSize);
-  return NS_OK;
-}
-
-void RemoteProxyAutoConfig::Shutdown() { mProxyAutoConfigParent->Close(); }
-
-void RemoteProxyAutoConfig::GC() {
-  // Do nothing. GC would be performed when there is not pending query in socket
-  // process.
-}
-
-void RemoteProxyAutoConfig::GetProxyForURIWithCallback(
-    const nsACString& aTestURI, const nsACString& aTestHost,
-    std::function<void(nsresult aStatus, const nsACString& aResult)>&&
-        aCallback) {
-  if (!mProxyAutoConfigParent->CanSend()) {
-    return;
-  }
-
-  mProxyAutoConfigParent->SendGetProxyForURI(
-      aTestURI, aTestHost,
-      [aCallback](std::tuple<nsresult, nsCString>&& aResult) {
-        auto [status, result] = aResult;
-        aCallback(status, result);
-      },
-      [aCallback](mozilla::ipc::ResponseRejectReason&& aReason) {
-        aCallback(NS_ERROR_FAILURE, ""_ns);
-      });
 }
 
 }  // namespace net

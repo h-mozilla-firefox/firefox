@@ -7,6 +7,7 @@ Transform the repackage task into an actual task description.
 
 from typing import Optional, Union
 
+from mozilla_taskgraph.util.attributes import copy_attributes_from_dependent_job
 from taskgraph.transforms.base import TransformSequence
 from taskgraph.util.copy import deepcopy
 from taskgraph.util.dependencies import get_primary_dependency
@@ -14,7 +15,6 @@ from taskgraph.util.schema import Schema, optionally_keyed_by, resolve_keyed_by
 from taskgraph.util.taskcluster import get_artifact_prefix
 
 from gecko_taskgraph.transforms.job import JobDescriptionSchema
-from gecko_taskgraph.util.attributes import copy_attributes_from_dependent_job
 from gecko_taskgraph.util.platforms import architecture, archive_format
 from gecko_taskgraph.util.workertypes import worker_type_implementation
 
@@ -30,6 +30,7 @@ class MozharnessSchema(Schema, forbid_unknown_fields=False, kw_only=True):
     comm_checkout: Optional[bool] = None
     run_as_root: Optional[bool] = None
     use_caches: Optional[Union[bool, list[str]]] = None
+    sparse_profile: Optional[str] = None
 
 
 class MsiSchema(Schema, kw_only=True):
@@ -559,10 +560,10 @@ def make_job_description(config, jobs):
 
             fetches = job.setdefault("fetches", {})
 
-            # The keys are unique, like `shippable-l10n-signing-linux64-shippable-1/opt`, so we
+            # The keys are unique, like `l10n-signing-linux64-shippable-1/opt`, so we
             # can't ask for the tasks directly, we must filter for them.
             for t in config.kind_dependencies_tasks.values():
-                if t.kind != "shippable-l10n-signing":
+                if t.kind != "l10n-signing":
                     continue
                 if t.attributes["build_platform"] != "linux64-shippable":
                     continue
@@ -610,14 +611,14 @@ def make_job_description(config, jobs):
                 continue
 
             fetches = job.setdefault("fetches", {})
-            # The keys are unique, like `shippable-l10n-signing-linux64-shippable-1/opt`, so we
+            # The keys are unique, like `l10n-signing-linux64-shippable-1/opt`, so we
             # can't ask for the tasks directly, we must filter for them.
             for t in config.kind_dependencies_tasks.values():
                 # Filter out tasks that are either not the wrong kind, not the
                 # right product or not the right platform to keep one langpack
                 # per locale
                 if attributes.get("shippable"):
-                    if t.kind != "shippable-l10n-signing":
+                    if t.kind != "l10n-signing":
                         continue
                     if t.attributes["shipping_product"] != job["shipping-product"]:
                         continue
@@ -723,6 +724,7 @@ def make_job_description(config, jobs):
         run = job.get("mozharness", {})
         run.update({
             "using": "mozharness",
+            "clone-with": "hg",
             "script": "mozharness/scripts/repackage.py",
             "job-script": "taskcluster/scripts/builder/repackage.sh",
             "actions": ["setup", "repackage"],

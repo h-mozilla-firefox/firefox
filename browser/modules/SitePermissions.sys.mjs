@@ -13,9 +13,13 @@ var gStringBundle = Services.strings.createBundle(
 // UI consumers (identity panel, etc.) update.
 Services.obs.addObserver(
   {
-    observe(subject, _topic, _data) {
-      let permission = subject.QueryInterface(Ci.nsIPermission);
-      let browserId = permission.browserId;
+    observe(subject, _topic, data) {
+      // A bulk clear reports the affected tab as a bare browserId rather than
+      // as an nsIPermission, since no single permission describes it.
+      let browserId =
+        data == "cleared"
+          ? subject?.QueryInterface(Ci.nsISupportsPRUint64).data
+          : subject.QueryInterface(Ci.nsIPermission).browserId;
       if (!browserId) {
         return;
       }
@@ -1021,6 +1025,17 @@ let gPermissions = {
       states: [SitePermissions.UNKNOWN, SitePermissions.ALLOW],
     },
 
+    // Whether a site may prompt to register a protocol handler via
+    // navigator.registerProtocolHandler. ALLOW is never stored, accepting a
+    // prompt registers the handler without recording a permission. Unlike
+    // open-protocol-handler this is not keyed per scheme. It is keyed on the
+    // top-level site, also for requests from its iframes.
+    "register-protocol-handler": {
+      labelID: "register-protocol-handler",
+      exactHostMatch: true,
+      states: [SitePermissions.UNKNOWN, SitePermissions.BLOCK],
+    },
+
     xr: {
       exactHostMatch: true,
     },
@@ -1031,6 +1046,36 @@ let gPermissions = {
     },
     "persistent-storage": {
       exactHostMatch: true,
+    },
+
+    // Clear-on-shutdown exception. ALLOW means the site's data is kept when
+    // the browser closes; absent (the default) means it is cleared. The
+    // Sanitizer reads this via testPermissionFromPrincipal (base-domain
+    // matching), so exactHostMatch is false to mirror that read path. Only
+    // relevant while data is actually cleared on shutdown, so it's hidden
+    // (from Page Info and the permission panel) when that's off.
+    "persist-data-on-shutdown": {
+      exactHostMatch: false,
+      get disabled() {
+        return !SitePermissions.sanitizeOnShutdownEnabled;
+      },
+      getDefault() {
+        return SitePermissions.UNKNOWN;
+      },
+      states: [SitePermissions.UNKNOWN, SitePermissions.ALLOW],
+      getMultichoiceStateLabel(state) {
+        switch (state) {
+          case SitePermissions.UNKNOWN:
+            return gStringBundle.GetStringFromName(
+              "state.multichoice.clearDataOnShutdown"
+            );
+          case SitePermissions.ALLOW:
+            return gStringBundle.GetStringFromName(
+              "state.multichoice.persistDataOnShutdown"
+            );
+        }
+        throw new Error(`Unknown state: ${state}`);
+      },
     },
 
     shortcuts: {
@@ -1112,6 +1157,13 @@ XPCOMUtils.defineLazyPreferenceGetter(
   SitePermissions.invalidatePermissionList.bind(SitePermissions)
 );
 
+XPCOMUtils.defineLazyPreferenceGetter(
+  SitePermissions,
+  "sanitizeOnShutdownEnabled",
+  "privacy.sanitize.sanitizeOnShutdown",
+  false,
+  SitePermissions.invalidatePermissionList.bind(SitePermissions)
+);
 XPCOMUtils.defineLazyPreferenceGetter(
   SitePermissions,
   "popupBlockerEnabled",

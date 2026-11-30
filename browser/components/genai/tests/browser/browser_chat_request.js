@@ -2,7 +2,7 @@
  * http://creativecommons.org/publicdomain/zero/1.0/ */
 
 const { GenAI } = ChromeUtils.importESModule(
-  "resource:///modules/GenAI.sys.mjs"
+  "moz-src:///browser/components/genai/GenAI.sys.mjs"
 );
 const { HttpServer } = ChromeUtils.importESModule(
   "resource://testing-common/httpd.sys.mjs"
@@ -103,6 +103,38 @@ add_task(async function test_chat_default_query() {
   );
 
   gBrowser.removeTab(gBrowser.selectedTab);
+});
+
+/**
+ * Check that prompts skip the URL query param when provider supports
+ * auto-submit, so the JS textarea path delivers the prompt instead.
+ */
+add_task(async function test_chat_no_query_when_auto_submit() {
+  const url = "http://mochi.test:8888/no-query-auto-submit";
+  const sandbox = sinon.createSandbox();
+  sandbox
+    .stub(GenAI, "chatProviders")
+    .value(new Map([[url, { supportAutoSubmit: true }]]));
+
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.ml.chat.provider", url],
+      ["browser.ml.chat.prompt.prefix", ""],
+      ["browser.ml.chat.sidebar", false],
+    ],
+  });
+
+  await GenAI.handleAskChat({ value: "hello world?" }, { window });
+  await BrowserTestUtils.browserLoaded(gBrowser.selectedBrowser);
+
+  Assert.equal(
+    gBrowser.selectedBrowser.currentURI.query,
+    "",
+    "Prompt not passed via ?q= when provider supports auto-submit"
+  );
+
+  gBrowser.removeTab(gBrowser.selectedTab);
+  sandbox.restore();
 });
 
 /**

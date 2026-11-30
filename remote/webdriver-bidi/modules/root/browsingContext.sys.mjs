@@ -14,11 +14,15 @@ ChromeUtils.defineESModuleGetters(lazy, {
   capture: "chrome://remote/content/shared/Capture.sys.mjs",
   ContextDescriptorType:
     "chrome://remote/content/shared/messagehandler/MessageHandler.sys.mjs",
+  Downloads: "resource://gre/modules/Downloads.sys.mjs",
   error: "chrome://remote/content/shared/webdriver/Errors.sys.mjs",
   EventPromise: "chrome://remote/content/shared/Sync.sys.mjs",
+  generateUUID: "chrome://remote/content/shared/UUID.sys.mjs",
   getTimeoutMultiplier: "chrome://remote/content/shared/AppInfo.sys.mjs",
-  getWebDriverSessionById:
+  getWebDriverSessionByInternalSessionId:
     "chrome://remote/content/shared/webdriver/Session.sys.mjs",
+  isWebdriverSafeNavigationURL:
+    "chrome://remote/content/shared/BrowsingContextUtils.sys.mjs",
   Log: "chrome://remote/content/shared/Log.sys.mjs",
   modal: "chrome://remote/content/shared/Prompt.sys.mjs",
   registerNavigationId:
@@ -33,15 +37,18 @@ ChromeUtils.defineESModuleGetters(lazy, {
   PromptListener:
     "chrome://remote/content/shared/listeners/PromptListener.sys.mjs",
   RemoteAgent: "chrome://remote/content/components/RemoteAgent.sys.mjs",
-  SessionDataMethod:
+  SessionDataCategory:
     "chrome://remote/content/shared/messagehandler/sessiondata/SessionData.sys.mjs",
   setDefaultAndAssertSerializationOptions:
     "chrome://remote/content/webdriver-bidi/RemoteValue.sys.mjs",
   TabManager: "chrome://remote/content/shared/TabManager.sys.mjs",
+  truncate: "chrome://remote/content/shared/Format.sys.mjs",
   UserContextManager:
     "chrome://remote/content/shared/UserContextManager.sys.mjs",
   waitForInitialNavigationCompleted:
     "chrome://remote/content/shared/Navigate.sys.mjs",
+  waitForTopBrowsingContextToBeReady:
+    "chrome://remote/content/shared/BrowsingContextUtils.sys.mjs",
   WindowGlobalMessageHandler:
     "chrome://remote/content/shared/messagehandler/WindowGlobalMessageHandler.sys.mjs",
   windowManager: "chrome://remote/content/shared/WindowManager.sys.mjs",
@@ -188,6 +195,8 @@ export const MozContextScope = {
   CONTENT: "content",
 };
 
+const NULL = Symbol("NULL");
+
 /**
  * Used as an argument for browsingContext._updateNavigableViewport command
  * to represent an object which holds viewport settings which should be applied.
@@ -207,7 +216,9 @@ class BrowsingContextModule extends RootBiDiModule {
   #contextListener;
   #navigationListener;
   #promptListener;
+  #screencastRecordings;
   #subscribedEvents;
+  #waitForContextCreatedEvent;
 
   /**
    * Create a new module instance.
@@ -253,8 +264,16 @@ class BrowsingContextModule extends RootBiDiModule {
     // Treat the event of moving a page to BFCache as context discarded event for iframes.
     this.messageHandler.on("windowglobal-pagehide", this.#onPageHideEvent);
 
-    // Maps browsers to a promise and resolver that is used to block the create method.
+    // Maps browsers to a promise and resolver that is used to block the create method
+    // until configurations are applied.
     this.#blockedCreateCommands = new WeakMap();
+
+    // Maps screencast ids to an object of recording settings.
+    this.#screencastRecordings = new Map();
+
+    // Maps browsing contexts to a promise and resolver that is used to block the create method
+    // until "browsingContext.contextCreated" event is submitted.
+    this.#waitForContextCreatedEvent = new WeakMap();
   }
 
   destroy() {
@@ -284,9 +303,17 @@ class BrowsingContextModule extends RootBiDiModule {
     this.#promptListener.off("opened", this.#onPromptOpened);
     this.#promptListener.destroy();
 
+    for (const screencastRecording of this.#screencastRecordings.values()) {
+      // Don't await to avoid making destroy method asynchronous.
+      this.#stopScreencastRecording(screencastRecording);
+    }
+    this.#screencastRecordings = new Map();
+
     this.#subscribedEvents = null;
 
     this.messageHandler.off("windowglobal-pagehide", this.#onPageHideEvent);
+
+    this.#waitForContextCreatedEvent = new WeakMap();
   }
 
   /**
@@ -371,6 +398,16 @@ class BrowsingContextModule extends RootBiDiModule {
    */
 
   /**
+   * Used as an argument for the browsingContext.captureScreenshot command to
+   * represent the maximum dimensions of the output image.
+   *
+   * @typedef ImageSize
+   *
+   * @property {number=} maxHeight
+   * @property {number=} maxWidth
+   */
+
+  /**
    * Used as an argument for browsingContext.captureScreenshot command
    * to represent an element which is going to be a target of the command.
    *
@@ -392,6 +429,8 @@ class BrowsingContextModule extends RootBiDiModule {
    * @param {OriginType=} options.origin
    * @param {ImageFormat=} options.format
    *    Configuration options for the output image.
+   * @param {ImageSize=} options.imageSize
+   *    Maximum dimensions of the output image.
    *
    * @throws {NoSuchFrameError}
    *     If the browsing context cannot be found.
@@ -402,13 +441,16 @@ class BrowsingContextModule extends RootBiDiModule {
       context: contextId,
       origin = OriginType.viewport,
       format = { type: "image/png", quality: undefined },
+      imageSize = null,
     } = options;
 
     lazy.assert.string(
       contextId,
       lazy.pprint`Expected "context" to be a string, got ${contextId}`
     );
-    const context = this._getNavigable(contextId);
+    const context = this._getNavigable(contextId, {
+      supportsPrivilegedScope: true,
+    });
 
     const originTypeValues = Object.values(OriginType);
     lazy.assert.that(
@@ -439,6 +481,24 @@ class BrowsingContextModule extends RootBiDiModule {
         imageQuality => imageQuality >= 0 && imageQuality <= 1,
         lazy.pprint`Expected "quality" to be in the range of 0 to 1, got ${quality}`
       )(quality);
+    }
+
+    let maxHeight, maxWidth;
+    if (imageSize !== null) {
+      lazy.assert.object(
+        imageSize,
+        lazy.pprint`Expected "imageSize" to be an object, got ${imageSize}`
+      );
+
+      maxHeight = imageSize.maxHeight;
+      maxWidth = imageSize.maxWidth;
+      for (const [name, value] of Object.entries({ maxHeight, maxWidth })) {
+        if (value !== undefined && value !== null) {
+          const errorMessage = lazy.pprint`Expected "imageSize.${name}" to be an integer greater than 0, got ${value}`;
+          lazy.assert.integer(value, errorMessage);
+          lazy.assert.that(size => size >= 1, errorMessage)(value);
+        }
+      }
     }
 
     if (clip !== null) {
@@ -518,7 +578,8 @@ class BrowsingContextModule extends RootBiDiModule {
       rect.x,
       rect.y,
       rect.width,
-      rect.height
+      rect.height,
+      { maxHeight, maxWidth }
     );
 
     return {
@@ -554,7 +615,9 @@ class BrowsingContextModule extends RootBiDiModule {
       lazy.pprint`Expected "promptUnload" to be a boolean, got ${promptUnload}`
     );
 
-    const context = this._getNavigable(contextId);
+    const context = this._getNavigable(contextId, {
+      skipPrivilegeCheck: true,
+    });
     lazy.assert.topLevel(
       context,
       lazy.pprint`Browsing context with id ${contextId} is not top-level`
@@ -621,13 +684,9 @@ class BrowsingContextModule extends RootBiDiModule {
         lazy.pprint`Expected "referenceContext" to be a string, got ${referenceContextId}`
       );
 
-      referenceContext =
-        lazy.NavigableManager.getBrowsingContextById(referenceContextId);
-      if (!referenceContext) {
-        throw new lazy.error.NoSuchFrameError(
-          `Browsing Context with id ${referenceContextId} not found`
-        );
-      }
+      referenceContext = this._getNavigable(referenceContextId, {
+        skipPrivilegeCheck: true,
+      });
 
       if (referenceContext.parent) {
         throw new lazy.error.InvalidArgumentError(
@@ -636,7 +695,8 @@ class BrowsingContextModule extends RootBiDiModule {
       }
     }
 
-    let userContext = lazy.UserContextManager.defaultUserContextId;
+    let userContext =
+      this._sessionUserContext ?? lazy.UserContextManager.defaultUserContextId;
     if (referenceContext !== null) {
       userContext =
         lazy.UserContextManager.getIdByBrowsingContext(referenceContext);
@@ -648,11 +708,7 @@ class BrowsingContextModule extends RootBiDiModule {
         lazy.pprint`Expected "userContext" to be a string, got ${userContextId}`
       );
 
-      if (!lazy.UserContextManager.hasUserContextId(userContextId)) {
-        throw new lazy.error.NoSuchUserContextError(
-          `User Context with id ${userContextId} was not found`
-        );
-      }
+      this._assertUserContextId(userContextId);
 
       userContext = userContextId;
 
@@ -751,18 +807,23 @@ class BrowsingContextModule extends RootBiDiModule {
       this.#blockedCreateCommands.set(browser, blocker);
     }
 
+    const browsingContext = browser.browsingContext;
+
+    // Wait until a pending "browsingContext.contextCreated" event is handled,
+    // even if the client is not subscribed for this context. Otherwise a
+    // subscription made right after this command returns could receive this
+    // event in addition to the one emitted by the subscribe steps.
     await Promise.all([
-      lazy.waitForInitialNavigationCompleted(
-        browser.browsingContext.webProgress,
-        {
-          unloadTimeout: 5000,
-        }
-      ),
+      lazy.waitForInitialNavigationCompleted(browsingContext.webProgress, {
+        unloadTimeout: 5000,
+      }),
       waitForVisibilityStatePromise,
       blocker.promise,
+      this.#waitForContextCreatedEvent.get(browsingContext)?.promise,
     ]);
 
     this.#blockedCreateCommands.delete(browser);
+    this.#waitForContextCreatedEvent.delete(browsingContext);
 
     // The tab on Android is always opened in the foreground,
     // so we need to select the previous tab,
@@ -792,6 +853,9 @@ class BrowsingContextModule extends RootBiDiModule {
 
     return {
       context: lazy.NavigableManager.getIdForBrowser(browser),
+      userContext: lazy.UserContextManager.getIdByBrowsingContext(
+        browser.browsingContext
+      ),
     };
   }
 
@@ -849,6 +913,9 @@ class BrowsingContextModule extends RootBiDiModule {
    *     Tree of browsing context information.
    * @throws {NoSuchFrameError}
    *     If the browsing context cannot be found.
+   * @throws {UnsupportedOperationError}
+   *     If "moz:scope" is "chrome" and system access is not allowed, or the
+   *     session is restricted to a single user context.
    */
   getTree(options = {}) {
     const {
@@ -871,6 +938,12 @@ class BrowsingContextModule extends RootBiDiModule {
         `Expected "moz:scope" to be one of ${contextScopes}, ` +
           lazy.pprint`got ${scope}`
       )(scope);
+
+      if (scope == MozContextScope.CHROME && this._isSessionRestricted) {
+        throw new lazy.error.UnsupportedOperationError(
+          `"moz:scope" "${scope}" is not supported in a session restricted to a single user context`
+        );
+      }
 
       if (scope != MozContextScope.CONTENT) {
         // By default only content browsing contexts are allowed.
@@ -895,7 +968,9 @@ class BrowsingContextModule extends RootBiDiModule {
         );
       }
 
-      contexts = [this._getNavigable(rootId, { supportsChromeScope: true })];
+      contexts = [
+        this._getNavigable(rootId, { supportsPrivilegedScope: true }),
+      ];
     } else {
       switch (scope) {
         case MozContextScope.CHROME: {
@@ -905,9 +980,9 @@ class BrowsingContextModule extends RootBiDiModule {
         }
         default: {
           // Return all top-level browsing contexts.
-          contexts = lazy.TabManager.getBrowsers().map(
-            browser => browser.browsingContext
-          );
+          contexts = lazy.TabManager.getBrowsers({
+            userContext: this._sessionUserContext,
+          }).map(browser => browser.browsingContext);
         }
       }
     }
@@ -1140,7 +1215,9 @@ class BrowsingContextModule extends RootBiDiModule {
       lazy.pprint`Expected "context" to be a string, got ${navigableId}`
     );
 
-    const context = this._getNavigable(navigableId);
+    const context = this._getNavigable(navigableId, {
+      supportsPrivilegedScope: true,
+    });
 
     lazy.assert.object(
       locator,
@@ -1323,13 +1400,17 @@ class BrowsingContextModule extends RootBiDiModule {
       );
     }
 
-    const context = this._getNavigable(contextId);
+    // Skip the privilege check here since navigate needs to work regardless of
+    // the current page. The URL safety check below handles destination restrictions.
+    const context = this._getNavigable(contextId, {
+      skipPrivilegeCheck: true,
+    });
 
     // webProgress will be stable even if the context navigates, retrieve it
     // immediately before doing any asynchronous call.
     const webProgress = context.webProgress;
 
-    const base = await this.messageHandler.handleCommand({
+    const baseURL = await this.messageHandler.handleCommand({
       moduleName: "browsingContext",
       commandName: "_getBaseURL",
       destination: {
@@ -1337,15 +1418,28 @@ class BrowsingContextModule extends RootBiDiModule {
         id: context.id,
       },
       retryOnAbort: true,
+      // Reading the base URL is safe and must work while navigating a privileged page.
+      skipPrivilegeCheck: true,
     });
 
     let targetURI;
     try {
-      const baseURI = Services.io.newURI(base);
+      const baseURI = Services.io.newURI(baseURL);
       targetURI = Services.io.newURI(url, null, baseURI);
     } catch (e) {
       throw new lazy.error.InvalidArgumentError(
         `Expected "url" to be a valid URL (${e.message})`
+      );
+    }
+
+    // Disallow navigations to unsafe URLs unless
+    // system access is explicitly allowed.
+    if (
+      !lazy.RemoteAgent.allowSystemAccess &&
+      !lazy.isWebdriverSafeNavigationURL(targetURI, context)
+    ) {
+      throw new lazy.error.UnsupportedOperationError(
+        lazy.truncate`Navigation to "${targetURI.spec}" is not allowed in this context`
       );
     }
 
@@ -1510,14 +1604,11 @@ class BrowsingContextModule extends RootBiDiModule {
       lazy.pprint`Expected "pageRanges" to be an array, got ${settings.pageRanges}`
     );
 
-    const printSettings = await lazy.print.getPrintSettings(settings);
-    const binaryString = await lazy.print.printToBinaryString(
-      context,
-      printSettings
-    );
+    const printSettings = lazy.print.getPrintSettings(settings);
+    const bytes = await lazy.print.printToBytes(context, printSettings);
 
     return {
-      data: btoa(binaryString),
+      data: bytes.toBase64(),
     };
   }
 
@@ -1567,7 +1658,22 @@ class BrowsingContextModule extends RootBiDiModule {
       );
     }
 
-    const context = this._getNavigable(contextId);
+    // Skip the privilege check here since reload needs to work regardless of
+    // the current page. The URL safety check below handles destination restrictions.
+    const context = this._getNavigable(contextId, {
+      skipPrivilegeCheck: true,
+    });
+
+    // Disallow refreshing privileged URLs
+    // unless system access is enabled.
+    if (
+      !lazy.RemoteAgent.allowSystemAccess &&
+      !lazy.isWebdriverSafeNavigationURL(context.currentURI, context)
+    ) {
+      throw new lazy.error.UnsupportedOperationError(
+        lazy.truncate`Reloading "${context.currentURI.spec}" is not allowed in this context`
+      );
+    }
 
     // webProgress will be stable even if the context navigates, retrieve it
     // immediately before doing any asynchronous call.
@@ -1578,9 +1684,16 @@ class BrowsingContextModule extends RootBiDiModule {
         const { sessionHistory } = context;
         const flags = Ci.nsIWebNavigation.LOAD_FLAGS_NONE;
 
-        // Bug 2026546: As workaround use sessionHistory if available to avoid
-        // issues with frames.
-        if (sessionHistory?.count && sessionHistory?.index >= 0) {
+        // Bug 2026546: If available, use sessionHistory to properly reload
+        // top-level contexts which contain frames. Note that sessionHistory
+        // always belongs to the top-level context, so it must only be used
+        // for top-level navigables, otherwise reloading a child navigable
+        // would reload the whole tab.
+        if (
+          context.parent === null &&
+          sessionHistory?.count &&
+          sessionHistory?.index >= 0
+        ) {
           sessionHistory.reload(flags);
         } else {
           context.reload(flags);
@@ -1638,14 +1751,7 @@ class BrowsingContextModule extends RootBiDiModule {
           lazy.pprint`Expected elements of "userContexts" to be a string, got ${userContextId}`
         );
 
-        const internalId =
-          lazy.UserContextManager.getInternalIdById(userContextId);
-
-        if (internalId === null) {
-          throw new lazy.error.NoSuchUserContextError(
-            `User context with id: ${userContextId} doesn't exist`
-          );
-        }
+        const internalId = this._getUserContextInternalId(userContextId);
 
         userContexts.add(internalId);
       }
@@ -1718,7 +1824,7 @@ class BrowsingContextModule extends RootBiDiModule {
       viewport,
     };
 
-    const sessionDataItems = [];
+    const contextDescriptors = [];
     if (userContextIds !== null) {
       for (const userContext of userContexts) {
         // Prepare the list of navigables to update.
@@ -1728,29 +1834,37 @@ class BrowsingContextModule extends RootBiDiModule {
             navigables.add(contentBrowser.browsingContext);
           }
         );
-        sessionDataItems.push({
-          category: "viewport-override",
-          moduleName: "_configuration",
-          values: [viewportOverride],
-          contextDescriptor: {
-            type: lazy.ContextDescriptorType.UserContext,
-            id: userContext,
-          },
-          method: lazy.SessionDataMethod.Add,
+        contextDescriptors.push({
+          type: lazy.ContextDescriptorType.UserContext,
+          id: userContext,
         });
       }
     } else {
       for (const navigable of navigables) {
-        sessionDataItems.push({
-          category: "viewport-override",
-          moduleName: "_configuration",
-          values: [viewportOverride],
-          contextDescriptor: {
-            type: lazy.ContextDescriptorType.TopBrowsingContext,
-            id: navigable.browserId,
-          },
-          method: lazy.SessionDataMethod.Add,
+        contextDescriptors.push({
+          type: lazy.ContextDescriptorType.TopBrowsingContext,
+          id: navigable.browserId,
         });
+      }
+    }
+
+    const sessionDataItems = [];
+    for (const contextDescriptor of contextDescriptors) {
+      for (const [category, value] of [
+        [lazy.SessionDataCategory.ViewportOverride, viewport],
+        [lazy.SessionDataCategory.DevicePixelRatioOverride, devicePixelRatio],
+      ]) {
+        if (value !== undefined) {
+          sessionDataItems.push(
+            ...this.messageHandler.sessionData.generateSessionDataItemUpdate(
+              "_configuration",
+              category,
+              contextDescriptor,
+              false,
+              value
+            )
+          );
+        }
       }
     }
 
@@ -1773,6 +1887,309 @@ class BrowsingContextModule extends RootBiDiModule {
     }
 
     await Promise.all(commands);
+  }
+
+  /**
+   * Used as an argument for the browsingContext.startScreencast command
+   * to configure the video track of the recording.
+   *
+   * @typedef MediaTrackConstraints
+   *
+   * @property {number=} frameRate
+   *     The target frame rate of the recording.
+   * @property {number=} height
+   *     The height of the recorded video in pixels.
+   * @property {number=} width
+   *     The width of the recorded video in pixels.
+   */
+
+  /**
+   * An object that holds the output of the "browsingContext.startScreencast" command
+   *
+   * @typedef StartScreencastResult
+   *
+   * @property {string} screencast
+   *     The id of the recording.
+   * @property {string} path
+   *     The absolute path of the file the recording
+   *     is being written to.
+   */
+
+  /**
+   * Start recording a screencast of the viewport of the provided
+   * top-level browsing context, saving the output to a file.
+   *
+   * @param {object=} options
+   * @param {string} options.context
+   *     Id of the top-level browsing context to record.
+   * @param {string=} options.destinationFolder
+   *     The path of an existing directory to write the recording
+   *     file. Defaults to the preferred downloads directory.
+   * @param {MediaTrackConstraints=} options.video
+   *     An object describing the desired video track.
+   * @param {boolean=} options.audio
+   *     Whether to also record the audio track. Defaults to `false`.
+   * @param {string=} options.mimeType
+   *     The MIME type of the output file. Defaults to `video/webm`.
+   *
+   * @returns {StartScreencastResult}
+   *     The result of the starting screencast recording.
+   *
+   * @throws {InvalidArgumentError}
+   *     Raised if an argument is of an invalid type or value.
+   * @throws {NoSuchFrameError}
+   *     If the browsing context cannot be found.
+   * @throws {UnknownError}
+   *     If the file for the recording couldn't be created.
+   * @throws {UnsupportedOperationError}
+   *     If the requested `mimeType` is not supported by the platform,
+   *     or if the audio track is requested.
+   */
+  async startScreencast(options = {}) {
+    const {
+      context: contextId,
+      destinationFolder = NULL,
+      mimeType = "video/webm",
+      video = NULL,
+      audio = false,
+    } = options;
+
+    lazy.assert.string(
+      contextId,
+      lazy.pprint`Expected "context" to be a string, got ${contextId}`
+    );
+
+    const navigable = this._getNavigable(contextId);
+
+    lazy.assert.topLevel(
+      navigable,
+      lazy.pprint`Browsing context with id ${contextId} is not top-level`
+    );
+
+    if (destinationFolder !== NULL) {
+      lazy.assert.string(
+        destinationFolder,
+        lazy.pprint`Expected "destinationFolder" to be a string, got ${destinationFolder}`
+      );
+
+      let destinationFolderInfo;
+      try {
+        destinationFolderInfo = await IOUtils.stat(destinationFolder);
+      } catch {
+        throw new lazy.error.InvalidArgumentError(
+          `Expected "destinationFolder" to be a valid directory, got ${destinationFolder} which could not be accessed on the file system.`
+        );
+      }
+
+      if (destinationFolderInfo?.type !== "directory") {
+        throw new lazy.error.InvalidArgumentError(
+          `Expected "destinationFolder" to be a valid directory, got ${destinationFolder} which exists but is not a directory.`
+        );
+      }
+    }
+
+    lazy.assert.string(
+      mimeType,
+      lazy.pprint`Expected "mimeType" to be a string, got ${mimeType}`
+    );
+
+    if (mimeType === "" || !MediaRecorder.isTypeSupported(mimeType)) {
+      throw new lazy.error.UnsupportedOperationError(
+        `"mimeType" with value: ${mimeType} is not supported`
+      );
+    }
+
+    if (video !== NULL) {
+      lazy.assert.object(
+        video,
+        lazy.pprint`Expected "video" to be an object, got ${video}`
+      );
+
+      const { frameRate = NULL, height = NULL, width = NULL } = video;
+
+      if (frameRate !== NULL) {
+        lazy.assert.positiveInteger(
+          frameRate,
+          lazy.pprint`Expected "frameRate" to be a positive integer, got ${frameRate}`
+        );
+      }
+
+      if (height !== NULL) {
+        lazy.assert.positiveInteger(
+          height,
+          lazy.pprint`Expected "height" to be a positive integer, got ${height}`
+        );
+      }
+
+      if (width !== NULL) {
+        lazy.assert.positiveInteger(
+          width,
+          lazy.pprint`Expected "width" to be a positive integer, got ${width}`
+        );
+      }
+    }
+
+    lazy.assert.boolean(
+      audio,
+      lazy.pprint`Expected "audio" to be a boolean, got ${audio}`
+    );
+
+    if (audio) {
+      // Bug 2047554. Audio track support requires audio support in getDisplayMedia.
+      throw new lazy.error.UnsupportedOperationError(
+        "The audio track is not supported"
+      );
+    }
+
+    // Get the chrome window for privileged capture and MediaRecorder.
+    const chromeWindow =
+      lazy.windowManager.getChromeWindowForBrowsingContext(navigable);
+
+    const stream = await chromeWindow.navigator.mediaDevices.getUserMedia({
+      audio,
+      video: {
+        deviceId: { exact: String(navigable.browserId) },
+        mediaSource: "browser",
+        ...(video === NULL
+          ? {}
+          : {
+              frameRate: video.frameRate,
+              height: video.height,
+              width: video.width,
+            }),
+      },
+    });
+
+    const recordingDir =
+      destinationFolder === NULL
+        ? await lazy.Downloads.getPreferredDownloadsDirectory()
+        : destinationFolder;
+    const screencast = lazy.generateUUID();
+
+    // Extract video file extension from mimeType.
+    // We only have to take care of the mime types that are supported by MediaRecorder.
+    let fileExtension = mimeType.match(/\/([\w-]+)/)[1];
+    if (fileExtension.endsWith("matroska")) {
+      fileExtension = "mkv";
+    } else if (fileExtension === "ogg") {
+      // Use more common `.ogv` extension.
+      fileExtension = "ogv";
+    }
+
+    const path = PathUtils.join(
+      recordingDir,
+      `screencast-${screencast}.${fileExtension}`
+    );
+
+    const mediaRecorder = new chromeWindow.MediaRecorder(stream, {
+      mimeType,
+    });
+
+    const recording = {
+      mediaRecorder,
+      path,
+      state: "recording",
+      stream,
+      writeChain: Promise.resolve(),
+      writeError: null,
+    };
+    this.#screencastRecordings.set(screencast, recording);
+
+    try {
+      // Create an empty file.
+      await IOUtils.write(path, new Uint8Array([]));
+    } catch (e) {
+      recording.writeError = e.message;
+
+      await this.#stopScreencastRecording(recording);
+
+      throw new lazy.error.UnknownError(
+        `Failed to create screencast recording file "${path}": ${e.message}`
+      );
+    }
+
+    mediaRecorder.ondataavailable = async event => {
+      if (event.data.size) {
+        recording.writeChain = recording.writeChain.then(async () => {
+          const buffer = await event.data.arrayBuffer();
+          try {
+            await IOUtils.write(path, new Uint8Array(buffer), {
+              mode: "append",
+            });
+          } catch (e) {
+            recording.writeError = e.message;
+            await this.#stopScreencastRecording(recording);
+          }
+        });
+      }
+    };
+
+    try {
+      // Use timeslice of 10s to get better quality and bitrate.
+      mediaRecorder.start(10000);
+    } catch (e) {
+      recording.writeError = e.message;
+    }
+
+    return { path, screencast };
+  }
+
+  /**
+   * An object that holds the output of the "browsingContext.stopScreencast" command.
+   *
+   * @typedef StopScreencastResult
+   *
+   * @property {string} path
+   *     The absolute path of the file the recording
+   *     is being written to.
+   * @property {string=} error
+   *     Optionally, an error message if the error occurred
+   *     during recording or saving the data to the file.
+   */
+
+  /**
+   * Stop an in-progress screencast recording started with
+   * "browsingContext.startScreencast".
+   *
+   * @param {object=} options
+   * @param {string} options.screencast
+   *     The id of the screencast, as returned by
+   *     browsingContext.startScreencast.
+   *
+   * @returns {StopScreencastResult}
+   *     The result of the stopping screencast recording.
+   *
+   * @throws {InvalidArgumentError}
+   *     Raised if an argument is of an invalid type or value.
+   * @throws {NoSuchScreencastError}
+   *     If the screencast cannot be found.
+   */
+  async stopScreencast(options = {}) {
+    const { screencast } = options;
+
+    lazy.assert.string(
+      screencast,
+      lazy.pprint`Expected "screencast" to be a string, got ${screencast}`
+    );
+
+    if (!this.#screencastRecordings.has(screencast)) {
+      throw new lazy.error.NoSuchScreencastError(
+        `Screencast with id ${screencast} not found`
+      );
+    }
+
+    const screencastRecording = this.#screencastRecordings.get(screencast);
+    const { path } = screencastRecording;
+
+    await this.#stopScreencastRecording(screencastRecording);
+
+    this.#screencastRecordings.delete(screencast);
+
+    const body = { path };
+    if (screencastRecording.writeError !== null) {
+      body.error = screencastRecording.writeError;
+    }
+    return body;
   }
 
   /**
@@ -1799,7 +2216,12 @@ class BrowsingContextModule extends RootBiDiModule {
       lazy.pprint`Expected "context" to be a string, got ${contextId}`
     );
 
-    const context = this._getNavigable(contextId);
+    // Skip the privilege check here since traverseHistory needs to work
+    // regardless of the current page. The URL safety check below handles
+    // destination restrictions.
+    const context = this._getNavigable(contextId, {
+      skipPrivilegeCheck: true,
+    });
 
     lazy.assert.topLevel(
       context,
@@ -1821,6 +2243,18 @@ class BrowsingContextModule extends RootBiDiModule {
       throw new lazy.error.NoSuchHistoryEntryError(
         `History entry with delta ${delta} not found`
       );
+    }
+
+    if (!lazy.RemoteAgent.allowSystemAccess) {
+      const targetEntry = sessionHistory.getEntryAtIndex(targetIndex);
+
+      // Disallow traversing to privileged URLs
+      // unless system access is enabled.
+      if (!lazy.isWebdriverSafeNavigationURL(targetEntry.URI, context)) {
+        throw new lazy.error.UnsupportedOperationError(
+          lazy.truncate`Navigation to "${targetEntry.URI.spec}" is not allowed in this context`
+        );
+      }
     }
 
     context.goToIndex(targetIndex);
@@ -1851,7 +2285,7 @@ class BrowsingContextModule extends RootBiDiModule {
    * @param {Function} startNavigationFn
    *     A callback that starts a navigation.
    * @param {object} options
-   * @param {string=} options.targetURI
+   * @param {nsIURI=} options.targetURI
    *     The target URI for the navigation.
    * @param {WaitCondition} options.wait
    *     The WaitCondition to use to wait for the navigation.
@@ -2045,31 +2479,52 @@ class BrowsingContextModule extends RootBiDiModule {
         return;
       }
 
-      const browsingContextInfo = getBrowsingContextInfo(browsingContext, {
-        maxDepth: 0,
-      });
-
-      this.#emitContextEventForBrowsingContext(
-        browsingContext.id,
-        "browsingContext.contextCreated",
-        browsingContextInfo
+      const waitForContextCreatedEvent = Promise.withResolvers();
+      this.#waitForContextCreatedEvent.set(
+        browsingContext,
+        waitForContextCreatedEvent
       );
 
-      // This is an internal event is used by the script module
-      // to ensure that "script.realmCreated" event is emitted
-      // after "browsingContext.contextCreated".
-      this.messageHandler.emitEvent(
-        "browsingContext._contextCreatedEmitted",
-        { browsingContext },
-        browsingContextInfo
-      );
+      try {
+        // If `waitForTopBrowsingContextToBeReady` returns `null`,
+        // it means that the browsing context was discarded.
+        // Do not send an event in this case.
+        if (
+          !browsingContext.parent &&
+          (await lazy.waitForTopBrowsingContextToBeReady(browsingContext)) ===
+            null
+        ) {
+          return;
+        }
+
+        const browsingContextInfo = getBrowsingContextInfo(browsingContext, {
+          maxDepth: 0,
+        });
+
+        this.#emitContextEventForBrowsingContext(
+          browsingContext.id,
+          "browsingContext.contextCreated",
+          browsingContextInfo
+        );
+
+        // This internal event is used by the script module to ensure that a
+        // "script.realmCreated" event is emitted after
+        // "browsingContext.contextCreated".
+        this.emitEvent(
+          "browsingContext._contextCreatedEmitted",
+          { browsingContext },
+          browsingContextInfo
+        );
+      } finally {
+        waitForContextCreatedEvent.resolve();
+      }
     }
   };
 
   #onContextDiscarded = async (eventName, data = {}) => {
-    if (this.#subscribedEvents.has("browsingContext.contextDestroyed")) {
-      const { browsingContext, why } = data;
+    const { browsingContext, why } = data;
 
+    if (this.#subscribedEvents.has("browsingContext.contextDestroyed")) {
       // Filter out top-level browsing contexts that are destroyed because of a
       // cross-group navigation.
       if (why === "replace") {
@@ -2115,6 +2570,7 @@ class BrowsingContextModule extends RootBiDiModule {
       const {
         canceled,
         contextId,
+        downloadId,
         filepath,
         navigableId,
         navigationId,
@@ -2124,12 +2580,14 @@ class BrowsingContextModule extends RootBiDiModule {
 
       const browsingContextInfo = {
         context: navigableId,
+        download: downloadId,
         navigation: navigationId,
         status: canceled
           ? DownloadEndStatus.canceled
           : DownloadEndStatus.complete,
         timestamp,
         url,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       if (!canceled) {
@@ -2150,6 +2608,7 @@ class BrowsingContextModule extends RootBiDiModule {
     if (this.#subscribedEvents.has("browsingContext.downloadWillBegin")) {
       const {
         contextId,
+        downloadId,
         navigationId,
         navigableId,
         suggestedFilename,
@@ -2159,10 +2618,12 @@ class BrowsingContextModule extends RootBiDiModule {
 
       const browsingContextInfo = {
         context: navigableId,
+        download: downloadId,
         navigation: navigationId,
         suggestedFilename,
         timestamp,
         url,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       this.#emitContextEventForBrowsingContext(
@@ -2182,6 +2643,7 @@ class BrowsingContextModule extends RootBiDiModule {
         navigation: navigationId,
         timestamp: Date.now(),
         url,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       this.#emitContextEventForBrowsingContext(
@@ -2200,6 +2662,7 @@ class BrowsingContextModule extends RootBiDiModule {
         context: navigableId,
         timestamp: Date.now(),
         url,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       this.#emitContextEventForBrowsingContext(
@@ -2232,6 +2695,7 @@ class BrowsingContextModule extends RootBiDiModule {
         context: navigableId,
         accepted: detail.accepted,
         type: detail.promptType,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
         userText: detail.userText,
       };
 
@@ -2268,8 +2732,8 @@ class BrowsingContextModule extends RootBiDiModule {
       const navigableId =
         lazy.NavigableManager.getIdForBrowsingContext(browsingContext);
 
-      const session = lazy.getWebDriverSessionById(
-        this.messageHandler.sessionId
+      const session = lazy.getWebDriverSessionByInternalSessionId(
+        this.messageHandler.internalSessionId
       );
       const handlerConfig = session.userPromptHandler.getPromptHandler(
         type == "beforeunload" ? "beforeUnload" : type
@@ -2281,6 +2745,7 @@ class BrowsingContextModule extends RootBiDiModule {
         handler: handlerConfig.handler,
         message,
         type,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       if (defaultValue !== null) {
@@ -2304,6 +2769,7 @@ class BrowsingContextModule extends RootBiDiModule {
         navigation: navigationId,
         timestamp: Date.now(),
         url,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       this.#emitContextEventForBrowsingContext(
@@ -2323,6 +2789,7 @@ class BrowsingContextModule extends RootBiDiModule {
         navigation: navigationId,
         timestamp: Date.now(),
         url,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       this.#emitContextEventForBrowsingContext(
@@ -2342,6 +2809,7 @@ class BrowsingContextModule extends RootBiDiModule {
         navigation: navigationId,
         timestamp: Date.now(),
         url,
+        userContext: lazy.UserContextManager.getIdByNavigableId(navigableId),
       };
 
       this.#emitContextEventForBrowsingContext(
@@ -2399,6 +2867,41 @@ class BrowsingContextModule extends RootBiDiModule {
     if (!hasPromptEvent) {
       this.#promptListener.stopListening();
     }
+  }
+
+  /**
+   * Stop a screencast recording.
+   *
+   * @see https://www.w3.org/TR/webdriver-bidi/#stop-a-screencast-recording
+   */
+  async #stopScreencastRecording(recording) {
+    const { mediaRecorder, state, stream } = recording;
+
+    if (state != "recording") {
+      return;
+    }
+
+    recording.state = "stopping";
+    if (mediaRecorder.state !== "inactive") {
+      mediaRecorder.stop();
+      await new Promise(r => (mediaRecorder.onstop = r));
+    }
+
+    // mediaRecorder.stop() queues a final "dataavailable" task before the
+    // "stop" event, so by the time onstop resolves the ondataavailable
+    // handler has already extended screencastRecording.writeChain to
+    // include the final chunk. Wait for that latest chain to ensure the
+    // closing cluster is flushed to disk before returning.
+    await recording.writeChain;
+
+    mediaRecorder.ondataavailable = null;
+    mediaRecorder.onstop = null;
+
+    for (const track of stream.getTracks()) {
+      track.stop();
+    }
+
+    recording.state = "stopped";
   }
 
   #subscribeEvent(event) {
@@ -2460,7 +2963,12 @@ class BrowsingContextModule extends RootBiDiModule {
       "_awaitVisibilityState",
       browsingContext.id,
       { value: expectedState, timeout },
-      { retryOnAbort: true }
+      {
+        retryOnAbort: true,
+        // Awaiting the visibility state is safe and can target a context
+        // (e.g. a previously selected tab) regardless of its privilege level.
+        skipPrivilegeCheck: true,
+      }
     );
   }
 
@@ -2572,13 +3080,36 @@ class BrowsingContextModule extends RootBiDiModule {
           height: targetHeight,
           width: targetWidth,
         },
-        { retryOnAbort: true }
+        {
+          retryOnAbort: true,
+          // Awaiting the resized viewport dimensions is safe
+          // regardless of the context's privilege level.
+          skipPrivilegeCheck: true,
+        }
       );
     }
   }
 
   static get supportedCommandsFromContent() {
     return ["_onConfigurationComplete"];
+  }
+
+  static get supportedCommandsInRestrictedSession() {
+    return [
+      "activate",
+      "captureScreenshot",
+      "close",
+      "create",
+      "getTree",
+      "handleUserPrompt",
+      "locateNodes",
+      "navigate",
+      "reload",
+      "setViewport",
+      "startScreencast",
+      "stopScreencast",
+      "traverseHistory",
+    ];
   }
 
   static get supportedEvents() {

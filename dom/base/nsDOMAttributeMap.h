@@ -16,8 +16,10 @@
 #include "nsWrapperCache.h"
 
 class nsAtom;
+class nsAttrValue;
 class nsINode;
 class nsIPrincipal;
+class nsNodeInfoManager;
 
 namespace mozilla {
 class ErrorResult;
@@ -95,7 +97,7 @@ class nsDOMAttributeMap final : public nsISupports, public nsWrapperCache {
 
   explicit nsDOMAttributeMap(Element* aContent);
 
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_SKIPPABLE_WRAPPERCACHE_CLASS(nsDOMAttributeMap)
 
   void DropReference();
@@ -103,16 +105,18 @@ class nsDOMAttributeMap final : public nsISupports, public nsWrapperCache {
   Element* GetContent() { return mContent; }
 
   /**
-   * Called when mContent is moved into a new document.
-   * Updates the nodeinfos of all owned nodes.
+   * Called when mContent is adopted into a new document.
+   * Adopts all cached Attr nodes into aManager's document.
    */
-  nsresult SetOwnerDocument(Document* aDocument);
+  void AdoptCachedAttributes(nsNodeInfoManager* aManager);
 
   /**
    * Drop an attribute from the map's cache (does not remove the attribute
    * from the node!)
+   * aValue is optional and avoids looking up the attribute value when supplied.
    */
-  void DropAttribute(int32_t aNamespaceID, nsAtom* aLocalName);
+  void DropAttribute(int32_t aNamespaceID, nsAtom* aLocalName,
+                     const nsAttrValue* aValue = nullptr);
 
   /**
    * Returns the number of attribute nodes currently in the map.
@@ -128,8 +132,8 @@ class nsDOMAttributeMap final : public nsISupports, public nsWrapperCache {
   static void BlastSubtreeToPieces(nsINode* aNode);
 
   Element* GetParentObject() const { return mContent; }
-  virtual JSObject* WrapObject(JSContext* aCx,
-                               JS::Handle<JSObject*> aGivenProto) override;
+  JSObject* WrapObject(JSContext* aCx,
+                       JS::Handle<JSObject*> aGivenProto) override;
   DocGroup* GetDocGroup() const;
 
   // WebIDL
@@ -157,7 +161,7 @@ class nsDOMAttributeMap final : public nsISupports, public nsWrapperCache {
   size_t SizeOfIncludingThis(mozilla::MallocSizeOf aMallocSizeOf) const;
 
  protected:
-  virtual ~nsDOMAttributeMap();
+  ~nsDOMAttributeMap();
 
  private:
   nsCOMPtr<Element> mContent;

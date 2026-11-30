@@ -312,7 +312,7 @@ bool HeapSnapshot::saveStackFrame(const protobuf::StackFrame& frame,
   // Incomplete message.
   if (!frame.has_data()) return false;
 
-  auto data = frame.data();
+  const auto& data = frame.data();
 
   if (!data.has_id()) return false;
   StackFrameId id = data.id();
@@ -826,7 +826,11 @@ class TwoByteString
   };
 
  public:
+  // NOTE: The type requirement prevents this constructor to shadow default
+  // copy/move constructor, see
+  // https://clang.llvm.org/extra/clang-tidy/checks/bugprone/forwarding-reference-overload.html
   template <typename T>
+    requires(std::is_constructible_v<Base, T>)
   MOZ_IMPLICIT TwoByteString(T&& rhs) : Base(std::forward<T>(rhs)) {}
 
   template <typename T>
@@ -836,6 +840,9 @@ class TwoByteString
     new (this) TwoByteString(std::forward<T>(rhs));
     return *this;
   }
+
+  TwoByteString(TwoByteString&&) = default;
+  TwoByteString& operator=(TwoByteString&&) = default;
 
   TwoByteString(const TwoByteString&) = delete;
   TwoByteString& operator=(const TwoByteString&) = delete;
@@ -1041,7 +1048,8 @@ class MOZ_STACK_CLASS StreamWriter : public CoreDumpWriter {
     }
 
     auto length = string.length();
-    auto stringData = MakeUnique<std::string>(length * sizeof(char16_t), '\0');
+    auto stringData =
+        std::make_unique<std::string>(length * sizeof(char16_t), '\0');
     if (!stringData) return false;
 
     auto buf = const_cast<char16_t*>(
@@ -1068,7 +1076,7 @@ class MOZ_STACK_CLASS StreamWriter : public CoreDumpWriter {
     }
 
     auto length = strlen(string);
-    auto stringData = MakeUnique<std::string>(string, length);
+    auto stringData = std::make_unique<std::string>(string, length);
     if (!stringData) return false;
 
     uint64_t ref = oneByteStringsAlreadySerialized.count();
@@ -1089,7 +1097,7 @@ class MOZ_STACK_CLASS StreamWriter : public CoreDumpWriter {
                "stack frame");
 
     auto id = frame.identifier();
-    auto protobufStackFrame = MakeUnique<protobuf::StackFrame>();
+    auto protobufStackFrame = std::make_unique<protobuf::StackFrame>();
     if (!protobufStackFrame) return nullptr;
 
     if (framesAlreadySerialized.has(id)) {
@@ -1097,7 +1105,7 @@ class MOZ_STACK_CLASS StreamWriter : public CoreDumpWriter {
       return protobufStackFrame.release();
     }
 
-    auto data = MakeUnique<protobuf::StackFrame_Data>();
+    auto data = std::make_unique<protobuf::StackFrame_Data>();
     if (!data) return nullptr;
 
     data->set_id(id);

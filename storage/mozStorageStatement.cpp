@@ -148,21 +148,20 @@ nsresult Statement::initialize(Connection* aDBConnection,
   // escapeStringForLIKE instead of just trusting user input.  The idea to
   // check to see if they are binding a parameter after like instead of just
   // using a string.  We only do this in debug builds because it's expensive!
-  auto c = nsCaseInsensitiveCStringComparator;
   nsACString::const_iterator start, end, e;
   aSQLStatement.BeginReading(start);
   aSQLStatement.EndReading(end);
   e = end;
-  while (::FindInReadable(" LIKE"_ns, start, e, c)) {
+  while (::CaseInsensitiveFindInReadable(" LIKE"_ns, start, e)) {
     // We have a LIKE in here, so we perform our tests
     // FindInReadable moves the iterator, so we have to get a new one for
     // each test we perform.
     nsACString::const_iterator s1, s2, s3;
     s1 = s2 = s3 = start;
 
-    if (!(::FindInReadable(" LIKE ?"_ns, s1, end, c) ||
-          ::FindInReadable(" LIKE :"_ns, s2, end, c) ||
-          ::FindInReadable(" LIKE @"_ns, s3, end, c))) {
+    if (!(::CaseInsensitiveFindInReadable(" LIKE ?"_ns, s1, end) ||
+          ::CaseInsensitiveFindInReadable(" LIKE :"_ns, s2, end) ||
+          ::CaseInsensitiveFindInReadable(" LIKE @"_ns, s3, end))) {
       // At this point, we didn't find a LIKE statement followed by ?, :,
       // or @, all of which are valid characters for binding a parameter.
       // We will warn the consumer that they may not be safely using LIKE.
@@ -237,13 +236,34 @@ void Statement::MaybeRecordQueryStatus(int srv, bool isResetting) {
   mQueryStatusRecorded = !isResetting;
 }
 
-Statement::~Statement() { internalFinalize(true); }
+Statement::~Statement() {
+  MOZ_DIAGNOSTIC_ASSERT(mRefCnt == 1, "Unexpected refcount at destruction");
+  MOZ_ASSERT(NS_IsMainThread() || (mStatementParamsHolder == nullptr &&
+                                   mStatementRowHolder == nullptr),
+             "Must be destroyed on the main thread if JS helpers exist");
+  internalFinalize(/* aDestructing */ true);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 //// nsISupports
 
 NS_IMPL_ADDREF(Statement)
-NS_IMPL_RELEASE(Statement)
+NS_IMPL_RELEASE_WITH_DESTROY(Statement, Destroy())
+
+void Statement::Destroy() {
+  // The JS helpers keep raw pointers to us that are cleared when their holders
+  // are released on the main thread. Delete there, so that happens as part of
+  // our destruction rather than after it.
+  if (!NS_IsMainThread() &&
+      (mStatementParamsHolder != nullptr || mStatementRowHolder != nullptr)) {
+    // Unlike AsyncStatement::Destroy(), there is no need to call
+    // destructorAsyncFinalize() here, it is invoked by internalFinalize() from
+    // ~Statement.
+    NS_PROXY_DELETE_TO_MAIN_THREAD(Statement);
+    return;
+  }
+  delete this;
+}
 
 NS_INTERFACE_MAP_BEGIN(Statement)
   NS_INTERFACE_MAP_ENTRY(mozIStorageStatement)

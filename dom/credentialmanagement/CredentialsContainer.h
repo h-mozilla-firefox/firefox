@@ -14,7 +14,7 @@ class WebAuthnHandler;
 
 class CredentialsContainer final : public nsISupports, public nsWrapperCache {
  public:
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(CredentialsContainer)
 
   explicit CredentialsContainer(nsPIDOMWindowInner* aParent);
@@ -46,6 +46,10 @@ class CredentialsContainer final : public nsISupports, public nsWrapperCache {
 
   void EnsureWebAuthnHandler();
   void EnsureDigitalCredentialHandler();
+
+  // Checks if the current document state is valid for credential management
+  // API. If not, fails the promise with an error and returns false.
+  bool CheckState(Promise& aPromise);
 
   nsCOMPtr<nsPIDOMWindowInner> mParent;
   RefPtr<WebAuthnHandler> mWebAuthnHandler;

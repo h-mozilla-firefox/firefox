@@ -8,6 +8,7 @@
 //! [image]: https://drafts.csswg.org/css-images/#image-values
 
 use crate::derives::*;
+use crate::typed_om::{ImageValue, KeywordValue, ToTyped, TypedValue};
 use crate::values::computed::percentage::Percentage;
 use crate::values::computed::position::Position;
 use crate::values::computed::url::ComputedUrl;
@@ -21,13 +22,30 @@ use crate::values::specified::image as specified;
 use crate::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 use std::f32::consts::PI;
 use std::fmt::{self, Write};
-use style_traits::{CssWriter, ToCss};
+use style_traits::{CssString, CssWriter, ToCss};
+use thin_vec::ThinVec;
 
-pub use specified::ImageRendering;
+pub use specified::{ImageDecoding, ImageRendering};
 
 /// Computed values for an image according to CSS-IMAGES.
 /// <https://drafts.csswg.org/css-images/#image-values>
 pub type Image = generic::GenericImage<Gradient, ComputedUrl, Color, Percentage, Resolution>;
+
+impl ToTyped for Image {
+    fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+        match *self {
+            Image::None => {
+                dest.push(TypedValue::Keyword(KeywordValue(CssString::from("none"))));
+                Ok(())
+            },
+            Image::Url(ref url) => {
+                dest.push(TypedValue::Image(ImageValue::Computed(url.clone())));
+                Ok(())
+            },
+            _ => Err(()),
+        }
+    }
+}
 
 // Images should remain small, see https://github.com/servo/servo/pull/18430
 #[cfg(feature = "gecko")]
@@ -79,7 +97,7 @@ impl ToComputedValue for specified::ImageSet {
         let dpr = context.device().device_pixel_ratio().get();
 
         let mut supported_image = false;
-        let mut selected_index = std::usize::MAX;
+        let mut selected_index = usize::MAX;
         let mut selected_resolution = 0.0;
 
         for (i, item) in items.iter().enumerate() {
@@ -131,7 +149,7 @@ impl ToComputedValue for specified::ImageSet {
 
     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
         Self {
-            selected_index: std::usize::MAX,
+            selected_index: usize::MAX,
             items: ToComputedValue::from_computed_value(&computed.items),
         }
     }

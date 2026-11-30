@@ -50,7 +50,6 @@ struct DefaultJitOptions {
   bool runExtraChecks;
   bool disableJitBackend;
   bool disableJitHints;
-  bool disableAma;
   bool disableEaa;
   bool disableEdgeCaseAnalysis;
   bool disableGvn;
@@ -70,6 +69,7 @@ struct DefaultJitOptions {
   bool disableRedundantGCBarriers;
   bool disableBailoutLoopCheck;
   bool disableObjectKeysScalarReplacement;
+  bool disableCanonicalizeNaNAtUses;
 #ifdef ENABLE_PORTABLE_BASELINE_INTERP
   bool portableBaselineInterpreter;
 #endif
@@ -148,15 +148,17 @@ struct DefaultJitOptions {
   // Irregexp shim flags
   bool correctness_fuzzer_suppressions;
   bool enable_regexp_unaligned_accesses;
-  bool js_regexp_modifiers;
-  bool js_regexp_duplicate_named_groups;
+  bool js_regexp_buffer_boundaries;
   bool regexp_possessive_quantifier;
   bool regexp_optimization;
+  bool regexp_masked_dispatch;
+  bool regexp_simd_in_rc;
   bool regexp_peephole_optimization;
   bool regexp_unroll;
   bool regexp_quick_check;
   bool regexp_tier_up;
   bool regexp_bytecode_analysis;
+  bool regexp_atomic_loop;
   bool trace_regexp_assembler;
   bool trace_regexp_compiler;
   bool trace_regexp_graph_building;

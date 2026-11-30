@@ -5,9 +5,9 @@
 #ifndef widget_windows_WinCompositorWindowThread_h
 #define widget_windows_WinCompositorWindowThread_h
 
-#include "base/thread.h"
 #include "base/message_loop.h"
-#include "mozilla/Monitor.h"
+#include "base/thread.h"
+#include "mozilla/StaticMonitor.h"
 
 namespace mozilla {
 namespace widget {
@@ -46,13 +46,15 @@ class WinCompositorWindowThread final {
   static void DestroyCompositorWindow(WinCompositorWnds aWnds);
 
  private:
+  static StaticMonitor sShutdownMonitor;
+  static bool sShutdownComplete MOZ_GUARDED_BY(sShutdownMonitor);
+
   explicit WinCompositorWindowThread(base::Thread* aThread);
-  ~WinCompositorWindowThread() {}
+  ~WinCompositorWindowThread() = default;
 
   void ShutDownTask();
 
   UniquePtr<base::Thread> const mThread;
-  Monitor mMonitor;
 
   // Has ShutDown been called on us? We might have survived if our thread join
   // timed out.

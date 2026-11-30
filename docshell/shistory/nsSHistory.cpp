@@ -5,6 +5,7 @@
 #include "nsSHistory.h"
 
 #include <algorithm>
+#include <numbers>
 
 #include "nsContentUtils.h"
 #include "nsCOMArray.h"
@@ -22,6 +23,7 @@
 #include "nsISHistoryListener.h"
 #include "nsIURI.h"
 #include "nsIXULRuntime.h"
+#include "nsPIDOMWindowInlines.h"
 #include "nsNetUtil.h"
 #include "nsTHashMap.h"
 #include "SessionHistoryEntry.h"
@@ -29,22 +31,27 @@
 #include "prsystem.h"
 
 #include "mozilla/Attributes.h"
+#include "mozilla/BounceTrackingState.h"
 #include "mozilla/dom/BrowsingContextGroup.h"
 #include "mozilla/dom/BrowserParent.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/Navigation.h"
+#include "mozilla/dom/NavigationUtils.h"
 #include "mozilla/dom/RemoteWebProgressRequest.h"
 #include "mozilla/dom/WindowGlobalParent.h"
+#include "mozilla/glean/DocshellMetrics.h"
 #include "mozilla/LinkedList.h"
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/ProcessPriorityManager.h"
 #include "mozilla/Services.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_fission.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
+#include "nsIScriptSecurityManager.h"
 #include "nsIWebNavigation.h"
 #include "nsDocShellLoadTypes.h"
 #include "base/process.h"
@@ -197,14 +204,14 @@ void nsSHistoryObserver::PrefChanged(const char* aPref, void* aSelf) {
   static_cast<nsSHistoryObserver*>(aSelf)->PrefChanged(aPref);
 }
 
-void nsSHistoryObserver::PrefChanged(const char* aPref) {
+void nsSHistoryObserver::PrefChanged(const char* /*aPref*/) {
   nsSHistory::UpdatePrefs();
   nsSHistory::GloballyEvictDocumentViewers();
 }
 
 NS_IMETHODIMP
-nsSHistoryObserver::Observe(nsISupports* aSubject, const char* aTopic,
-                            const char16_t* aData) {
+nsSHistoryObserver::Observe(nsISupports* /*aSubject*/, const char* aTopic,
+                            const char16_t* /*aData*/) {
   if (!strcmp(aTopic, "cacheservice:empty-cache") ||
       !strcmp(aTopic, "memory-pressure")) {
     nsSHistory::GloballyEvictAllDocumentViewers();
@@ -258,7 +265,7 @@ nsSHistory::nsSHistory(BrowsingContext* aRootBC)
 
   // Init mHistoryTracker on setting mRootBC so we can bind its event
   // target to the tabGroup.
-  mHistoryTracker = mozilla::MakeUnique<HistoryTracker>(
+  mHistoryTracker = std::make_unique<HistoryTracker>(
       this,
       mozilla::Preferences::GetUint(CONTENT_VIEWER_TIMEOUT_SECONDS,
                                     CONTENT_VIEWER_TIMEOUT_SECONDS_DEFAULT),
@@ -328,7 +335,7 @@ uint32_t nsSHistory::CalcMaxTotalViewers() {
   // except that we divide the final memory calculation by 4, since
   // we assume each DocumentViewer takes on average 4MB
   uint32_t viewers = 0;
-  double x = std::log(kBytesD) / std::log(2.0) - MAX_TOTAL_VIEWERS_BIAS;
+  double x = std::log(kBytesD) / std::numbers::ln2 - MAX_TOTAL_VIEWERS_BIAS;
   if (x > 0) {
     viewers = (uint32_t)(x * x - x + 2.001);  // add .001 for rounding
     viewers /= 4;
@@ -1051,10 +1058,10 @@ static void LogEntry(SessionHistoryEntry* aEntry, int32_t aIndex,
            uri->GetSpecOrDefault().get()));
   MOZ_LOG(gSHLog, LogLevel::Debug,
           (" %s%s  Title = %s\n", prefix.get(), childCount > 0 ? "|" : " ",
-           NS_LossyConvertUTF16toASCII(title).get()));
+           NS_ConvertUTF16toUTF8(title).get()));
   MOZ_LOG(gSHLog, LogLevel::Debug,
           (" %s%s  Name = %s\n", prefix.get(), childCount > 0 ? "|" : " ",
-           NS_LossyConvertUTF16toASCII(name).get()));
+           NS_ConvertUTF16toUTF8(name).get()));
   MOZ_LOG(gSHLog, LogLevel::Debug,
           (" %s%s  Transient = %s\n", prefix.get(), childCount > 0 ? "|" : " ",
            aEntry->IsTransient() ? "true" : "false"));
@@ -1306,11 +1313,48 @@ nsSHistory::EvictAllDocumentViewers() {
   return NS_OK;
 }
 
+// Returns the target entry for the old document's pageswap activation, or null
+// for a cross-origin traversal. For a traversal to a document in BFCache, the
+// origin check is the only relevant step of
+// https://drafts.csswg.org/css-view-transitions-2/#navigation-can-trigger-a-cross-document-view-transition
+static const mozilla::dom::SessionHistoryInfo* TraversalViewTransitionTarget(
+    SessionHistoryEntry* aCurrent, SessionHistoryEntry* aTarget) {
+  if (!StaticPrefs::dom_viewTransitions_cross_document_enabled() || !aCurrent ||
+      !aTarget) {
+    return nullptr;
+  }
+  nsCOMPtr<nsIURI> fromURI = aCurrent->Info().GetResultPrincipalURI();
+  if (!fromURI) {
+    fromURI = aCurrent->Info().GetURI();
+  }
+  nsCOMPtr<nsIURI> toURI = aTarget->Info().GetResultPrincipalURI();
+  if (!toURI) {
+    toURI = aTarget->Info().GetURI();
+  }
+  nsIScriptSecurityManager* ssm = nsContentUtils::GetSecurityManager();
+  if (ssm && fromURI && toURI &&
+      NS_SUCCEEDED(ssm->CheckSameOriginURI(fromURI, toURI, false, false))) {
+    return &aTarget->Info();
+  }
+  return nullptr;
+}
+
+static bool CanRestoreFrameLoader(nsFrameLoader* aFrameLoader) {
+  if (!aFrameLoader->IsRemoteFrame()) {
+    return true;
+  }
+  BrowserParent* browserParent = aFrameLoader->GetBrowserParent();
+  return browserParent && browserParent->CanSend() &&
+         !browserParent->IsDestroyed();
+}
+
 MOZ_CAN_RUN_SCRIPT
 static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
                           nsDocShellLoadState* aLoadState,
                           SessionHistoryEntry* aEntry,
-                          nsFrameLoader* aFrameLoader, bool aCanSave) {
+                          nsFrameLoader* aFrameLoader, bool aCanSave,
+                          bool aPageSwapFired = false,
+                          bool aViewTransitionCaptured = false) {
   MOZ_ASSERT(aEntry);
   MOZ_ASSERT(aFrameLoader);
 
@@ -1324,7 +1368,7 @@ static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
   nsCOMPtr<nsFrameLoaderOwner> frameLoaderOwner =
       do_QueryInterface(aBrowsingContext->GetEmbedderElement());
   if (frameLoaderOwner && aFrameLoader->GetMaybePendingBrowsingContext() &&
-      indexOfHistoryLoad >= 0) {
+      CanRestoreFrameLoader(aFrameLoader) && indexOfHistoryLoad >= 0) {
     RefPtr<BrowsingContextWebProgress> webProgress =
         aBrowsingContext->GetWebProgress();
     if (webProgress) {
@@ -1351,6 +1395,23 @@ static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
         aFrameLoader->GetMaybePendingBrowsingContext()->Canonical();
     RefPtr<nsFrameLoader> currentFrameLoader =
         frameLoaderOwner->GetFrameLoader();
+
+    // Top level navigations otherwise reach bounce tracking protection from
+    // DocumentLoadListener, which a restore does not create. This has to run
+    // before the swap, while the page being left is still current.
+    RefPtr<BounceTrackingState> bounceTrackingState =
+        aBrowsingContext->IsTopContent()
+            ? aBrowsingContext->GetBounceTrackingState()
+            : nullptr;
+    if (bounceTrackingState) {
+      DebugOnly<nsresult> rv = bounceTrackingState->OnStartNavigation(
+          aLoadState->TriggeringPrincipal(),
+          aLoadState->HasValidUserGestureActivation(),
+          aLoadState->GetLoadIdentifier());
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                           "BounceTrackingState::OnStartNavigation failed");
+    }
+
     // The current page can be bfcached, store the
     // nsFrameLoader in the current SessionHistoryEntry.
     RefPtr<SessionHistoryEntry> currentSHEntry =
@@ -1360,9 +1421,17 @@ static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
       // and the active session history entry.
       aBrowsingContext->SynchronizeLayoutHistoryState();
 
+      const SessionHistoryInfo* targetInfo =
+          TraversalViewTransitionTarget(currentSHEntry, aEntry);
       if (aCanSave) {
         currentSHEntry->SetFrameLoader(currentFrameLoader);
-        aBrowsingContext->DeactivateDocuments();
+        aBrowsingContext->DeactivateDocuments(targetInfo,
+                                              NavigationType::Traverse);
+      } else {
+        // The old document can't enter BFCache, so it only fires pageswap.
+        aBrowsingContext->DeactivateDocuments(targetInfo,
+                                              NavigationType::Traverse,
+                                              /* aForUnload = */ true);
       }
     }
 
@@ -1395,7 +1464,8 @@ static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
     // browser.navigation.requireUserInteraction is still
     // disabled everywhere.
 
-    frameLoaderOwner->RestoreFrameLoaderFromBFCache(aFrameLoader);
+    bool layersChanged = frameLoaderOwner->RestoreFrameLoaderFromBFCache(
+        aFrameLoader, aViewTransitionCaptured);
     // EvictOutOfRangeDocumentViewers is called here explicitly to
     // possibly evict the now in the bfcache document.
     // HistoryCommitIndexAndLength might not have evicted that before the
@@ -1410,18 +1480,94 @@ static void FinishRestore(CanonicalBrowsingContext* aBrowsingContext,
 
     loadingBC->ReactivateDocuments(aEntry, currentSHEntry);
 
+    if (bounceTrackingState) {
+      DebugOnly<nsresult> rv = bounceTrackingState->OnBFCacheRestored();
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                           "BounceTrackingState::OnBFCacheRestored failed");
+    }
+
+    if (layersChanged) {
+      frameLoaderOwner->DispatchLayerTreeEvent();
+    }
+
     // We need to call this after we've restored the page from BFCache (see
     // ReactivateDocuments above), so that the page is not frozen anymore and
     // the right focus events are fired.
     frameLoaderOwner->UpdateFocusAndMouseEnterStateAfterFrameLoaderChange();
+
+    glean::bfcache::page_restored
+        .EnumGet(glean::bfcache::PageRestoredLabel::eTrue)
+        .Add();
 
     return;
   }
 
   aFrameLoader->Destroy();
 
-  // Fall back to do a normal load.
+  // Fall back to do a normal load. The old document can have fired pageswap
+  // for this traversal already.
+  aLoadState->SetPageSwapFired(aPageSwapFired);
   aBrowsingContext->LoadURI(aLoadState, false);
+
+  glean::bfcache::page_restored
+      .EnumGet(glean::bfcache::PageRestoredLabel::eFalse)
+      .Add();
+}
+
+// For a same-origin traversal from a document that opted in with
+// @view-transition, lets the old document fire pageswap and capture its
+// outbound view transition before FinishRestore deactivates it. Other
+// traversals run FinishRestore right away.
+MOZ_CAN_RUN_SCRIPT
+static void FinishRestoreMaybeDeferred(
+    CanonicalBrowsingContext* aBrowsingContext, nsDocShellLoadState* aLoadState,
+    SessionHistoryEntry* aEntry, nsFrameLoader* aFrameLoader, bool aCanSave) {
+  RefPtr<SessionHistoryEntry> currentSHEntry =
+      aBrowsingContext->GetActiveSessionHistoryEntry();
+  const SessionHistoryInfo* targetInfo =
+      TraversalViewTransitionTarget(currentSHEntry, aEntry);
+  WindowGlobalParent* wgp = aBrowsingContext->GetCurrentWindowGlobal();
+  RefPtr<ContentParent> contentParent =
+      targetInfo && wgp && wgp->MayHaveViewTransitionOptIn()
+          ? aBrowsingContext->GetContentParent()
+          : nullptr;
+  if (!contentParent) {
+    FinishRestore(aBrowsingContext, aLoadState, aEntry, aFrameLoader, aCanSave);
+    return;
+  }
+
+  RefPtr<CanonicalBrowsingContext> bc = aBrowsingContext;
+  RefPtr<nsDocShellLoadState> loadState = aLoadState;
+  RefPtr<SessionHistoryEntry> entry = aEntry;
+  RefPtr<nsFrameLoader> frameLoader = aFrameLoader;
+  // The restored document adopts the captured snapshots, so tell the
+  // capturing process which tab it lives in.
+  BrowserParent* targetBrowser = aFrameLoader->GetBrowserParent();
+  const TabId snapshotTargetTab =
+      targetBrowser ? targetBrowser->GetTabId() : TabId(0);
+  contentParent
+      ->SendBeginOutboundCrossDocumentViewTransition(
+          aBrowsingContext, Some(*targetInfo), NavigationType::Traverse,
+          snapshotTargetTab)
+      ->Then(GetMainThreadSerialEventTarget(), __func__,
+             [bc, loadState, entry, frameLoader,
+              aCanSave](const ContentParent::
+                            BeginOutboundCrossDocumentViewTransitionPromise::
+                                ResolveOrRejectValue& aValue)
+                 MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+                   // Script ran during the round trip and can have replaced
+                   // or discarded bc.
+                   if (bc->IsReplaced() || bc->IsDiscarded()) {
+                     return;
+                   }
+                   // The pageswap handler ran in between and can have made
+                   // the page ineligible for BFCache.
+                   FinishRestore(
+                       bc, loadState, entry, frameLoader,
+                       aCanSave && bc->AllowedInBFCache(Nothing(), nullptr),
+                       /* aPageSwapFired = */ true,
+                       aValue.IsResolve() && aValue.ResolveValue());
+                 });
 }
 
 MOZ_CAN_RUN_SCRIPT
@@ -1463,9 +1609,10 @@ static bool MaybeLoadBFCache(const nsSHistory::LoadEntryResult& aLoadEntry) {
                   MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
                     bool allow = aResult == nsIDocumentViewer::eContinue;
                     if (allow && !canonicalBC->IsReplaced()) {
-                      FinishRestore(canonicalBC, loadState, she, frameLoader,
-                                    canSave && canonicalBC->AllowedInBFCache(
-                                                   Nothing(), nullptr));
+                      FinishRestoreMaybeDeferred(
+                          canonicalBC, loadState, she, frameLoader,
+                          canSave && canonicalBC->AllowedInBFCache(Nothing(),
+                                                                   nullptr));
                     } else if (currentFrameLoader
                                    ->GetMaybePendingBrowsingContext()) {
                       nsISHistory* shistory =
@@ -1483,7 +1630,8 @@ static bool MaybeLoadBFCache(const nsSHistory::LoadEntryResult& aLoadEntry) {
     }
 
     if (!canonicalBC->IsReplaced()) {
-      FinishRestore(canonicalBC, loadState, she, frameLoader, canSave);
+      FinishRestoreMaybeDeferred(canonicalBC, loadState, she, frameLoader,
+                                 canSave);
     }
     return true;
   }
@@ -1501,6 +1649,10 @@ void nsSHistory::LoadURIOrBFCache(const LoadEntryResult& aLoadEntry) {
     if (MaybeLoadBFCache(aLoadEntry)) {
       return;
     }
+
+    glean::bfcache::page_restored
+        .EnumGet(glean::bfcache::PageRestoredLabel::eFalse)
+        .Add();
   }
 
   RefPtr<BrowsingContext> bc = aLoadEntry.mBrowsingContext;
@@ -1515,8 +1667,7 @@ void nsSHistory::LoadURIOrBFCache(const LoadEntryResult& aLoadEntry) {
 // tricky part is that we need to check "beforeunload" for that window, then
 // "navigate", and after that continue with "beforeunload" for the remaining
 // tree.
-MOZ_CAN_RUN_SCRIPT
-static bool MaybeCheckUnloadingIsCanceled(
+bool nsSHistory::MaybeCheckUnloadingIsCanceled(
     const nsTArray<nsSHistory::LoadEntryResult>& aLoadResults,
     BrowsingContext* aTraversable,
     std::function<void(nsTArray<nsSHistory::LoadEntryResult>&,
@@ -1592,8 +1743,8 @@ static bool MaybeCheckUnloadingIsCanceled(
   // achieves by skipping top level navigable.
 
   // Step 4.3.4
-  // PermitUnloadTraversable only includes the process of the top level browsing
-  // context.
+  // CheckIfUnloadingIsCanceledForTraversable only includes the process of the
+  // top level browsing context.
 
   // If we're not going to run any beforeunload handlers, we still need to run
   // navigate event handlers for the traversable.
@@ -1601,17 +1752,37 @@ static bool MaybeCheckUnloadingIsCanceled(
       needsBeforeUnload
           ? nsIDocumentViewer::PermitUnloadAction::ePrompt
           : nsIDocumentViewer::PermitUnloadAction::eDontPromptAndUnload;
-  windowGlobalParent->PermitUnloadTraversable(
-      targetEntry->Info(), action,
-      [action, loadResults = CopyableTArray(std::move(aLoadResults)),
-       windowGlobalParent, aResolver = std::move(aResolver)](
+
+  RefPtr<nsDocShellLoadState> maybeInterceptedLoadState = found->mLoadState;
+
+  windowGlobalParent->CheckIfUnloadingIsCanceledForTraversable(
+      maybeInterceptedLoadState, action,
+      [action, loadResults = CopyableTArray(aLoadResults), windowGlobalParent,
+       aResolver = std::move(aResolver), maybeInterceptedLoadState,
+       traversableId = traversable->Id(),
+       contentParent = RefPtr{traversable->GetContentParent()}](
           nsIDocumentViewer::PermitUnloadResult aResult) mutable {
         if (aResult != nsIDocumentViewer::PermitUnloadResult::eContinue) {
+          loadResults.RemoveElementsBy(
+              [id = traversableId](const auto& result) {
+                return result.mBrowsingContext->Id() == id;
+              });
+
           aResolver(loadResults, aResult);
           return;
         }
 
-        // If the traversable didn't have beforeunloadun handlers, we won't run
+        // If we didn't intercept the navigation, the load state wasn't used so
+        // we can take it out of pending.
+        if (contentParent) {
+          RefPtr clearedPendingState = contentParent->TakePendingLoadStateForId(
+              maybeInterceptedLoadState->GetLoadIdentifier());
+          MOZ_DIAGNOSTIC_ASSERT(!clearedPendingState ||
+                                clearedPendingState ==
+                                    maybeInterceptedLoadState);
+        }
+
+        // If the traversable didn't have beforeunloadhandlers, we won't run
         // other navigable's unload handlers either. That will be handled by
         // regular navigation.
         if (action ==
@@ -1621,10 +1792,11 @@ static bool MaybeCheckUnloadingIsCanceled(
           return;
         }
 
-        // PermitUnloadTraversable includes everything except the process of the
-        // top level browsing context.
+        // CheckIfUnloadingIsCanceledForTraversable includes everything except
+        // the process of the top level browsing context.
         windowGlobalParent->PermitUnloadChildNavigables(
-            action, [loadResults = std::move(loadResults), aResolver](
+            action, [loadResults = std::move(loadResults),
+                     aResolver = std::move(aResolver)](
                         nsIDocumentViewer::PermitUnloadResult aResult) mutable {
               aResolver(loadResults, aResult);
             });
@@ -1675,11 +1847,16 @@ void nsSHistory::LoadURIs(const nsTArray<LoadEntryResult>& aLoadResults,
                   //      reject the finished promise for apiMethodTracker with
                   //      a new "AbortError" DOMException created in
                   //      navigation's relevant realm.
-                  if (aResult == nsIDocumentViewer::eCanceledByBeforeUnload) {
+                  if (aResult == nsIDocumentViewer::eCanceledByBeforeUnload ||
+                      aResult == nsIDocumentViewer::eCanceledByNavigate) {
                     return aResolver(nsresult::NS_ERROR_DOM_ABORT_ERR);
                   }
 
-                  return aResolver(NS_OK);
+                  // The traverse navigate event of the traversable was
+                  // intercepted. Its traversal resumes once it commits.
+                  aResolver(NS_OK);
+
+                  return;
                 }
 
                 for (LoadEntryResult& loadEntry : aLoadResults) {
@@ -1718,20 +1895,6 @@ nsresult nsSHistory::Reload(uint32_t aReloadFlags,
                             nsTArray<LoadEntryResult>& aLoadResults) {
   MOZ_ASSERT(aLoadResults.IsEmpty());
 
-  uint32_t loadType;
-  if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_PROXY &&
-      aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_CACHE) {
-    loadType = LOAD_RELOAD_BYPASS_PROXY_AND_CACHE;
-  } else if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_PROXY) {
-    loadType = LOAD_RELOAD_BYPASS_PROXY;
-  } else if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_CACHE) {
-    loadType = LOAD_RELOAD_BYPASS_CACHE;
-  } else if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_CHARSET_CHANGE) {
-    loadType = LOAD_RELOAD_CHARSET_CHANGE;
-  } else {
-    loadType = LOAD_RELOAD_NORMAL;
-  }
-
   // We are reloading. Send Reload notifications.
   // nsDocShellLoadFlagType is not public, where as nsIWebNavigation
   // is public. So send the reload notifications with the
@@ -1741,6 +1904,13 @@ nsresult nsSHistory::Reload(uint32_t aReloadFlags,
   if (!canNavigate) {
     return NS_OK;
   }
+
+  if (mIndex < 0) {
+    // We can't reload if we don't have entries, see bug 2074418.
+    return NS_ERROR_FAILURE;
+  }
+
+  uint32_t loadType = PrepareReloadEntry(mEntries[mIndex], aReloadFlags);
 
   nsresult rv =
       LoadEntry(/* aSourceBrowsingContext */ nullptr, mIndex, loadType,
@@ -2214,6 +2384,28 @@ void nsSHistory::RemoveEntries(nsTArray<nsID>& aIDs, int32_t aStartIndex,
   }
 }
 
+uint32_t nsSHistory::PrepareReloadEntry(nsISHEntry* aEntry,
+                                        uint32_t aReloadFlags) {
+  uint32_t loadType;
+  if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_PROXY &&
+      aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_CACHE) {
+    loadType = LOAD_RELOAD_BYPASS_PROXY_AND_CACHE;
+  } else if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_PROXY) {
+    loadType = LOAD_RELOAD_BYPASS_PROXY;
+  } else if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_BYPASS_CACHE) {
+    loadType = LOAD_RELOAD_BYPASS_CACHE;
+  } else if (aReloadFlags & nsIWebNavigation::LOAD_FLAGS_CHARSET_CHANGE) {
+    loadType = LOAD_RELOAD_CHARSET_CHANGE;
+  } else {
+    loadType = LOAD_RELOAD_NORMAL;
+  }
+  aEntry->SetLoadType(loadType);
+  if (IsForceReloadType(loadType)) {
+    RemoveFrameEntries(aEntry);
+  }
+  return loadType;
+}
+
 void nsSHistory::RemoveFrameEntries(nsISHEntry* aEntry) {
   auto* entry = aEntry->GetAsSessionHistoryEntry();
   int32_t count = entry->GetChildCount();
@@ -2226,6 +2418,10 @@ void nsSHistory::RemoveFrameEntries(nsISHEntry* aEntry) {
     }
   }
   RemoveEntries(ids, mIndex);
+  if (MOZ_UNLIKELY(mIndex < 0)) {
+    // With max_entries=0, aEntry isn't reachable from mEntries.
+    RemoveFromSessionHistoryEntry(entry, ids);
+  }
 }
 
 void nsSHistory::RemoveDynEntries(int32_t aIndex, nsISHEntry* aEntry) {
@@ -2287,7 +2483,7 @@ nsresult nsSHistory::GotoIndex(BrowsingContext* aSourceBrowsingContext,
 
 NS_IMETHODIMP_(bool)
 nsSHistory::HasUserInteractionAtIndex(int32_t aIndex) {
-  RefPtr<SessionHistoryEntry> entry = mEntries[aIndex];
+  RefPtr<SessionHistoryEntry> entry = mEntries.SafeElementAt(aIndex);
   if (!entry) {
     return false;
   }
@@ -2359,6 +2555,11 @@ nsresult nsSHistory::LoadEntry(BrowsingContext* aSourceBrowsingContext,
 
   // This is a normal local history navigation.
 
+  MOZ_ASSERT(mIndex < Length(),
+             "Previous entry index outside of entries array");
+  if (mIndex < 0 || mIndex >= Length()) {
+    return NS_ERROR_FAILURE;
+  }
   RefPtr<SessionHistoryEntry> prevEntry = mEntries[mIndex];
   RefPtr<SessionHistoryEntry> nextEntry = mEntries[aIndex];
   if (!nextEntry || !prevEntry) {
@@ -2519,7 +2720,11 @@ mozilla::dom::SessionHistoryEntry* nsSHistory::FindAdjacentEntryFor(
       FindParent(ancestors, static_cast<SessionHistoryEntry*>(nextEntry.get()));
   if (foundParent) {
     for (const auto& child : foundParent->Children()) {
-      if (child && child->DocshellID() == aEntry->DocshellID()) {
+      // As in the ancestors-empty case above, if mEntries has duplicates
+      // (see bug 2042897) the adjacent entry can resolve back to aEntry itself;
+      // returning it would make callers loop forever, so skip it.
+      if (child && child != aEntry &&
+          child->DocshellID() == aEntry->DocshellID()) {
         return child;
       }
     }
@@ -2669,7 +2874,7 @@ void nsSHistory::InitiateLoad(BrowsingContext* aSourceBrowsingContext,
   loadResult->mBrowsingContext = aFrameBC;
 
   nsCOMPtr<nsIURI> newURI = aFrameEntry->GetURI();
-  RefPtr<nsDocShellLoadState> loadState = new nsDocShellLoadState(newURI);
+  RefPtr loadState = MakeRefPtr<nsDocShellLoadState>(newURI);
 
   loadState->SetSourceBrowsingContext(aSourceBrowsingContext);
 
@@ -2723,7 +2928,7 @@ NS_IMETHODIMP
 nsSHistory::CreateEntry(nsISHEntry** aEntry) {
   nsCOMPtr<nsISHEntry> entry;
   if (XRE_IsParentProcess()) {
-    entry = new SessionHistoryEntry();
+    entry = MakeRefPtr<SessionHistoryEntry>();
   }
   entry.forget(aEntry);
   return NS_OK;

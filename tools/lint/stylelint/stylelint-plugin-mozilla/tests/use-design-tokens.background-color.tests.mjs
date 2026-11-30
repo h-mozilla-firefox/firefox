@@ -6,7 +6,7 @@
 
 // Bug 1948378: remove this exception when the eslint import plugin fully
 // supports exports in package.json files
-// eslint-disable-next-line import/no-unresolved
+// eslint-disable-next-line import-x/no-unresolved
 import { testRule } from "stylelint-test-rule-node";
 import stylelint from "stylelint";
 import useDesignTokens from "../rules/use-design-tokens.mjs";
@@ -235,7 +235,7 @@ testRule({
     },
     {
       code: `
-        :root { --custom-token: light-dark(var(--color-gray-05), var(--color-gray-100)); }
+        :root { --custom-token: light-dark(var(--color-gray-0), var(--color-gray-100)); }
         .bg { background-color: var(--custom-token); }
       `,
       description:

@@ -17,6 +17,7 @@ add_setup(async function () {
       ["browser.urlbar.autoFill", false],
     ],
   });
+  UrlbarTestUtils.registerZeroPrefixProvider();
 });
 
 add_task(async function alt_left_click_test() {
@@ -100,7 +101,7 @@ add_task(async function shift_accel_left_click_test() {
   // Check the load occurred in a new background tab.
   info("URL should be loaded in a new background tab");
   is(gURLBar.value, "", "Urlbar reverted to original value");
-  ok(!gURLBar.focused, "Urlbar is no longer focused after urlbar command");
+  ok(gURLBar.focused, "Urlbar keeps focus after opening in a background tab");
   is(gBrowser.selectedTab, tab, "Focus did not change to the new tab");
 
   // Select the new background tab

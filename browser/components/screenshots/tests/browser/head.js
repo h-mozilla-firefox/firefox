@@ -23,6 +23,7 @@ const RESIZE_TEST_PAGE = TEST_ROOT + "test-page-resize.html";
 const SELECTION_TEST_PAGE = TEST_ROOT + "test-selectionAPI-page.html";
 const RTL_TEST_PAGE = TEST_ROOT + "rtl-test-page.html";
 const SHADOWROOT_TEST_PAGE = TEST_ROOT + "test-page-shadowRoot.html";
+const MISSING_TITLE_TEST_PAGE = TEST_ROOT + "missing-title-test-page.html";
 
 const { MAX_CAPTURE_DIMENSION, MAX_CAPTURE_AREA } = ChromeUtils.importESModule(
   "moz-src:///browser/components/screenshots/ScreenshotsUtils.sys.mjs"
@@ -173,7 +174,7 @@ class ScreenshotsHelper {
 
   async waitForPanel() {
     let panel = this.panel;
-    await BrowserTestUtils.waitForCondition(async () => {
+    await TestUtils.waitForCondition(async () => {
       if (!panel) {
         panel = this.panel;
       }
@@ -186,7 +187,7 @@ class ScreenshotsHelper {
     const panel = await this.waitForPanel();
     ok(BrowserTestUtils.isVisible(panel), "Panel buttons are visible");
 
-    await BrowserTestUtils.waitForCondition(async () => {
+    await TestUtils.waitForCondition(async () => {
       let init = await this.isOverlayInitialized();
       return init;
     });
@@ -219,7 +220,7 @@ class ScreenshotsHelper {
 
   async waitForOverlayClosed() {
     await this.waitForPanelClosed();
-    await BrowserTestUtils.waitForCondition(async () => {
+    await TestUtils.waitForCondition(async () => {
       let init = !(await this.isOverlayInitialized());
       info("Is overlay initialized: " + !init);
       return init;

@@ -43,7 +43,7 @@
 // Assume that |MyWriteFunc| is a class that implements |JSONWriteFunc|. The
 // following code:
 //
-//   JSONWriter w(MakeUnique<MyWriteFunc>());
+//   JSONWriter w(std::make_unique<MyWriteFunc>());
 //   w.Start();
 //   {
 //     w.NullProperty("null");
@@ -90,14 +90,14 @@
 #ifndef mozilla_JSONWriter_h
 #define mozilla_JSONWriter_h
 
+#include <utility>
+
 #include "double-conversion/double-conversion.h"  // IWYU pragma: keep(used for double_conversion)
 #include "mozilla/Assertions.h"
 #include "mozilla/Span.h"
 #include "mozilla/Sprintf.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/Vector.h"
-
-#include <utility>
 
 namespace mozilla {
 
@@ -211,7 +211,7 @@ class JSONWriter {
       }
 
       // Escapes are needed. We'll create a new string.
-      mOwnedStr = MakeUnique<char[]>(mStringSpan.Length() + nExtra);
+      mOwnedStr = std::make_unique<char[]>(mStringSpan.Length() + nExtra);
 
       size_t i = 0;
       for (const char c : mStringSpan) {

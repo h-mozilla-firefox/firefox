@@ -22,7 +22,7 @@ using TimeUnit = media::TimeUnit;
 
 extern LazyLogModule gMediaDecoderLog;
 #define LOG(x, ...) \
-  DDMOZ_LOG(gMediaDecoderLog, LogLevel::Debug, x, ##__VA_ARGS__)
+  DDMOZ_LOG_FMT(gMediaDecoderLog, LogLevel::Debug, x, ##__VA_ARGS__)
 #define LOGD(x, ...) \
   MOZ_LOG_FMT(gMediaDecoderLog, LogLevel::Debug, x, ##__VA_ARGS__)
 
@@ -100,9 +100,10 @@ void ChannelMediaDecoder::ResourceCallback::NotifyDataArrived() {
     return;
   }
 
-  mDecoder->DownloadProgressed();
+  RefPtr<ChannelMediaDecoder> decoder = mDecoder;
+  decoder->DownloadProgressed();
 
-  if (mTimerArmed) {
+  if (!mDecoder || mTimerArmed) {
     return;
   }
   // In situations where these notifications come from stochastic network
@@ -205,12 +206,11 @@ already_AddRefed<ChannelMediaDecoder> ChannelMediaDecoder::Clone(
   return decoder.forget();
 }
 
-MediaDecoderStateMachineBase* ChannelMediaDecoder::CreateStateMachine(
-    bool aDisableExternalEngine) {
+already_AddRefed<MediaDecoderStateMachineBase>
+ChannelMediaDecoder::CreateStateMachine(bool aDisableExternalEngine) {
   MOZ_ASSERT(NS_IsMainThread());
   MediaFormatReaderInit init;
   init.mVideoFrameContainer = GetVideoFrameContainer();
-  init.mKnowsCompositor = GetCompositor();
   init.mCrashHelper = GetOwner()->CreateGMPCrashHelper();
   init.mFrameStats = mFrameStats;
   init.mResource = mResource;
@@ -232,10 +232,10 @@ MediaDecoderStateMachineBase* ChannelMediaDecoder::CreateStateMachine(
        StaticPrefs::media_wmf_media_engine_enabled() == 3) &&
       StaticPrefs::media_wmf_media_engine_channel_decoder_enabled() &&
       !aDisableExternalEngine) {
-    return new ExternalEngineStateMachine(this, mReader);
+    return MakeAndAddRef<ExternalEngineStateMachine>(this, mReader);
   }
 #endif
-  return new MediaDecoderStateMachine(this, mReader);
+  return MakeAndAddRef<MediaDecoderStateMachine>(this, mReader);
 }
 
 void ChannelMediaDecoder::Shutdown() {
@@ -307,11 +307,12 @@ void ChannelMediaDecoder::NotifyDownloadEnded(nsresult aStatus) {
   MOZ_ASSERT(NS_IsMainThread());
   MOZ_DIAGNOSTIC_ASSERT(!IsShutdown());
 
-  LOG("NotifyDownloadEnded, status=%" PRIx32, static_cast<uint32_t>(aStatus));
+  LOG("NotifyDownloadEnded, status={:x}", static_cast<uint32_t>(aStatus));
 
   if (NS_SUCCEEDED(aStatus)) {
     // Download ends successfully. This is a stream with a finite length.
     GetStateMachine()->DispatchIsLiveStream(false);
+    NotifyReaderDataArrived();
   }
 
   MediaDecoderOwner* owner = GetOwner();
@@ -391,6 +392,9 @@ void ChannelMediaDecoder::DownloadProgressed() {
   MOZ_DIAGNOSTIC_ASSERT(!IsShutdown());
 
   GetOwner()->DownloadProgressed();
+  if (IsShutdown()) {
+    return;
+  }
 
   using StatsPromise = MozPromise<MediaStatistics, bool, true>;
   InvokeAsync(GetStateMachine()->OwnerThread(), __func__,
@@ -560,13 +564,6 @@ void ChannelMediaDecoder::MetadataLoaded(
                                aEventVisibility);
   // Set mode to PLAYBACK after reading metadata.
   mResource->SetReadMode(MediaCacheStream::MODE_PLAYBACK);
-}
-
-void ChannelMediaDecoder::GetDebugInfo(dom::MediaDecoderDebugInfo& aInfo) {
-  MediaDecoder::GetDebugInfo(aInfo);
-  if (mResource) {
-    mResource->GetDebugInfo(aInfo.mResource);
-  }
 }
 
 bool ChannelMediaDecoder::MediaStatistics::CanPlayThrough() const {

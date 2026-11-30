@@ -26,10 +26,33 @@ static inline nscoord ComputeBEndOffset(WritingMode aWM,
 
 enum class BoxType { Margin, Border, Padding, Content };
 
+StyleAlignmentBaseline Baseline::DefaultAlignmentBaselineForWritingMode(
+    WritingMode aWM) {
+  return aWM.IsCentralBaseline() ? StyleAlignmentBaseline::Central
+                                 : StyleAlignmentBaseline::Alphabetic;
+}
+
+static StyleAlignmentBaseline AlignmentBaselineForFrame(const nsIFrame* aFrame,
+                                                        WritingMode aWM) {
+  // Atomic inlines (inline boxes that are either replaced or which establish
+  // new non-inline formatting contexts) can synthesize a baseline according to
+  // its `alignment-baseline` property. Otherwise, synthesize the baseline
+  // using the default dominant baseline defined by the writing mode.
+  if (!aFrame->IsAtomicInline()) {
+    return Baseline::DefaultAlignmentBaselineForWritingMode(aWM);
+  }
+  StyleAlignmentBaseline baseline = aFrame->AlignmentBaseline();
+  if (baseline == StyleAlignmentBaseline::Baseline) {
+    return Baseline::DefaultAlignmentBaselineForWritingMode(aWM);
+  }
+  return baseline;
+}
+
 template <BoxType aType>
 static nscoord SynthesizeBOffsetFromInnerBox(const nsIFrame* aFrame,
                                              WritingMode aWM,
-                                             BaselineSharingGroup aGroup) {
+                                             BaselineSharingGroup aGroup,
+                                             StyleAlignmentBaseline aBaseline) {
   WritingMode wm = aFrame->GetWritingMode();
   MOZ_ASSERT_IF(aType != BoxType::Border, !aWM.IsOrthogonalTo(wm));
 
@@ -56,40 +79,71 @@ static nscoord SynthesizeBOffsetFromInnerBox(const nsIFrame* aFrame,
     MOZ_CRASH();
   })();
 
-  if (aWM.IsCentralBaseline()) {
-    nscoord boxBSize = aFrame->BSize(aWM) + bp.BStartEnd(aWM);
-    nscoord halfBoxBSize = (boxBSize / 2) + (boxBSize % 2);
-    return aWM.IsLineInverted() ? -bp.BEnd(aWM) + halfBoxBSize
-                                : -bp.BStart(aWM) + halfBoxBSize;
+  BaselineSharingGroup group = aGroup;
+  if (aWM.IsLineInverted()) {
+    group = GetOppositeBaselineSharingGroup(aGroup);
   }
 
-  return aWM.IsLineInverted()
-             ? ComputeBStartOffset(aWM, aGroup, aFrame->BSize(aWM), bp)
-             : ComputeBEndOffset(aWM, aGroup, aFrame->BSize(aWM), bp);
+  // See: https://drafts.csswg.org/css-inline-3/#baseline-synthesis-box
+  switch (aBaseline) {
+    case StyleAlignmentBaseline::Baseline:
+      MOZ_ASSERT_UNREACHABLE("Baseline is already handled");
+      [[fallthrough]];
+
+    default:
+    case StyleAlignmentBaseline::Alphabetic:
+    case StyleAlignmentBaseline::Ideographic:
+    case StyleAlignmentBaseline::TextBottom:
+      return ComputeBEndOffset(aWM, group, aFrame->BSize(aWM), bp);
+
+    case StyleAlignmentBaseline::Central:
+    case StyleAlignmentBaseline::Mathematical:
+    case StyleAlignmentBaseline::Middle: {
+      nscoord boxBSize = aFrame->BSize(aWM) + bp.BStartEnd(aWM);
+      nscoord halfBoxBSize = (boxBSize / 2) + (boxBSize % 2);
+      return aWM.IsLineInverted() ? -bp.BEnd(aWM) + halfBoxBSize
+                                  : -bp.BStart(aWM) + halfBoxBSize;
+    }
+
+    case StyleAlignmentBaseline::Hanging:
+    case StyleAlignmentBaseline::TextTop:
+      return ComputeBStartOffset(aWM, group, aFrame->BSize(aWM), bp);
+  }
 }
 
 nscoord Baseline::SynthesizeBOffsetFromContentBox(const nsIFrame* aFrame,
                                                   WritingMode aWM,
                                                   BaselineSharingGroup aGroup) {
-  return SynthesizeBOffsetFromInnerBox<BoxType::Content>(aFrame, aWM, aGroup);
+  return SynthesizeBOffsetFromInnerBox<BoxType::Content>(
+      aFrame, aWM, aGroup, AlignmentBaselineForFrame(aFrame, aWM));
 }
 
 nscoord Baseline::SynthesizeBOffsetFromPaddingBox(const nsIFrame* aFrame,
                                                   WritingMode aWM,
                                                   BaselineSharingGroup aGroup) {
-  return SynthesizeBOffsetFromInnerBox<BoxType::Padding>(aFrame, aWM, aGroup);
+  return SynthesizeBOffsetFromInnerBox<BoxType::Padding>(
+      aFrame, aWM, aGroup, AlignmentBaselineForFrame(aFrame, aWM));
 }
 
 nscoord Baseline::SynthesizeBOffsetFromBorderBox(const nsIFrame* aFrame,
                                                  WritingMode aWM,
                                                  BaselineSharingGroup aGroup) {
-  return SynthesizeBOffsetFromInnerBox<BoxType::Border>(aFrame, aWM, aGroup);
+  return SynthesizeBOffsetFromInnerBox<BoxType::Border>(
+      aFrame, aWM, aGroup, AlignmentBaselineForFrame(aFrame, aWM));
 }
 
 nscoord Baseline::SynthesizeBOffsetFromMarginBox(const nsIFrame* aFrame,
                                                  WritingMode aWM,
                                                  BaselineSharingGroup aGroup) {
-  return SynthesizeBOffsetFromInnerBox<BoxType::Margin>(aFrame, aWM, aGroup);
+  return SynthesizeBOffsetFromInnerBox<BoxType::Margin>(
+      aFrame, aWM, aGroup, AlignmentBaselineForFrame(aFrame, aWM));
+}
+
+nscoord Baseline::SynthesizeBOffsetFromMarginBox(
+    const nsIFrame* aFrame, WritingMode aWM, BaselineSharingGroup aGroup,
+    StyleAlignmentBaseline aBaseline) {
+  return SynthesizeBOffsetFromInnerBox<BoxType::Margin>(aFrame, aWM, aGroup,
+                                                        aBaseline);
 }
 
 }  // namespace mozilla

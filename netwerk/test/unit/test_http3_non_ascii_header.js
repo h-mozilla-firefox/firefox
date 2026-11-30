@@ -44,6 +44,12 @@ add_setup(async function setup() {
   h3Port = server.port();
 
   Services.prefs.setBoolPref("network.http.http3.enable", true);
+  // Give the H3 attempt a long head start so Happy Eyeballs does not pick the
+  // TCP fallback before H3 connects (the default delay is intentionally short).
+  Services.prefs.setIntPref(
+    "network.http.happy_eyeballs_connection_attempt_delay",
+    3000
+  );
   Services.prefs.setCharPref("network.dns.localDomains", "foo.example.com");
   Services.prefs.setBoolPref("network.dns.disableIPv6", true);
   Services.prefs.setCharPref(
@@ -60,14 +66,15 @@ add_setup(async function setup() {
   await channelOpenPromise(chan, CL_EXPECT_FAILURE);
 
   registerCleanupFunction(async () => {
+    Services.prefs.clearUserPref(
+      "network.http.happy_eyeballs_connection_attempt_delay"
+    );
     await server.stop();
   });
 });
 
-// Test non-ASCII header with HTTP/3 and HTTP/2 fallback
-// Http3Session::TryActivating fails to parse the non-utf8 headers
-// and returns NS_ERROR_HTTP2_FALLBACK_TO_HTTP1 so we fallback to h2.
-// When bug 1999659 is fixed we should instead succeed.
+// Test that requests with non-ASCII header values are sent over HTTP/3
+// (without falling back to HTTP/2) and that the header value is preserved.
 add_task(async function test_non_ascii_header() {
   // First request with non-ASCII header
   let chan1 = makeChan(`https://foo.example.com:${h2Port}/100`);

@@ -12,6 +12,10 @@ const {
   "moz-src:///toolkit/components/ipprotection/IPProtectionServerlist.sys.mjs"
 );
 
+const { IPPStartupCache } = ChromeUtils.importESModule(
+  "moz-src:///toolkit/components/ipprotection/IPPStartupCache.sys.mjs"
+);
+
 const COLLECTION_NAME = "vpn-serverlist";
 
 const TEST_SERVER_1 = {
@@ -83,11 +87,13 @@ const TEST_COUNTRIES = [
   {
     name: "United States",
     code: "US",
+    locked: false,
     cities: [TEST_US_CITY],
   },
   {
     name: "Canada",
     code: "CA",
+    locked: false,
     cities: [
       {
         name: "Test City 2",
@@ -99,7 +105,20 @@ const TEST_COUNTRIES = [
   {
     name: "Quarantineland",
     code: "QL",
+    locked: false,
     cities: [TEST_QUARANTINED_CITY],
+  },
+  {
+    name: "Locksmithania",
+    code: "LK",
+    locked: true,
+    cities: [
+      {
+        name: "Vault",
+        code: "VLT",
+        servers: [TEST_SERVER_1],
+      },
+    ],
   },
 ];
 
@@ -195,7 +214,7 @@ add_task(async function test_countries() {
   Assert.ok(!codes.includes("REC"), "REC is excluded from the countries list");
   Assert.deepEqual(
     codes.sort(),
-    ["CA", "QL", "US"],
+    ["CA", "LK", "QL", "US"],
     "Every non-REC country is included"
   );
 
@@ -206,6 +225,37 @@ add_task(async function test_countries() {
     byCode.QL.available,
     false,
     "QL has only quarantined servers, so available is false"
+  );
+
+  ["US", "CA", "QL"].forEach(code => {
+    Assert.equal(
+      byCode[code].locked,
+      false,
+      `${code} has \`locked: false\` in remote-settings and is parsed correctly`
+    );
+  });
+  Assert.equal(
+    byCode.LK.locked,
+    true,
+    "LK has `locked: true` in remote-settings and is parsed correctly"
+  );
+});
+
+add_task(async function test_country_locked_parsing() {
+  Assert.equal(
+    IPProtectionServerlist.getLocation("LK").country.locked,
+    true,
+    "getLocation('LK').country.locked is true"
+  );
+  Assert.equal(
+    IPProtectionServerlist.getLocation("US").country.locked,
+    false,
+    "getLocation('US').country.locked is false"
+  );
+  Assert.equal(
+    IPProtectionServerlist.getLocation("REC").country.locked,
+    false,
+    "getLocation('REC').country.locked defaults to false"
   );
 });
 
@@ -287,6 +337,47 @@ add_task(async function test_selectServer() {
   Assert.equal(selected, null, "No server should be selected");
 });
 
+add_task(async function test_fetches_once_startup_completed_and_ready() {
+  // Reopens the startup cache window the manifest closes for every test. Both
+  // getters are shadowed: the real `state` throws once startup has completed.
+  Object.defineProperty(IPPStartupCache, "isStartupCompleted", {
+    get: () => false,
+    configurable: true,
+  });
+  Object.defineProperty(IPPStartupCache, "state", {
+    get: () => IPProtectionStates.READY,
+    configurable: true,
+  });
+  setupStubs();
+
+  const serverList = new RemoteSettingsServerlist();
+  serverList.init();
+  await initServiceToReady();
+
+  Assert.ok(
+    !serverList.hasList,
+    "A READY carried over from last session should not fetch the list"
+  );
+
+  delete IPPStartupCache.isStartupCompleted;
+  delete IPPStartupCache.state;
+  const listChanged = waitForEvent(
+    serverList,
+    "IPProtectionServerlist:ListChanged"
+  );
+  serverList.initOnStartupCompleted();
+  await listChanged;
+
+  Assert.equal(
+    serverList.getLocation("US")?.country?.code,
+    "US",
+    "The list should be fetched once startup has completed with the service ready"
+  );
+
+  serverList.uninit();
+  IPProtectionService.uninit();
+});
+
 add_task(async function test_syncRespected() {
   let { country, city } = IPProtectionServerlist.getLocation("US");
   Assert.equal(country.code, "US", "getLocation('US') returns the US entry");
@@ -345,6 +436,44 @@ add_task(async function test_PrefServerList() {
   const { country, city } = serverList.getLocation("US");
   Assert.equal(country.code, "US", "getLocation('US') returns the US entry");
   Assert.deepEqual(city, TEST_US_CITY, "The US city should be returned.");
+});
+
+add_task(async function test_PrefServerList_prefChangeTriggersListChanged() {
+  registerCleanupFunction(() => {
+    Services.prefs.clearUserPref(PrefServerList.PREF_NAME);
+  });
+
+  Services.prefs.setCharPref(
+    PrefServerList.PREF_NAME,
+    JSON.stringify(TEST_COUNTRIES)
+  );
+
+  const serverList = new PrefServerList();
+  await serverList.initOnStartupCompleted();
+  Assert.ok(serverList.hasList, "Initial list should be loaded.");
+
+  let listChangedFired = false;
+  serverList.addEventListener("IPProtectionServerlist:ListChanged", () => {
+    listChangedFired = true;
+  });
+
+  const updatedList = [
+    {
+      code: "US",
+      cities: [{ servers: [{ host: "updated.example.com", port: "9090" }] }],
+    },
+  ];
+  Services.prefs.setCharPref(
+    PrefServerList.PREF_NAME,
+    JSON.stringify(updatedList)
+  );
+
+  Assert.ok(
+    listChangedFired,
+    "ListChanged should fire when the serverlist pref changes."
+  );
+
+  serverList.uninit();
 });
 
 add_task(async function test_IPProtectionServerlistFactory() {

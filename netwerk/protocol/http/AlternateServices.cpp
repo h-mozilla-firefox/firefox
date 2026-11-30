@@ -2,23 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "HttpLog.h"
-
 #include "AlternateServices.h"
+
 #include <algorithm>
+
+#include "HttpLog.h"
 #include "mozilla/Atomics.h"
-#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/SyncRunnable.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/dom/PContent.h"
-#include "mozilla/net/AltSvcTransactionChild.h"
-#include "mozilla/net/AltSvcTransactionParent.h"
-#include "mozilla/SyncRunnable.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "nsEscape.h"
 #include "nsHttpConnectionInfo.h"
 #include "nsHttpHandler.h"
 #include "nsHttpTransaction.h"
-#include "nsIOService.h"
 #include "nsITLSSocketControl.h"
 #include "nsThreadUtils.h"
 #include "xpcpublic.h"
@@ -85,8 +83,9 @@ void AltSvcMapping::ProcessHeader(
         NS_NewRunnableFunction(
             "AltSvcMapping::ProcessHeader",
             [buf(buf), originScheme(originScheme), originHost(originHost),
-             originPort, userName, privateBrowsing, cb, info, caps,
-             originAttributes, connInfo, aDontValidate]() {
+             originPort, userName = std::move(userName), privateBrowsing,
+             cb = std::move(cb), info = std::move(info), caps, originAttributes,
+             connInfo = std::move(connInfo), aDontValidate]() {
               AltSvcMapping::ProcessHeader(
                   buf, originScheme, originHost, originPort, userName,
                   privateBrowsing, cb, info, caps, originAttributes, connInfo,
@@ -227,9 +226,27 @@ void AltSvcMapping::ProcessHeader(
         RefPtr<nsHttpConnectionInfo> ci;
         aMapping->GetConnectionInfo(getter_AddRefs(ci), proxyInfo,
                                     originAttributes);
-        if (ci->HashKey().Equals(aTransConnInfo->HashKey())) {
-          LOG(("The transaction's conninfo is the same, no need to validate"));
+        // Skip only when the transaction already reached the alternate (e.g.
+        // via HTTPS RR). Under Happy Eyeballs BuildHashKey drops the routed
+        // host/NPN token, so hash keys collide and this would skip every
+        // ordinary Alt-Svc header (bug 2051272). For h3 we want real validation
+        // (to warm the h3 connection), so additionally require the routed
+        // endpoint to match; under non-HE those fields are in the hash key, so
+        // this is a no-op. For h2, AltSvcTransaction validation can't complete
+        // under HE (bug 2051272 #2), so keep skipping on a hash-key match.
+        bool sameHashKey = ci->HashKey().Equals(aTransConnInfo->HashKey());
+        if (ci->IsHttp3()) {
+          if (sameHashKey &&
+              ci->GetRoutedHost().Equals(aTransConnInfo->GetRoutedHost()) &&
+              ci->RoutedPort() == aTransConnInfo->RoutedPort() &&
+              ci->GetNPNToken().Equals(aTransConnInfo->GetNPNToken())) {
+            aDontValidate = true;
+          }
+        } else if (sameHashKey) {
           aDontValidate = true;
+        }
+        if (aDontValidate) {
+          LOG(("The transaction's conninfo is the same, no need to validate"));
         }
       }
     }
@@ -435,13 +452,12 @@ void AltSvcMapping::GetConnectionInfo(
 
   // http:// without the mixed-scheme attribute needs to be segmented in the
   // connection manager connection information hash with this attribute
-  if (!mHttps && !mMixedScheme) {
-    ci->SetInsecureScheme(true);
-  }
-  if (StaticPrefs::network_http_happy_eyeballs_enabled() && !pi) {
-    ci->SetHappyEyeballsEnabled(true);
-  }
-  ci->SetPrivate(mPrivate);
+  ci = ci->Mutate()
+           .SetInsecureScheme(!mHttps && !mMixedScheme)
+           .SetHappyEyeballsEnabled(
+               StaticPrefs::network_http_happy_eyeballs_enabled() && !pi)
+           .SetPrivate(mPrivate)
+           .Finalize();
   ci.forget(outCI);
 }
 
@@ -551,72 +567,43 @@ AltSvcMapping::AltSvcMapping(nsIDataStorage* storage, int32_t epoch,
   } while (false);
 }
 
-AltSvcMappingValidator::AltSvcMappingValidator(AltSvcMapping* aMap)
-    : mMapping(aMap) {
-  LOG(("AltSvcMappingValidator ctor %p map %p [%s -> %s]", this, aMap,
-       aMap->OriginHost().get(), aMap->AlternateHost().get()));
-  MOZ_ASSERT(mMapping);
-  MOZ_ASSERT(mMapping->HTTPS());  // http:// uses the .wk path
-}
-
-void AltSvcMappingValidator::OnTransactionDestroy(bool aValidateResult) {
-  mMapping->SetValidated(aValidateResult);
-  if (!mMapping->Validated()) {
-    // try again later
-    mMapping->SetExpiresAt(NowInSeconds() + 2);
-  }
-  LOG(
-      ("AltSvcMappingValidator::OnTransactionDestroy %p map %p validated %d "
-       "[%s]",
-       this, mMapping.get(), mMapping->Validated(), mMapping->HashKey().get()));
-}
-
-void AltSvcMappingValidator::OnTransactionClose(bool aValidateResult) {
-  mMapping->SetValidated(aValidateResult);
-  LOG(
-      ("AltSvcMappingValidator::OnTransactionClose %p map %p validated %d "
-       "[%s]",
-       this, mMapping.get(), mMapping->Validated(), mMapping->HashKey().get()));
-}
-
-template <class Validator>
-AltSvcTransaction<Validator>::AltSvcTransaction(
-    nsHttpConnectionInfo* ci, nsIInterfaceRequestor* callbacks, uint32_t caps,
-    Validator* aValidator, bool aIsHttp3)
+AltSvcTransaction::AltSvcTransaction(nsHttpConnectionInfo* ci,
+                                     nsIInterfaceRequestor* callbacks,
+                                     uint32_t caps, AltSvcMapping* aMap)
     : SpeculativeTransaction(ci, callbacks, caps),
-      mValidator(aValidator),
-      mIsHttp3(aIsHttp3),
-      mRunning(true),
+      mMapping(aMap),
+      mIsHttp3(aMap->IsHttp3()),
       mTriedToValidate(false),
       mTriedToWrite(false),
       mValidatedResult(false) {
-  MOZ_ASSERT_IF(nsIOService::UseSocketProcess(), XRE_IsSocketProcess());
-  MOZ_ASSERT_IF(!nsIOService::UseSocketProcess(), XRE_IsParentProcess());
+  LOG(("AltSvcTransaction ctor %p map %p [%s -> %s]", this, aMap,
+       aMap->OriginHost().get(), aMap->AlternateHost().get()));
+  MOZ_ASSERT(XRE_IsParentProcess());
+  MOZ_ASSERT(mMapping->HTTPS());  // http:// uses the .wk path
   // We don't want to let this transaction use consistent connection.
   mCaps &= ~NS_HTTP_ALLOW_KEEPALIVE;
 }
 
-template <class Validator>
-AltSvcTransaction<Validator>::~AltSvcTransaction() {
-  LOG(("AltSvcTransaction dtor %p running %d", this, mRunning));
-
-  if (mRunning) {
-    mValidatedResult = MaybeValidate(NS_OK);
-    mValidator->OnTransactionDestroy(mValidatedResult);
+AltSvcTransaction::~AltSvcTransaction() {
+  mValidatedResult = MaybeValidate(NS_OK);
+  mMapping->SetValidated(mValidatedResult);
+  if (!mMapping->Validated()) {
+    // try again later
+    mMapping->SetExpiresAt(NowInSeconds() + 2);
   }
+  LOG(("AltSvcTransaction dtor %p map %p validated %d [%s]", this,
+       mMapping.get(), mMapping->Validated(), mMapping->HashKey().get()));
 }
 
-template <class Validator>
-bool AltSvcTransaction<Validator>::MaybeValidate(nsresult reason) {
+bool AltSvcTransaction::MaybeValidate(nsresult reason) {
   if (mTriedToValidate) {
     return mValidatedResult;
   }
   mTriedToValidate = true;
 
   LOG(("AltSvcTransaction::MaybeValidate() %p reason=%" PRIx32
-       " running=%d conn=%p write=%d",
-       this, static_cast<uint32_t>(reason), mRunning, mConnection.get(),
-       mTriedToWrite));
+       " conn=%p write=%d",
+       this, static_cast<uint32_t>(reason), mConnection.get(), mTriedToWrite));
 
   if (mTriedToWrite && reason == NS_BASE_STREAM_CLOSED) {
     // The normal course of events is to cause the transaction to fail with
@@ -625,7 +612,7 @@ bool AltSvcTransaction<Validator>::MaybeValidate(nsresult reason) {
     reason = NS_OK;
   }
 
-  if (NS_FAILED(reason) || !mRunning || !mConnection) {
+  if (NS_FAILED(reason) || !mConnection) {
     LOG(("AltSvcTransaction::MaybeValidate %p Failed due to precondition",
          this));
     return false;
@@ -666,22 +653,22 @@ bool AltSvcTransaction<Validator>::MaybeValidate(nsresult reason) {
   return true;
 }
 
-template <class Validator>
-void AltSvcTransaction<Validator>::Close(nsresult reason) {
-  LOG(("AltSvcTransaction::Close() %p reason=%" PRIx32 " running %d", this,
-       static_cast<uint32_t>(reason), mRunning));
+void AltSvcTransaction::Close(nsresult reason) {
+  LOG(("AltSvcTransaction::Close() %p reason=%" PRIx32, this,
+       static_cast<uint32_t>(reason)));
 
   mValidatedResult = MaybeValidate(reason);
-  mValidator->OnTransactionClose(mValidatedResult);
+  mMapping->SetValidated(mValidatedResult);
+  LOG(("AltSvcTransaction::Close() %p map %p validated %d [%s]", this,
+       mMapping.get(), mMapping->Validated(), mMapping->HashKey().get()));
   if (!mValidatedResult && mConnection) {
     mConnection->DontReuse();
   }
   NullHttpTransaction::Close(reason);
 }
 
-template <class Validator>
-nsresult AltSvcTransaction<Validator>::ReadSegments(
-    nsAHttpSegmentReader* reader, uint32_t count, uint32_t* countRead) {
+nsresult AltSvcTransaction::ReadSegments(nsAHttpSegmentReader* reader,
+                                         uint32_t count, uint32_t* countRead) {
   LOG(("AltSvcTransaction::ReadSegements() %p\n", this));
   mTriedToWrite = true;
   return NullHttpTransaction::ReadSegments(reader, count, countRead);
@@ -793,8 +780,13 @@ already_AddRefed<AltSvcMapping> AltSvcCache::LookupMapping(
     return nullptr;
   }
 
-  if (mapping->TTL() <= 0) {
+  int32_t ttl = mapping->TTL();
+  if (ttl <= 0) {
     LOG(("AltSvcCache::LookupMapping %p expired hit - MISS\n", this));
+    if (mapping->IsHttp3() && mapping->NPNToken() == "h3"_ns) {
+      glean::http::altsvc_h3_expired_staleness.AccumulateRawDuration(
+          TimeDuration::FromSeconds(-ttl));
+    }
     (void)mStorage->Remove(key, mapping->Private()
                                     ? nsIDataStorage::DataType::Private
                                     : nsIDataStorage::DataType::Persistent);
@@ -905,8 +897,18 @@ void AltSvcCache::UpdateAltServiceMapping(
   caps |= ci->GetAnonymous() ? NS_HTTP_LOAD_ANONYMOUS : 0;
   caps |= NS_HTTP_ERROR_SOFTLY;
 
-  if (StaticPrefs::network_http_happy_eyeballs_enabled()) {
-    ci->SetHappyEyeballsEnabled(true);
+  // Only when there is no proxy (!pi), matching
+  // AltSvcMapping::GetConnectionInfo and Http3FirstAltSvcMapping: Happy
+  // Eyeballs cannot reach an h3 alternate through a CONNECT proxy yet, so
+  // validating one would hang (bug 2071358).
+  if (StaticPrefs::network_http_happy_eyeballs_enabled() && !pi) {
+    // Validating an h3 alternate must establish an h3 connection; don't let
+    // Happy Eyeballs race h1/h2 and settle on a non-h3 connection.
+    ci = ci->Mutate()
+             .SetHappyEyeballsEnabled(true)
+             .SetHttp3Policy(map->IsHttp3() ? Http3Policy::Only
+                                            : ci->GetHttp3Policy())
+             .Finalize();
   }
 
   MOZ_ASSERT(map->HTTPS());
@@ -915,19 +917,8 @@ void AltSvcCache::UpdateAltServiceMapping(
        "speculative connect started http3=%d\n",
        this, map->IsHttp3()));
   nsCOMPtr<nsIInterfaceRequestor> callbacks = new AltSvcOverride(aCallbacks);
-  RefPtr<AltSvcMappingValidator> validator = new AltSvcMappingValidator(map);
-  RefPtr<SpeculativeTransaction> transaction;
-  if (nsIOService::UseSocketProcess()) {
-    RefPtr<AltSvcTransactionParent> parent =
-        new AltSvcTransactionParent(ci, aCallbacks, caps, validator);
-    if (!parent->Init()) {
-      return;
-    }
-    transaction = parent;
-  } else {
-    transaction = new AltSvcTransaction<AltSvcMappingValidator>(
-        ci, aCallbacks, caps, validator, map->IsHttp3());
-  }
+  RefPtr<SpeculativeTransaction> transaction =
+      new AltSvcTransaction(ci, aCallbacks, caps, map);
 
   nsresult rv =
       gHttpHandler->SpeculativeConnect(ci, callbacks, caps, transaction);
@@ -1067,6 +1058,34 @@ void AltSvcCache::ClearAltServiceMappings() {
   }
 }
 
+void AltSvcCache::ClearAltServiceMappingsMatchingOA(
+    const OriginAttributes& aOriginAttributes) {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (!mStorage) {
+    return;
+  }
+  nsTArray<RefPtr<nsIDataStorageItem>> items;
+  if (NS_FAILED(mStorage->GetAll(items))) {
+    return;
+  }
+
+  for (const auto& item : items) {
+    nsAutoCString key;
+    nsAutoCString val;
+    if (NS_FAILED(item->GetKey(key)) || NS_FAILED(item->GetValue(val))) {
+      continue;
+    }
+    RefPtr<AltSvcMapping> mapping =
+        new AltSvcMapping(mStorage, mStorageEpoch, val);
+
+    if (mapping->GetOriginAttributes() == aOriginAttributes) {
+      (void)mStorage->Remove(key, mapping->Private()
+                                      ? nsIDataStorage::DataType::Private
+                                      : nsIDataStorage::DataType::Persistent);
+    }
+  }
+}
+
 nsresult AltSvcCache::GetAltSvcCacheKeys(nsTArray<nsCString>& value) {
   MOZ_ASSERT(NS_IsMainThread());
   if (gHttpHandler->AllowAltSvc() && mStorage) {
@@ -1123,8 +1142,6 @@ AltSvcOverride::GetAllow1918(bool* allow) {
   return NS_OK;
 }
 
-template class AltSvcTransaction<AltSvcTransactionChild>;
-
 NS_IMPL_ISUPPORTS(AltSvcOverride, nsIInterfaceRequestor,
                   nsISpeculativeConnectionOverrider)
 
@@ -1146,10 +1163,11 @@ void Http3FirstAltSvcMapping::GetConnectionInfo(
   RefPtr<nsHttpConnectionInfo> ci = new nsHttpConnectionInfo(
       mOriginHost, mOriginPort, mNPNToken, mUsername, pi, originAttributes,
       mAlternateHost, mAlternatePort, mIsHttp3, false);
-  if (StaticPrefs::network_http_happy_eyeballs_enabled() && !pi) {
-    ci->SetHappyEyeballsEnabled(true);
-  }
-  ci->SetPrivate(mPrivate);
+  ci = ci->Mutate()
+           .SetHappyEyeballsEnabled(
+               StaticPrefs::network_http_happy_eyeballs_enabled() && !pi)
+           .SetPrivate(mPrivate)
+           .Finalize();
   ci.forget(outCI);
 }
 

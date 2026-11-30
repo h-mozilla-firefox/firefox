@@ -7,7 +7,7 @@
 //! whole.
 
 use super::*;
-use crate::config::{test::MINIDUMP_PRUNE_SAVE_COUNT, Config};
+use crate::config::Config;
 use crate::settings::Settings;
 use crate::std::{
     ffi::OsString,
@@ -1040,6 +1040,32 @@ fn include_url() {
 }
 
 #[test]
+fn include_annotation_altname() {
+    let mut test = GuiTest::new();
+    customize_extra_file(&mut test, &[("Add-ons", "foo%40example.com:1.0")]);
+    let invoked = Counter::new();
+    let mock_invoked = invoked.clone();
+    test.mock.set(
+        net::report::MockReport,
+        Box::new(move |report| {
+            mock_invoked.inc();
+            assert_eq!(
+                report.extra.get("Add-ons").and_then(|v| v.as_str()),
+                Some("foo%40example.com:1.0")
+            );
+            Ok(Ok(format!("CrashID={MOCK_REMOTE_CRASH_ID}")))
+        }),
+    );
+    test.run(|interact| {
+        interact.element("quit", |_style, b: &model::Button| b.click.fire(&()));
+    });
+    invoked.assert_one();
+    test.assert_files()
+        .saved_settings(Settings::default())
+        .submitted();
+}
+
+#[test]
 fn persistent_settings() {
     let mut test = GuiTest::new();
     test.run(|interact| {
@@ -1432,6 +1458,8 @@ fn curl_binary() {
                 "--fail",
                 "--user-agent",
                 net::http::user_agent(),
+                "--silent",
+                "--show-error",
                 "--form",
                 "extra=@-;filename=extra.json;type=application/json",
                 "--form",
@@ -1573,6 +1601,8 @@ fn background_task_curl_fallback() {
                     "--fail",
                     "--user-agent",
                     net::http::user_agent(),
+                    "--silent",
+                    "--show-error",
                     "--form",
                     "extra=@-;filename=extra.json;type=application/json",
                     "--form",
@@ -1720,26 +1750,6 @@ fn report_response_failed() {
 #[test]
 fn response_indicates_discarded() {
     let mut test = GuiTest::new();
-    // A response indicating discarded triggers a prune of the directory containing the minidump.
-    // Since there is one more minidump (the main one, minidump.dmp), pruning should keep all but
-    // the first 3, which will be the oldest.
-    const SHOULD_BE_PRUNED: usize = 3;
-
-    for i in 0..MINIDUMP_PRUNE_SAVE_COUNT + SHOULD_BE_PRUNED - 1 {
-        test.files.add_dir("data_dir/pending").add_file_result(
-            format!("data_dir/pending/minidump{i}.dmp"),
-            Ok("contents".into()),
-            ::std::time::SystemTime::UNIX_EPOCH + ::std::time::Duration::from_secs(1234 + i as u64),
-        );
-        if i % 2 == 0 {
-            test.files
-                .add_file(format!("data_dir/pending/minidump{i}.extra"), "{}");
-        }
-        if i % 5 == 0 {
-            test.files
-                .add_file(format!("data_dir/pending/minidump{i}.memory.json.gz"), "{}");
-        }
-    }
     test.mock.set(
         Command::mock("curl"),
         Box::new(|_| {
@@ -1754,15 +1764,6 @@ fn response_indicates_discarded() {
 
     let mut assert_files = test.assert_files();
     assert_files.saved_settings(Settings::default()).pending();
-    for i in SHOULD_BE_PRUNED..MINIDUMP_PRUNE_SAVE_COUNT + SHOULD_BE_PRUNED - 1 {
-        assert_files.check_exists(format!("data_dir/pending/minidump{i}.dmp"));
-        if i % 2 == 0 {
-            assert_files.check_exists(format!("data_dir/pending/minidump{i}.extra"));
-        }
-        if i % 5 == 0 {
-            assert_files.check_exists(format!("data_dir/pending/minidump{i}.memory.json.gz"));
-        }
-    }
 }
 
 #[test]
@@ -1917,14 +1918,21 @@ impl TestCrashReportServer {
                 .expect("failed to create tokio runtime");
             let _guard = rt.enter();
 
-            let (addr, server) =
-                warp::serve(submit).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async move {
-                    rx.await.ok();
-                });
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("failed to bind");
+                let addr = listener.local_addr().expect("failed to get local addr");
+                addr_channel_tx.send(addr).unwrap();
 
-            addr_channel_tx.send(addr).unwrap();
-
-            rt.block_on(server)
+                warp::serve(submit)
+                    .incoming(listener)
+                    .graceful(async move {
+                        rx.await.ok();
+                    })
+                    .run()
+                    .await;
+            })
         });
 
         let addr = addr_channel_rx.recv().unwrap();

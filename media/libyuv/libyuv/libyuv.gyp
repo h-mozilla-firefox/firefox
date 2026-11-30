@@ -133,16 +133,6 @@
           '.',
         ],
         'conditions': [
-          ['OS == "android" and target_arch == "arm64"', {
-            'ldflags': [
-              '-Wl,--dynamic-linker,/system/bin/linker64',
-            ],
-          }],
-          ['OS == "android" and target_arch != "arm64"', {
-            'ldflags': [
-              '-Wl,--dynamic-linker,/system/bin/linker',
-            ],
-          }],
           ['target_arch == "armv7" or target_arch == "arm64" and moz_have_arm_i8mm_and_dot_prod == 1 and build_with_mozilla == 1', {
             'dependencies': [
                  ':libyuv_neon',
@@ -157,6 +147,16 @@
       },
       'sources': [
         '<@(libyuv_sources)',
+      ],
+      # Undo filename_rules.gypi's exclusion of *_win.cc on non-Windows. The
+      # files are guarded by #if, and rotate_win.cc is used for 32-bit x86 on
+      # any OS.
+      'target_conditions': [
+        ['OS != "win"', {
+          'sources/': [
+            ['include', '_win\\.cc$'],
+          ],
+        }],
       ],
     },
     {

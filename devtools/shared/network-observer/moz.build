@@ -10,6 +10,7 @@ DevToolsModules(
     "ChannelMap.sys.mjs",
     "NetworkAuthListener.sys.mjs",
     "NetworkHelper.sys.mjs",
+    "NetworkLocalMode.sys.mjs",
     "NetworkObserver.sys.mjs",
     "NetworkOverride.sys.mjs",
     "NetworkResponseListener.sys.mjs",
@@ -18,3 +19,8 @@ DevToolsModules(
     "NetworkUtils.sys.mjs",
     "WildcardToRegexp.sys.mjs",
 )
+
+LICENSED_UNDER += ["firebug"]
+LICENSED_UNDER["firebug"].paths = [
+    "NetworkHelper.sys.mjs",
+]

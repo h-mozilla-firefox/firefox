@@ -206,24 +206,18 @@ class Completion {
 
   // The JS::Result macros want to assign to an existing variable, so having a
   // default constructor is handy.
-  Completion() : variant(Terminate()) {}
+  Completion() = default;
 
   // Construct a completion from a specific variant.
   //
   // Unfortunately, using a template here would prevent the implicit definitions
   // of the copy and move constructor and assignment operators, which is icky.
-  explicit Completion(Return&& variant)
-      : variant(std::forward<Return>(variant)) {}
-  explicit Completion(Throw&& variant)
-      : variant(std::forward<Throw>(variant)) {}
-  explicit Completion(Terminate&& variant)
-      : variant(std::forward<Terminate>(variant)) {}
-  explicit Completion(InitialYield&& variant)
-      : variant(std::forward<InitialYield>(variant)) {}
-  explicit Completion(Yield&& variant)
-      : variant(std::forward<Yield>(variant)) {}
-  explicit Completion(Await&& variant)
-      : variant(std::forward<Await>(variant)) {}
+  explicit Completion(Return&& variant) : variant(std::move(variant)) {}
+  explicit Completion(Throw&& variant) : variant(std::move(variant)) {}
+  explicit Completion(Terminate&& variant) : variant(std::move(variant)) {}
+  explicit Completion(InitialYield&& variant) : variant(std::move(variant)) {}
+  explicit Completion(Yield&& variant) : variant(std::move(variant)) {}
+  explicit Completion(Await&& variant) : variant(std::move(variant)) {}
 
   // Capture a JavaScript operation result as a Completion value. This clears
   // any exception and stack from cx, taking ownership of them itself.
@@ -280,7 +274,7 @@ class Completion {
   struct BuildValueMatcher;
   struct ToResumeModeMatcher;
 
-  Variant variant;
+  Variant variant{Terminate()};
 };
 
 using WeakGlobalObjectSet =
@@ -426,24 +420,33 @@ class MOZ_RAII EvalOptions {
   unsigned lineno_ = 1;
   bool hideFromDebugger_ = false;
   bool bypassCSP_ = false;
+  bool allowRedeclaringExistingLexicalBinding_ = false;
   EnvKind kind_;
 
  public:
   explicit EvalOptions(EnvKind kind) : kind_(kind) {};
   ~EvalOptions() = default;
+
   const char* filename() const { return filename_.get(); }
   unsigned lineno() const { return lineno_; }
   bool hideFromDebugger() const { return hideFromDebugger_; }
   bool bypassCSP() const { return bypassCSP_; }
-  EnvKind kind() const { return kind_; }
-  void setUseInnerBindings() {
-    MOZ_ASSERT(kind_ == EvalOptions::EnvKind::GlobalWithExtraOuterBindings);
-    kind_ = EvalOptions::EnvKind::GlobalWithExtraInnerBindings;
+  bool allowRedeclaringExistingLexicalBinding() const {
+    return allowRedeclaringExistingLexicalBinding_;
   }
+  EnvKind kind() const { return kind_; }
+
   [[nodiscard]] bool setFilename(JSContext* cx, const char* filename);
   void setLineno(unsigned lineno) { lineno_ = lineno; }
   void setHideFromDebugger(bool hide) { hideFromDebugger_ = hide; }
   void setBypassCSP(bool bypass) { bypassCSP_ = bypass; }
+  void setAllowRedeclaringExistingLexicalBinding(bool allow) {
+    allowRedeclaringExistingLexicalBinding_ = allow;
+  }
+  void setUseInnerBindings() {
+    MOZ_ASSERT(kind_ == EvalOptions::EnvKind::GlobalWithExtraOuterBindings);
+    kind_ = EvalOptions::EnvKind::GlobalWithExtraInnerBindings;
+  }
 };
 
 /*
@@ -564,8 +567,6 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
     OnEnterFrame,
     OnNativeCall,
     OnNewGlobalObject,
-    OnNewPromise,
-    OnPromiseSettled,
     OnGarbageCollection,
     HookCount
   };
@@ -577,6 +578,7 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
     JSSLOT_DEBUG_SCRIPT_PROTO,
     JSSLOT_DEBUG_SOURCE_PROTO,
     JSSLOT_DEBUG_MEMORY_PROTO,
+    JSSLOT_DEBUG_PRIVATE_NAME_PROTO,
     JSSLOT_DEBUG_PROTO_STOP,
     JSSLOT_DEBUG_DEBUGGER = JSSLOT_DEBUG_PROTO_STOP,
     JSSLOT_DEBUG_HOOK_START,
@@ -639,7 +641,6 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
       debuggees; /* Debuggee globals. Cross-compartment weak references. */
   JS::ZoneSet debuggeeZones; /* Set of zones that we have debuggees in. */
   HeapPtr<JSObject*> uncaughtExceptionHook; /* Strong reference. */
-  bool allowUnobservedAsmJS;
   bool allowUnobservedWasm;
 
   // When this flag is true, this debugger should be the only one to have its
@@ -701,24 +702,9 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
   void recomputeDebuggeeZoneSet();
 
   /*
-   * Return true if there is an existing object metadata callback for the
-   * given global's compartment that will prevent our instrumentation of
-   * allocations.
-   */
-  static bool cannotTrackAllocations(const GlobalObject& global);
-
-  /*
-   * Check whether there is an existing object metadata callback for the given
-   * global's compartment and throw an exception if so.
-   */
-  [[nodiscard]] static bool checkCanAddAllocationsTracking(
-      JSContext* cx, Handle<GlobalObject*> debuggee);
-
-  /*
    * Add allocations tracking for objects allocated within the given debuggee's
    * compartment. The given debuggee global must be observed by at least one
-   * Debugger that is tracking allocations and there must be no existing object
-   * metadata callback installed.
+   * Debugger that is tracking allocations.
    */
   static void addAllocationsTracking(JSContext* cx,
                                      Handle<GlobalObject*> debuggee);
@@ -733,7 +719,7 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
   /*
    * Add or remove allocations tracking for all debuggees.
    */
-  [[nodiscard]] bool addAllocationsTrackingForAllDebuggees(JSContext* cx);
+  void addAllocationsTrackingForAllDebuggees(JSContext* cx);
   void removeAllocationsTrackingForAllDebuggees();
 
   /*
@@ -798,6 +784,22 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
   using GeneratorWeakMap =
       DebuggerWeakMap<AbstractGeneratorObject, DebuggerFrame>;
   GeneratorWeakMap generatorFrames;
+
+#ifdef ENABLE_WASM_JSPI
+  // Secondary index of entries in `frames` that are wasm continuation frames
+  // (i.e., have WASM_CONT_FRAME_PTR_SLOT set). Note this only means the frame
+  // is on a continuation, not that it is currently suspended. Maintained
+  // so that sweepAll can iterate just these frames without scanning all of
+  // `frames`. An entry exists here if and only if an entry with the same
+  // AbstractFramePtr key exists in `frames` with WASM_CONT_FRAME_PTR_SLOT set.
+  //
+  // This holds because every `frames` removal reaching a wasm cont frame goes
+  // through terminateDebuggerFrame, which erases the entry here. The other
+  // removals (replaceFrameGuts, suspendGeneratorDebuggerFrames) never apply to
+  // wasm cont frames; wiring them in would need to update this index too.
+  using WasmContFrameKeys = Vector<AbstractFramePtr, 0, ZoneAllocPolicy>;
+  WasmContFrameKeys wasmContFrames;
+#endif
 
   // An ephemeral map from BaseScript* to Debugger.Script instances.
   using ScriptWeakMap = DebuggerWeakMap<BaseScript, DebuggerScript>;
@@ -986,7 +988,7 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
                                           const JS::AutoRequireNoGC& nogc,
                                           FrameFn fn);
   template <typename FrameFn /* void (Debugger*, DebuggerFrame*) */>
-  static void forEachOnStackOrSuspendedDebuggerFrame(
+  static void forEachOnStackOrSuspendedGeneratorDebuggerFrame(
       JSContext* cx, AbstractFramePtr frame, const JS::AutoRequireNoGC& nogc,
       FrameFn fn);
 
@@ -1007,10 +1009,6 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
   // Whether the Debugger instance needs to observe all non-AOT JS
   // execution of its debugees.
   IsObserving observesAllExecution() const;
-
-  // Whether the Debugger instance needs to observe AOT-compiled asm.js
-  // execution of its debuggees.
-  IsObserving observesAsmJS() const;
 
   // Whether the Debugger instance needs to observe compiled Wasm
   // execution of its debuggees.
@@ -1037,7 +1035,6 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
       JSContext* cx, IsObserving observing);
   [[nodiscard]] bool updateObservesCoverageOnDebuggees(JSContext* cx,
                                                        IsObserving observing);
-  void updateObservesAsmJSOnDebuggees(IsObserving observing);
   void updateObservesWasmOnDebuggees(IsObserving observing);
   void updateObservesNativeCallOnDebuggees(IsObserving observing);
 
@@ -1060,6 +1057,8 @@ class Debugger : private mozilla::LinkedListElement<Debugger> {
 
   template <typename RunImpl /* bool () */>
   [[nodiscard]] bool enterDebuggerHook(JSContext* cx, RunImpl runImpl) {
+    MOZ_ASSERT(cx->noExecuteDebuggerTop);
+
     if (!isHookCallAllowed(cx)) {
       return true;
     }

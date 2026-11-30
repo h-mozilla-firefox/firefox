@@ -49,20 +49,20 @@ add_task(async function test_providers() {
   );
 
   let match = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-    source: UrlbarUtils.RESULT_SOURCE.TABS,
+    type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+    source: UrlbarShared.RESULT_SOURCE.TABS,
     payload: { url: "http://mozilla.org/foo/" },
   });
 
   let provider = registerBasicTestProvider([match]);
   let context = createContext(undefined, { providers: [provider.name] });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
   let resultsPromise = promiseControllerNotification(
     controller,
     "onQueryResults"
   );
 
-  await providersManager.startQuery(context, controller);
+  await providersManager.startQuery(context, controller.parentController);
   // Sanity check that this doesn't throw. It should be a no-op since we await
   // for startQuery.
   providersManager.cancelQuery(context);

@@ -3,14 +3,15 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "MockDragServiceController.h"
+
+#include "mozilla/MouseEvents.h"
+#include "mozilla/SpinEventLoopUntil.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/DragEvent.h"
-#include "mozilla/MouseEvents.h"
-#include "mozilla/SpinEventLoopUntil.h"
+#include "nsBaseDragService.h"
 #include "nsIFrame.h"
 #include "nsPresContext.h"
-#include "nsBaseDragService.h"
 
 namespace mozilla::test {
 
@@ -66,7 +67,7 @@ class MockDragService : public nsBaseDragService {
 
  protected:
   already_AddRefed<nsIDragSession> CreateDragSession() override {
-    RefPtr<nsIDragSession> session = new MockDragSession();
+    auto session = MakeRefPtr<MockDragSession>();
     return session.forget();
   }
 };
@@ -148,10 +149,10 @@ MockDragServiceController::SendEvent(
   EventMessage eventType = MockEventTypeToEventMessage(aEventType);
   UniquePtr<WidgetInputEvent> widgetEvent;
   if (IsMouseEvent(aEventType)) {
-    widgetEvent = MakeUnique<WidgetMouseEvent>(true, eventType, widget,
-                                               WidgetMouseEvent::Reason::eReal);
+    widgetEvent = std::make_unique<WidgetMouseEvent>(
+        true, eventType, widget, WidgetMouseEvent::Reason::eReal);
   } else {
-    widgetEvent = MakeUnique<WidgetDragEvent>(true, eventType, widget);
+    widgetEvent = std::make_unique<WidgetDragEvent>(true, eventType, widget);
   }
 
   widgetEvent->mWidget = widget;

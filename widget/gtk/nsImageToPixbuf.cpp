@@ -2,14 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include <gdk-pixbuf/gdk-pixbuf.h>
-
 #include "nsImageToPixbuf.h"
 
-#include "imgIContainer.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/RefPtr.h"
+#include <gdk-pixbuf/gdk-pixbuf.h>
+
+#include <algorithm>
+
 #include "GRefPtr.h"
+#include "imgIContainer.h"
+#include "mozilla/RefPtr.h"
+#include "mozilla/gfx/2D.h"
 #include "nsCOMPtr.h"
 
 using mozilla::gfx::DataSourceSurface;
@@ -61,9 +63,6 @@ already_AddRefed<GdkPixbuf> nsImageToPixbuf::SourceSurfaceToPixbuf(
   using mozilla::gfx::Factory;
 
   MOZ_ASSERT(aSurface);
-  MOZ_ASSERT(aWidth <= aSurface->GetSize().width &&
-                 aHeight <= aSurface->GetSize().height,
-             "Requested rect is bigger than the supplied surface");
 
   RefPtr<GdkPixbuf> pixbuf =
       dont_AddRef(gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, aWidth, aHeight));
@@ -91,7 +90,7 @@ already_AddRefed<GdkPixbuf> nsImageToPixbuf::SourceSurfaceToPixbuf(
     }
 
     RefPtr<mozilla::gfx::DrawTarget> dt = Factory::CreateDrawTargetForData(
-        mozilla::gfx::BackendType::CAIRO, map.mData, dataSurface->GetSize(),
+        mozilla::gfx::BackendType::SKIA, map.mData, dataSurface->GetSize(),
         map.mStride, dataSurface->GetFormat());
     if (!dt) {
       dataSurface->Unmap();
@@ -117,8 +116,16 @@ already_AddRefed<GdkPixbuf> nsImageToPixbuf::SourceSurfaceToPixbuf(
 
   SurfaceFormat format = dataSurface->GetFormat();
 
-  for (int32_t row = 0; row < aHeight; ++row) {
-    for (int32_t col = 0; col < aWidth; ++col) {
+  // Clamp the copy to the source size and clear any remaining pixels.
+  const mozilla::gfx::IntSize srcSize = dataSurface->GetSize();
+  const int32_t copyWidth = std::min(aWidth, srcSize.width);
+  const int32_t copyHeight = std::min(aHeight, srcSize.height);
+  if (copyWidth < aWidth || copyHeight < aHeight) {
+    gdk_pixbuf_fill(pixbuf, 0);
+  }
+
+  for (int32_t row = 0; row < copyHeight; ++row) {
+    for (int32_t col = 0; col < copyWidth; ++col) {
       guchar* destPixel = destPixels + row * destStride + 4 * col;
 
       uint32_t* srcPixel =

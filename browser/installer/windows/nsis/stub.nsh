@@ -75,6 +75,7 @@ Var OpenedDownloadPage
 
 Var DownloadServerIP
 Var PostSigningData
+Var NotificationHelperStopExitCode
 Var PreviousInstallDir
 Var ProfileCleanupPromptType
 Var AppLaunchWaitTickCount
@@ -101,6 +102,9 @@ Var ArchToInstall
 ; Default failure exit code. Seeing this in telemetry indicates that the stub
 ; installer has exited unsuccessfully, but no reason has been specified
 !define ERR_UNKNOWN 1
+
+; The user cancelled the installer before the download phase started
+!define ERR_USER_CANCELLED_BEFORE_DOWNLOAD 2
 
 /**
  * The following errors prefixed with ERR_DOWNLOAD apply to the download phase.
@@ -718,6 +722,10 @@ Function LaunchFullInstaller
   ; the config file above.
   ${GetShortcutsLogPath} $0
   Delete "$0"
+
+!ifdef MOZ_PUSH_NOTIFICATION_HELPER
+  ${SignalPushNotificationHelperStop} $NotificationHelperStopExitCode
+!endif
 
   ${RemovePrecompleteEntries} "false"
 
@@ -1371,6 +1379,7 @@ Function CommonOnInit
   StrCpy $DownloadRequestsBlockedByServer 0
   ; Initialize PostSigningData to detect case of not being set at all
   StrCpy $PostSigningData "stub_installer:unset"
+  StrCpy $NotificationHelperStopExitCode "unset"
   StrCpy $LANGUAGE 0
   ; This macro is used to set the brand name variables but the ini file method
   ; isn't supported for the stub installer.

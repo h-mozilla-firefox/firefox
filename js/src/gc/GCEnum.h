@@ -74,7 +74,8 @@ enum class State {
   D(YieldBeforeSweepingPropMapTrees, 23) \
   D(CheckWeakMapMarking, 24)             \
   D(YieldWhileGrayMarking, 25)           \
-  D(CheckHeapBeforeMinorGC, 26)
+  D(CheckHeapBeforeMinorGC, 26)          \
+  D(ConcurrentMarkingDelays, 27)
 
 enum class ZealMode {
 #define ZEAL_MODE(name, value) name = value,
@@ -83,6 +84,15 @@ enum class ZealMode {
       Count,
   Limit = Count - 1
 };
+
+/*
+ * For methods that mark pointers that cross compartment boundaries.
+ *
+ * These are called in per-zone GCs to prevent the wrappers' outgoing edges
+ * from dangling (full GCs naturally follow pointers across compartments) and
+ * when compacting to update cross-compartment pointers.
+ */
+enum EdgeSelector { AllEdges, NonGrayEdges, GrayEdges, BlackEdges };
 
 } /* namespace gc */
 
@@ -136,6 +146,8 @@ enum class GCAbortReason {
   _(WasmGlobalCell)                        \
   _(WasmResolveResponseClosure)            \
   _(WasmModule)                            \
+  _(WasmComponent)                         \
+  _(WasmComponentInstanceInstance)         \
   _(WasmTableTable)                        \
   _(WasmExceptionData)                     \
   _(WasmTagType)                           \
@@ -164,6 +176,10 @@ enum class MemoryUse : uint8_t {
   JS_FOR_EACH_MEMORY_USE(DEFINE_MEMORY_USE)
 #undef DEFINE_MEMORY_USE
 };
+
+// We sometimes use pointers to hold special values. The GC treats these as
+// nullptr.
+static constexpr uintptr_t MaxTaggedPointer = 0x5;
 
 } /* namespace js */
 

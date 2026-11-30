@@ -25,54 +25,20 @@ class CodeGeneratorRiscv64 : public CodeGeneratorShared {
   CodeGeneratorRiscv64(MIRGenerator* gen, LIRGraph* graph, MacroAssembler* masm,
                        const wasm::CodeMetadata* wasmCodeMeta);
 
-  NonAssertingLabel deoptLabel_;
-
-  Operand ToOperand(const LAllocation& a);
-  Operand ToOperand(const LAllocation* a);
-  Operand ToOperand(const LDefinition* def);
-
   MoveOperand toMoveOperand(LAllocation a) const;
 
-  template <typename T1, typename T2>
-  void bailoutCmp32(Assembler::Condition c, T1 lhs, T2 rhs,
-                    LSnapshot* snapshot) {
-    Label bail;
-    masm.branch32(c, lhs, rhs, &bail);
-    bailoutFrom(&bail, snapshot);
-  }
-  template <typename T1, typename T2>
-  void bailoutTest32(Assembler::Condition c, T1 lhs, T2 rhs,
-                     LSnapshot* snapshot) {
-    Label bail;
-    masm.branchTest32(c, lhs, rhs, &bail);
-    bailoutFrom(&bail, snapshot);
-  }
-  template <typename T1, typename T2>
-  void bailoutCmpPtr(Assembler::Condition c, T1 lhs, T2 rhs,
-                     LSnapshot* snapshot) {
-    Label bail;
-    masm.branchPtr(c, lhs, rhs, &bail);
-    bailoutFrom(&bail, snapshot);
-  }
   void bailoutIfFalseBool(Register reg, LSnapshot* snapshot) {
     Label bail;
     UseScratchRegisterScope temps(&masm);
     Register scratch = temps.Acquire();
-    masm.ma_and(scratch, reg, Imm32(0xFF));
-    masm.ma_b(scratch, scratch, &bail, Assembler::Zero);
+    masm.zext_b(scratch, reg);
+    masm.ma_b(scratch, scratch, &bail, Assembler::Zero, LongJump);
     bailoutFrom(&bail, snapshot);
   }
 
-  void bailoutFrom(Label* label, LSnapshot* snapshot);
-  void bailout(LSnapshot* snapshot);
-
   bool generateOutOfLineCode();
 
-  template <typename T>
-  void branchToBlock(Register lhs, T rhs, MBasicBlock* mir,
-                     Assembler::Condition cond) {
-    masm.ma_b(lhs, rhs, skipTrivialBlocks(mir)->lir()->label(), cond);
-  }
+  enum FloatFormat { SingleFloat, DoubleFloat };
   void branchToBlock(FloatFormat fmt, FloatRegister lhs, FloatRegister rhs,
                      MBasicBlock* mir, Assembler::DoubleCondition cond);
 
@@ -91,11 +57,6 @@ class CodeGeneratorRiscv64 : public CodeGeneratorShared {
 
   void emitTableSwitchDispatch(MTableSwitch* mir, Register index,
                                Register base);
-
-  template <typename T>
-  void emitWasmLoad(T* ins);
-  template <typename T>
-  void emitWasmStore(T* ins);
 
   void generateInvalidateEpilogue();
 
@@ -129,8 +90,6 @@ class CodeGeneratorRiscv64 : public CodeGeneratorShared {
                         Register output);
   void emitBigIntPtrMod(LBigIntPtrMod* ins, Register dividend, Register divisor,
                         Register output);
-
-  void emitMulI64(Register lhs, int64_t rhs, Register dest);
 };
 
 typedef CodeGeneratorRiscv64 CodeGeneratorSpecific;

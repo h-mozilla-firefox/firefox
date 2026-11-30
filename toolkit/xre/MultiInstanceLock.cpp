@@ -69,7 +69,7 @@ bool GetMultiInstanceLockFileName(const char* nameToken,
   // We need to make a copy of the hash before we modify updateDir to get the
   // root update dir.
   size_t hashSize = wcslen(hashPtr) + 1;
-  mozilla::UniquePtr<wchar_t[]> hash = mozilla::MakeUnique<wchar_t[]>(hashSize);
+  auto hash = std::make_unique<wchar_t[]>(hashSize);
   errno_t error = wcscpy_s(hash.get(), hashSize, hashPtr);
   if (error != 0) {
     return false;
@@ -176,10 +176,9 @@ void ReleaseMultiInstanceLock(MultiInstLockHandle lock) {
       // hang around if any of this fails (which can happen if for example we're
       // on a system where /proc/self/fd does not exist); this is a zero-byte
       // file in the tmp directory after all.
-      UniquePtr<NS_tchar[]> linkPath = MakeUnique<NS_tchar[]>(MAXPATHLEN + 1);
+      auto linkPath = std::make_unique<NS_tchar[]>(MAXPATHLEN + 1);
       NS_tsnprintf(linkPath.get(), MAXPATHLEN + 1, "/proc/self/fd/%d", lock);
-      UniquePtr<NS_tchar[]> lockFilePath =
-          MakeUnique<NS_tchar[]>(MAXPATHLEN + 1);
+      auto lockFilePath = std::make_unique<NS_tchar[]>(MAXPATHLEN + 1);
       if (::readlink(linkPath.get(), lockFilePath.get(), MAXPATHLEN + 1) !=
           -1) {
         ::unlink(lockFilePath.get());
@@ -211,18 +210,36 @@ bool IsOtherInstanceRunning(MultiInstLockHandle lock, bool* aResult) {
   if (!::UnlockFileEx(lock, 0, 1, 0, &o)) {
     return false;
   }
-  // Attempt to take an exclusive lock.
+  // Attempt to take an exclusive lock. A failure with ERROR_LOCK_VIOLATION
+  // normally means another instance is holding a shared lock, but it can also
+  // be a false positive: an unrelated process (antivirus, the search indexer,
+  // an EDR agent) briefly opening the just-created lock file for scanning holds
+  // a transient shared handle that blocks our exclusive lock for a moment. To
+  // avoid spuriously reporting another instance, retry a few times with a short
+  // backoff so such transient handles get a chance to close.
+  constexpr int kMaxAttempts = 5;
   bool rv = false;
-  if (::LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
-                   1, 0, &o)) {
-    // We got the exclusive lock, so now release it.
-    ::UnlockFileEx(lock, 0, 1, 0, &o);
-    *aResult = false;
-    rv = true;
-  } else if (::GetLastError() == ERROR_LOCK_VIOLATION) {
-    // We didn't get the exclusive lock because of outstanding shared locks.
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    if (::LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                     0, 1, 0, &o)) {
+      // We got the exclusive lock, so now release it.
+      ::UnlockFileEx(lock, 0, 1, 0, &o);
+      *aResult = false;
+      rv = true;
+      break;
+    }
+    if (::GetLastError() != ERROR_LOCK_VIOLATION) {
+      // An unexpected failure; we can't determine whether another instance is
+      // running, so leave rv false to report that.
+      break;
+    }
+    // Outstanding shared lock: assume another instance, but keep retrying in
+    // case it is a transient handle that will go away.
     *aResult = true;
     rv = true;
+    if (attempt + 1 < kMaxAttempts) {
+      ::Sleep(10);
+    }
   }
   // Attempt to reclaim the shared lock we released at the beginning.
   if (!::LockFileEx(lock, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &o)) {

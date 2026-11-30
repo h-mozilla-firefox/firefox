@@ -1,4 +1,5 @@
 [DEFAULT]
+tags = "urlbar"
 support-files = [
   "../browser/head-common.js",
   "head.js",
@@ -7,6 +8,8 @@ prefs = [
   "browser.bookmarks.testing.skipDefaultBookmarksImport=true",
   "browser.urlbar.trending.featureGate=false",
 ]
+
+["browser_addonsShortcutMoved.js"]
 
 ["browser_alias_replacement.js"]
 support-files = [
@@ -63,12 +66,16 @@ tags = "persisted-search"
 
 ["browser_searchModeSwitcher_basic.js"]
 
+["browser_searchModeSwitcher_bounds.js"]
+
 ["browser_searchModeSwitcher_dynamicUnifiedSearchButton.js"]
 support-files = ["has-a-link.html"]
 
 ["browser_searchModeSwitcher_emptyInput.js"]
 
 ["browser_searchModeSwitcher_keyNavigation.js"]
+
+["browser_searchModeSwitcher_newBadge.js"]
 
 ["browser_searchModeSwitcher_opensearchInstall.js"]
 
@@ -81,6 +88,12 @@ https_first_disabled = true
 
 ["browser_setURI.js"]
 https_first_disabled = true
+
+["browser_spaceToEnterSearchMode.js"]
+support-files = [
+  "../browser/searchSuggestionEngine.xml",
+  "../browser/searchSuggestionEngine.sjs",
+]
 
 ["browser_suggestions.js"]
 support-files = [

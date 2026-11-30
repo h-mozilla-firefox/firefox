@@ -24,7 +24,7 @@ from mozharness.base.errors import BaseErrorList
 from mozharness.base.log import INFO, WARNING
 from mozharness.base.script import PreScriptAction
 from mozharness.base.vcs.vcsbase import MercurialScript
-from mozharness.mozilla.automation import TBPL_EXCEPTION, TBPL_RETRY
+from mozharness.mozilla.automation import TBPL_RETRY
 from mozharness.mozilla.mozbase import MozbaseMixin
 from mozharness.mozilla.structuredlog import StructuredOutputParser
 from mozharness.mozilla.testing.codecoverage import (
@@ -52,6 +52,8 @@ SUITE_INSTALL_EXTENSIONS = ["mochitest"]
 
 # DesktopUnittest {{{1
 class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageMixin):
+    python_constraints = "requirements-marionette.txt"
+
     config_options = (
         [
             [
@@ -240,6 +242,15 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     "dest": "filter_set",
                     "default": "",
                     "help": "Use a predefined filter.",
+                },
+            ],
+            [
+                ["--combine-suites"],
+                {
+                    "action": "store_true",
+                    "dest": "combine_suites",
+                    "default": False,
+                    "help": "Combine test suites into one gtest invocation.",
                 },
             ],
             [
@@ -776,7 +787,7 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                         else:
                             self.warning(
                                 "--tag does not currently work with the "
-                                "'{suite_category}' suite."
+                                f"'{suite_category}' suite."
                             )
                 elif c.get("total_chunks") and c.get("this_chunk"):
                     base_cmd.extend([
@@ -827,7 +838,19 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     base_cmd.append("--filter-set={}".format(c["filter_set"]))
                 else:
                     self.warning(
-                        "--filter-set does not currently work with suites other then "
+                        "--filter-set does not currently work with suites other than "
+                        "gtest."
+                    )
+
+            if suite_category == "gtest":
+                base_cmd.extend(self.query_gtest_symbols_options())
+
+            if c["combine_suites"]:
+                if suite_category == "gtest":
+                    base_cmd.append("--combine-suites")
+                else:
+                    self.warning(
+                        "--combine-suites does not currently work with suites other than "
                         "gtest."
                     )
 
@@ -945,6 +968,10 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                 ("mochitest-browser-a11y.*", "browser-a11y"),
                 ("mochitest-browser-media.*", "browser-media"),
                 ("mochitest-browser-translations.*", "browser-translations"),
+                (
+                    "mochitest-browser-chrome-ml-models.*",
+                    "browser-chrome-ml-models",
+                ),
                 ("mochitest-devtools-chrome.*", "devtools-chrome"),
                 ("chrome", "chrome"),
             ],
@@ -984,35 +1011,6 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
     # create_virtualenv is in VirtualenvMixin.
     # preflight_install is in TestingMixin.
     # install is in TestingMixin.
-
-    @PreScriptAction("download-and-extract")
-    def _pre_download_and_extract(self, action):
-        """Abort if --artifact try syntax is used with compiled-code tests"""
-        dir = self.query_abs_dirs()["abs_blob_upload_dir"]
-        self.mkdir_p(dir)
-
-        if not self.try_message_has_flag("artifact"):
-            return
-        self.info("Artifact build requested in try syntax.")
-        rejected = []
-        compiled_code_suites = [
-            "cppunit",
-            "gtest",
-            "jittest",
-        ]
-        for category in SUITE_CATEGORIES:
-            suites = self._query_specified_suites(category) or []
-            for suite in suites:
-                if any([suite.startswith(c) for c in compiled_code_suites]):
-                    rejected.append(suite)
-                    break
-        if rejected:
-            self.record_status(TBPL_EXCEPTION)
-            self.fatal(
-                "There are specified suites that are incompatible with "
-                "--artifact try syntax flag: {}".format(", ".join(rejected)),
-                exit_code=self.return_code,
-            )
 
     def download_and_extract(self):
         """
@@ -1291,6 +1289,7 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
 
     def run_tests(self):
         self._remove_xen_clipboard()
+        self.mkdir_p(self.query_abs_dirs()["abs_blob_upload_dir"])
         self._report_system_info()
         self.start_time = datetime.now()
         for category in SUITE_CATEGORIES:
@@ -1357,10 +1356,7 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                 if self.mochitest_flavor:
                     replace_dict.update({"mochitest_flavor": flavor})
 
-                try_options, try_tests = self.try_args(flavor)
-
                 suite_name = suite_category + "-" + suite
-                tbpl_status, log_level = None, None
                 error_list = BaseErrorList + HarnessErrorList
                 parser = self.get_test_output_parser(
                     suite_category,
@@ -1368,6 +1364,10 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     config=self.config,
                     error_list=error_list,
                     log_obj=self.log_obj,
+                    test_summary_file=self.query_test_summary_file(
+                        dirs["abs_blob_upload_dir"],
+                        self.config["suite_definitions"][suite_category],
+                    ),
                 )
 
                 if suite_category == "reftest":
@@ -1386,8 +1386,6 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                 env["MOZ_UPLOAD_DIR"] = self.query_abs_dirs()["abs_blob_upload_dir"]
                 env["MINIDUMP_SAVE_PATH"] = self.query_abs_dirs()["abs_blob_upload_dir"]
                 env["RUST_BACKTRACE"] = "full"
-                if not os.path.isdir(env["MOZ_UPLOAD_DIR"]):
-                    self.mkdir_p(env["MOZ_UPLOAD_DIR"])
 
                 if self.config["allow_software_gl_layers"]:
                     env["MOZ_LAYERS_ALLOW_SOFTWARE_GL"] = "1"
@@ -1436,13 +1434,11 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     abs_base_cmd = self._query_abs_base_cmd(suite_category, suite)
                     cmd = abs_base_cmd[:]
                     cmd.extend(
-                        self.query_options(
-                            options_list, try_options, str_format_values=replace_dict
-                        )
+                        self.query_options(options_list, str_format_values=replace_dict)
                     )
                     cmd.extend(
                         self.query_tests_args(
-                            tests_list, try_tests, str_format_values=replace_dict
+                            tests_list, str_format_values=replace_dict
                         )
                     )
 
@@ -1472,37 +1468,40 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     final_env = copy.copy(env)
 
                     if self.per_test_coverage:
-                        self.set_coverage_env(final_env)
+                        final_env.update(self.coverage_env())
 
-                    with VideoTestRecorder(suite, self):
-                        return_code = self.run_command(
-                            final_cmd,
-                            cwd=dirs["abs_work_dir"],
-                            output_timeout=cmd_timeout,
-                            output_parser=parser,
-                            env=final_env,
+                    try:
+                        with VideoTestRecorder(suite, self):
+                            return_code = self.run_command(
+                                final_cmd,
+                                cwd=dirs["abs_work_dir"],
+                                output_timeout=cmd_timeout,
+                                output_parser=parser,
+                                env=final_env,
+                            )
+
+                        if self.per_test_coverage:
+                            self.add_per_test_coverage_report(
+                                final_env, suite, per_test_args[-1]
+                            )
+
+                        # mochitest, reftest, and xpcshell suites do not return
+                        # appropriate return codes. Therefore, we must parse the output
+                        # to determine what the tbpl_status and worst_log_level must
+                        # be. We do this by:
+                        # 1) checking to see if our mozharness script ran into any
+                        #    errors itself with 'num_errors' <- OutputParser
+                        # 2) if num_errors is 0 then we look in the subclassed 'parser'
+                        #    findings for harness/suite errors <- DesktopUnittestOutputParser
+                        # 3) checking to see if the return code is in success_codes
+
+                        success_codes = None
+                        tbpl_status, log_level, summary = parser.evaluate_parser(
+                            return_code, success_codes, summary
                         )
-
-                    if self.per_test_coverage:
-                        self.add_per_test_coverage_report(
-                            final_env, suite, per_test_args[-1]
-                        )
-
-                    # mochitest, reftest, and xpcshell suites do not return
-                    # appropriate return codes. Therefore, we must parse the output
-                    # to determine what the tbpl_status and worst_log_level must
-                    # be. We do this by:
-                    # 1) checking to see if our mozharness script ran into any
-                    #    errors itself with 'num_errors' <- OutputParser
-                    # 2) if num_errors is 0 then we look in the subclassed 'parser'
-                    #    findings for harness/suite errors <- DesktopUnittestOutputParser
-                    # 3) checking to see if the return code is in success_codes
-
-                    success_codes = None
-                    tbpl_status, log_level, summary = parser.evaluate_parser(
-                        return_code, success_codes, summary
-                    )
-                    parser.append_tinderboxprint_line(suite_name)
+                        parser.append_tinderboxprint_line(suite_name)
+                    finally:
+                        parser.finish()
 
                     self.record_status(tbpl_status, level=log_level)
                     if len(per_test_args) > 0:

@@ -1,4 +1,4 @@
-# Telemetry
+# DevTools telemetry
 
 We use telemetry to get metrics of usage of the different features and panels in DevTools. This will help us take better, informed decisions when prioritising our work.
 
@@ -42,7 +42,7 @@ If it's the first time you add one of these, it's advised to follow the style of
 
 New data types have been added over the years, so it's quite feasible that some of our probes are not the most suitable nowadays.
 
-There's more information about types (and telemetry in general) on [this page](https://firefox-source-docs.mozilla.org/toolkit/components/telemetry/telemetry/start/adding-a-new-probe.html) and [this other page](https://firefox-source-docs.mozilla.org/toolkit/components/telemetry/telemetry/collection/index.html).
+There's more information about types (and telemetry in general) on {doc}`this page </toolkit/components/telemetry/start/adding-a-new-probe>` and {doc}`this other page </toolkit/components/telemetry/obsolete/collection/index>`.
 
 And of course, in case of doubt, ask!
 
@@ -154,6 +154,7 @@ Create a telemetry instance on the tool constructor:
 ```js
 this._telemetry = new Telemetry({ useSessionId: true });
 ```
+
 `useSessionId` allows to aggregate all records behind a randomly unique "session_id"
 extra attribute. For example, this helps aggregate all data recorded for one precise
 toolbox instance.

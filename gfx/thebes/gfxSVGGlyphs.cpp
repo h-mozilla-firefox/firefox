@@ -4,6 +4,9 @@
 
 #include "gfxSVGGlyphs.h"
 
+#include "gfxContext.h"
+#include "gfxFont.h"
+#include "harfbuzz/hb.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/LoadInfo.h"
 #include "mozilla/NullPrincipal.h"
@@ -14,22 +17,19 @@
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/SVGDocument.h"
+#include "nsContentUtils.h"
 #include "nsError.h"
-#include "nsString.h"
 #include "nsICategoryManager.h"
 #include "nsIDocumentLoaderFactory.h"
 #include "nsIDocumentViewer.h"
-#include "nsIStreamListener.h"
-#include "nsServiceManagerUtils.h"
-#include "nsNetUtil.h"
 #include "nsIInputStream.h"
-#include "nsStringStream.h"
-#include "nsStreamUtils.h"
 #include "nsIPrincipal.h"
-#include "nsContentUtils.h"
-#include "gfxFont.h"
-#include "gfxContext.h"
-#include "harfbuzz/hb.h"
+#include "nsIStreamListener.h"
+#include "nsNetUtil.h"
+#include "nsServiceManagerUtils.h"
+#include "nsStreamUtils.h"
+#include "nsString.h"
+#include "nsStringStream.h"
 #include "zlib.h"
 
 #define SVG_CONTENT_TYPE "image/svg+xml"_ns
@@ -115,10 +115,12 @@ gfxSVGGlyphsDocument* gfxSVGGlyphs::FindOrCreateGlyphsDocument(
   if (entry->mDocOffset > 0 && uint64_t(mHeader->mDocIndexOffset) +
                                        entry->mDocOffset + entry->mDocLength <=
                                    length) {
-    auto doc = MakeUnique<gfxSVGGlyphsDocument>(
+    auto doc = std::make_unique<gfxSVGGlyphsDocument>(
         data + mHeader->mDocIndexOffset + entry->mDocOffset, entry->mDocLength,
         this);
-    return mGlyphDocs.InsertOrUpdate(entry->mDocOffset, std::move(doc)).get();
+    // Similarly to the Lookup() call above, if we've already created a separate
+    // document, keep it rather than overriding it.
+    return mGlyphDocs.LookupOrInsert(entry->mDocOffset, std::move(doc)).get();
   }
 
   return nullptr;
@@ -189,7 +191,8 @@ void gfxSVGGlyphsDocument::FindGlyphElements(Element* aElem) {
  * @return true iff rendering succeeded
  */
 void gfxSVGGlyphs::RenderGlyph(gfxContext* aContext, uint32_t aGlyphId,
-                               SVGContextPaint* aContextPaint) {
+                               SVGContextPaint* aContextPaint,
+                               image::imgDrawingParams& aImgParams) {
   gfxContextAutoSaveRestore aContextRestorer(aContext);
 
   Element* glyph = mGlyphIdMap.Get(aGlyphId);
@@ -198,7 +201,7 @@ void gfxSVGGlyphs::RenderGlyph(gfxContext* aContext, uint32_t aGlyphId,
   AutoSetRestoreSVGContextPaint autoSetRestore(aContextPaint,
                                                glyph->OwnerDoc());
 
-  SVGUtils::PaintSVGGlyph(glyph, aContext);
+  SVGUtils::PaintSVGGlyph(glyph, aContext, aImgParams);
 
 #if DEBUG
   // This will not have any effect, because we're about to restore the state
@@ -276,7 +279,7 @@ gfxSVGGlyphsDocument::gfxSVGGlyphsDocument(const uint8_t* aBuffer,
                      size_t(aBuffer[aBufLen - 4]);
     AutoTArray<uint8_t, 4096> outBuf;
     if (outBuf.SetLength(origLen, mozilla::fallible)) {
-      z_stream s = {0};
+      z_stream s = {nullptr};
       s.next_in = const_cast<Byte*>(aBuffer);
       s.avail_in = aBufLen;
       s.next_out = outBuf.Elements();
@@ -320,8 +323,8 @@ gfxSVGGlyphsDocument::gfxSVGGlyphsDocument(const uint8_t* aBuffer,
 }
 
 gfxSVGGlyphsDocument::~gfxSVGGlyphsDocument() {
-  if (mDocument) {
-    mDocument->OnPageHide(false, nullptr);
+  if (const RefPtr<Document> doc = std::move(mDocument)) {
+    doc->OnPageHide(false, nullptr);
   }
   if (mPresShell) {
     mPresShell->RemovePostRefreshObserver(this);

@@ -5,35 +5,27 @@
 namespace mozilla {
 namespace psm {
 
-struct ByteArray{
-  uint8_t[] data;
-};
-
-struct ECKey{
+struct ECKey {
   uint8_t[] params; // the EC point representing this key
   uint8_t[] cert; // the encoded certificate containing this key
 };
 
-struct RSAKey{
+struct RSAKey {
   uint8_t[] modulus; // the modulus of this RSA key
   uint8_t[] cert; // the encoded certificate containing this key
 };
 
-struct Certificate{
+struct Certificate {
   uint8_t[] der; // the encoding of this certificate
+  bool serverAuthTrustAnchor; // true if this is a TLS server auth trust anchor
 };
 
-// Helper type for sending keys and certificates over IPC for use by IPC client
-// certs.
-union IPCClientCertObject{
+// Helper type for sending keys and certificates over IPC for use by remote
+// PKCS#11 modules.
+union CryptokiObject {
   ECKey;
   RSAKey;
   Certificate;
-};
-
-struct DelegatedCredentialInfoArg {
-  uint32_t scheme;
-  uint32_t authKeyBits;
 };
 
 } // namespace psm

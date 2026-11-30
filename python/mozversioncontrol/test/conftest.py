@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import os
 import platform
 import shutil
@@ -42,7 +44,7 @@ SETUP = {
         echo "bar" > bar
         git init -b master
         git config user.name "Testing McTesterson"
-        git config user.email "<test@example.org>"
+        git config user.email "test@example.org"
         git add *
         git commit -am "Initial commit"
         """,
@@ -58,13 +60,13 @@ SETUP = {
         echo "bar" > bar
         git init -b master
         git config user.name "Testing McTesterson"
-        git config user.email "<test@example.org>"
+        git config user.email "test@example.org"
         git add *
         git commit -am "Initial commit"
         jj git init --colocate
         jj config set --repo user.name "Testing McTesterson"
         jj config set --repo user.email "test@example.org"
-        jj describe --reset-author --no-edit
+        jj metaedit --update-author
         jj abandon
         """,
         """
@@ -131,6 +133,17 @@ def repo(request):
 
         # Isolate jj tests from user's local config
         os.environ["JJ_CONFIG"] = ""
+
+    if request.param == "hg":
+        try:
+            subprocess.call(
+                ["hg", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            if not os.environ.get("MOZ_AUTOMATION"):
+                pytest.skip("hg unavailable")
 
     vcs = request.param
     # Use tempfile since pytest's tempdir is too long for jj on Windows

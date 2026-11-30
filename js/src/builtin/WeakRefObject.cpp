@@ -66,11 +66,10 @@ bool WeakRefObject::construct(JSContext* cx, unsigned argc, Value* vp) {
     target = ObjectValue(*object);
 
     // If the target is a DOM wrapper, preserve it.
-    if (!preserveDOMWrapper(cx, object)) {
-      return false;
-    }
+    MaybePreserveDOMWrapper(cx, object);
   } else {
-    JS::Symbol* symbol = target.toSymbol();
+    JS::Symbol* symbol = UnwrapSymbol(target.toSymbol());
+    target = SymbolValue(symbol);
     isPermanent = symbol->isPermanentAndMayBeShared();
   }
 
@@ -97,17 +96,6 @@ bool WeakRefObject::construct(JSContext* cx, unsigned argc, Value* vp) {
 
   // 6. Return weakRef.
   args.rval().setObject(*weakRef);
-
-  return true;
-}
-
-/* static */
-bool WeakRefObject::preserveDOMWrapper(JSContext* cx, HandleObject obj) {
-  if (!MaybePreserveDOMWrapper(cx, obj)) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_BAD_WEAKREF_TARGET);
-    return false;
-  }
 
   return true;
 }
@@ -231,14 +219,27 @@ bool WeakRefObject::deref(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   // Target should be wrapped into the current realm before returning it.
-  if (!JS_WrapValue(cx, &target)) {
-    return false;
+  if (target.isObject()) {
+    if (!JS_WrapValue(cx, &target)) {
+      return false;
+    }
+  } else {
+    // Special case symbol wrapping because JS_WrapValue guards against passing
+    // in the shared symbol.
+    RootedSymbol symbol(cx, target.toSymbol());
+    if (!cx->wrapOrRecordRef(&symbol)) {
+      return false;
+    }
+    target = SymbolValue(symbol);
   }
 
   args.rval().set(target);
   return true;
 }
 
+void WeakRefObject::setTarget(Value target) {
+  setReservedSlotGCThingAsPrivate(TargetSlot, target.toGCThing());
+}
 void WeakRefObject::setTargetUnbarriered(Value target) {
   setReservedSlotGCThingAsPrivateUnbarriered(TargetSlot, target.toGCThing());
 }

@@ -4,32 +4,30 @@
 
 #include "AccessibleWrap.h"
 
-#include "LocalAccessible-inl.h"
 #include "AccAttributes.h"
 #include "ApplicationAccessibleWrap.h"
-#include "InterfaceInitFuncs.h"
-#include "nsAccUtils.h"
-#include "mozilla/a11y/PDocAccessible.h"
-#include "OuterDocAccessible.h"
-#include "RemoteAccessible.h"
 #include "DocAccessibleParent.h"
-#include "RootAccessible.h"
-#include "mozilla/a11y/TableAccessible.h"
-#include "mozilla/a11y/TableCellAccessible.h"
-#include "nsMai.h"
-#include "nsMaiHyperlink.h"
-#include "nsString.h"
-#include "nsStateMap.h"
-#include "mozilla/a11y/Platform.h"
+#include "InterfaceInitFuncs.h"
+#include "LocalAccessible-inl.h"
+#include "OuterDocAccessible.h"
 #include "Relation.h"
+#include "RemoteAccessible.h"
 #include "RootAccessible.h"
 #include "States.h"
-#include "nsIAccessibleAnnouncementEvent.h"
-#include "nsISimpleEnumerator.h"
-
 #include "mozilla/Sprintf.h"
+#include "mozilla/a11y/PDocAccessible.h"
+#include "mozilla/a11y/Platform.h"
+#include "mozilla/a11y/TableAccessible.h"
+#include "mozilla/a11y/TableCellAccessible.h"
+#include "nsAccUtils.h"
 #include "nsAccessibilityService.h"
 #include "nsComponentManagerUtils.h"
+#include "nsIAccessibleAnnouncementEvent.h"
+#include "nsISimpleEnumerator.h"
+#include "nsMai.h"
+#include "nsMaiHyperlink.h"
+#include "nsStateMap.h"
+#include "nsString.h"
 
 using namespace mozilla;
 using namespace mozilla::a11y;
@@ -291,7 +289,9 @@ static uint16_t CreateMaiInterfaces(Accessible* aAccessible) {
     interfaces |= 1 << MAI_INTERFACE_TABLE_CELL;
   }
 
-  if (aAccessible->IsImage()) {
+  const nsRoleMapEntry* roleMapEntry = aAccessible->ARIARoleMap();
+  if (aAccessible->IsImage() ||
+      (roleMapEntry && roleMapEntry->role == roles::GRAPHIC)) {
     interfaces |= 1 << MAI_INTERFACE_IMAGE;
   }
 
@@ -623,6 +623,9 @@ AtkRole getRoleCB(AtkObject* aAtkObj) {
               aAtkObj->role == ATK_ROLE_CONTENT_INSERTION) &&
              !IsAtkVersionAtLeast(2, 34)) {
     aAtkObj->role = ATK_ROLE_SECTION;
+  } else if (aAtkObj->role == ATK_ROLE_DIALOG &&
+             acc->IsARIARole(nsGkAtoms::alertdialog)) {
+    aAtkObj->role = ATK_ROLE_ALERT;
   }
 
   return aAtkObj->role;
@@ -1022,8 +1025,9 @@ void a11y::PlatformFocusEvent(Accessible* aTarget) {
 }
 
 void a11y::PlatformCaretMoveEvent(Accessible* aTarget, int32_t aOffset,
-                                  bool aIsSelectionCollapsed,
-                                  int32_t aGranularity, bool aFromUser) {
+                                  bool /*aIsSelectionCollapsed*/,
+                                  int32_t /*aGranularity*/,
+                                  bool /*aFromUser*/) {
   AtkObject* wrapper = GetWrapperFor(aTarget);
   g_signal_emit_by_name(wrapper, "text_caret_moved", aOffset);
 }
@@ -1060,6 +1064,11 @@ void MaiAtkObject::FireStateChangeEvent(uint64_t aState, bool aEnabled) {
 void a11y::PlatformTextChangeEvent(Accessible* aTarget, const nsAString& aStr,
                                    int32_t aStart, uint32_t aLen,
                                    bool aIsInsert, bool aFromUser) {
+  // The text change signals are defined by AtkText, which is only implemented
+  // by objects with a text role.
+  if (!aTarget->IsTextRole()) {
+    return;
+  }
   MaiAtkObject* atkObj = MAI_ATK_OBJECT(GetWrapperFor(aTarget));
   atkObj->FireTextChangeEvent(aStr, aStart, aLen, aIsInsert, aFromUser);
 }
@@ -1219,7 +1228,7 @@ void AccessibleWrap::GetKeyBinding(Accessible* aAccessible,
       keyBinding.AppendToString(keyBindingsStr, KeyBinding::eAtkFormat);
     }
   }
-  aResult = keyBindingsStr;
+  aResult = std::move(keyBindingsStr);
 }
 
 // static

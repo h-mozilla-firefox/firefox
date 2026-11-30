@@ -28,12 +28,7 @@
     border-start-start-radius: var(--border-radius-large);
     border-start-end-radius: var(--border-radius-large);
     opacity: 0;
-    // Use shared size-change transition variables from widget-base-style mixin
-    // so all widgets animate size changes consistently.
-    transition:
-      opacity 180ms ease,
-      block-size var(--widget-size-transition-duration) var(--widget-size-transition-easing),
-      padding var(--widget-size-transition-duration) var(--widget-size-transition-easing);
+    transition: opacity 180ms ease;
     pointer-events: none;
     z-index: 1;
 
@@ -117,7 +112,8 @@
     .clocks-timezone,
     .clocks-time,
     .clocks-edit-item,
-    .clocks-edit-item-actions {
+    .clocks-edit-item-actions,
+    .clocks-row-actions {
       transition: none;
     }
 
@@ -127,53 +123,48 @@
     }
   }
 
+  // Panels fill the card and replace its content rather than floating over it,
+  // matching how the Weather widget swaps in its own subviews.
   .clocks-panel {
     position: absolute;
     z-index: 2;
-    inset-block-start: var(--space-xsmall);
-    inset-inline-end: var(--space-small);
+    inset: 0;
     display: flex;
     flex-direction: column;
     gap: var(--space-medium);
-    // 332px is the Figma-spec overlay width; no design token exists.
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
-    inline-size: min(332px, calc(100% - var(--space-large)));
-    // Figma-spec panel height; no design token exists.
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
-    block-size: 276px;
     padding: var(--space-medium);
-    background: var(--newtab-background-card);
-    border: var(--border-width) solid var(--border-color);
+    background: var(--newtab-background-color-secondary);
     border-radius: var(--border-radius-large);
-    box-shadow: var(--box-shadow-level-4);
+
+    @media (prefers-contrast) {
+      background-color: var(--background-color-box);
+    }
+  }
+
+  .clocks-search-header {
+    display: flex;
+    align-items: center;
+    gap: var(--space-small);
+
+    .clocks-location-wrapper {
+      flex: 1;
+      min-inline-size: 0;
+    }
   }
 
   .clocks-location-wrapper {
     position: relative;
   }
 
-  .clocks-search-location-input {
+  .clocks-search-location-input,
+  .clocks-custom-city-input,
+  .clocks-custom-timezone-input {
     min-inline-size: 0;
     inline-size: 100%;
   }
 
   .clocks-search-results {
-    position: absolute;
-    inset-block-start: calc(100% + var(--space-xxsmall));
-    inset-inline: 0;
-    z-index: 1;
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-xxsmall);
-    // 180px fits ~4–5 results before scrolling; no design token for this size.
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
-    max-block-size: 180px;
-    overflow-y: auto;
-    padding: var(--space-xsmall);
-    background: var(--newtab-background-card);
-    border: var(--border-width) solid var(--border-color);
-    border-radius: var(--border-radius-medium);
-    box-shadow: var(--box-shadow-level-4);
+    @include widget-search-results;
   }
 
   .clocks-search-no-results {
@@ -183,7 +174,10 @@
     padding-block: var(--space-xsmall);
   }
 
+  .clocks-custom-city-input,
   .clocks-nickname-input {
+    --input-border-radius: var(--input-search-border-radius);
+
     min-inline-size: 0;
     inline-size: 100%;
   }
@@ -212,13 +206,13 @@
   .clocks-edit-list {
     display: flex;
     flex-direction: column;
-    gap: var(--space-small);
+    justify-content: space-evenly;
+    gap: var(--space-xsmall);
     flex: 1 1 0;
     min-block-size: 0;
     overflow-y: auto;
     margin: 0;
     padding: 0;
-    padding-block-start: var(--space-xxsmall);
     padding-inline: var(--space-xxsmall);
     list-style: none;
   }
@@ -226,23 +220,34 @@
   .clocks-edit-panel {
     flex: 1 1 0;
     min-block-size: 0;
+    gap: 0;
+
+    // Focused only programmatically on open (tabindex -1), never by Tab.
+    &:focus {
+      outline: none;
+    }
   }
 
   .clocks-edit-item {
     display: flex;
     flex-direction: column;
+    justify-content: center;
     gap: calc(var(--space-xxsmall) / 2);
     position: relative;
-    padding-block: var(--space-small);
-    padding-inline: var(--space-medium);
+    padding-block: var(--space-xsmall);
+    // Indent the city/nickname so the content clears the left edge, reserving
+    // room for the future drag handle per the Figma layout.
+    padding-inline-start: var(--space-xlarge);
     padding-inline-end: calc(var(--space-medium) * 4);
-    border-radius: var(--button-border-radius);
+    border-radius: var(--border-radius-small);
     transition: background-color 180ms ease;
+
+    // Tall enough for a nicknamed row, so plain and nicknamed rows match.
+    min-block-size: var(--size-item-xlarge);
   }
 
   .clocks-edit-item:hover,
   .clocks-edit-item:focus-within {
-    // stylelint-disable-next-line stylelint-plugin-mozilla/no-base-design-tokens, stylelint-plugin-mozilla/use-design-tokens
     background-color: var(--button-background-color-menu-hover, #E7E1F8);
   }
 
@@ -258,7 +263,7 @@
   }
 
   .clocks-edit-city {
-    font-size: var(--font-size-small);
+    font-size: var(--font-size-root);
     min-inline-size: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -273,22 +278,18 @@
     inset-block: 0;
     margin-block: auto;
     block-size: fit-content;
+
+    // Opacity-hidden overlay (not collapsed) so the VoiceOver cursor can still
+    // reach Edit/Remove; revealed on :hover / :focus-within. Bug 2040677.
     opacity: 0;
-    visibility: hidden;
     pointer-events: none;
-    transition:
-      opacity 180ms ease,
-      visibility 0s linear 180ms;
+    transition: opacity 180ms ease;
   }
 
   .clocks-edit-item:hover .clocks-edit-item-actions,
   .clocks-edit-item:focus-within .clocks-edit-item-actions {
     opacity: 1;
-    visibility: visible;
     pointer-events: auto;
-    transition:
-      opacity 180ms ease,
-      visibility 0s;
   }
 
   .clocks-edit-item-button::part(button) {
@@ -305,7 +306,7 @@
 
   .clocks-edit-item-button:hover::part(button),
   .clocks-edit-item-button:focus-visible::part(button) {
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/no-base-design-tokens, stylelint-plugin-mozilla/use-design-tokens */
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
     border-color: rgb(255 255 255 / 90%);
   }
 
@@ -321,40 +322,7 @@
   }
 
   .clocks-search-result {
-    display: flex;
-    align-items: center;
-    gap: var(--space-small);
-    padding-inline: var(--space-small);
-    padding-block: var(--space-xsmall);
-    background: transparent;
-    border: none;
-    border-radius: var(--border-radius-small);
-    color: var(--text-color);
-    font: inherit;
-    text-align: start;
-    cursor: default;
-
-    &:hover,
-    &:focus {
-      background: var(--button-background-color-hover);
-    }
-
-    &:focus-visible {
-      outline: var(--focus-outline);
-      outline-offset: var(--focus-outline-offset);
-    }
-  }
-
-  .clocks-search-result-city,
-  .clocks-search-result-timezone {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .clocks-search-result-timezone {
-    color: var(--text-color-deemphasized);
-    font-size: var(--font-size-small);
+    @include widget-search-result('.clocks-search-result-city', '.clocks-search-result-timezone');
   }
 
   .clocks-list {
@@ -366,20 +334,24 @@
     min-block-size: 0;
     transition:
       padding-block-start var(--widget-size-transition-duration) var(--widget-size-transition-easing),
-      gap var(--widget-size-transition-duration) var(--widget-size-transition-easing);
+      gap var(--widget-size-transition-duration) var(--widget-size-transition-easing),
+      transform var(--widget-size-transition-duration) var(--widget-size-transition-easing);
+
+    @media (prefers-reduced-motion: reduce) {
+      transition: none;
+    }
   }
 
-  &:not(.is-panel-open):hover .clocks-list,
-  &:not(.is-panel-open):focus-within .clocks-list {
-    // Reserve header room for the hover controls so they don't overlap the
-    // first visible clock row.
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens, declaration-property-value-disallowed-list */
-    padding-block-start: 2.25rem;
+  // An open panel owns the whole card, so drop the rows instead of leaving
+  // them to show through it.
+  &.is-panel-open .clocks-list {
+    display: none;
   }
 
   .clocks-row {
     display: flex;
     align-items: center;
+    position: relative;
     color: var(--text-color);
     min-inline-size: 0;
     transition:
@@ -388,10 +360,20 @@
   }
 
   .clocks-row-actions {
-    display: none;
+    display: flex;
     align-items: center;
     gap: var(--space-small);
-    margin-inline-start: auto;
+
+    // Opacity-hidden overlay so the VoiceOver cursor reaches every clock's
+    // Edit/Remove; revealed on :hover / :focus-within. Bug 2040677.
+    position: absolute;
+    inset-inline-end: 0;
+    inset-block: 0;
+    margin-block: auto;
+    block-size: fit-content;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease;
   }
 
   .clocks-row-action-button::part(button) {
@@ -412,13 +394,37 @@
     border-radius: var(--border-radius-small);
   }
 
-  .clocks-row.has-inline-actions:hover .clocks-row-actions,
-  .clocks-row.has-inline-actions:focus-within .clocks-row-actions {
-    display: flex;
+  // Large-only: the time keeps a fixed grid cell so the overlay can fade in
+  // over it without reflowing. Medium's column grid would clip the city.
+  &.large-widget .clocks-row.has-inline-actions.hides-time-on-inline-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+
+    .clocks-meta {
+      grid-column: 1;
+    }
+
+    .clocks-time {
+      grid-column: 2;
+      grid-row: 1;
+      justify-self: end;
+    }
+
+    &:hover .clocks-time,
+    &:focus-within .clocks-time {
+      visibility: hidden;
+    }
   }
 
-  .clocks-row.has-inline-actions.hides-time-on-inline-actions:hover .clocks-time,
-  .clocks-row.has-inline-actions.hides-time-on-inline-actions:focus-within .clocks-time {
+  .clocks-row.has-inline-actions:hover .clocks-row-actions,
+  .clocks-row.has-inline-actions:focus-within .clocks-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  // Medium collapses the time so the action buttons take its place.
+  &.medium-widget .clocks-row.has-inline-actions.hides-time-on-inline-actions:hover .clocks-time,
+  &.medium-widget .clocks-row.has-inline-actions.hides-time-on-inline-actions:focus-within .clocks-time {
     display: none;
   }
 
@@ -440,15 +446,17 @@
   }
 
   .clocks-label-chip {
-    display: inline-flex;
-    align-items: center;
+    display: inline-block;
     padding-block: var(--space-xsmall);
     padding-inline: var(--space-small);
     border-radius: var(--border-radius-large);
     font-size: var(--font-size-root);
     color: var(--text-color);
     white-space: nowrap;
-    flex-shrink: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-inline-size: 0;
+    max-inline-size: 100%;
 
     // Palette-0 tokens are light-mode-only; light-dark() with the -80
     // shade is the design-system idiom. No semantic tokens exist for
@@ -514,6 +522,24 @@
   &.large-widget[data-clock-count='4'] .clocks-label-chip {
     // stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens, declaration-property-value-disallowed-list
     padding-block: 0.375rem;
+    justify-self: start;
+  }
+
+  // Shared city column keeps rows aligned. Wide enough to fit most major
+  // city names (e.g. "Los Angeles"); longer names ellipsize. Chip column
+  // (1fr) has a min size so an 11-char capitalized nickname fits without
+  // truncation.
+  &.large-widget[data-clock-count='3'] .clocks-meta,
+  &.large-widget[data-clock-count='4'] .clocks-meta {
+    display: grid;
+    grid-template-columns: 9ch minmax(9ch, 1fr);
+  }
+
+  // No clock has a nickname: drop the chip column so the city can use the
+  // full row width instead of being capped at 9ch.
+  &.large-widget.has-no-labels[data-clock-count='3'] .clocks-meta,
+  &.large-widget.has-no-labels[data-clock-count='4'] .clocks-meta {
+    grid-template-columns: 1fr;
   }
 
   .clocks-city {
@@ -580,22 +606,6 @@
   }
 
   &.small-widget {
-    .widget-toolbar {
-      block-size: var(--size-item-large);
-      padding-block-start: var(--space-xxsmall);
-      padding-block-end: 0;
-      padding-inline-end: var(--space-large);
-    }
-
-    .widget-toolbar moz-button::part(button) {
-      // Small 2x2 widgets need a slightly smaller toolbar button so the
-      // keyboard focus ring can fit cleanly in the top-right corner.
-      // stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens
-      block-size: 1.75rem;
-      // stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens
-      inline-size: 1.75rem;
-    }
-
     .widget-toolbar moz-button {
       /* moz-button draws its focus ring from the internal button background
          using this variable, so tighten the offset at the host level. */
@@ -606,6 +616,7 @@
       flex-direction: column;
       justify-content: center;
       gap: var(--space-small);
+      transform-origin: bottom center;
     }
 
     .clocks-row {
@@ -651,47 +662,8 @@
     }
   }
 
-  &.small-widget:not(.is-panel-open):hover .clocks-list,
-  &.small-widget:not(.is-panel-open):focus-within .clocks-list {
-    justify-content: flex-start;
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens, declaration-property-value-disallowed-list */
-    padding-block-start: 1.75rem;
-  }
-
-  &.small-widget[data-clock-count='2']:not(.is-panel-open):hover .clocks-list,
-  &.small-widget[data-clock-count='2']:not(.is-panel-open):focus-within .clocks-list {
-    /* Two full rows with timezone text need a slightly smaller header lane. */
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens, declaration-property-value-disallowed-list */
-    padding-block-start: 1.25rem;
-  }
-
-  &.small-widget[data-clock-count='2']:not(.is-panel-open):hover .clocks-row,
-  &.small-widget[data-clock-count='2']:not(.is-panel-open):focus-within .clocks-row {
-    padding-block: var(--space-xsmall);
-  }
-
-  &.small-widget[data-clock-count='4']:not(.is-panel-open):hover .clocks-list,
-  &.small-widget[data-clock-count='4']:not(.is-panel-open):focus-within .clocks-list {
-    /* Only the menu remains at 4 clocks, so reserve less header room. */
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens, declaration-property-value-disallowed-list */
-    padding-block-start: 1.25rem;
-  }
-
-  &.medium-widget:not(.is-panel-open):hover .clocks-list,
-  &.medium-widget:not(.is-panel-open):focus-within .clocks-list {
-    padding-block-start: var(--space-xxlarge);
-  }
-
-  &.medium-widget[data-clock-count='3']:not(.is-panel-open):hover .clocks-list,
-  &.medium-widget[data-clock-count='3']:not(.is-panel-open):focus-within .clocks-list {
-    /* Dense 3-clock layouts need a smaller header lane to keep the time inside the card. */
-    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens, declaration-property-value-disallowed-list */
-    padding-block-start: 1.25rem;
-  }
-
-  &.medium-widget[data-clock-count='3']:not(.is-panel-open):hover .clocks-row,
-  &.medium-widget[data-clock-count='3']:not(.is-panel-open):focus-within .clocks-row {
-    padding-block: var(--space-small);
+  &.small-widget:not(.is-panel-open):is(:hover, :focus-within) .clocks-list {
+    transform: scale(0.8);
   }
 
   // 10px inline padding has no --space-* token (scale jumps 0.5->0.75rem).
@@ -721,6 +693,14 @@
       flex: 0 0 auto;
     }
 
+    // Column rows: sit the overlay at the bottom-end, inset within the widget.
+    .clocks-row-actions {
+      inset-block-start: auto;
+      inset-block-end: var(--space-small);
+      inset-inline-end: var(--space-small);
+      margin: 0;
+    }
+
     .clocks-row + .clocks-row::before {
       content: '';
       position: absolute;
@@ -741,8 +721,21 @@
     }
 
     &[data-clock-count='3'] .clocks-time {
-      // stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens, declaration-property-value-disallowed-list
       font-size: calc(var(--font-size-heading-large) - 3px);
+    }
+
+    // 3-clock: on hover the actions rejoin the flow to take the hidden time's
+    // bottom-start slot; the resting overlay matches that corner.
+    &[data-clock-count='3'] {
+      .clocks-row-actions {
+        inset-inline-start: var(--space-small);
+        inset-inline-end: auto;
+      }
+
+      .clocks-row.has-inline-actions:hover .clocks-row-actions,
+      .clocks-row.has-inline-actions:focus-within .clocks-row-actions {
+        position: static;
+      }
     }
 
     &[data-clock-count='4'] .clocks-time {
@@ -771,9 +764,7 @@
       }
 
       .clocks-row-actions {
-        align-self: center;
         gap: var(--space-xsmall);
-        margin-inline: 0;
       }
 
       .clocks-row-action-button::part(button) {
@@ -791,24 +782,40 @@
       padding-block-start: 0;
     }
 
+    // Meta on top, time + button share a bottom row; align-items centres the
+    // button against the taller time.
     .clocks-row {
-      align-items: stretch;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      grid-template-rows: 1fr auto;
+      align-items: center;
+      column-gap: var(--space-small);
     }
 
+    .clocks-meta {
+      grid-column: 1 / -1;
+      grid-row: 1;
+      align-self: start;
+    }
+
+    .clocks-time {
+      grid-column: 1;
+      grid-row: 2;
+    }
+
+    // Rejoin the grid (base rule floats it) to share the time's row.
     .clocks-row-actions {
-      position: absolute;
-      inset-inline-end: 0;
-      inset-block-end: 0;
+      position: static;
+      grid-column: 2;
+      grid-row: 2;
+      align-self: center;
+      justify-self: end;
+      inset: auto;
       margin: 0;
     }
   }
 
   &.large-widget {
-    .widget-toolbar {
-      padding-block-start: var(--space-small);
-      padding-inline-end: var(--space-large);
-    }
-
     .widget-toolbar moz-button {
       --focus-outline-offset: var(--focus-outline-inset);
     }
@@ -822,7 +829,7 @@
       justify-content: space-between;
       gap: var(--space-medium);
       padding-inline-start: var(--space-medium);
-      padding-inline-end: var(--space-xlarge);
+      padding-inline-end: var(--space-small);
       position: relative;
     }
 
@@ -858,7 +865,7 @@
     &[data-clock-count='4'] {
       .clocks-list {
         gap: var(--space-small);
-        padding-block-start: 0;
+        padding-block-start: var(--space-large);
         transition-property: gap;
       }
 
@@ -873,11 +880,21 @@
   }
 
   &.large-widget.is-hero {
+    // Meta on top, time + button share a bottom row; align-items centres the
+    // button against the tall time.
     .clocks-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      grid-template-rows: 1fr auto;
+      align-items: center;
+      column-gap: var(--space-small);
       flex: 1 1 auto;
-      flex-direction: column;
-      justify-content: space-between;
-      align-items: stretch;
+    }
+
+    .clocks-meta {
+      grid-column: 1 / -1;
+      grid-row: 1;
+      align-self: start;
     }
 
     .clocks-label {
@@ -897,13 +914,18 @@
       // 56px doesn't map to any standard font-size token.
       /* stylelint-disable-next-line declaration-property-value-disallowed-list, stylelint-plugin-mozilla/use-design-tokens */
       font-size: 56px;
-      align-self: flex-start;
+      grid-column: 1;
+      grid-row: 2;
     }
 
+    // Rejoin the grid (base rule floats it) to share the time's row.
     .clocks-row-actions {
-      position: absolute;
-      inset-inline-end: 0;
-      inset-block-end: 0;
+      position: static;
+      grid-column: 2;
+      grid-row: 2;
+      align-self: center;
+      justify-self: end;
+      inset: auto;
       margin: 0;
     }
 
@@ -911,15 +933,5 @@
     .clocks-meta:has(.clocks-label-chip) .clocks-timezone {
       font-size: var(--font-size-heading-medium);
     }
-  }
-
-  &.large-widget.is-hero:not(.is-panel-open):hover .clocks-list,
-  &.large-widget.is-hero:not(.is-panel-open):focus-within .clocks-list {
-    padding-block-start: 0;
-  }
-
-  &.large-widget[data-clock-count='2']:not(.is-panel-open):hover .clocks-list,
-  &.large-widget[data-clock-count='2']:not(.is-panel-open):focus-within .clocks-list {
-    padding-block-start: 0;
   }
 }

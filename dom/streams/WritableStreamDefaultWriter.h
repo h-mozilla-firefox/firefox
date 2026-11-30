@@ -22,7 +22,7 @@ class WritableStream;
 class WritableStreamDefaultWriter final : public nsISupports,
                                           public nsWrapperCache {
  public:
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS(WritableStreamDefaultWriter)
 
  protected:
@@ -33,8 +33,8 @@ class WritableStreamDefaultWriter final : public nsISupports,
 
   // Slot Getter/Setters:
  public:
-  WritableStream* GetStream() const { return mStream; }
-  void SetStream(WritableStream* aStream) { mStream = aStream; }
+  WritableStream* GetStream() const;
+  void SetStream(WritableStream* aStream);
 
   Promise* ReadyPromise() const { return mReadyPromise; }
   void SetReadyPromise(Promise* aPromise);

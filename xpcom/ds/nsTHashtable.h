@@ -20,9 +20,9 @@
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/OperatorNewExtensions.h"
 #include "mozilla/fallible.h"
+#include "nsCycleCollectionContainerParticipant.h"
 #include "nsPointerHashKeys.h"
 #include "nsTArrayForwardDeclare.h"
-#include "nsCycleCollectionContainerParticipant.h"
 
 template <class EntryType>
 class nsTHashtable;
@@ -187,8 +187,8 @@ struct CheckAllowMemmove<EntryType, false> : std::false_type {};
 // We define this outside of nsTHashtable so only one copy exists for every N,
 // rather than separate copies for every EntryType used with nsTHashtable.
 template <size_t N>
-static void FixedSizeEntryMover(PLDHashTable*, const PLDHashEntryHdr* aFrom,
-                                PLDHashEntryHdr* aTo) {
+void FixedSizeEntryMover(PLDHashTable*, const PLDHashEntryHdr* aFrom,
+                         PLDHashEntryHdr* aTo) {
   memcpy(aTo, aFrom, N);
 }
 
@@ -271,6 +271,8 @@ class MOZ_NEEDS_NO_VTABLE_TYPE nsTHashtable {
 
   nsTHashtable(const nsTHashtable<EntryType>&) = delete;
   nsTHashtable& operator=(const nsTHashtable<EntryType>&) = delete;
+  nsTHashtable(nsTHashtable& aToCopy) = delete;
+  nsTHashtable& operator=(nsTHashtable<EntryType>&) = delete;
 
   /**
    * Return the generation number for the table. This increments whenever
@@ -573,6 +575,13 @@ class MOZ_NEEDS_NO_VTABLE_TYPE nsTHashtable {
   void Clear() { mTable.Clear(); }
 
   /**
+   * Remove all entries but keep the entry storage allocated, retaining the
+   * current capacity. Prefer this over Clear() when the table is about to be
+   * re-populated and repeated free/realloc of the storage would be wasteful.
+   */
+  void ClearAndRetainStorage() { mTable.ClearAndRetainStorage(); }
+
+  /**
    * Measure the size of the table's entry storage. Does *not* measure anything
    * hanging off table entries; hence the "Shallow" prefix. To measure that,
    * either use SizeOfExcludingThis() or iterate manually over the entries,
@@ -642,9 +651,6 @@ class MOZ_NEEDS_NO_VTABLE_TYPE nsTHashtable {
   static void s_ClearEntry(PLDHashTable* aTable, PLDHashEntryHdr* aEntry);
 
  private:
-  // copy constructor, not implemented
-  nsTHashtable(nsTHashtable<EntryType>& aToCopy) = delete;
-
   static constexpr PLDHashTableOps sOps{
       .hashKey = s_HashKey,
       .matchEntry = s_MatchEntry,
@@ -662,10 +668,6 @@ class MOZ_NEEDS_NO_VTABLE_TYPE nsTHashtable {
       // in the entry constructor (for example when a member can't be
       // default constructed).
       .initEntry = nullptr};
-
-  // assignment operator, not implemented
-  nsTHashtable<EntryType>& operator=(nsTHashtable<EntryType>& aToEqual) =
-      delete;
 };
 
 // static definitions
@@ -763,9 +765,6 @@ class nsTHashtable<nsPtrHashKey<T>>
   static_assert(sizeof(nsPtrHashKey<T>) == sizeof(::detail::VoidPtrHashKey),
                 "hash keys must be the same size");
 
-  nsTHashtable(const nsTHashtable& aOther) = delete;
-  nsTHashtable& operator=(const nsTHashtable& aOther) = delete;
-
  public:
   nsTHashtable() = default;
   explicit nsTHashtable(uint32_t aInitLength) : Base(aInitLength) {}
@@ -773,6 +772,9 @@ class nsTHashtable<nsPtrHashKey<T>>
   ~nsTHashtable() = default;
 
   nsTHashtable(nsTHashtable&&) = default;
+
+  nsTHashtable(const nsTHashtable& aOther) = delete;
+  nsTHashtable& operator=(const nsTHashtable& aOther) = delete;
 
   using Base::Clear;
   using Base::Count;

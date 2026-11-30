@@ -21,12 +21,16 @@
 #include "vm/Monitor.h"
 
 // Some platform hooks must be implemented for single-step profiling.
-#if defined(JS_SIMULATOR_ARM) || defined(JS_SIMULATOR_MIPS64) || \
-    defined(JS_SIMULATOR_ARM64) || defined(JS_SIMULATOR_LOONG64)
+#if defined(JS_SIMULATOR_ARM) || defined(JS_SIMULATOR_MIPS64) ||    \
+    defined(JS_SIMULATOR_ARM64) || defined(JS_SIMULATOR_LOONG64) || \
+    defined(JS_SIMULATOR_RISCV64)
 #  define SINGLESTEP_PROFILING
 #endif
 
 namespace js {
+
+class ArrayObject;
+
 namespace shell {
 
 // Define use of application-specific slots on the shell's global object.
@@ -106,7 +110,6 @@ extern bool enableDisassemblyDumps;
 extern bool offthreadBaselineCompilation;
 extern bool offthreadIonCompilation;
 extern JS::DelazificationOption defaultDelazificationMode;
-extern bool enableAsmJS;
 extern bool enableWasm;
 extern bool enableSharedMemory;
 extern bool enableWasmBaseline;
@@ -169,7 +172,7 @@ class NonShrinkingValueVector
       if (value.isGCThing()) {
         Zone* zone = value.toGCThing()->zoneFromAnyThread();
         if (zone->isGCSweeping() || zone->isGCCompacting()) {
-          TraceWeakEdge(trc, &value, "NonShrinkingValueVector element");
+          TraceOrClearWeakEdge(trc, &value, "NonShrinkingValueVector element");
         }
       }
     }
@@ -194,10 +197,6 @@ struct ShellContext {
   ~ShellContext();
 
   JSContext* cx_;
-
-  // If true, new globals should not be visible to the Debugger and should not
-  // define the Debugger API.
-  bool disableDebuggerForNewGlobal = false;
 
   const IsWorkerEnum isWorker;
   bool lastWarningEnabled;
@@ -251,13 +250,36 @@ struct ShellContext {
   js::Monitor offThreadMonitor MOZ_UNANNOTATED;
   Vector<OffThreadJob*, 0, SystemAllocPolicy> offThreadJobs;
 
+  // Number of root module evaluation promises that have not yet settled.
+  uint32_t pendingRootModuleEvaluations = 0;
+
   // Queued task callbacks that run after the microtask queue.
 
   using ObjectVector = GCVector<JSObject*, 0, SystemAllocPolicy>;
   JS::PersistentRooted<ObjectVector> taskCallbacks;
+
+  // Entry points of the hidden debug session host global.
+  // See the Shell DebugSession SMDOC comment.
+  JS::PersistentRootedObject debugSessionHost;
 };
 
 extern ShellContext* GetShellContext(JSContext* cx);
+
+struct ShellCompartmentPrivate {
+  HeapPtr<ArrayObject*> blackRoot;
+  HeapPtr<ArrayObject*> grayRoot;
+  bool isDebugSessionHost = false;
+
+  // If true, objects from other compartments are wrapped with security
+  // wrappers.
+  bool useSecurityWrappers = false;
+};
+
+extern ShellCompartmentPrivate* EnsureShellCompartmentPrivate(JSContext* cx);
+
+extern const JSClass ShellGlobalClass;
+
+extern void SetStandardRealmOptions(JSContext* cx, JS::RealmOptions& options);
 
 [[nodiscard]] extern bool PrintStackTrace(JSContext* cx,
                                           JS::Handle<JSObject*> stackObj);

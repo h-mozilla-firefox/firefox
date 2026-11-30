@@ -10,6 +10,7 @@
 /* globals require, __dirname, global, Buffer, process, setTimeout */
 
 var {
+  ADB: TRRADB,
   NodeHTTP2Server: TRRNodeHttp2Server,
   NodeServer: TRRNodeServer,
   NodeHTTPServer: TRRNodeHttpServer,
@@ -425,6 +426,14 @@ function dohHandler(req, res) {
 
     let answers = [];
 
+    // The HTTPS RR query name may be port-prefixed (e.g.
+    // "_55861._https.test.httpsrr.redirect.com"). The SVCB TargetName must be
+    // the actual host ("test.httpsrr.redirect.com"), so strip the
+    // "_<port>._https." prefix.
+    function svcbTargetName(name) {
+      return name.replace(/^_[^.]+\._https\./, "");
+    }
+
     if (u.query.httpssvc) {
       responseIP = "none";
       answers.push({
@@ -461,7 +470,7 @@ function dohHandler(req, res) {
             { key: "alpn", value: "h2" },
             { key: "ipv4hint", value: ["1.2.3.4", "5.6.7.8"] },
             { key: "echconfig", value: "abc..." },
-            { key: "ipv6hint", value: ["::1", "fe80::794f:6d2c:3d5e:7836"] },
+            { key: "ipv6hint", value: ["::1", "2001:db8::1"] },
             { key: "odoh", value: "def..." },
           ],
         },
@@ -482,7 +491,10 @@ function dohHandler(req, res) {
       responseIP = "none";
       if (packet.questions[0].type == "HTTPS") {
         let priority = 1;
-        if (packet.questions[0].name === "foo.notexisted.com") {
+        // The query name may be port-prefixed (e.g. _8080._https.foo...) when
+        // network.dns.port_prefixed_qname_https_rr is enabled, so match the
+        // host as a suffix rather than exactly.
+        if (packet.questions[0].name.endsWith("foo.notexisted.com")) {
           priority = 0;
         }
         answers.push({
@@ -493,7 +505,7 @@ function dohHandler(req, res) {
           flush: false,
           data: {
             priority,
-            name: packet.questions[0].name,
+            name: svcbTargetName(packet.questions[0].name),
             values: [
               { key: "alpn", value: "h2" },
               { key: "port", value: global.serverPort },
@@ -1161,10 +1173,7 @@ class TRRProxyCode {
     this.setupProxy();
     global.endServerPort = endServerPort;
 
-    await global.proxy.listen(0);
-
-    let serverPort = global.proxy.address().port;
-    return serverPort;
+    return ADB.listenAndForwardPort(global.proxy, 0); // eslint-disable-line no-undef
   }
 
   static closeProxy() {
@@ -1222,9 +1231,10 @@ class TRRProxyCode {
         }
       });
       socket.on("error", error => {
-        throw new Error(
-          `Unxpected error when conneting the HTTP/2 server from the HTTP/2 proxy during CONNECT handling: '${error}'`
+        console.log(
+          `Error connecting to HTTP/2 server from proxy during CONNECT: ${error}`
         );
+        stream.close();
       });
     });
   }
@@ -1236,6 +1246,7 @@ class TRRProxy {
     info("TRRProxy start!");
     this.processId = await TRRNodeServer.fork();
     info("processid=" + this.processId);
+    await this.execute(TRRADB);
     await this.execute(TRRProxyCode);
     this.port = await this.execute(`TRRProxyCode.startServer(${port})`);
     Assert.notEqual(this.port, null);

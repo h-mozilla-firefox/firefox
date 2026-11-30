@@ -64,6 +64,7 @@
 #include <ostream>
 #include <sstream>
 
+#include "mozilla/UniquePtr.h"
 #include "sdp/SdpAttributeList.h"
 #include "sdp/SdpEnum.h"
 #include "sdp/SdpMediaSection.h"
@@ -82,7 +83,7 @@ class Sdp {
   Sdp() = default;
   virtual ~Sdp() = default;
 
-  virtual Sdp* Clone() const = 0;
+  virtual UniquePtr<Sdp> Clone() const = 0;
 
   virtual const SdpOrigin& GetOrigin() const = 0;
   // Note: connection information is always retrieved from media sections
@@ -96,7 +97,7 @@ class Sdp {
   virtual SdpMediaSection& GetMediaSection(size_t level) = 0;
 
   virtual SdpMediaSection& AddMediaSection(
-      const SdpMediaSection::MediaType media,
+      const SdpMediaSection::MediaTypeInfo media,
       const SdpDirectionAttribute::Direction dir, const uint16_t port,
       const SdpMediaSection::Protocol proto, const sdp::AddrType addrType,
       const std::string& addr) = 0;

@@ -29,7 +29,7 @@ class RingBuffer final {
   explicit RingBuffer(AlignedByteBuffer&& aMemoryBuffer)
       : mStorage(ConvertToSpan(aMemoryBuffer)),
         mMemoryBuffer(std::move(aMemoryBuffer)) {
-    MOZ_ASSERT(std::is_trivial<T>::value);
+    MOZ_ASSERT(std::is_trivial_v<T>);
   }
 
   /**
@@ -399,7 +399,7 @@ class AudioRingBuffer::AudioRingBufferPrivate {
 };
 
 AudioRingBuffer::AudioRingBuffer(uint32_t aSizeInBytes)
-    : mPtr(MakeUnique<AudioRingBufferPrivate>()) {
+    : mPtr(std::make_unique<AudioRingBufferPrivate>()) {
   mPtr->mBackingBuffer.emplace(aSizeInBytes);
   MOZ_ASSERT(mPtr->mBackingBuffer);
 }

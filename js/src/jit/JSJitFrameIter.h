@@ -12,6 +12,7 @@
 #include "jit/JitCode.h"
 #include "jit/MachineState.h"
 #include "jit/Snapshots.h"
+#include "js/Exception.h"
 #include "js/ProfilingFrameIterator.h"
 #include "vm/JSFunction.h"
 #include "vm/JSScript.h"
@@ -19,6 +20,7 @@
 namespace js {
 
 class ArgumentsObject;
+class SavedFrame;
 
 namespace jit {
 
@@ -309,17 +311,27 @@ class RInstructionResults {
   // avoid evaluating the recover instruction twice.
   bool initialized_;
 
+  // Set if computing the results failed. Later attempts to run the recover
+  // instructions will report the same failure.
+  mozilla::Maybe<JS::ExceptionStatus> failureStatus_;
+  HeapPtr<Value> exception_;
+  HeapPtr<SavedFrame*> exceptionStack_;
+
  public:
   explicit RInstructionResults(JitFrameLayout* fp);
   RInstructionResults(RInstructionResults&& src);
 
   RInstructionResults& operator=(RInstructionResults&& rhs);
 
-  ~RInstructionResults();
+  ~RInstructionResults() = default;
 
   [[nodiscard]] bool init(JSContext* cx, uint32_t numResults);
   bool isInitialized() const;
   size_t length() const;
+
+  bool hasFailure() const { return failureStatus_.isSome(); }
+  void saveFailure(JSContext* cx);
+  void restoreFailure(JSContext* cx) const;
 
   JitFrameLayout* frame() const;
 
@@ -386,7 +398,11 @@ class SnapshotIterator {
   uintptr_t fromStack(int32_t offset) const;
 
   bool hasInstructionResult(uint32_t index) const {
-    return instructionResults_;
+    if (!instructionResults_) {
+      return false;
+    }
+    MOZ_RELEASE_ASSERT(index < instructionResults_->length());
+    return true;
   }
   bool hasInstructionResults() const { return instructionResults_; }
   Value fromInstructionResult(uint32_t index) const;
@@ -401,10 +417,13 @@ class SnapshotIterator {
  public:
   // Handle iterating over RValueAllocations of the snapshots.
   inline RValueAllocation readAllocation() {
-    MOZ_ASSERT(moreAllocations());
+    MOZ_RELEASE_ASSERT(moreAllocations());
     return snapshot_.readAllocation();
   }
-  void skip() { snapshot_.skipAllocation(); }
+  void skip() {
+    MOZ_RELEASE_ASSERT(moreAllocations());
+    snapshot_.skipAllocation();
+  }
 
   const RResumePoint* resumePoint() const;
   const RInstruction* instruction() const { return recover_.instruction(); }
@@ -438,7 +457,7 @@ class SnapshotIterator {
   // Read the next instruction available and get ready to either skip it or
   // evaluate it.
   inline void nextInstruction() {
-    MOZ_ASSERT(snapshot_.numAllocationsRead() == numAllocations());
+    MOZ_RELEASE_ASSERT(snapshot_.numAllocationsRead() == numAllocations());
     recover_.nextInstruction();
     snapshot_.resetNumAllocationsRead();
   }

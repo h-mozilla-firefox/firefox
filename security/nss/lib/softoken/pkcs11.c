@@ -18,6 +18,7 @@
  *   that created or generated them.
  */
 #include "seccomon.h"
+#include "eccutil.h"
 #include "secitem.h"
 /* we need to use the deprecated mechanisms values for backward compatibility */
 #include "pkcs11.h"
@@ -40,6 +41,7 @@
 #include "secerr.h"
 #include "lgglue.h"
 #include "kem.h"
+#include "kyber.h"
 
 PRBool parentForkedAfterC_Initialize;
 
@@ -679,20 +681,13 @@ static const struct mechanismList mechanisms[] = {
     { CKM_NSS_IKE_PRF_DERIVE, { 8, 64, CKF_DERIVE }, PR_TRUE },
     { CKM_NSS_IKE1_PRF_DERIVE, { 8, 64, CKF_DERIVE }, PR_TRUE },
     { CKM_NSS_IKE1_APP_B_PRF_DERIVE, { 8, 255 * 64, CKF_DERIVE }, PR_TRUE },
-/* -------------------- Kyber Operations ----------------------- */
-#ifndef NSS_DISABLE_KYBER
-    { CKM_NSS_KYBER_KEY_PAIR_GEN, { 0, 0, CKF_GENERATE_KEY_PAIR }, PR_TRUE },
-    { CKM_NSS_KYBER, { 0, 0, CKF_KEM }, PR_TRUE },
-#endif
-    { CKM_NSS_ML_KEM_KEY_PAIR_GEN, { 0, 0, CKF_GENERATE_KEY_PAIR }, PR_TRUE },
-    { CKM_NSS_ML_KEM, { 0, 0, CKF_KEM }, PR_TRUE },
-    { CKM_ML_KEM_KEY_PAIR_GEN, { 0, 0, CKF_GENERATE_KEY_PAIR }, PR_TRUE },
-    { CKM_ML_KEM, { 0, 0, CKF_KEM }, PR_TRUE },
-/* don't advertize ML_DSA support until we have it working in freebl */
-#ifdef NSS_ENABLE_ML_DSA
+    /* -------------------- Kyber Operations ----------------------- */
+    { CKM_NSS_ML_KEM_KEY_PAIR_GEN, { MLKEM512_PUBLIC_KEY_BYTES, MLKEM1024_PUBLIC_KEY_BYTES, CKF_GENERATE_KEY_PAIR }, PR_TRUE },
+    { CKM_NSS_ML_KEM, { MLKEM512_PUBLIC_KEY_BYTES, MLKEM1024_PUBLIC_KEY_BYTES, CKF_KEM }, PR_TRUE },
+    { CKM_ML_KEM_KEY_PAIR_GEN, { MLKEM512_PUBLIC_KEY_BYTES, MLKEM1024_PUBLIC_KEY_BYTES, CKF_GENERATE_KEY_PAIR }, PR_TRUE },
+    { CKM_ML_KEM, { KYBER768_PUBLIC_KEY_BYTES, MLKEM1024_PUBLIC_KEY_BYTES, CKF_KEM }, PR_TRUE },
     { CKM_ML_DSA_KEY_PAIR_GEN, { ML_DSA_44_PUBLICKEY_LEN, ML_DSA_87_PUBLICKEY_LEN, CKF_GENERATE }, PR_TRUE },
     { CKM_ML_DSA, { ML_DSA_44_PUBLICKEY_LEN, ML_DSA_87_PUBLICKEY_LEN, CKF_SN_VR }, PR_TRUE },
-#endif
 };
 static const CK_ULONG mechanismCount = sizeof(mechanisms) / sizeof(mechanisms[0]);
 
@@ -1186,9 +1181,6 @@ sftk_handlePublicKeyObject(SFTKSession *session, SFTKObject *object,
             derive = (key_type == CKK_EC_EDWARDS) ? CK_FALSE : CK_TRUE;    /* CK_TRUE for ECDH */
             verify = (key_type == CKK_EC_MONTGOMERY) ? CK_FALSE : CK_TRUE; /* for ECDSA and EDDSA */
             break;
-#ifndef NSS_DISABLE_KYBER
-        case CKK_NSS_KYBER:
-#endif
         case CKK_NSS_ML_KEM:
         case CKK_ML_KEM:
             if (!sftk_hasAttribute(object, CKA_PARAMETER_SET)) {
@@ -1423,9 +1415,6 @@ sftk_handlePrivateKeyObject(SFTKSession *session, SFTKObject *object, CK_KEY_TYP
             derive = CK_TRUE;
             createObjectInfo = PR_FALSE;
             break;
-#ifndef NSS_DISABLE_KYBER
-        case CKK_NSS_KYBER:
-#endif
         case CKK_NSS_ML_KEM:
         case CKK_ML_KEM:
             if (!sftk_hasAttribute(object, CKA_KEY_TYPE)) {
@@ -1750,9 +1739,16 @@ validateSecretKey(SFTKSession *session, SFTKObject *object,
                 sftk_FreeAttribute(attribute);
                 return CKR_KEY_SIZE_RANGE;
             }
+            /* sftk_FindAttribute returns a private copy, so set the parity
+             * bits on it and then write the value back to the object. */
             sftk_FormatDESKey((unsigned char *)attribute->attrib.pValue,
                               attribute->attrib.ulValueLen);
+            crv = sftk_forceAttribute(object, CKA_VALUE,
+                                      attribute->attrib.pValue,
+                                      attribute->attrib.ulValueLen);
             sftk_FreeAttribute(attribute);
+            if (crv != CKR_OK)
+                return crv;
             break;
         case CKK_AES:
             attribute = sftk_FindAttribute(object, CKA_VALUE);
@@ -2225,9 +2221,14 @@ sftk_GetPubKey(SFTKObject *object, CK_KEY_TYPE key_type,
                                           object, CKA_VALUE);
             break;
         case CKK_EC_EDWARDS:
+            pubKey->keyType = NSSLOWKEYECEdwardsKey;
+            goto ec_continue;
         case CKK_EC_MONTGOMERY:
+            pubKey->keyType = NSSLOWKEYECMontgomeryKey;
+            goto ec_continue;
         case CKK_EC:
             pubKey->keyType = NSSLOWKEYECKey;
+        ec_continue:
             crv = sftk_Attribute2SSecItem(arena,
                                           &pubKey->u.ec.ecParams.DEREncoding,
                                           object, CKA_EC_PARAMS);
@@ -2247,29 +2248,36 @@ sftk_GetPubKey(SFTKObject *object, CK_KEY_TYPE key_type,
                                           object, CKA_EC_POINT);
             if (crv == CKR_OK) {
                 unsigned int keyLen = EC_GetPointSize(&pubKey->u.ec.ecParams);
-                /* special note: We can't just use the first byte to distinguish
-                 * between EC_POINT_FORM_UNCOMPRESSED and SEC_ASN1_OCTET_STRING.
-                 * Both are 0x04. */
+                SECItem *point = &pubKey->u.ec.publicValue;
+                /* ECPoint_IsBare wants one coordinate, not the whole point */
+                unsigned int fieldLen = keyLen ? (keyLen - 1) / 2 : 0;
 
                 /* Handle the non-DER encoded case.
                  * Some curves are always pressumed to be non-DER.
                  */
+                if (pubKey->u.ec.ecParams.type != ec_params_named) {
+                    break;
+                }
 
-                /* is the public key in uncompressed form? */
-                if (pubKey->u.ec.ecParams.type != ec_params_named ||
-                    (pubKey->u.ec.publicValue.len == keyLen &&
-                     pubKey->u.ec.publicValue.data[0] == EC_POINT_FORM_UNCOMPRESSED)) {
-                    break; /* key was not DER encoded, no need to unwrap */
+                /* Due to a bug in some NSS version, we may have a bare SEC#1
+                 * point in uncompressed format. If so, skip the decoding
+                 * step. */
+                if (ECPoint_IsBare(point, fieldLen)) {
+                    if (point->data[0] != EC_POINT_FORM_UNCOMPRESSED) {
+                        crv = CKR_ATTRIBUTE_VALUE_INVALID;
+                    }
+                    break;
                 }
 
                 /* handle the encoded case */
-                if (pubKey->u.ec.publicValue.data[0] == SEC_ASN1_OCTET_STRING) {
+                if (point->len != 0 &&
+                    point->data[0] == SEC_ASN1_OCTET_STRING) {
                     SECItem publicValue;
                     SECStatus rv;
 
                     rv = SEC_QuickDERDecodeItem(arena, &publicValue,
                                                 SEC_ASN1_GET(SEC_OctetStringTemplate),
-                                                &pubKey->u.ec.publicValue);
+                                                point);
                     /* nope, didn't decode correctly */
                     if (rv != SECSuccess) {
                         crv = CKR_ATTRIBUTE_VALUE_INVALID;
@@ -2306,9 +2314,6 @@ sftk_GetPubKey(SFTKObject *object, CK_KEY_TYPE key_type,
                 crv = CKR_ATTRIBUTE_VALUE_INVALID;
             }
             break;
-#ifndef NSS_DISABLE_KYBER
-        case CKK_NSS_KYBER:
-#endif
         case CKK_NSS_ML_KEM:
         case CKK_ML_KEM:
             pubKey->keyType = NSSLOWKEYMLKEMKey;
@@ -2453,9 +2458,14 @@ sftk_mkPrivKey(SFTKObject *object, CK_KEY_TYPE key_type, CK_RV *crvp)
              * if we don't set it explicitly */
             break;
         case CKK_EC_EDWARDS:
+            privKey->keyType = NSSLOWKEYECEdwardsKey;
+            goto ec_continue;
         case CKK_EC_MONTGOMERY:
+            privKey->keyType = NSSLOWKEYECMontgomeryKey;
+            goto ec_continue;
         case CKK_EC:
             privKey->keyType = NSSLOWKEYECKey;
+        ec_continue:
             crv = sftk_Attribute2SSecItem(arena,
                                           &privKey->u.ec.ecParams.DEREncoding,
                                           object, CKA_EC_PARAMS);
@@ -2486,9 +2496,15 @@ sftk_mkPrivKey(SFTKObject *object, CK_KEY_TYPE key_type, CK_RV *crvp)
             } else if (key_type == CKK_EC) {
                 /* as no public key was provided during the import, we need to derive it here.
                  See: PK11_ImportAndReturnPrivateKey*/
-                (void)SECITEM_AllocItem(arena, &privKey->u.ec.publicValue, EC_GetPointSize(&privKey->u.ec.ecParams));
+                if (SECITEM_AllocItem(arena, &privKey->u.ec.publicValue,
+                                      EC_GetPointSize(&privKey->u.ec.ecParams)) == NULL) {
+                    crv = CKR_HOST_MEMORY;
+                    break;
+                }
+                PORT_Memset(privKey->u.ec.publicValue.data, 0, privKey->u.ec.publicValue.len);
                 rv = EC_DerivePublicKey(&privKey->u.ec.privateValue, &privKey->u.ec.ecParams, &privKey->u.ec.publicValue);
                 if (rv != SECSuccess) {
+                    crv = CKR_ATTRIBUTE_VALUE_INVALID;
                     break;
                 }
                 sftk_forceAttribute(object, CKA_NSS_DB, privKey->u.ec.publicValue.data, privKey->u.ec.publicValue.len);
@@ -2510,12 +2526,10 @@ sftk_mkPrivKey(SFTKObject *object, CK_KEY_TYPE key_type, CK_RV *crvp)
             }
             break;
 
-#ifndef NSS_DISABLE_KYBER
-        case CKK_NSS_KYBER:
-#endif
         case CKK_NSS_ML_KEM:
         case CKK_ML_KEM:
             privKey->keyType = NSSLOWKEYMLKEMKey;
+
             crv = sftk_GetULongAttribute(object, CKA_PARAMETER_SET,
                                          &paramSet);
             if (crv != CKR_OK) {
@@ -2870,7 +2884,9 @@ sftk_PutPubKey(SFTKObject *publicKey, SFTKObject *privateKey, CK_KEY_TYPE keyTyp
             break;
         case CKK_EC:
         case CKK_EC_MONTGOMERY:
-        case CKK_EC_EDWARDS:
+        case CKK_EC_EDWARDS: {
+            SECItem encodedPoint = { siBuffer, NULL, 0 };
+            const SECItem *point = &pubKey->u.ec.publicValue;
             sftk_DeleteAttributeType(publicKey, CKA_EC_PARAMS);
             sftk_DeleteAttributeType(publicKey, CKA_EC_POINT);
             crv = sftk_AddAttributeType(publicKey, CKA_EC_PARAMS,
@@ -2878,9 +2894,25 @@ sftk_PutPubKey(SFTKObject *publicKey, SFTKObject *privateKey, CK_KEY_TYPE keyTyp
             if (crv != CKR_OK) {
                 break;
             }
+            /* NSC_GenerateKeyPair stores a CKK_EC point DER encoded and an
+             * Edwards or Montgomery one bare, so match that here. What
+             * nsslowkey_ConvertToPublicKey handed us is normally the bare
+             * point, but don't wrap it twice if it isn't. */
+            if (keyType == CKK_EC &&
+                ECPoint_IsBare(point,
+                               (EC_GetPointSize(&pubKey->u.ec.ecParams) - 1) / 2)) {
+                if (SEC_ASN1EncodeItem(NULL, &encodedPoint, point,
+                                       SEC_ASN1_GET(SEC_OctetStringTemplate)) == NULL) {
+                    crv = CKR_HOST_MEMORY;
+                    break;
+                }
+                point = &encodedPoint;
+            }
             crv = sftk_AddAttributeType(publicKey, CKA_EC_POINT,
-                                        sftk_item_expand(&pubKey->u.ec.publicValue));
+                                        sftk_item_expand(point));
+            SECITEM_FreeItem(&encodedPoint, PR_FALSE);
             break;
+        }
         default:
             return CKR_KEY_TYPE_INCONSISTENT;
     }
@@ -3447,12 +3479,67 @@ loser:
     return crv;
 }
 
+#ifdef DEBUG
+/*
+ * Count session objects that are still live in a slot and belong to an
+ * application session. The module's own objects (the FIPS validation
+ * indicators hung off slot->moduleObjects) are excluded because softoken owns
+ * them and tears them down separately in SFTK_DestroySlotData.
+ *
+ * When all of a slot's sessions are torn down (logout case below) a
+ * well-behaved application has already destroyed every object it created, so
+ * this count should be zero. A leftover object means the application created a
+ * session object and relied on session/slot teardown to reap it instead of
+ * destroying it -- harmless at exit, but an unbounded leak while the process
+ * runs, since these accumulate on NSS's long-lived internal session.
+ */
+static unsigned int
+sftk_countLiveSessionObjects(SFTKSlot *slot)
+{
+    unsigned int i;
+    unsigned int count = 0;
+
+    PR_Lock(slot->objectLock);
+    for (i = 0; i < slot->sessObjHashSize; i++) {
+        SFTKObject *object;
+        for (object = slot->sessObjHashTable[i]; object;
+             object = object->next) {
+            SFTKSessionObject *so = sftk_narrowToSessionObject(object);
+            if (so && so->session != &slot->moduleObjects) {
+                count++;
+            }
+        }
+    }
+    PR_Unlock(slot->objectLock);
+    return count;
+}
+#endif /* DEBUG */
+
 CK_RV
 sftk_CloseAllSessions(SFTKSlot *slot, PRBool logout)
 {
     SFTKSession *session;
     unsigned int i;
     SFTKDBHandle *handle;
+
+#ifdef DEBUG
+    /* When NSS_STRICT_SHUTDOWN is set, assert that the application has
+     * destroyed all of its session objects before every session on the slot is
+     * torn down (which happens via NSC_CloseAllSessions at slot teardown /
+     * C_Finalize, and via SFTK_ShutdownSlot). The fork child inherits the
+     * parent's objects and cannot clean them up, so skip the check there. */
+    if (logout && !parentForkedAfterC_Initialize &&
+        PR_GetEnvSecure("NSS_STRICT_SHUTDOWN")) {
+        unsigned int live = sftk_countLiveSessionObjects(slot);
+        if (live != 0) {
+            PR_fprintf(PR_STDERR,
+                       "NSS_STRICT_SHUTDOWN: slot %lu still has %u live "
+                       "session object(s) when closing all sessions\n",
+                       (unsigned long)slot->slotID, live);
+        }
+        PORT_Assert(live == 0);
+    }
+#endif
 
     /* first log out the card */
     /* special case - if we are in a middle of upgrade, we want to close the
@@ -3480,7 +3567,7 @@ sftk_CloseAllSessions(SFTKSlot *slot, PRBool logout)
      * NSC_CloseAllSessions... but any session running when this code starts
      * will guarrenteed be close, and no session will be partially closed */
     for (i = 0; i < slot->sessHashSize; i++) {
-        PRLock *lock = SFTK_SESSION_LOCK(slot, i);
+        PRLock *lock = SFTK_HEAD_BUCKET_LOCK(slot, i);
         do {
             SKIP_AFTER_FORK(PR_Lock(lock));
             session = slot->head[i];
@@ -3504,7 +3591,7 @@ sftk_CloseAllSessions(SFTKSlot *slot, PRBool logout)
                 SKIP_AFTER_FORK(PR_Unlock(lock));
             }
             if (session) {
-                sftk_DestroySession(session);
+                sftk_FreeSession(session);
             }
         } while (session != NULL);
     }
@@ -4553,11 +4640,24 @@ NSC_InitToken(CK_SLOT_ID slotID, CK_CHAR_PTR pPin,
              * because we know that we are freeing all the sessions, we can
              * do more efficient processing */
             if (object) {
+                SFTKSessionObject *so = sftk_narrowToSessionObject(object);
+
                 slot->sessObjHashTable[i] = object->next;
 
                 if (object->next)
                     object->next->prev = NULL;
                 object->next = object->prev = NULL;
+                /* Keep the two queues in agreement: sftk_ClearSession()
+                 * relies on an object being on a session's list only while it
+                 * is still in the slot hash. Leaving it linked would let that
+                 * walk touch this object after we drop the queues' reference
+                 * below. */
+                if (so && so->session) {
+                    PORT_Assert(sftkqueue_is_queued(&so->sessionList, 0,
+                                                    so->session->objects, 0));
+                    sftkqueue_delete(&so->sessionList, 0,
+                                     so->session->objects, 0);
+                }
             }
             if (object)
                 sftk_FreeObject(object);
@@ -4871,6 +4971,10 @@ NSC_CloseSession(CK_SESSION_HANDLE hSession)
     if (sftkqueue_is_queued(session, hSession, slot->head, slot->sessHashSize)) {
         sessionFound = PR_TRUE;
         sftkqueue_delete(session, hSession, slot->head, slot->sessHashSize);
+        /* Drop the bucket's reference. We still hold the reference taken
+         * by sftk_SessionFromHandle, so refCount cannot reach 0 here. */
+        PORT_ReleaseAssert(session->refCount > 1);
+        session->refCount--;
     }
     PR_Unlock(lock);
 
@@ -4891,10 +4995,11 @@ NSC_CloseSession(CK_SESSION_HANDLE hSession)
         if (handle) {
             sftk_freeDB(handle);
         }
-        sftk_DestroySession(session);
-        session = NULL;
     }
 
+    /* Drop the lookup reference. Whichever caller drives refCount to 0
+     * destroys the session. */
+    sftk_FreeSession(session);
     return CKR_OK;
 }
 
@@ -5144,7 +5249,6 @@ sftk_CreateNewSlot(SFTKSlot *slot, CK_OBJECT_CLASS class,
     unsigned int moduleIndex = NSC_NON_FIPS_MODULE;
     SFTKAttribute *attribute;
     sftk_parameters paramStrings;
-    char *paramString;
     CK_SLOT_ID slotID = 0;
     SFTKSlot *newSlot = NULL;
     CK_RV crv = CKR_OK;
@@ -5159,8 +5263,16 @@ sftk_CreateNewSlot(SFTKSlot *slot, CK_OBJECT_CLASS class,
     if (attribute == NULL) {
         return CKR_TEMPLATE_INCOMPLETE;
     }
-    paramString = (char *)attribute->attrib.pValue;
-    crv = sftk_parseParameters(paramString, &paramStrings, isFIPS);
+    /* sftk_parseParameters scans attribute->attrib.pValue as a C string;
+     * reject if it isn't NUL-terminated within ulValueLen. */
+    if (attribute->attrib.ulValueLen == 0 ||
+        memchr(attribute->attrib.pValue, '\0',
+               attribute->attrib.ulValueLen) == NULL) {
+        crv = CKR_ATTRIBUTE_VALUE_INVALID;
+        goto loser;
+    }
+    crv = sftk_parseParameters((char *)attribute->attrib.pValue,
+                               &paramStrings, isFIPS);
     if (crv != CKR_OK) {
         goto loser;
     }
@@ -5828,6 +5940,45 @@ sftk_searchTokenList(SFTKSlot *slot, SFTKSearchResults *search,
     return crv;
 }
 
+/* Atomically install a search, returning whatever was previously installed
+ * (which the caller must free). Without the lock, two concurrent
+ * FindObjectsInit calls each read NULL, then one's later assignment
+ * overwrites the other's, leaking the loser. The lock also protects the
+ * "take" side, so a concurrent FindObjects/FindObjectsFinal can't observe
+ * a torn replacement. */
+static SFTKSearchResults *
+sftk_SwapSearch(SFTKSession *session, SFTKSearchResults *new_search)
+{
+    SFTKSlot *slot = sftk_SlotFromSession(session);
+    PRLock *lock = SFTK_SESSION_LOCK(slot, session->handle);
+    SFTKSearchResults *prev;
+    PR_Lock(lock);
+    prev = session->search;
+    session->search = new_search;
+    PR_Unlock(lock);
+    return prev;
+}
+
+/* Try to reinstall a search after a partial consume. If a concurrent
+ * FindObjectsInit replaced the search while we worked, our search is
+ * stale; signal the caller to free it. */
+static PRBool
+sftk_RestoreSearch(SFTKSession *session, SFTKSearchResults *search)
+{
+    SFTKSlot *slot = sftk_SlotFromSession(session);
+    PRLock *lock = SFTK_SESSION_LOCK(slot, session->handle);
+    PRBool restored;
+    PR_Lock(lock);
+    if (session->search == NULL) {
+        session->search = search;
+        restored = PR_TRUE;
+    } else {
+        restored = PR_FALSE;
+    }
+    PR_Unlock(lock);
+    return restored;
+}
+
 /* NSC_FindObjectsInit initializes a search for token and session objects
  * that match a template. */
 CK_RV
@@ -5906,11 +6057,10 @@ NSC_FindObjectsInit(CK_SESSION_HANDLE hSession,
         }
     }
 
-    if ((freeSearch = session->search) != NULL) {
-        session->search = NULL;
+    freeSearch = sftk_SwapSearch(session, search);
+    if (freeSearch != NULL) {
         sftk_FreeSearch(freeSearch);
     }
-    session->search = search;
     sftk_FreeSession(session);
     return CKR_OK;
 
@@ -5942,12 +6092,16 @@ NSC_FindObjects(CK_SESSION_HANDLE hSession,
     session = sftk_SessionFromHandle(hSession);
     if (session == NULL)
         return CKR_SESSION_HANDLE_INVALID;
-    if (session->search == NULL) {
+    /* Take ownership of the search for the duration of the iteration so
+     * a concurrent FindObjectsInit/FindObjectsFinal can't free it under
+     * us. If another thread takes it first, we behave as if the search
+     * had been exhausted: zero results, no error. */
+    search = sftk_SwapSearch(session, NULL);
+    if (search == NULL) {
         sftk_FreeSession(session);
         return CKR_OK;
     }
-    search = session->search;
-    left = session->search->size - session->search->index;
+    left = search->size - search->index;
     transfer = ((int)ulMaxObjectCount > left) ? left : ulMaxObjectCount;
     if (transfer > 0) {
         PORT_Memcpy(phObject, &search->handles[search->index],
@@ -5958,7 +6112,11 @@ NSC_FindObjects(CK_SESSION_HANDLE hSession,
 
     search->index += transfer;
     if (search->index == search->size) {
-        session->search = NULL;
+        /* fully consumed */
+        sftk_FreeSearch(search);
+    } else if (!sftk_RestoreSearch(session, search)) {
+        /* A concurrent FindObjectsInit installed a newer search while
+         * we were iterating; ours is now stale, drop it. */
         sftk_FreeSearch(search);
     }
     *pulObjectCount = transfer;
@@ -5978,8 +6136,7 @@ NSC_FindObjectsFinal(CK_SESSION_HANDLE hSession)
     session = sftk_SessionFromHandle(hSession);
     if (session == NULL)
         return CKR_SESSION_HANDLE_INVALID;
-    search = session->search;
-    session->search = NULL;
+    search = sftk_SwapSearch(session, NULL);
     sftk_FreeSession(session);
     if (search != NULL) {
         sftk_FreeSearch(search);

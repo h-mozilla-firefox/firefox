@@ -5,14 +5,12 @@
 #include "nsAccessibilityService.h"
 
 // NOTE: alphabetically ordered
-#include "ApplicationAccessibleWrap.h"
 #include "ARIAGridAccessible.h"
 #include "ARIAMap.h"
-#include "CssAltContent.h"
+#include "ApplicationAccessibleWrap.h"
 #include "DocAccessible-inl.h"
 #include "DocAccessibleChild.h"
 #include "FocusManager.h"
-#include "mozilla/FocusModel.h"
 #include "HTMLCanvasAccessible.h"
 #include "HTMLElementAccessibles.h"
 #include "HTMLImageMapAccessible.h"
@@ -21,21 +19,23 @@
 #include "HTMLSelectAccessible.h"
 #include "HTMLTableAccessible.h"
 #include "HyperTextAccessible.h"
+#include "OuterDocAccessible.h"
+#include "Pivot.h"
 #include "RootAccessible.h"
+#include "mozilla/FocusModel.h"
+#include "mozilla/a11y/Role.h"
 #include "nsAccUtils.h"
 #include "nsArrayUtils.h"
 #include "nsAttrName.h"
-#include "nsDOMTokenList.h"
 #include "nsCRT.h"
+#include "nsCoreUtils.h"
+#include "nsDOMTokenList.h"
 #include "nsEventShell.h"
 #include "nsGkAtoms.h"
 #include "nsIAccessibleAnnouncementEvent.h"
 #include "nsIFrameInlines.h"
 #include "nsServiceManagerUtils.h"
 #include "nsTextFormatter.h"
-#include "OuterDocAccessible.h"
-#include "Pivot.h"
-#include "mozilla/a11y/Role.h"
 #ifdef MOZ_ACCESSIBILITY_ATK
 #  include "RootAccessibleWrap.h"
 #endif
@@ -44,32 +44,13 @@
 #include "xpcAccessibleApplication.h"
 
 #ifdef XP_WIN
-#  include "mozilla/a11y/Compatibility.h"
 #  include "mozilla/StaticPtr.h"
+#  include "mozilla/a11y/Compatibility.h"
 #endif
 
 #ifdef A11Y_LOG
 #  include "Logging.h"
 #endif
-
-#include "nsExceptionHandler.h"
-#include "nsImageFrame.h"
-#include "nsIObserverService.h"
-#include "nsMenuPopupFrame.h"
-#include "nsLayoutUtils.h"
-#include "nsTreeBodyFrame.h"
-#include "nsTreeUtils.h"
-#include "mozilla/a11y/AccTypes.h"
-#include "mozilla/dom/ARIANotifyMixinBinding.h"
-#include "mozilla/dom/ContentParent.h"
-#include "mozilla/dom/DOMStringList.h"
-#include "mozilla/dom/EventTarget.h"
-#include "mozilla/dom/HTMLTableElement.h"
-#include "mozilla/Preferences.h"
-#include "mozilla/PresShell.h"
-#include "mozilla/ProfilerMarkers.h"
-#include "mozilla/RefPtr.h"
-#include "mozilla/Services.h"
 
 #include "XULAlertAccessible.h"
 #include "XULComboboxAccessible.h"
@@ -79,6 +60,24 @@
 #include "XULMenuAccessible.h"
 #include "XULTabAccessible.h"
 #include "XULTreeGridAccessible.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/PresShell.h"
+#include "mozilla/ProfilerMarkers.h"
+#include "mozilla/RefPtr.h"
+#include "mozilla/Services.h"
+#include "mozilla/a11y/AccTypes.h"
+#include "mozilla/dom/ARIANotifyMixinBinding.h"
+#include "mozilla/dom/ContentParent.h"
+#include "mozilla/dom/DOMStringList.h"
+#include "mozilla/dom/EventTarget.h"
+#include "mozilla/dom/HTMLTableElement.h"
+#include "nsExceptionHandler.h"
+#include "nsIObserverService.h"
+#include "nsImageFrame.h"
+#include "nsLayoutUtils.h"
+#include "nsMenuPopupFrame.h"
+#include "nsTreeBodyFrame.h"
+#include "nsTreeUtils.h"
 
 using namespace mozilla;
 using namespace mozilla::a11y;
@@ -101,7 +100,7 @@ using namespace mozilla::dom;
  * If the element has an ARIA attribute that requires a specific Accessible
  * class, create and return it. Otherwise, return null.
  */
-static LocalAccessible* MaybeCreateSpecificARIAAccessible(
+static already_AddRefed<LocalAccessible> MaybeCreateSpecificARIAAccessible(
     const nsRoleMapEntry* aRoleMapEntry, const LocalAccessible* aContext,
     nsIContent* aContent, DocAccessible* aDocument) {
   if (aRoleMapEntry && aRoleMapEntry->accTypes & eTableCell) {
@@ -131,8 +130,8 @@ static LocalAccessible* MaybeCreateSpecificARIAAccessible(
         return nullptr;
       }
     }
-    if (parent->IsTable()) {
-      return new ARIAGridCellAccessible(aContent, aDocument);
+    if (parent->IsTable() && !parent->IsCustomTable()) {
+      return MakeAndAddRef<ARIAGridCellAccessible>(aContent, aDocument);
     }
   }
   return nullptr;
@@ -165,17 +164,14 @@ static bool SendCacheDomainRequestToAllContentProcesses(
  * TableAccessible. This is necessary in certain cases for the
  * RemoteAccessible cache.
  */
-static bool MustBeGenericAccessible(nsIContent* aContent,
-                                    DocAccessible* aDocument) {
-  if (aContent->IsInNativeAnonymousSubtree() || aContent->IsSVGElement() ||
-      aContent == aDocument->DocumentNode()->GetRootElement()) {
+static bool MustBeGenericAccessible(nsIContent* aContent) {
+  if (aContent->IsInNativeAnonymousSubtree() || aContent->IsSVGElement()) {
     // We should not force create accs for anonymous content.
     // This is an issue for inputs, which have an intermediate
     // container with relevant overflow styling between the input
     // and its internal input content.
     // We should also avoid this for SVG elements (ie. `<foreignobject>`s
     // which have default overflow:hidden styling).
-    // We should avoid this for the document root.
     return false;
   }
   nsIFrame* frame = aContent->GetPrimaryFrame();
@@ -264,7 +260,7 @@ bool nsAccessibilityService::ShouldCreateImgAccessible(
       ((!aElement->IsHTMLElement(nsGkAtoms::embed) &&
         !aElement->IsHTMLElement(nsGkAtoms::object)) ||
        frame->AccessibleType() != AccType::eImageType) &&
-      CssAltContent(aElement).IsEmpty()) {
+      nsCoreUtils::GetCssAltContent(aElement).valueOr(u""_ns).IsEmpty()) {
     return false;
   }
 
@@ -308,7 +304,7 @@ static bool MustSVGElementBeAccessible(nsIContent* aContent,
  * Return an accessible for the content if the SVG element requires the creation
  * of an Accessible.
  */
-static RefPtr<LocalAccessible> MaybeCreateSVGAccessible(
+static already_AddRefed<LocalAccessible> MaybeCreateSVGAccessible(
     nsIContent* aContent, DocAccessible* aDocument) {
   if (aContent->IsSVGGeometryElement() ||
       aContent->IsSVGElement(nsGkAtoms::image)) {
@@ -318,24 +314,25 @@ static RefPtr<LocalAccessible> MaybeCreateSVGAccessible(
       // Any accessible that could have TextLeafAccessible children must be a
       // HyperTextAccessible to satisfy the invariant in
       // GetTextAttributesLocalAcc.
-      return new EnumRoleHyperTextAccessible<roles::GRAPHIC>(aContent,
-                                                             aDocument);
+      return MakeAndAddRef<EnumRoleHyperTextAccessible<roles::GRAPHIC>>(
+          aContent, aDocument);
     }
   } else if (aContent->IsSVGElement(nsGkAtoms::text)) {
-    return new HyperTextAccessible(aContent->AsElement(), aDocument);
+    return MakeAndAddRef<HyperTextAccessible>(aContent->AsElement(), aDocument);
   } else if (aContent->IsSVGElement(nsGkAtoms::svg)) {
     // An <svg> element could contain <foreignObject>, which contains HTML but
     // does not normally create its own Accessible. This means that the <svg>
     // Accessible could have TextLeafAccessible children, so it must be a
     // HyperTextAccessible.
-    return new EnumRoleHyperTextAccessible<roles::DIAGRAM>(aContent, aDocument);
+    return MakeAndAddRef<EnumRoleHyperTextAccessible<roles::DIAGRAM>>(
+        aContent, aDocument);
   } else if (aContent->IsSVGElement(nsGkAtoms::g) &&
              MustSVGElementBeAccessible(aContent, aDocument)) {
     // <g> can also contain <foreignObject>.
-    return new EnumRoleHyperTextAccessible<roles::GROUPING>(aContent,
-                                                            aDocument);
+    return MakeAndAddRef<EnumRoleHyperTextAccessible<roles::GROUPING>>(
+        aContent, aDocument);
   } else if (aContent->IsSVGElement(nsGkAtoms::a)) {
-    return new HTMLLinkAccessible(aContent, aDocument);
+    return MakeAndAddRef<HTMLLinkAccessible>(aContent, aDocument);
   }
   return nullptr;
 }
@@ -343,8 +340,8 @@ static RefPtr<LocalAccessible> MaybeCreateSVGAccessible(
 /**
  * Used by XULMap.inc to map both menupopup and popup elements
  */
-LocalAccessible* CreateMenupopupAccessible(Element* aElement,
-                                           LocalAccessible* aContext) {
+already_AddRefed<LocalAccessible> CreateMenupopupAccessible(
+    Element* aElement, LocalAccessible* aContext) {
 #ifdef MOZ_ACCESSIBILITY_ATK
   // ATK considers this node to be redundant when within menubars, and it makes
   // menu navigation with assistive technologies more difficult
@@ -356,7 +353,7 @@ LocalAccessible* CreateMenupopupAccessible(Element* aElement,
   if (parent && parent->IsXULElement(nsGkAtoms::menu)) return nullptr;
 #endif
 
-  return new XULMenupopupAccessible(aElement, aContext->Document());
+  return MakeAndAddRef<XULMenupopupAccessible>(aElement, aContext->Document());
 }
 
 static uint64_t GetCacheDomainsForKnownClients(uint64_t aCacheDomains) {
@@ -371,14 +368,14 @@ static uint64_t GetCacheDomainsForKnownClients(uint64_t aCacheDomains) {
 ////////////////////////////////////////////////////////////////////////////////
 // LocalAccessible constructors
 
-static LocalAccessible* New_HyperText(Element* aElement,
-                                      LocalAccessible* aContext) {
-  return new HyperTextAccessible(aElement, aContext->Document());
+static already_AddRefed<LocalAccessible> New_HyperText(
+    Element* aElement, LocalAccessible* aContext) {
+  return MakeAndAddRef<HyperTextAccessible>(aElement, aContext->Document());
 }
 
 template <typename AccClass>
-static LocalAccessible* New_HTMLDtOrDd(Element* aElement,
-                                       LocalAccessible* aContext) {
+static already_AddRefed<LocalAccessible> New_HTMLDtOrDd(
+    Element* aElement, LocalAccessible* aContext) {
   nsIContent* parent = aContext->GetContent();
   if (parent->IsHTMLElement(nsGkAtoms::div)) {
     // It is conforming in HTML to use a div to group dt/dd elements.
@@ -386,7 +383,7 @@ static LocalAccessible* New_HTMLDtOrDd(Element* aElement,
   }
 
   if (parent && parent->IsHTMLElement(nsGkAtoms::dl)) {
-    return new AccClass(aElement, aContext->Document());
+    return MakeAndAddRef<AccClass>(aElement, aContext->Document());
   }
 
   return nullptr;
@@ -423,12 +420,12 @@ static const MarkupMapInfo sMathMLMarkupMapList[] = {
 
 #define XULMAP(atom, ...) {nsGkAtoms::atom, __VA_ARGS__},
 
-#define XULMAP_TYPE(atom, new_type)                                          \
-  XULMAP(                                                                    \
-      atom,                                                                  \
-      [](Element* aElement, LocalAccessible* aContext) -> LocalAccessible* { \
-        return new new_type(aElement, aContext->Document());                 \
-      })
+#define XULMAP_TYPE(atom, new_type)                                           \
+  XULMAP(atom,                                                                \
+         [](Element* aElement,                                                \
+            LocalAccessible* aContext) -> already_AddRefed<LocalAccessible> { \
+           return MakeAndAddRef<new_type>(aElement, aContext->Document());    \
+         })
 
 static const XULMarkupMapInfo sXULMarkupMapList[] = {
 #include "XULMap.inc"
@@ -445,10 +442,12 @@ static const XULMarkupMapInfo sXULMarkupMapList[] = {
 // nsAccessibilityService
 ////////////////////////////////////////////////////////////////////////////////
 
-nsAccessibilityService* nsAccessibilityService::gAccessibilityService = nullptr;
-ApplicationAccessible* nsAccessibilityService::gApplicationAccessible = nullptr;
-xpcAccessibleApplication* nsAccessibilityService::gXPCApplicationAccessible =
-    nullptr;
+StaticRefPtr<nsAccessibilityService>
+    nsAccessibilityService::gAccessibilityService;
+StaticRefPtr<ApplicationAccessible>
+    nsAccessibilityService::gApplicationAccessible;
+StaticRefPtr<xpcAccessibleApplication>
+    nsAccessibilityService::gXPCApplicationAccessible;
 uint32_t nsAccessibilityService::gConsumers = 0;
 uint64_t nsAccessibilityService::gCacheDomains =
     nsAccessibilityService::kDefaultCacheDomains;
@@ -479,7 +478,7 @@ nsAccessibilityService::ListenersChanged(nsIArray* aEventChanges) {
     RefPtr<EventTarget> target;
     change->GetTarget(getter_AddRefs(target));
     nsIContent* content(nsIContent::FromEventTargetOrNull(target));
-    if (!content || !content->IsHTMLElement()) {
+    if (!content || !content->IsElement()) {
       continue;
     }
 
@@ -492,11 +491,7 @@ nsAccessibilityService::ListenersChanged(nsIArray* aEventChanges) {
       DocAccessible* document = GetExistingDocAccessible(ownerDoc);
 
       if (document) {
-        LocalAccessible* acc = document->GetAccessible(content);
-        if (!acc && (content == document->GetContent() ||
-                     content == document->DocumentNode()->GetRootElement())) {
-          acc = document;
-        }
+        LocalAccessible* acc = document->GetAccessibleOrDocument(content);
         if (!acc && content->IsElement() &&
             content->AsElement()->IsHTMLElement(nsGkAtoms::area)) {
           // For area accessibles, we have to recreate the entire image map,
@@ -516,7 +511,8 @@ nsAccessibilityService::ListenersChanged(nsIArray* aEventChanges) {
         } else if (acc) {
           if ((acc->IsHTMLLink() && !acc->AsHTMLLink()->IsLinked()) ||
               (content->IsElement() &&
-               content->AsElement()->IsHTMLElement(nsGkAtoms::a) &&
+               (content->AsElement()->IsHTMLElement(nsGkAtoms::a) ||
+                content->AsElement()->IsMathMLElement(nsGkAtoms::a)) &&
                !acc->IsHTMLLink())) {
             // An HTML link without an href attribute should have a generic
             // role, unless it has a click listener. Since we might have gained
@@ -546,8 +542,8 @@ NS_IMPL_ISUPPORTS_INHERITED(nsAccessibilityService, DocManager, nsIObserver,
 // nsIObserver
 
 NS_IMETHODIMP
-nsAccessibilityService::Observe(nsISupports* aSubject, const char* aTopic,
-                                const char16_t* aData) {
+nsAccessibilityService::Observe(nsISupports* /*aSubject*/, const char* aTopic,
+                                const char16_t* /*aData*/) {
   if (!nsCRT::strcmp(aTopic, NS_XPCOM_SHUTDOWN_OBSERVER_ID)) {
     Shutdown();
   }
@@ -590,13 +586,7 @@ void nsAccessibilityService::NotifyOfPossibleBoundsChange(
   if (!document) {
     return;
   }
-  LocalAccessible* accessible = document->GetAccessible(aContent);
-  if (!accessible && aContent == document->GetContent()) {
-    // DocAccessible::GetAccessible() won't return the document if a root
-    // element like body is passed. In that case we need the doc accessible
-    // itself.
-    accessible = document;
-  }
+  LocalAccessible* accessible = document->GetAccessibleOrDocument(aContent);
   if (!accessible) {
     return;
   }
@@ -622,21 +612,18 @@ void nsAccessibilityService::NotifyOfComputedStyleChange(
     return;
   }
 
-  LocalAccessible* accessible = document->GetAccessible(aContent);
-  if (!accessible && aContent == document->GetContent()) {
-    // DocAccessible::GetAccessible() won't return the document if a root
-    // element like body is passed. In that case we need the doc accessible
-    // itself.
-    accessible = document;
-  }
+  LocalAccessible* accessible = document->GetAccessibleOrDocument(aContent);
 
   if (!accessible && aContent && aContent->HasChildren() &&
-      !aContent->IsInNativeAnonymousSubtree()) {
+      !aContent->IsInNativeAnonymousSubtree() && !aContent->IsXULElement()) {
     // If the content has children and its frame has a transform, create an
     // Accessible so that we can account for the transform when calculating
     // the Accessible's bounds using the parent process cache. Ditto for
     // position: fixed/sticky and content with overflow styling (hidden, auto,
     // scroll)
+    // However, don't do this for XUL widgets, as this breaks XUL a11y code
+    // expectations in some cases. XUL widgets are only used in the parent
+    // process and can't be cached anyway.
     if (const nsIFrame* frame = aContent->GetPrimaryFrame()) {
       const auto& disp = *frame->StyleDisplay();
       if (disp.HasTransform(frame) ||
@@ -739,26 +726,58 @@ void nsAccessibilityService::NotifyAnchorPositionedScrollUpdate(
 
 void nsAccessibilityService::NotifyAttrElementWillChange(
     mozilla::dom::Element* aElement, nsAtom* aAttr) {
-  mozilla::dom::Document* doc = aElement->OwnerDoc();
-  MOZ_ASSERT(doc);
-  if (DocAccessible* docAcc = GetDocAccessible(doc)) {
+  if (DocAccessible* docAcc = GetDocAccessible(aElement->GetComposedDoc())) {
     docAcc->AttrElementWillChange(aElement, aAttr);
   }
 }
 
 void nsAccessibilityService::NotifyAttrElementChanged(
     mozilla::dom::Element* aElement, nsAtom* aAttr) {
-  mozilla::dom::Document* doc = aElement->OwnerDoc();
-  MOZ_ASSERT(doc);
-  if (DocAccessible* docAcc = GetDocAccessible(doc)) {
+  if (DocAccessible* docAcc = GetDocAccessible(aElement->GetComposedDoc())) {
     docAcc->AttrElementChanged(aElement, aAttr);
+  }
+}
+
+void nsAccessibilityService::NotifyARIAAttributeDefaultWillChange(
+    mozilla::dom::Element* aElement, nsAtom* aAttribute, AttrModType aModType) {
+  if (DocAccessible* docAcc = GetDocAccessible(aElement->GetComposedDoc())) {
+    docAcc->ARIAAttributeDefaultWillChange(aElement, aAttribute, aModType);
+  }
+}
+
+void nsAccessibilityService::NotifyARIAAttributeDefaultChanged(
+    mozilla::dom::Element* aElement, nsAtom* aAttribute, AttrModType aModType) {
+  if (DocAccessible* docAcc = GetDocAccessible(aElement->GetComposedDoc())) {
+    docAcc->ARIAAttributeDefaultChanged(aElement, aAttribute, aModType);
+  }
+}
+
+void nsAccessibilityService::NotifyOfEditContextAttachmentChange(
+    mozilla::dom::Element* aElement) {
+  dom::Document* doc = aElement->GetComposedDoc();
+  if (!doc) {
+    return;
+  }
+  DocAccessible* docAcc = GetExistingDocAccessible(doc);
+  if (!docAcc) {
+    return;
+  }
+  if (LocalAccessible* acc = docAcc->GetAccessible(aElement)) {
+    // Only the root of an EditContext should get the focusable state, unlike
+    // the editable state, which all descendants also get. The DOM READWRITE
+    // state has already been updated by this point, so we can just let
+    // AccStateChangeEvent recalculate whether acc is focusable now. We can't do
+    // this in DocAccessible::ElementStateChanged because there's no way to tell
+    // which element was the EditContext root once the EditContext is detached.
+    auto event = MakeRefPtr<AccStateChangeEvent>(acc, states::FOCUSABLE);
+    docAcc->FireDelayedEvent(event);
   }
 }
 
 void nsAccessibilityService::AriaNotify(
     nsINode* aNode, const nsAString& aAnnouncement,
     const mozilla::dom::AriaNotificationOptions& aOptions) {
-  Document* doc = aNode->GetUncomposedDoc();
+  Document* doc = aNode->GetComposedDoc();
   if (!doc) {
     return;
   }
@@ -978,21 +997,6 @@ void nsAccessibilityService::UpdateImageMap(nsImageFrame* aImageFrame) {
       // If image map was initialized after we created an accessible (that'll
       // be an image accessible) then recreate it.
       RecreateAccessible(presShell, aImageFrame->GetContent());
-    }
-  }
-}
-
-void nsAccessibilityService::UpdateLabelValue(PresShell* aPresShell,
-                                              nsIContent* aLabelElm,
-                                              const nsString& aNewValue) {
-  DocAccessible* document = GetDocAccessible(aPresShell);
-  if (document) {
-    LocalAccessible* accessible = document->GetAccessible(aLabelElm);
-    if (accessible) {
-      XULLabelAccessible* xulLabel = accessible->AsXULLabel();
-      NS_ASSERTION(xulLabel,
-                   "UpdateLabelValue was called for wrong accessible!");
-      if (xulLabel) xulLabel->UpdateLabelValue(aNewValue);
     }
   }
 }
@@ -1281,6 +1285,12 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
 
   if (!aNode->IsContent()) return nullptr;
 
+  if (document->IsRootContent(aNode)) {
+    // The root element is represented by the DocAccessible. Don't create an
+    // additional Accessible for it.
+    return nullptr;
+  }
+
   nsIContent* content = aNode->AsContent();
   if (aria::IsValidARIAHidden(content)) {
     if (aIsSubtreeHidden) {
@@ -1299,17 +1309,26 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
     if (!frame->StyleVisibility()->IsVisible() || frame->StyleUI()->IsInert()) {
       return nullptr;
     }
-  } else if (nsCoreUtils::CanCreateAccessibleWithoutFrame(content)) {
+  } else if (nsCoreUtils::CanCreateAccessibleWithoutFrame(content,
+                                                          aIsSubtreeHidden)) {
     // display:contents element doesn't have a frame, but retains the
     // semantics. All its children are unaffected.
-    const nsRoleMapEntry* roleMapEntry = aria::GetRoleMap(content->AsElement());
-    RefPtr<LocalAccessible> newAcc = MaybeCreateSpecificARIAAccessible(
-        roleMapEntry, aContext, content, document);
+    const nsRoleMapEntry* roleMapEntry = nullptr;
+    RefPtr<LocalAccessible> newAcc;
     const MarkupMapInfo* markupMap = nullptr;
-    if (!newAcc) {
-      markupMap = GetMarkupMapInfoFor(content);
-      if (markupMap && markupMap->new_func) {
-        newAcc = markupMap->new_func(content->AsElement(), aContext);
+    // The body's role (when it exists) is forwarded to the doc accessible.
+    // Avoid making decisions based on the role when we're dealing with the
+    // body, and ensure roleMapEntry stays null until we bind the body's
+    // acc to the document.
+    if (!document->IsBodyElement(content)) {
+      roleMapEntry = aria::GetRoleMap(content->AsElement());
+      newAcc = MaybeCreateSpecificARIAAccessible(roleMapEntry, aContext,
+                                                 content, document);
+      if (!newAcc) {
+        markupMap = GetMarkupMapInfoFor(content);
+        if (markupMap && markupMap->new_func) {
+          newAcc = markupMap->new_func(content->AsElement(), aContext);
+        }
       }
     }
 
@@ -1326,7 +1345,12 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
         !roleMapEntry->Is(nsGkAtoms::none);
     if (!newAcc &&
         (hasNonPresentationalARIARole || MustBeAccessible(content, document))) {
-      newAcc = new HyperTextAccessible(content, document);
+      newAcc = MakeRefPtr<HyperTextAccessible>(content, document);
+    }
+
+    if (content->IsElement() && content->AsElement()->GetPseudoElementType() ==
+                                    PseudoStyleType::Picker) {
+      newAcc = MakeRefPtr<HTMLComboboxListAccessible>(content, document);
     }
 
     // If there's still no Accessible but we do have an entry in the markup
@@ -1334,7 +1358,7 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
     // HyperTextAccessible.
     if (!newAcc && markupMap &&
         (!roleMapEntry || hasNonPresentationalARIARole)) {
-      newAcc = new HyperTextAccessible(content, document);
+      newAcc = MakeRefPtr<HyperTextAccessible>(content, document);
     }
 
     if (newAcc) {
@@ -1342,9 +1366,13 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
     }
     return newAcc;
   } else {
-    if (aIsSubtreeHidden) {
-      *aIsSubtreeHidden = true;
-    }
+    // No frame, and this content can't get an Accessible without one.
+    // CanCreateAccessibleWithoutFrame() has already set aIsSubtreeHidden
+    // appropriately: true if nothing in this subtree could ever be exposed
+    // (e.g. display: none or content-visibility: hidden), or left as-is (false)
+    // if a descendant might still be exposed despite this element not being
+    // creatable (e.g. an inert ancestor with a descendant which is not inert,
+    // such as an open modal dialog).
     return nullptr;
   }
 
@@ -1371,28 +1399,6 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
     }
   }
 
-  if (frame->GetContent() != content) {
-    // Not the main content for this frame. This happens because <area>
-    // elements return the image frame as their primary frame. The main content
-    // for the image frame is the image content. If the frame is not an image
-    // frame or the node is not an area element then null is returned.
-    // This setup will change when bug 135040 is fixed. Make sure we don't
-    // create area accessible here. Hopefully assertion below will handle that.
-
-#ifdef DEBUG
-    nsImageFrame* imageFrame = do_QueryFrame(frame);
-    NS_ASSERTION(imageFrame && content->IsHTMLElement(nsGkAtoms::area),
-                 "Unknown case of not main content for the frame!");
-#endif
-    return nullptr;
-  }
-
-#ifdef DEBUG
-  nsImageFrame* imageFrame = do_QueryFrame(frame);
-  NS_ASSERTION(!imageFrame || !content->IsHTMLElement(nsGkAtoms::area),
-               "Image map manages the area accessible creation!");
-#endif
-
   // Attempt to create an accessible based on what we know.
   RefPtr<LocalAccessible> newAcc;
 
@@ -1401,7 +1407,7 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
     nsIFrame::RenderedText text = frame->GetRenderedText(
         0, UINT32_MAX, nsIFrame::TextOffsetType::OffsetsInContentText,
         nsIFrame::TrailingWhitespace::DontTrim);
-    auto cssAlt = CssAltContent(content);
+    Maybe<nsString> cssAlt = nsCoreUtils::GetCssAltContent(content);
     // Ignore not rendered text nodes and whitespace text nodes between table
     // cells.
     if (text.mString.IsEmpty() ||
@@ -1415,7 +1421,7 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
 
       return nullptr;
     }
-    if (cssAlt && cssAlt.IsEmpty()) {
+    if (cssAlt && cssAlt->IsEmpty()) {
       if (aIsSubtreeHidden) {
         *aIsSubtreeHidden = true;
       }
@@ -1425,9 +1431,7 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
     MOZ_ASSERT(newAcc, "Accessible not created for text node!");
     document->BindToDocument(newAcc, nullptr);
     if (cssAlt) {
-      nsAutoString text;
-      cssAlt.AppendToString(text);
-      newAcc->AsTextLeaf()->SetText(text);
+      newAcc->AsTextLeaf()->SetText(*cssAlt);
     } else {
       newAcc->AsTextLeaf()->SetText(text.mString);
     }
@@ -1450,9 +1454,24 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
       return nullptr;
     }
 
-    newAcc = new HyperTextAccessible(content, document);
+    newAcc = MakeRefPtr<HyperTextAccessible>(content, document);
     document->BindToDocument(newAcc, aria::GetRoleMap(content->AsElement()));
     return newAcc;
+  }
+
+  if (document->IsBodyElement(content)) {
+    // If the body element exposes any properties that would force acc
+    // creation, create an accessible for it.
+    if (MustBeGenericAccessible(content) ||
+        MustBeAccessible(content, document) ||
+        nsCoreUtils::HasClickListener(content)) {
+      newAcc = MakeRefPtr<HyperTextAccessible>(content, document);
+      // Any role exposed on this acc should be forwarded to the doc
+      // accessible, so don't pass a role map entry here.
+      document->BindToDocument(newAcc, nullptr);
+      return newAcc;
+    }
+    return nullptr;
   }
 
   const nsRoleMapEntry* roleMapEntry = aria::GetRoleMap(content->AsElement());
@@ -1464,13 +1483,13 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
       // or it is referenced by an ARIA relationship, then treat
       // role="presentation" on the element as if the role is not there.
       roleMapEntry = nullptr;
-    } else if (MustBeGenericAccessible(content, document)) {
+    } else if (MustBeGenericAccessible(content)) {
       // Clear roleMapEntry so that we use the generic role specified below.
       // Otherwise, we'd expose roles::NOTHING as specified for presentation in
       // ARIAMap.
       roleMapEntry = nullptr;
-      newAcc = new EnumRoleHyperTextAccessible<roles::TEXT_CONTAINER>(content,
-                                                                      document);
+      newAcc = MakeRefPtr<EnumRoleHyperTextAccessible<roles::TEXT_CONTAINER>>(
+          content, document);
     } else {
       return nullptr;
     }
@@ -1557,7 +1576,7 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
       // FIXME(emilio): Why only these frame types?
       if (frameType == LayoutFrameType::FlexContainer ||
           frameType == LayoutFrameType::ScrollContainer) {
-        newAcc = new XULTabpanelAccessible(content, document);
+        newAcc = MakeRefPtr<XULTabpanelAccessible>(content, document);
       }
     }
   }
@@ -1578,36 +1597,42 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
               nsGkAtoms::annotation, nsGkAtoms::annotation_xml,
               nsGkAtoms::mpadded, nsGkAtoms::mphantom, nsGkAtoms::maligngroup,
               nsGkAtoms::malignmark, nsGkAtoms::mspace, nsGkAtoms::semantics)) {
-        newAcc = new HyperTextAccessible(content, document);
+        newAcc = MakeRefPtr<HyperTextAccessible>(content, document);
       }
     } else if (content->IsGeneratedContentContainerForMarker()) {
+      nsAutoString text;
       if (aContext->IsHTMLListItem()) {
-        newAcc = new HTMLListBulletAccessible(content, document);
+        HTMLListBulletAccessible::ComputeText(content, text);
+      }
+      // If there is no text (e.g. because there is empty CSS alt content), we
+      // don't expose the bullet.
+      if (!text.IsEmpty()) {
+        newAcc = MakeRefPtr<HTMLListBulletAccessible>(content, document);
+        // An HTMLListBulletAccessible is a special kind of TextLeafAccessible.
+        // This is so we can cache the text, since it's not safe to retrieve the
+        // text from layout except during refresh ticks. This also allows us to
+        // use TextUpdater to fire events.
+        newAcc->AsTextLeaf()->SetText(text);
       }
       if (aIsSubtreeHidden) {
         *aIsSubtreeHidden = true;
       }
-    } else if (auto cssAlt = CssAltContent(content);
-               cssAlt && !cssAlt.IsEmpty()) {
+    } else if (Maybe<nsString> cssAlt = nsCoreUtils::GetCssAltContent(content);
+               cssAlt && !cssAlt->IsEmpty()) {
       // This is a pseudo-element without children that has CSS alt text which
       // isn't empty. This only happens when there is alt text with an empty
       // content string; e.g. content: "" / "alt" In this case, we need to
       // expose the alt text on the pseudo-element itself, since we don't have a
       // child to use. We create a TextLeafAccessible with the pseudo-element as
       // the backing DOM node.
-      newAcc = new TextLeafAccessible(content, document);
-      nsAutoString text;
-      cssAlt.AppendToString(text);
-      newAcc->AsTextLeaf()->SetText(text);
+      newAcc = MakeRefPtr<TextLeafAccessible>(content, document);
+      newAcc->AsTextLeaf()->SetText(*cssAlt);
     }
   }
 
   // If no accessible, see if we need to create a generic accessible because
   // of some property that makes this object interesting
-  // We don't do this for <body>, <html>, <window>, <dialog> etc. which
-  // correspond to the doc accessible and will be created in any case
-  if (!newAcc && !content->IsHTMLElement(nsGkAtoms::body) &&
-      content->GetParent() &&
+  if (!newAcc && content->GetParent() &&
       (roleMapEntry || MustBeAccessible(content, document) ||
        (content->IsHTMLElement() && nsCoreUtils::HasClickListener(content)))) {
     // This content is focusable or has an interesting dynamic content
@@ -1617,10 +1642,10 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
     // Interesting container which may have selectable text and/or embedded
     // objects. Must be a HyperTextAccessible because children might include
     // TextLeafAccessibles.
-    newAcc = new HyperTextAccessible(content, document);
-  } else if (!newAcc && MustBeGenericAccessible(content, document)) {
-    newAcc = new EnumRoleHyperTextAccessible<roles::TEXT_CONTAINER>(content,
-                                                                    document);
+    newAcc = MakeRefPtr<HyperTextAccessible>(content, document);
+  } else if (!newAcc && MustBeGenericAccessible(content)) {
+    newAcc = MakeRefPtr<EnumRoleHyperTextAccessible<roles::TEXT_CONTAINER>>(
+        content, document);
   }
 
   if (newAcc) {
@@ -1630,8 +1655,8 @@ LocalAccessible* nsAccessibilityService::CreateAccessible(
 }
 
 #if defined(ANDROID)
-#  include "mozilla/Monitor.h"
 #  include "mozilla/Maybe.h"
+#  include "mozilla/Monitor.h"
 
 constinit static Maybe<Monitor> sAndroidMonitor;
 
@@ -1647,7 +1672,7 @@ mozilla::Monitor& nsAccessibilityService::GetAndroidMonitor() {
 ////////////////////////////////////////////////////////////////////////////////
 // nsAccessibilityService private
 
-bool nsAccessibilityService::Init(uint64_t aCacheDomains) {
+bool nsAccessibilityService::Init(uint64_t aCacheDomains, uint32_t aConsumer) {
   AUTO_PROFILER_MARKER_UNTYPED("nsAccessibilityService::Init", A11Y, {});
   // DO NOT ADD CODE ABOVE HERE: THIS CODE IS MEASURING TIMINGS.
   PerfStats::AutoMetricRecording<
@@ -1664,13 +1689,6 @@ bool nsAccessibilityService::Init(uint64_t aCacheDomains) {
   if (!observerService) return false;
 
   observerService->AddObserver(this, NS_XPCOM_SHUTDOWN_OBSERVER_ID, false);
-
-#if defined(XP_WIN)
-  // This information needs to be initialized before the observer fires.
-  if (XRE_IsParentProcess()) {
-    Compatibility::Init();
-  }
-#endif  // defined(XP_WIN)
 
   // Subscribe to EventListenerService.
   nsCOMPtr<nsIEventListenerService> eventListenerService =
@@ -1695,39 +1713,72 @@ bool nsAccessibilityService::Init(uint64_t aCacheDomains) {
 #endif
 
   gAccessibilityService = this;
-  NS_ADDREF(gAccessibilityService);  // will release in Shutdown()
 
   if (XRE_IsParentProcess()) {
-    gApplicationAccessible = new ApplicationAccessibleWrap();
+    gApplicationAccessible = MakeRefPtr<ApplicationAccessibleWrap>();
   } else {
-    gApplicationAccessible = new ApplicationAccessible();
+    gApplicationAccessible = MakeRefPtr<ApplicationAccessible>();
   }
-
-  NS_ADDREF(gApplicationAccessible);  // will release in Shutdown()
-  gApplicationAccessible->Init();
 
   CrashReporter::RecordAnnotationCString(
       CrashReporter::Annotation::Accessibility, "Active");
 
-  // Now its safe to start platform accessibility.
-  if (XRE_IsParentProcess()) PlatformInit();
+  if (aConsumer == ePdfOutput) {
+    // When running purely for PDF output, we don't force creation of
+    // DocAccessibles for existing documents (which would affect unrelated
+    // documents) or initialize platform AT APIs (which have no clients in this
+    // mode). PDF output also uses doc-specific cache domains.
+    gCacheDomains = aCacheDomains;
+  } else {
+    FullInit(aCacheDomains, aConsumer);
+  }
 
-  // Check the startup cache domain pref. We might be in a test environment
-  // where we need to have all cache domains enabled (e.g., fuzzing).
+  // We deliberately fire the a11y init notification even for ePdfOutput so that
+  // tests know that the accessibility service has started in all cases. We use
+  // a different value to differentiate this from full init notifications. Note
+  // that gConsumers hasn't been set yet, so we can't use IsOnlyForPdfOutput()
+  // here.
+  observerService->NotifyObservers(nullptr, "a11y-init-or-shutdown",
+                                   aConsumer == ePdfOutput ? u"pdf" : u"1");
+
+  return true;
+}
+
+void nsAccessibilityService::FullInit(uint64_t aCacheDomains,
+                                      uint32_t aConsumer) {
+  gApplicationAccessible->CreateInitialDocs();
+  if (XRE_IsParentProcess()) {
+    PlatformInit();
+  }
   if (XRE_IsParentProcess() &&
       StaticPrefs::accessibility_enable_all_cache_domains_AtStartup()) {
+    // We might be in a test environment where we need to have all cache domains
+    // enabled (e.g., fuzzing).
+    gCacheDomains = CacheDomain::All;
+  } else if (aConsumer == eXPCOM) {
+    // When instantiated via XPCOM, cache all accessibility information.
     gCacheDomains = CacheDomain::All;
   } else {
     // Set the active accessibility cache domains. We might want to modify the
     // domains that we activate based on information about the instantiator.
     gCacheDomains = ::GetCacheDomainsForKnownClients(aCacheDomains);
   }
+}
 
-  static const char16_t kInitIndicator[] = {'1', 0};
-  observerService->NotifyObservers(nullptr, "a11y-init-or-shutdown",
-                                   kInitIndicator);
+void nsAccessibilityService::PromoteFromPdfOutput(uint64_t aCacheDomains,
+                                                  uint32_t aConsumer) {
+  // Called by GetOrCreateAccService when the service was previously brought
+  // up only for ePdfOutput and a real consumer has just been added. Runs the
+  // init work that Init skipped for the original ePdfOutput-only consumer.
+  // The new consumer is already recorded in gConsumers by this point so the
+  // init notification below sees the post-promote state.
+  FullInit(aCacheDomains, aConsumer);
 
-  return true;
+  nsCOMPtr<nsIObserverService> observerService =
+      mozilla::services::GetObserverService();
+  if (observerService) {
+    observerService->NotifyObservers(nullptr, "a11y-init-or-shutdown", u"1");
+  }
 }
 
 void nsAccessibilityService::Shutdown() {
@@ -1737,7 +1788,7 @@ void nsAccessibilityService::Shutdown() {
   // if someone will try to operate with it.
 
   MOZ_ASSERT(gConsumers, "Accessibility was shutdown already");
-  UnsetConsumers(eXPCOM | eMainProcess | ePlatformAPI);
+  UnsetConsumers(eXPCOM | eMainProcess | ePlatformAPI | ePdfOutput);
 
   // Remove observers.
   nsCOMPtr<nsIObserverService> observerService =
@@ -1754,10 +1805,7 @@ void nsAccessibilityService::Shutdown() {
   if (XRE_IsParentProcess()) PlatformShutdown();
 
   gApplicationAccessible->Shutdown();
-  NS_RELEASE(gApplicationAccessible);
   gApplicationAccessible = nullptr;
-
-  NS_IF_RELEASE(gXPCApplicationAccessible);
   gXPCApplicationAccessible = nullptr;
 
 #if defined(ANDROID)
@@ -1765,7 +1813,6 @@ void nsAccessibilityService::Shutdown() {
   // in the UI thread, as the request may depend on state from the service.
   MonitorAutoLock mal(GetAndroidMonitor());
 #endif
-  NS_RELEASE(gAccessibilityService);
   gAccessibilityService = nullptr;
 
   if (observerService) {
@@ -1786,77 +1833,77 @@ nsAccessibilityService::CreateAccessibleByFrameType(nsIFrame* aFrame,
     case eNoType:
       return nullptr;
     case eHTMLBRType:
-      newAcc = new HTMLBRAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLBRAccessible>(aContent, document);
       break;
     case eHTMLButtonType:
-      newAcc = new HTMLButtonAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLButtonAccessible>(aContent, document);
       break;
     case eHTMLCanvasType:
-      newAcc = new HTMLCanvasAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLCanvasAccessible>(aContent, document);
       break;
     case eHTMLCaptionType:
       if (aContext->IsTable() &&
           aContext->GetContent() == aContent->GetParent()) {
-        newAcc = new HTMLCaptionAccessible(aContent, document);
+        newAcc = MakeRefPtr<HTMLCaptionAccessible>(aContent, document);
       }
       break;
     case eHTMLCheckboxType:
-      newAcc = new CheckboxAccessible(aContent, document);
+      newAcc = MakeRefPtr<CheckboxAccessible>(aContent, document);
       break;
     case eHTMLComboboxType:
-      newAcc = new HTMLComboboxAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLComboboxAccessible>(aContent, document);
       break;
     case eHTMLFileInputType:
-      newAcc = new HTMLFileInputAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLFileInputAccessible>(aContent, document);
       break;
     case eHTMLGroupboxType:
-      newAcc = new HTMLGroupboxAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLGroupboxAccessible>(aContent, document);
       break;
     case eHTMLHRType:
-      newAcc = new HTMLHRAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLHRAccessible>(aContent, document);
       break;
     case eHTMLImageMapType:
-      newAcc = new HTMLImageMapAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLImageMapAccessible>(aContent, document);
       break;
     case eHTMLLiType:
       if (aContext->IsList() &&
           aContext->GetContent() == aContent->GetParent()) {
-        newAcc = new HTMLLIAccessible(aContent, document);
+        newAcc = MakeRefPtr<HTMLLIAccessible>(aContent, document);
       } else {
         // Otherwise create a generic text accessible to avoid text jamming.
-        newAcc = new HyperTextAccessible(aContent, document);
+        newAcc = MakeRefPtr<HyperTextAccessible>(aContent, document);
       }
       break;
     case eHTMLSelectListType:
-      newAcc = new HTMLSelectListAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLSelectListAccessible>(aContent, document);
       break;
     case eHTMLMediaType:
       // The video Accessible can have TextLeafAccessibles as direct children;
       // e.g. if there are captions. Therefore, it must be a
       // HyperTextAccessible.
-      newAcc =
-          new EnumRoleHyperTextAccessible<roles::GROUPING>(aContent, document);
+      newAcc = MakeRefPtr<EnumRoleHyperTextAccessible<roles::GROUPING>>(
+          aContent, document);
       break;
     case eHTMLRadioButtonType:
-      newAcc = new HTMLRadioButtonAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLRadioButtonAccessible>(aContent, document);
       break;
     case eHTMLRangeType:
-      newAcc = new HTMLRangeAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLRangeAccessible>(aContent, document);
       break;
     case eHTMLSpinnerType:
-      newAcc = new HTMLSpinnerAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLSpinnerAccessible>(aContent, document);
       break;
     case eHTMLTableType:
     case eHTMLTableCellType:
       // We handle markup and ARIA tables elsewhere. If we reach here, this is
       // a CSS table part. Just create a generic text container.
-      newAcc = new HyperTextAccessible(aContent, document);
+      newAcc = MakeRefPtr<HyperTextAccessible>(aContent, document);
       break;
     case eHTMLTableRowType:
       // This is a CSS table row. Don't expose it at all.
       break;
     case eHTMLTextFieldType:
-      newAcc = new HTMLTextFieldAccessible(aContent, document);
+      newAcc = MakeRefPtr<HTMLTextFieldAccessible>(aContent, document);
       break;
     case eHyperTextType: {
       if (aContext->IsTable() || aContext->IsTableRow()) {
@@ -1868,21 +1915,21 @@ nsAccessibilityService::CreateAccessibleByFrameType(nsIFrame* aFrame,
       if (!aContent->IsAnyOfHTMLElements(nsGkAtoms::dt, nsGkAtoms::dd,
                                          nsGkAtoms::div, nsGkAtoms::thead,
                                          nsGkAtoms::tfoot, nsGkAtoms::tbody)) {
-        newAcc = new HyperTextAccessible(aContent, document);
+        newAcc = MakeRefPtr<HyperTextAccessible>(aContent, document);
       }
       break;
     }
     case eImageType:
       if (aContent->IsElement() &&
           ShouldCreateImgAccessible(aContent->AsElement(), document)) {
-        newAcc = new ImageAccessible(aContent, document);
+        newAcc = MakeRefPtr<ImageAccessible>(aContent, document);
       }
       break;
     case eOuterDocType:
-      newAcc = new OuterDocAccessible(aContent, document);
+      newAcc = MakeRefPtr<OuterDocAccessible>(aContent, document);
       break;
     case eTextLeafType:
-      newAcc = new TextLeafAccessible(aContent, document);
+      newAcc = MakeRefPtr<TextLeafAccessible>(aContent, document);
       break;
     default:
       MOZ_ASSERT(false);
@@ -2022,6 +2069,13 @@ void nsAccessibilityService::SetCacheDomains(uint64_t aCacheDomains) {
   if (newDomains != CacheDomain::None) {
     for (const RefPtr<DocAccessible>& doc : mDocAccessibleCache.Values()) {
       MOZ_ASSERT(doc, "DocAccessible in cache is null!");
+      if (doc->EffectiveCacheDomains() != gCacheDomains) {
+        // This document uses a specific set of cache domains rather than the
+        // global set. Thus, a change to the global set shouldn't impact this
+        // document.
+        MOZ_ASSERT(doc->IsPrintDoc());
+        continue;
+      }
       doc->QueueCacheUpdate(doc.get(), newDomains, true);
       Pivot pivot(doc.get());
       LocalAccInSameDocRule rule;
@@ -2077,14 +2131,8 @@ nsAccessibilityService* GetOrCreateAccService(uint32_t aNewConsumer,
   }
 
   if (!nsAccessibilityService::gAccessibilityService) {
-    uint64_t cacheDomains = aCacheDomains;
-    if (aNewConsumer == nsAccessibilityService::eXPCOM) {
-      // When instantiated via XPCOM, cache all accessibility information.
-      cacheDomains = CacheDomain::All;
-    }
-
     RefPtr<nsAccessibilityService> service = new nsAccessibilityService();
-    if (!service->Init(cacheDomains)) {
+    if (!service->Init(aCacheDomains, aNewConsumer)) {
       service->Shutdown();
       return nullptr;
     }
@@ -2092,7 +2140,15 @@ nsAccessibilityService* GetOrCreateAccService(uint32_t aNewConsumer,
 
   MOZ_ASSERT(nsAccessibilityService::gAccessibilityService,
              "LocalAccessible service is not initialized.");
+  // If the service was previously brought up only for tagged PDF output and a
+  // real consumer is arriving now, finish the init work that was deferred.
+  bool wasOnlyForPdfOutput = nsAccessibilityService::IsOnlyForPdfOutput();
   nsAccessibilityService::gAccessibilityService->SetConsumers(aNewConsumer);
+  if (wasOnlyForPdfOutput &&
+      aNewConsumer != nsAccessibilityService::ePdfOutput) {
+    nsAccessibilityService::gAccessibilityService->PromoteFromPdfOutput(
+        aCacheDomains, aNewConsumer);
+  }
   return nsAccessibilityService::gAccessibilityService;
 }
 
@@ -2104,8 +2160,12 @@ void MaybeShutdownAccService(uint32_t aFormerConsumer, bool aAsync) {
     return;
   }
 
-  // Still used by XPCOM
-  if (nsCoreUtils::AccEventObserversExist() ||
+  // Check if we're still being used by XPCOM. However, when running purely for
+  // PDF output, we ignore event observers so that tests can assert that
+  // unexpected events aren't fired without unintentionally preventing the
+  // service from shutting down.
+  if ((!nsAccessibilityService::IsOnlyForPdfOutput() &&
+       nsCoreUtils::AccEventObserversExist()) ||
       xpcAccessibilityService::IsInUse() || accService->HasXPCDocuments()) {
     // In case the XPCOM flag was unset (possibly because of the shutdown
     // timer in the xpcAccessibilityService) ensure it is still present. Note:
@@ -2172,9 +2232,8 @@ xpcAccessibleApplication* XPCApplicationAcc() {
   if (!nsAccessibilityService::gXPCApplicationAccessible &&
       nsAccessibilityService::gApplicationAccessible) {
     nsAccessibilityService::gXPCApplicationAccessible =
-        new xpcAccessibleApplication(
+        MakeRefPtr<xpcAccessibleApplication>(
             nsAccessibilityService::gApplicationAccessible);
-    NS_ADDREF(nsAccessibilityService::gXPCApplicationAccessible);
   }
 
   return nsAccessibilityService::gXPCApplicationAccessible;
@@ -2191,6 +2250,39 @@ EPlatformDisabledState PlatformDisabledState() {
   return ReadPlatformDisabledState();
 }
 
+void MaybeStartForceEnabled(bool aAsync) {
+  if (!XRE_IsParentProcess()) {
+    // Accessibility in content processes is driven by the parent process.
+    return;
+  }
+  // This also ensures the pref is being watched, so a later change to force
+  // enabled starts the service even if it wasn't already force enabled here.
+  if (PlatformDisabledState() != ePlatformIsForceEnabled) {
+    return;
+  }
+  if (GetAccService()) {
+    return;
+  }
+  if (!aAsync) {
+    GetOrCreateAccService(nsAccessibilityService::ePlatformAPI);
+    return;
+  }
+  static bool sIsPending = false;
+  if (sIsPending) {
+    // An async start runnable is pending. Don't dispatch another.
+    return;
+  }
+  NS_DispatchToMainThread(
+      NS_NewRunnableFunction("a11y::MaybeStartForceEnabled", [] {
+        // It's possible (albeit unlikely) that the pref changed again since
+        // this runnable was dispatched, or that something else already
+        // started the service. Use MaybeStartForceEnabled to be safe.
+        MaybeStartForceEnabled(false);
+        sIsPending = false;
+      }));
+  sIsPending = true;
+}
+
 EPlatformDisabledState ReadPlatformDisabledState() {
   sPlatformDisabledState =
       Preferences::GetInt(PREF_ACCESSIBILITY_FORCE_DISABLED, 0);
@@ -2203,14 +2295,21 @@ EPlatformDisabledState ReadPlatformDisabledState() {
   return static_cast<EPlatformDisabledState>(sPlatformDisabledState);
 }
 
-void PrefChanged(const char* aPref, void* aClosure) {
-  if (ReadPlatformDisabledState() == ePlatformIsDisabled) {
+void PrefChanged(const char* /*aPref*/, void* /*aClosure*/) {
+  EPlatformDisabledState disabledState = ReadPlatformDisabledState();
+  if (disabledState == ePlatformIsDisabled) {
     // Force shut down accessibility.
     nsAccessibilityService* accService =
         nsAccessibilityService::gAccessibilityService;
     if (accService && !nsAccessibilityService::IsShutdown()) {
       accService->Shutdown();
     }
+  } else if (disabledState == ePlatformIsForceEnabled) {
+    // Start accessibility asynchronously; this callback runs synchronously
+    // wherever the pref was set (e.g. from about:config, a test harness or
+    // enterprise policy), and starting the service reentrantly from there
+    // would pull in a lot of other initialization mid-call.
+    MaybeStartForceEnabled(/* aAsync */ true);
   }
 }
 

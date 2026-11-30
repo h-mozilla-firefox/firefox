@@ -10,11 +10,11 @@
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/StorageAccess.h"
 #include "mozilla/dom/ClientInfo.h"
+#include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/Event.h"
 #include "mozilla/dom/MessageChannel.h"
 #include "mozilla/dom/MessagePort.h"
 #include "mozilla/dom/PMessagePort.h"
-#include "mozilla/dom/RemoteWorkerManager.h"  // RemoteWorkerManager::GetRemoteType
 #include "mozilla/dom/RemoteWorkerTypes.h"
 #include "mozilla/dom/SharedWorkerBinding.h"
 #include "mozilla/dom/SharedWorkerChild.h"
@@ -208,6 +208,14 @@ already_AddRefed<SharedWorker> SharedWorker::Constructor(
     }
   }
 
+  // Throw early if this process would not be allowed to start a shared worker.
+  if (!BackgroundChild::ValidatePrincipal(loadInfo.mLoadingPrincipal, {})) {
+    MOZ_ASSERT_UNREACHABLE(
+        "ValidatePrincipal failure in SharedWorker::Constructor");
+    aRv.ThrowSecurityError("SharedWorker access not available.");
+    return nullptr;
+  }
+
   PrincipalInfo partitionedPrincipalInfo;
   if (loadInfo.mPrincipal->Equals(loadInfo.mPartitionedPrincipal)) {
     partitionedPrincipalInfo = principalInfo;
@@ -238,10 +246,10 @@ already_AddRefed<SharedWorker> SharedWorker::Constructor(
   // Register this component to PBackground.
   bool isSecureContext = JS::GetIsSecureContext(js::GetContextRealm(cx));
 
-  Maybe<IPCClientInfo> ipcClientInfo;
   Maybe<ClientInfo> clientInfo = window->GetClientInfo();
-  if (clientInfo.isSome()) {
-    ipcClientInfo.emplace(clientInfo.value().ToIPC());
+  if (clientInfo.isNothing()) {
+    aRv.ThrowInvalidStateError("Cannot create worker without a client");
+    return nullptr;
   }
 
   nsID agentClusterId = nsID::GenerateUUID();
@@ -260,13 +268,16 @@ already_AddRefed<SharedWorker> SharedWorker::Constructor(
       nsString(*compliantString), baseURL, resolvedScriptURL, aOptions,
       loadingPrincipalInfo, principalInfo, partitionedPrincipalInfo,
       loadInfo.mUseRegularPrincipal, loadInfo.mUsingStorageAccess, cjsData,
-      loadInfo.mDomain, isSecureContext, ipcClientInfo, loadInfo.mReferrerInfo,
-      storageAllowed, AntiTrackingUtils::IsThirdPartyWindow(window, nullptr),
+      loadInfo.mDomain, isSecureContext, clientInfo->ToIPC(),
+      loadInfo.mReferrerInfo, storageAllowed,
+      AntiTrackingUtils::IsThirdPartyWindow(window, nullptr),
       loadInfo.mShouldResistFingerprinting, overriddenFingerprintingSettingsArg,
       loadInfo.mIsOn3PCBExceptionList,
       OriginTrials::FromWindow(nsGlobalWindowInner::Cast(window)),
       void_t() /* OptionalServiceWorkerData */, agentClusterId,
-      DEFAULT_REMOTE_TYPE /* ignored */);
+      RemoteType(RemoteType::Kind::WebContent) /* ignored */,
+      loadInfo.mLanguageOverrideLocale, loadInfo.mLanguageOverride.Clone(),
+      loadInfo.mTimezoneOverride);
 
   PSharedWorkerChild* pActor = actorChild->SendPSharedWorkerConstructor(
       remoteWorkerData, loadInfo.mWindowID, portIdentifier.release());
@@ -379,6 +390,23 @@ void SharedWorker::Suspend() {
 void SharedWorker::Resume() {
   if (mActor) {
     mActor->SendResume();
+  }
+}
+
+void SharedWorker::UpdateLanguageOverride(
+    const nsACString& aLanguageOverride, const nsTArray<nsString>& aLanguages) {
+  AssertIsOnMainThread();
+
+  if (mActor) {
+    mActor->SendSetLocaleOverride(aLanguageOverride, aLanguages);
+  }
+}
+
+void SharedWorker::UpdateTimezoneOverride(const nsAString& aTimezoneOverride) {
+  AssertIsOnMainThread();
+
+  if (mActor) {
+    mActor->SendUpdateTimezoneOverride(aTimezoneOverride);
   }
 }
 

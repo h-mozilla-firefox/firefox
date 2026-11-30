@@ -270,6 +270,57 @@ add_task(async function test_telemetry_empty_submission_url() {
   });
 });
 
+add_task(async function test_privateDefaultClearedOnSeparatePrivateDisabled() {
+  Services.prefs.setBoolPref(
+    "browser.search.separatePrivateDefault.featureGate",
+    true
+  );
+  Services.prefs.setBoolPref(
+    "browser.search.separatePrivateDefault.enabled",
+    true
+  );
+  Services.prefs.setBoolPref("browser.search.separatePrivateDefault", true);
+
+  await SearchService.setDefaultPrivate(
+    engine1,
+    SearchService.CHANGE_REASON.UNKNOWN
+  );
+  Assert.equal(
+    await SearchService.getDefaultPrivate(),
+    engine1,
+    "engine1 should be the private default before disabling separate private"
+  );
+
+  Services.prefs.setBoolPref(
+    "browser.search.separatePrivateDefault.enabled",
+    false
+  );
+  Assert.notEqual(
+    await SearchService.getDefaultPrivate(),
+    engine1,
+    "engine1 should no longer be the private default after disabling separate private"
+  );
+
+  Services.prefs.setBoolPref(
+    "browser.search.separatePrivateDefault.enabled",
+    true
+  );
+  // If the default private engine is ever changed to fall back to the user's
+  // default engine instead of the app private default, this assertion may need
+  // updating — but the notEqual to engine1 should remain correct.
+  Assert.notEqual(
+    await SearchService.getDefaultPrivate(),
+    engine1,
+    "engine1 should not be restored as private default after re-enabling separate private"
+  );
+
+  Services.prefs.clearUserPref(
+    "browser.search.separatePrivateDefault.featureGate"
+  );
+  Services.prefs.clearUserPref("browser.search.separatePrivateDefault.enabled");
+  Services.prefs.clearUserPref("browser.search.separatePrivateDefault");
+});
+
 add_task(async function test_switch_with_invalid_overriddenBy() {
   engine1.setAttr("overriddenBy", "random@id");
 

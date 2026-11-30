@@ -9,7 +9,6 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
-import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
@@ -29,10 +28,7 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.RendererCapabilities;
 import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
-import androidx.media3.exoplayer.source.LoadEventInfo;
-import androidx.media3.exoplayer.source.MediaLoadData;
 import androidx.media3.exoplayer.source.MediaSource;
-import androidx.media3.exoplayer.source.MediaSourceEventListener;
 import androidx.media3.exoplayer.source.TrackGroupArray;
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
@@ -46,13 +42,16 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.mozilla.gecko.GeckoAppShell;
 import org.mozilla.gecko.annotation.ReflectionTarget;
-import org.mozilla.gecko.util.GeckoHttpDataSource;
 import org.mozilla.geckoview.BuildConfig;
+import org.mozilla.geckoview.GeckoResult;
 import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.WebRequest;
+import org.mozilla.geckoview.WebResponse;
 
 @ReflectionTarget
 @OptIn(markerClass = UnstableApi.class)
-public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
+public class GeckoHlsPlayer
+    implements BaseHlsPlayer, ExoPlayer.Listener, HttpChannelDataSource.ChannelProvider {
   private static final String LOGTAG = "GeckoHlsPlayer";
   private static final int MAX_TIMELINE_ITEM_LINES = 3;
   private static final boolean DEBUG = !BuildConfig.MOZILLA_OFFICIAL;
@@ -196,7 +195,8 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
   private BaseHlsPlayer.DemuxerCallbacks mDemuxerCallbacks;
   private BaseHlsPlayer.ResourceCallbacks mResourceCallbacks;
 
-  private boolean mReleasing = false; // Used only in Gecko Main thread.
+  // Accessed only while holding this object's monitor. Once set, never cleared.
+  private boolean mReleaseStarted = false;
 
   private static void assertTrue(final boolean condition) {
     if (DEBUG && !condition) {
@@ -204,11 +204,10 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
     }
   }
 
-  protected void checkInitDone() {
-    if (mIsDemuxerInitDone) {
+  private synchronized void checkInitDone() {
+    if (mReleaseStarted || mDemuxerCallbacks == null || mIsDemuxerInitDone) {
       return;
     }
-    assertTrue(mDemuxerCallbacks != null);
 
     if (DEBUG) {
       Log.d(
@@ -223,38 +222,8 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
               + mTracksInfo.hasAudio());
     }
     if (mTracksInfo.videoReady() && mTracksInfo.audioReady()) {
-      if (mDemuxerCallbacks != null) {
-        mDemuxerCallbacks.onInitialized(mTracksInfo.hasAudio(), mTracksInfo.hasVideo());
-      }
+      mDemuxerCallbacks.onInitialized(mTracksInfo.hasAudio(), mTracksInfo.hasVideo());
       mIsDemuxerInitDone = true;
-    }
-  }
-
-  @UnstableApi
-  private final class SourceEventListener implements MediaSourceEventListener {
-    @Override
-    public void onLoadStarted(
-        final int windowIndex,
-        @Nullable final MediaSource.MediaPeriodId mediaPeriodId,
-        final LoadEventInfo loadEventInfo,
-        final MediaLoadData mediaLoadData,
-        final int retryCount) {
-      assertTrue(isPlayerThread());
-
-      synchronized (GeckoHlsPlayer.this) {
-        if (mediaLoadData.dataType != C.DATA_TYPE_MEDIA) {
-          // Don't report non-media URLs.
-          return;
-        }
-        if (mResourceCallbacks == null || loadEventInfo.uri == null || mReleasing) {
-          return;
-        }
-
-        if (DEBUG) {
-          Log.d(LOGTAG, "on-load: url=" + loadEventInfo.uri);
-        }
-        mResourceCallbacks.onLoad(loadEventInfo.uri.toString());
-      }
     }
   }
 
@@ -304,7 +273,7 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
         }
 
         mTracksInfo.onDataArrived(trackType);
-        if (!mReleasing) {
+        if (!mReleaseStarted) {
           mResourceCallbacks.onDataArrived();
         }
         checkInitDone();
@@ -356,9 +325,8 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
     return new HlsMediaSource.Factory(
         new DefaultDataSource.Factory(
             ctx,
-            new GeckoHttpDataSource.Factory()
-                .setUserAgent(GeckoSession.getDefaultUserAgent())
-                .setAllowCrossProtocolRedirects(true)));
+            new HttpChannelDataSource.Factory(this)
+                .setUserAgent(GeckoSession.getDefaultUserAgent())));
   }
 
   private long getDuration() {
@@ -415,6 +383,25 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
     if (!isLoading) {
       if (mMediaDecoderPlayState != MediaDecoderPlayState.PLAY_STATE_PLAYING) {
         suspendExoplayer();
+      }
+      // A fully loaded (static timeline) source that is still buffering without
+      // an initialized demuxer produced no playable samples for its declared
+      // tracks (e.g. an HLS segment that is not actually media). Nothing more
+      // will load, so surface the failure instead of hanging forever.
+      if (!mIsDemuxerInitDone
+          && !isLiveStream()
+          && mPlayer != null
+          && mPlayer.getPlaybackState() == Player.STATE_BUFFERING) {
+        mIsPlayerInitDone = false;
+        if (!mReleaseStarted) {
+          if (mResourceCallbacks != null) {
+            mResourceCallbacks.onError(ResourceError.UNSUPPORTED.code());
+          }
+          if (mDemuxerCallbacks != null) {
+            mDemuxerCallbacks.onError(DemuxerError.UNSUPPORTED.code());
+          }
+        }
+        return;
       }
       // To update buffered position.
       mComponentEventDispatcher.onDataArrived(C.TRACK_TYPE_DEFAULT);
@@ -479,7 +466,7 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
       Log.e(LOGTAG, "playerFailed", e);
     }
     mIsPlayerInitDone = false;
-    if (mReleasing) {
+    if (mReleaseStarted) {
       return;
     }
     if (mResourceCallbacks != null) {
@@ -786,7 +773,6 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
     final Uri uri = Uri.parse(url);
     final MediaSource mediaSource =
         buildDataSourceFactory(ctx).createMediaSource(MediaItem.fromUri(uri));
-    mediaSource.addEventListener(mMainHandler, new SourceEventListener());
     if (DEBUG) {
       Log.d(LOGTAG, "Uri is " + uri + ", ContentType is " + Util.inferContentType(uri));
     }
@@ -814,8 +800,13 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
 
     mMainHandler.post(
         () -> {
-          mResourceCallbacks = callback;
-          createExoPlayer(url);
+          synchronized (GeckoHlsPlayer.this) {
+            if (mReleaseStarted) {
+              return;
+            }
+            mResourceCallbacks = callback;
+            createExoPlayer(url);
+          }
         });
   }
 
@@ -990,10 +981,10 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
             assertTrue(startTime != Long.MAX_VALUE && startTime != Long.MIN_VALUE);
             mPlayer.seekTo(positionUs / 1000 - startTime / 1000);
           } catch (final Exception e) {
-            if (mReleasing) {
-              return false;
-            }
-            if (mDemuxerCallbacks != null) {
+            synchronized (GeckoHlsPlayer.this) {
+              if (mReleaseStarted) {
+                return false;
+              }
               mDemuxerCallbacks.onError(DemuxerError.UNKNOWN.code());
             }
             return false;
@@ -1108,10 +1099,12 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
     }
 
     synchronized (this) {
-      if (mReleasing) {
+      if (mReleaseStarted) {
         return;
       } else {
-        mReleasing = true;
+        mReleaseStarted = true;
+        mDemuxerCallbacks = null;
+        mResourceCallbacks = null;
       }
     }
 
@@ -1129,8 +1122,6 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
             mThread.quit();
             mThread = null;
           }
-          mDemuxerCallbacks = null;
-          mResourceCallbacks = null;
           mIsPlayerInitDone = false;
           mIsDemuxerInitDone = false;
         });
@@ -1159,5 +1150,17 @@ public class GeckoHlsPlayer implements BaseHlsPlayer, ExoPlayer.Listener {
     } catch (final Exception e) {
       throw new RuntimeException(e);
     }
+  }
+
+  // Called by ExoPlayer when opening HttpChannelDataSource, on a loader thread.
+  // The monitor is held only for the duration of this method; the caller resolves
+  // the returned GeckoResult after it is released. Polling that result under the
+  // monitor would deadlock against release().
+  @Override
+  public synchronized GeckoResult<WebResponse> openChannel(final WebRequest request) {
+    if (mReleaseStarted) {
+      return GeckoResult.fromException(new IllegalStateException("HLS player release has started"));
+    }
+    return mResourceCallbacks.onOpenChannel(request);
   }
 }

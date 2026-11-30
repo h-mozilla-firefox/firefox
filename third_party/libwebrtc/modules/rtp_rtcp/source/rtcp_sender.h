@@ -29,7 +29,6 @@
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
-#include "api/video/video_bitrate_allocation.h"
 #include "modules/rtp_rtcp/include/receive_statistics.h"
 #include "modules/rtp_rtcp/include/rtcp_statistics.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
@@ -74,6 +73,11 @@ class RTCPSender final {
     absl::AnyInvocable<void(TimeDelta)> schedule_next_rtcp_send_evaluation;
 
     TimeDelta rtcp_report_interval;
+
+    // Initial RTCP status. Defaults to kOff to preserve backward compatibility
+    // with raw low-level RTCPSender tests and usages that assume the sender
+    // starts with RTCP disabled until explicitly configured.
+    RtcpMode rtcp_mode = RtcpMode::kOff;
     ReceiveStatisticsProvider* receive_statistics = nullptr;
     RtcpPacketTypeCounterObserver* rtcp_packet_type_counter_observer = nullptr;
   };
@@ -128,7 +132,6 @@ class RTCPSender final {
       RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
 
   uint32_t SSRC() const;
-  void SetSsrc(uint32_t ssrc);
 
   void SetRemoteSSRC(uint32_t ssrc) RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
 
@@ -167,8 +170,6 @@ class RTCPSender final {
       RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
 
   void SetTargetBitrate(unsigned int target_bitrate)
-      RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
-  void SetVideoBitrateAllocation(const VideoBitrateAllocation& bitrate)
       RTC_LOCKS_EXCLUDED(mutex_rtcp_sender_);
   void SendCombinedRtcpPacket(
       std::vector<std::unique_ptr<rtcp::RtcpPacket>> rtcp_packets)
@@ -231,13 +232,9 @@ class RTCPSender final {
   const Environment env_;
   const bool is_rtp_sender_;
   const bool audio_;
-  // TODO(bugs.webrtc.org/11581): `mutex_rtcp_sender_` shouldn't be required if
-  // we consistently run network related operations on the network thread.
-  // This is currently not possible due to callbacks from the process thread in
-  // ModuleRtpRtcpImpl2.
   // The SSRC used for sending when is_rtp_sender_ is true
   // and sending_ is true.
-  uint32_t send_ssrc_ RTC_GUARDED_BY(mutex_rtcp_sender_);
+  const uint32_t send_ssrc_;
   // The function used for getting the right SSRC to send from
   // when the RTCPSender is used with a ModuleRtpRtcp that is not
   // configured for sending RTP (is_rtp_sender_ is false).
@@ -293,16 +290,8 @@ class RTCPSender final {
 
   RtcpNackStats nack_stats_ RTC_GUARDED_BY(mutex_rtcp_sender_);
 
-  VideoBitrateAllocation video_bitrate_allocation_
-      RTC_GUARDED_BY(mutex_rtcp_sender_);
-  bool send_video_bitrate_allocation_ RTC_GUARDED_BY(mutex_rtcp_sender_);
-
   std::map<int8_t, int> rtp_clock_rates_khz_ RTC_GUARDED_BY(mutex_rtcp_sender_);
   int8_t last_payload_type_ RTC_GUARDED_BY(mutex_rtcp_sender_);
-
-  std::optional<VideoBitrateAllocation> CheckAndUpdateLayerStructure(
-      const VideoBitrateAllocation& bitrate) const
-      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_rtcp_sender_);
 
   void SetFlag(uint32_t type, bool is_volatile)
       RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_rtcp_sender_);

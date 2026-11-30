@@ -139,9 +139,9 @@ class NetworkEventContentWatcher {
       //
       // For scripts from the cache, multiple network requests should be
       // created.
-      const hasURI = Array.from(this.networkEvents.values()).some(
-        networkEvent => networkEvent.uri === channel.URI.spec
-      );
+      const hasURI = this.networkEvents
+        .values()
+        .some(networkEvent => networkEvent.uri === channel.URI.spec);
 
       if (hasURI) {
         return;
@@ -233,7 +233,7 @@ class NetworkEventContentWatcher {
     this.onAvailable([resource]);
 
     if (memoryCacheKey) {
-      networkEventActor.addMemoryCacheData(channel, memoryCacheKey);
+      networkEventActor.addMemoryCacheData(memoryCacheKey);
     }
     networkEventActor.addCacheDetails({ fromCache });
     if (type == RESOURCE_TYPES.BLOCKED) {
@@ -290,7 +290,9 @@ class NetworkEventContentWatcher {
         resourceUpdates.remoteAddress = updateResource.remoteAddress;
         resourceUpdates.remotePort = updateResource.remotePort;
         resourceUpdates.waitingTime = updateResource.waitingTime;
-
+        if (Number.isInteger(updateResource.priority)) {
+          resourceUpdates.priority = updateResource.priority;
+        }
         lazy.NetworkUtils.setEventAsAvailable(resourceUpdates, [
           NETWORK_EVENT_TYPES.RESPONSE_COOKIES,
           NETWORK_EVENT_TYPES.RESPONSE_HEADERS,

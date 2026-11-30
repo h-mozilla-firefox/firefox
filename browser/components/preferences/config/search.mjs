@@ -12,18 +12,21 @@ const { XPCOMUtils } = ChromeUtils.importESModule(
 const lazy = XPCOMUtils.declareLazy({
   AddonSearchEngine:
     "moz-src:///toolkit/components/search/AddonSearchEngine.sys.mjs",
+  ConfigSearchEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
   CustomizableUI:
     "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   QuickSuggest: "moz-src:///browser/components/urlbar/QuickSuggest.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
   SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
-  UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
 });
 
 /**
  * @import { SearchEngine } from "moz-src:///toolkit/components/search/SearchEngine.sys.mjs"
  * @import { SettingControlConfig } from "chrome://browser/content/preferences/widgets/setting-control.mjs"
+ * @import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs"
  */
 
 Preferences.addAll([
@@ -33,13 +36,18 @@ Preferences.addAll([
   { id: "browser.urlbar.showSearchSuggestionsFirst", type: "bool" },
   { id: "browser.urlbar.showSearchTerms.enabled", type: "bool" },
   { id: "browser.urlbar.showSearchTerms.featureGate", type: "bool" },
-  { id: "browser.search.separatePrivateDefault", type: "bool" },
-  { id: "browser.search.separatePrivateDefault.ui.enabled", type: "bool" },
+  { id: "browser.search.separatePrivateDefault.enabled", type: "bool" },
+  { id: "browser.search.separatePrivateDefault.featureGate", type: "bool" },
   { id: "browser.urlbar.suggest.trending", type: "bool" },
   { id: "browser.urlbar.trending.featureGate", type: "bool" },
   { id: "browser.urlbar.recentsearches.featureGate", type: "bool" },
   { id: "browser.urlbar.suggest.recentsearches", type: "bool" },
   { id: "browser.urlbar.scotchBonnet.enableOverride", type: "bool" },
+  {
+    id: "browser.urlbar.resultMenu.keyboardAccessible",
+    type: "bool",
+    inverted: true,
+  },
 
   // Suggest Section.
   { id: "browser.urlbar.suggest.bookmark", type: "bool" },
@@ -55,6 +63,8 @@ Preferences.addAll([
   { id: "browser.urlbar.quicksuggest.enabled", type: "bool" },
   { id: "browser.urlbar.suggest.quicksuggest.all", type: "bool" },
   { id: "browser.urlbar.suggest.quicksuggest.sponsored", type: "bool" },
+  { id: "browser.urlbar.temporal.featureGate", type: "bool" },
+  { id: "browser.urlbar.suggest.temporal.seasonal", type: "bool" },
   { id: "browser.urlbar.quicksuggest.online.enabled", type: "bool" },
 ]);
 
@@ -187,6 +197,11 @@ Preferences.addSetting({
 });
 
 Preferences.addSetting({
+  id: "skipResultMenuOnTab",
+  pref: "browser.urlbar.resultMenu.keyboardAccessible",
+});
+
+Preferences.addSetting({
   id: "searchShowSearchTermCheckbox",
   pref: "browser.urlbar.showSearchTerms.enabled",
   deps: ["scotchBonnetEnabled", "showSearchTermsFeatureGate"],
@@ -214,12 +229,12 @@ Preferences.addSetting({
 
 Preferences.addSetting({
   id: "separatePrivateDefaultUI",
-  pref: "browser.search.separatePrivateDefault.ui.enabled",
+  pref: "browser.search.separatePrivateDefault.featureGate",
 });
 
 Preferences.addSetting({
   id: "browserSeparateDefaultEngine",
-  pref: "browser.search.separatePrivateDefault",
+  pref: "browser.search.separatePrivateDefault.enabled",
   deps: ["separatePrivateDefaultUI"],
   visible: ({ separatePrivateDefaultUI }) => {
     return separatePrivateDefaultUI.value;
@@ -569,6 +584,28 @@ Preferences.addSetting({
 });
 
 Preferences.addSetting({
+  id: "temporalFeatureGate",
+  pref: "browser.urlbar.temporal.featureGate",
+});
+
+Preferences.addSetting({
+  id: "temporalSeasonalSuggestions",
+  pref: "browser.urlbar.suggest.temporal.seasonal",
+  deps: [
+    "firefoxSuggestAll",
+    "temporalFeatureGate",
+    "quickSuggestEnabledPref",
+    "quickSuggestSettingsUiPref",
+    "nimbusListener",
+  ],
+  visible: deps =>
+    deps.temporalFeatureGate.value && determineSuggestionSettingsVisibility(),
+  disabled: deps => {
+    return !deps.firefoxSuggestAll.value;
+  },
+});
+
+Preferences.addSetting({
   id: "firefoxSuggestOnlineEnabledToggle",
   pref: "browser.urlbar.quicksuggest.online.enabled",
   deps: [
@@ -715,6 +752,9 @@ function EngineListItemSetting(settingId, engine) {
 
 Preferences.addSetting({
   id: "addEngineButton",
+  visible() {
+    return Services.policies.isAllowed("installSearchEngine");
+  },
   onUserClick() {
     window.gSubDialog.open(
       "chrome://browser/content/search/addEngine.xhtml",
@@ -780,18 +820,34 @@ Preferences.addSetting(
     static id = "engineList";
 
     /**
-     * @type {?Map<Values<typeof lazy.UrlbarUtils.RESULT_SOURCE>, string[]>}
+     * @type {?Map<Values<typeof UrlbarShared.RESULT_SOURCE>, string[]>}
      *   This maps local shortcut sources to their l10n names. The first item
      *   in the string array is the display name for the local source.
      *   All items in the string should be used for displaying as aliases.
      */
     #localShortcutL10nNames = null;
 
+    /**
+     * @type {Set<string>}
+     *   List of names of search engines that are disabled by enterprise policies.
+     */
+    #enterpriseDisabledEngineNames = null;
+
     setup() {
       Services.obs.addObserver(
         this.emitChange,
         "browser-search-engine-modified"
       );
+
+      if (Services.policies?.status == Ci.nsIEnterprisePolicies.ACTIVE) {
+        let activePolicies = Services.policies.getActivePolicies();
+        if (activePolicies.SearchEngines?.Remove) {
+          this.#enterpriseDisabledEngineNames = new Set(
+            activePolicies.SearchEngines?.Remove
+          );
+        }
+      }
+
       return () =>
         Services.obs.removeObserver(
           this.emitChange,
@@ -809,8 +865,8 @@ Preferences.addSetting(
       this.#localShortcutL10nNames = new Map();
 
       let getIDs = (suffix = "") =>
-        lazy.UrlbarUtils.LOCAL_SEARCH_MODES.map(mode => {
-          let sourceName = lazy.UrlbarUtils.getResultSourceName(mode.source);
+        lazy.UrlbarShared.LOCAL_SEARCH_MODES.map(mode => {
+          let sourceName = lazy.UrlbarShared.getResultSourceName(mode.source);
           return { id: `urlbar-search-mode-${sourceName}${suffix}` };
         });
 
@@ -824,7 +880,7 @@ Preferences.addSetting(
         let localizedNames = await document.l10n.formatValues(localizedIDs);
         let englishNames = await englishSearchStrings.formatValues(englishIDs);
 
-        lazy.UrlbarUtils.LOCAL_SEARCH_MODES.forEach(({ source }, index) => {
+        lazy.UrlbarShared.LOCAL_SEARCH_MODES.forEach(({ source }, index) => {
           let localizedName = localizedNames[index];
           let englishName = englishNames[index];
 
@@ -854,7 +910,7 @@ Preferences.addSetting(
     handleDeletionOptions(engine) {
       /** @type {SettingControlConfig} */
       let deletionOptions;
-      if (engine.isConfigEngine) {
+      if (engine instanceof lazy.ConfigSearchEngine) {
         let toggleId = `toggleEngine-${engine.id}`;
         maybeMakeSetting(ToggleSetting(toggleId, engine));
 
@@ -919,6 +975,12 @@ Preferences.addSetting(
       /** @type {SettingControlConfig[]} */
       let configs = [];
       for (let engine of await lazy.SearchService.getEngines()) {
+        // If this engine has been excluded by enterprise policies, then don't
+        // display it.
+        if (this.#enterpriseDisabledEngineNames?.has(engine.name)) {
+          continue;
+        }
+
         let settingId = `engineList-${engine.id}`;
         let editId = `editEngine-${engine.id}`;
         let outlinkId = `outlink-${engine.id}`;
@@ -926,6 +988,7 @@ Preferences.addSetting(
         maybeMakeSetting(EngineListItemSetting(settingId, engine));
         maybeMakeSetting({
           id: editId,
+          deps: [settingId],
           disabled: () => engine.hidden,
           onUserClick() {
             window.gSubDialog.open(
@@ -1000,7 +1063,7 @@ Preferences.addSetting(
 
       /** @type {SettingControlConfig[]} */
       let configs = [];
-      for (let searchMode of lazy.UrlbarUtils.LOCAL_SEARCH_MODES) {
+      for (let searchMode of lazy.UrlbarShared.LOCAL_SEARCH_MODES) {
         let id = `searchmode-${searchMode.telemetryLabel}`;
         maybeMakeSetting({ id });
 
@@ -1041,7 +1104,11 @@ Preferences.addSetting(
       if (!draggedEngine) {
         return;
       }
-      await lazy.SearchService.moveEngine(draggedEngine, insertAt);
+      await lazy.SearchService.moveEngine(
+        draggedEngine,
+        insertAt,
+        this.#enterpriseDisabledEngineNames
+      );
     }
     async getControlConfig() {
       /** @type {Partial<SettingControlConfig>} */
@@ -1107,10 +1174,23 @@ SettingGroupManager.registerGroups({
       },
       {
         id: "engineList",
+        l10nId: "search-engine-list",
         control: "moz-box-group",
         controlAttrs: {
           type: "reorderable-list",
         },
+      },
+    ],
+  },
+  addressBarNavigation: {
+    inProgress: true,
+    l10nId: "addressbar-navigation-group",
+    subcategory: "addressBarNavigation",
+    headingLevel: 2,
+    items: [
+      {
+        id: "skipResultMenuOnTab",
+        l10nId: "addressbar-skip-result-menu-on-tab",
       },
     ],
   },
@@ -1160,9 +1240,7 @@ SettingGroupManager.registerGroups({
         l10nId: "addressbar-header-1",
         supportPage: "firefox-suggest",
         control: "moz-fieldset",
-        controlAttrs: {
-          headinglevel: 2,
-        },
+        headingLevel: 2,
         items: [
           {
             id: "historySuggestion",
@@ -1211,15 +1289,17 @@ SettingGroupManager.registerGroups({
                 supportPage: "firefox-suggest",
                 subcategory: "w_what-is-firefox-suggest",
               },
+              {
+                id: "temporalSeasonalSuggestions",
+                l10nId: "addressbar-locbar-suggest-temporal-seasonal-option",
+              },
             ],
           },
           {
             id: "dismissedSuggestionsDescription",
             l10nId: "addressbar-dismissed-suggestions-label-2",
             control: "moz-fieldset",
-            controlAttrs: {
-              headinglevel: 3,
-            },
+            headingLevel: 3,
             items: [
               {
                 id: "restoreDismissedSuggestions",

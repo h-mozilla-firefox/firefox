@@ -6,6 +6,9 @@ package mozilla.appservices.logins
 
 import androidx.test.core.app.ApplicationProvider
 import mozilla.appservices.RustComponentsInitializer
+import mozilla.appservices.db_crypto.KeyManager
+import mozilla.appservices.db_crypto.createKey
+import mozilla.appservices.db_crypto.createStaticKeyManager
 import mozilla.appservices.syncmanager.SyncManager
 import mozilla.telemetry.glean.testing.GleanTestRule
 import org.junit.Assert.assertEquals
@@ -93,6 +96,44 @@ class DatabaseLoginsStorageTest {
         assertThrows(LoginsApiException.NoSuchRecord::class.java) { store.touch("abcdabcdabcd") }
 
         finishAndClose(store)
+    }
+
+    @Test
+    fun testAddMany() {
+        val store = getTestStore()
+        val loginsToAdd = listOf(
+            LoginEntry(
+                origin = "https://www.example.org",
+                httpRealm = "",
+                formActionOrigin = "https://www.example.org/login",
+                usernameField = "users_name",
+                passwordField = "users_password",
+                password = "MyVeryCoolPassword",
+                username = "Foobar2001",
+            ),
+            LoginEntry(
+                origin = "https://www.example.org",
+                httpRealm = "",
+                formActionOrigin = "https://www.example.org/login",
+                usernameField = "users_name",
+                passwordField = "users_password",
+                password = "MyVeryCoolPassword",
+                username = "Foobar2002",
+            ),
+            LoginEntry(
+                origin = "https://www.example.org",
+                httpRealm = "",
+                formActionOrigin = "https://www.example.org/login",
+                usernameField = "users_name",
+                passwordField = "users_password",
+                password = "MyVeryCoolPassword",
+                username = "Foobar2003",
+            ),
+        )
+
+        assertEquals(store.list().size, 2)
+        store.addMany(loginsToAdd)
+        assertEquals(store.list().size, 5)
     }
 
     @Test

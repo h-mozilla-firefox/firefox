@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 const LoginInfo = new Components.Constructor(
@@ -27,14 +28,34 @@ ChromeUtils.defineLazyGetter(lazy, "PasswordRulesManager", () => {
 });
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  ChromeMigrationUtils: "resource:///modules/ChromeMigrationUtils.sys.mjs",
+  AutocompleteRemoveRecord:
+    "resource://gre/modules/AutocompleteRemoveRecord.sys.mjs",
+  ChromeMigrationUtils:
+    "moz-src:///browser/components/migration/ChromeMigrationUtils.sys.mjs",
   FirefoxRelay: "resource://gre/modules/FirefoxRelay.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
-  MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
+  MigrationUtils:
+    "moz-src:///browser/components/migration/MigrationUtils.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   WebAuthnFeature: "resource://gre/modules/WebAuthnFeature.sys.mjs",
   PasswordGenerator: "resource://gre/modules/shared/PasswordGenerator.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+});
+
+ChromeUtils.defineLazyGetter(lazy, "SmartFormFillAutocomplete", () => {
+  if (AppConstants.MOZ_BUILD_APP != "browser") {
+    return undefined;
+  }
+
+  try {
+    return ChromeUtils.importESModule(
+      // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
+      "moz-src:///browser/components/aiwindow/ui/modules/SmartFormFillAutocomplete.sys.mjs"
+    ).SmartFormFillAutocomplete;
+  } catch (error) {
+    console.error(`Unable to load SmartFormFillAutocomplete.sys.mjs: ${error}`);
+  }
+  return undefined;
 });
 
 XPCOMUtils.defineLazyServiceGetter(
@@ -115,15 +136,26 @@ let gGeneratedPasswordObserver = {
       const updatedLogin = subject.GetElementAt(1);
 
       if (originalLogin && !originalLogin.username && updatedLogin?.username) {
-        const generatedPassword = gGeneratedPasswordsByPrincipalOrigin.get(
-          originalLogin.origin
-        );
+        // The cache key is a principal origin which may include ^userContextId
+        // when using containers or when in private mode, while the stored login
+        // uses the base origin.
+        let cacheKey;
+        let generatedPassword;
+        const guid = originalLogin.QueryInterface(Ci.nsILoginMetaInfo).guid;
+        for (const [key, pw] of gGeneratedPasswordsByPrincipalOrigin) {
+          if (pw.storageGUID === guid) {
+            cacheKey = key;
+            generatedPassword = pw;
+            break;
+          }
+        }
 
         if (
+          generatedPassword &&
           originalLogin.password == generatedPassword.value &&
           updatedLogin.password == generatedPassword.value
         ) {
-          gGeneratedPasswordsByPrincipalOrigin.delete(originalLogin.origin);
+          gGeneratedPasswordsByPrincipalOrigin.delete(cacheKey);
         }
       }
     }
@@ -160,12 +192,16 @@ Services.ppmm.addMessageListener("PasswordManager:findRecipes", message => {
  * Lazily create a Map of origins to array of browsers with importable logins.
  *
  * @param {origin} formOrigin
+ * @param {nsILoginInfo[]} existingLogins Logins already saved for the origin.
+ *   When any exist, importing is not suggested.
  * @returns {object?} containing array of migration browsers and experiment state.
  */
-async function getImportableLogins(formOrigin) {
+async function getImportableLogins(formOrigin, existingLogins) {
   // Include the experiment state for data and UI decisions; otherwise skip
-  // importing if not supported or disabled.
+  // importing if not supported or disabled. Only suggest importing when there
+  // are no existing Firefox logins saved for the origin.
   const state =
+    !existingLogins?.length &&
     lazy.LoginHelper.suggestImportCount > 0 &&
     lazy.LoginHelper.showAutoCompleteImport;
   return state
@@ -279,13 +315,30 @@ export class LoginManagerParent extends JSWindowActorParent {
       "scheme",
       "timePasswordChanged",
     ];
-    return lazy.LoginHelper.dedupeLogins(
+    const deduped = lazy.LoginHelper.dedupeLogins(
       logins,
       ["username", "password"],
       resolveBy,
       formOrigin,
       formActionOrigin
     );
+
+    // Sort so logins whose origin scheme matches the form origin come first,
+    // regardless of the order returned by the storage backend.
+    if (formOrigin) {
+      try {
+        const formScheme = new URL(formOrigin).protocol;
+        deduped.sort(
+          (a, b) =>
+            (a.origin.startsWith(formScheme) ? 0 : 1) -
+            (b.origin.startsWith(formScheme) ? 0 : 1)
+        );
+      } catch {
+        // Ignore invalid formOrigin.
+      }
+    }
+
+    return deduped;
   }
 
   async receiveMessage(msg) {
@@ -345,11 +398,6 @@ export class LoginManagerParent extends JSWindowActorParent {
         return this.doAutocompleteSearch(this.origin, data);
       }
 
-      case "PasswordManager:removeLogin": {
-        await this.#onRemoveLogin(data.login);
-        break;
-      }
-
       // Used by tests to detect that a form-fill has occurred. This redirects
       // to the top-level browsing context.
       case "PasswordManager:formProcessed": {
@@ -378,7 +426,9 @@ export class LoginManagerParent extends JSWindowActorParent {
     lazy.log("#onPasswordEditedOrGenerated: Received PasswordManager.");
     if (gListenerForTests) {
       lazy.log("#onPasswordEditedOrGenerated: Calling gListenerForTests.");
-      gListenerForTests("PasswordEditedOrGenerated", {});
+      gListenerForTests("PasswordEditedOrGenerated", {
+        browsingContext: this.browsingContext,
+      });
     }
     let browser = this.getRootBrowser();
     this._onPasswordEditedOrGenerated(browser, this.origin, data);
@@ -388,26 +438,26 @@ export class LoginManagerParent extends JSWindowActorParent {
     lazy.log("#onIgnorePasswordEdit: Received PasswordManager.");
     if (gListenerForTests) {
       lazy.log("#onIgnorePasswordEdit: Calling gListenerForTests.");
-      gListenerForTests("PasswordIgnoreEdit", {});
+      gListenerForTests("PasswordIgnoreEdit", {
+        browsingContext: this.browsingContext,
+      });
     }
   }
 
   #onShowDoorhanger(data) {
     const browser = this.getRootBrowser();
+    // Read before awaiting: the actor may be destroyed by the time the doorhanger resolves.
+    const browsingContext = this.browsingContext;
     const submitPromise = this.showDoorhanger(browser, this.origin, data);
     if (gListenerForTests) {
       submitPromise.then(() => {
         gListenerForTests("ShowDoorhanger", {
+          browsingContext,
           origin: this.origin,
           data,
         });
       });
     }
-  }
-
-  async #onRemoveLogin(login) {
-    login = lazy.LoginHelper.vanillaObjectToLogin(login);
-    Services.logins.removeLoginAsync(login);
   }
 
   #onOpenImportableLearnMore() {
@@ -461,11 +511,12 @@ export class LoginManagerParent extends JSWindowActorParent {
     }
   }
 
-  #onOpenPreferences(hostname, entryPoint) {
+  #onOpenPreferences(hostname, entryPoint, loginGuid) {
     const window = this.getRootBrowser().documentGlobal;
     lazy.LoginHelper.openPasswordManager(window, {
       filterString: hostname,
       entryPoint,
+      loginGuid,
     });
   }
 
@@ -670,7 +721,7 @@ export class LoginManagerParent extends JSWindowActorParent {
     // doesn't support structured cloning.
     let jsLogins = lazy.LoginHelper.loginsToVanillaObjects(logins);
     return {
-      importable: await getImportableLogins(formOrigin),
+      importable: await getImportableLogins(formOrigin, logins),
       logins: jsLogins,
       recipes,
     };
@@ -684,6 +735,7 @@ export class LoginManagerParent extends JSWindowActorParent {
       previousResult,
       forcePasswordGeneration,
       hasBeenTypePassword,
+      inputType,
       isProbablyANewPasswordField,
       scenarioName,
       inputMaxLength,
@@ -796,6 +848,18 @@ export class LoginManagerParent extends JSWindowActorParent {
         }))
       );
     }
+
+    const browsingContext = this.getBrowsingContextToUse();
+    if (lazy.SmartFormFillAutocomplete && browsingContext) {
+      autocompleteItems.push(
+        ...(await (lazy.SmartFormFillAutocomplete.autocompleteItemsAsync({
+          browsingContext,
+          searchString,
+          inputType,
+        }) ?? []))
+      );
+    }
+
     // This check is only used to init webauthn in tests, which causes
     // intermittent like Bug 1890419.
     if (LoginManagerParent._webAuthnAutoComplete) {
@@ -812,7 +876,7 @@ export class LoginManagerParent extends JSWindowActorParent {
 
     return {
       generatedPassword,
-      importable: await getImportableLogins(formOrigin),
+      importable: await getImportableLogins(formOrigin, logins),
       autocompleteItems,
       logins: jsLogins,
       willAutoSaveGeneratedPassword,
@@ -1020,6 +1084,10 @@ export class LoginManagerParent extends JSWindowActorParent {
     // we don't auto-save logins on form submit
     let notifySaved = false;
 
+    // Resolve the browser to anchor the doorhanger on before any async storage
+    // call.
+    const promptBrowser = lazy.LoginHelper.getBrowserForPrompt(browser);
+
     if (autoFilledLoginGuid) {
       let loginsForGuid = await Services.logins.searchLoginsAsync({
         guid: autoFilledLoginGuid,
@@ -1080,7 +1148,6 @@ export class LoginManagerParent extends JSWindowActorParent {
       existingLogin = this.#findSameLogin(logins, formLogin);
     }
 
-    const promptBrowser = lazy.LoginHelper.getBrowserForPrompt(browser);
     const prompter = this._getPrompter(browser);
 
     if (!canMatchExistingLogin) {
@@ -1211,6 +1278,13 @@ export class LoginManagerParent extends JSWindowActorParent {
       return;
     }
 
+    // Stop-gap until bug 2055772 (a systemic AbortController-based solution):
+    // use a local counter to serialize subsequent calls so that only the most
+    // recent edit updates the doorhanger. Every keystroke triggers its own
+    // async run and these can finish out of order.
+    this._editSeq = (this._editSeq ?? 0) + 1;
+    const seq = this._editSeq;
+
     let framePrincipalOrigin =
       browsingContext.currentWindowGlobal.documentPrincipal.origin;
 
@@ -1252,6 +1326,11 @@ export class LoginManagerParent extends JSWindowActorParent {
 
     let generatedPW =
       gGeneratedPasswordsByPrincipalOrigin.get(framePrincipalOrigin);
+
+    if (triggeredByFillingGenerated && !generatedPW) {
+      // The cache entry has already been cleared before, so nothing to auto-save.
+      shouldAutoSaveLogin = false;
+    }
 
     // Below here we have one login per hostPort + action + username with the
     // matching scheme being preferred.
@@ -1407,6 +1486,13 @@ export class LoginManagerParent extends JSWindowActorParent {
       lazy.log("Not auto-saving this login.");
     }
 
+    if (seq !== this._editSeq) {
+      lazy.log(
+        "A newer password edit superseded this one; skipping doorhanger."
+      );
+      return;
+    }
+
     const prompter = this._getPrompter(browser);
     const promptBrowser = lazy.LoginHelper.getBrowserForPrompt(browser);
 
@@ -1510,16 +1596,120 @@ export class LoginManagerParent extends JSWindowActorParent {
     // Logins do not show previews
   }
 
-  async onAutoCompleteEntrySelected(message, data) {
+  // The dropdown is torn down when the reauthentication or confirmation prompt
+  // takes focus, so bring it back once the flow is over.
+  #reopenAutocompletePopup() {
+    if (!this.manager || this.manager.isClosed) {
+      return;
+    }
+    this.sendAsyncMessage("PasswordManager:repopulateAutocompletePopup");
+  }
+
+  /**
+   * Resolve a guid the dropdown sent us against the logins this origin is
+   * actually allowed to see. The guid reaches us through the row's
+   * `fillMessageData`, which is authored in the content process, so it must
+   * only ever select from a set the parent computed itself.
+   *
+   * @param {origin} origin The document origin, from the parent-side principal.
+   * @param {string} guid The guid of the row the user chose to remove.
+   * @returns {nsILoginInfo?} The stored login, or null when the guid names one
+   *   this origin was never offered.
+   */
+  async #findRemovableLogin(origin, guid) {
+    if (!origin || !guid) {
+      return null;
+    }
+
+    const [login] = await Services.logins.searchLoginsAsync({ guid });
+    if (!login) {
+      return null;
+    }
+
+    const options = {
+      schemeUpgrades: lazy.LoginHelper.schemeUpgrades,
+      acceptDifferentSubdomains:
+        lazy.LoginHelper.includeOtherSubdomainsInLookup,
+    };
+    if (lazy.LoginHelper.relatedRealmsEnabled) {
+      options.acceptRelatedRealms = true;
+      options.relatedRealms =
+        await lazy.LoginRelatedRealmsParent.findRelatedRealms(origin);
+    }
+    return lazy.LoginHelper.isOriginMatching(login.origin, origin, options)
+      ? login
+      : null;
+  }
+
+  async #confirmLoginRemoval(loginGuid, flowId) {
+    const browser = this.getRootBrowser();
+    const chromeWindow = this.browsingContext.topChromeWindow;
+
+    // Read before awaiting: the prompts below take focus and the actor may be
+    // destroyed by the time they resolve.
+    const origin = this.origin;
+    const osAuth = await lazy.AutocompleteRemoveRecord.passwordOSAuthStrings();
+    const { isAuthorized } = await lazy.LoginHelper.requestReauth(
+      browser,
+      null,
+      osAuth.message,
+      osAuth.caption,
+      "delete_autocomplete"
+    );
+
+    if (!isAuthorized || !chromeWindow) {
+      return;
+    }
+
+    const confirmed = await lazy.AutocompleteRemoveRecord.confirmRemoval(
+      chromeWindow,
+      "password",
+      flowId
+    );
+    if (!confirmed) {
+      return;
+    }
+
+    // The login may have been removed elsewhere while the prompts were up, and
+    // an unknown guid is also how a forged message is turned away.
+    const login = await this.#findRemovableLogin(origin, loginGuid);
+    if (login) {
+      await Services.logins.removeLoginAsync(login);
+    }
+  }
+
+  async onAutoCompleteEntrySelected(message, data, { flowId } = {}) {
     switch (message) {
       // Called when clicking the open preference entry in the autocomplete
       case "PasswordManager:OpenPreferences": {
-        this.#onOpenPreferences(data.hostname, data.entryPoint);
+        this.#onOpenPreferences(data.hostname, data.entryPoint, data.loginGuid);
+        break;
+      }
+
+      case "PasswordManager:DeleteLogin": {
+        try {
+          await this.#confirmLoginRemoval(data?.loginGuid, flowId);
+        } catch (ex) {
+          lazy.log("Password removal flow failed:", ex);
+        } finally {
+          this.#reopenAutocompletePopup();
+        }
         break;
       }
 
       case "PasswordManager:OpenImportableLearnMore": {
         this.#onOpenImportableLearnMore();
+        break;
+      }
+
+      case "PasswordManager:OpenInsecureFieldWarningLearnMore": {
+        const window = this.getRootBrowser().documentGlobal;
+        const baseURL = Services.urlFormatter.formatURLPref(
+          "app.support.baseURL"
+        );
+        window.openTrustedLinkIn(baseURL + "insecure-password", "tab", {
+          relatedToCurrent: true,
+        });
         break;
       }
 

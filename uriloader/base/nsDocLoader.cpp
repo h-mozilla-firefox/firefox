@@ -28,7 +28,9 @@
 #include "nsIWeakReferenceUtils.h"
 #include "nsQueryObject.h"
 
+#include "nsGlobalWindowOuter.h"
 #include "nsPIDOMWindow.h"
+#include "nsPIDOMWindowInlines.h"
 
 #include "nsIStringBundle.h"
 
@@ -114,7 +116,7 @@ nsresult nsDocLoader::SetDocLoaderParent(nsDocLoader* aParent) {
 }
 
 nsresult nsDocLoader::Init() {
-  RefPtr<net::nsLoadGroup> loadGroup = new net::nsLoadGroup();
+  RefPtr loadGroup = MakeRefPtr<net::nsLoadGroup>();
   nsresult rv = loadGroup->Init();
   if (NS_FAILED(rv)) return rv;
 
@@ -130,7 +132,7 @@ nsresult nsDocLoader::Init() {
 
 nsresult nsDocLoader::InitWithBrowsingContext(
     BrowsingContext* aBrowsingContext) {
-  RefPtr<net::nsLoadGroup> loadGroup = new net::nsLoadGroup();
+  RefPtr loadGroup = MakeRefPtr<net::nsLoadGroup>();
   if (!aBrowsingContext->GetRequestContextId()) {
     return NS_ERROR_NOT_AVAILABLE;
   }
@@ -1286,7 +1288,7 @@ NS_IMETHODIMP nsDocLoader::OnStatus(nsIRequest* aRequest, nsresult aStatus,
     // already done.
     if (info) {
       if (!info->mLastStatus) {
-        info->mLastStatus = MakeUnique<nsStatusInfo>(aRequest);
+        info->mLastStatus = std::make_unique<nsStatusInfo>(aRequest);
       } else {
         // We're going to move it to the front of the list, so remove
         // it from wherever it is now.

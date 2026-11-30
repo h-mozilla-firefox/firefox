@@ -508,7 +508,7 @@ nsParser::Parse(nsIURI* aURL) {
 
   MOZ_ASSERT(!mParserContext, "We expect mParserContext to be null.");
 
-  mParserContext = MakeUnique<CParserContext>(aURL, mCommand);
+  mParserContext = std::make_unique<CParserContext>(aURL, mCommand);
 
   return NS_OK;
 }
@@ -546,7 +546,7 @@ nsresult nsParser::Parse(const nsAString& aSourceBuffer, bool aLastCall) {
   if (!mParserContext) {
     // Only make a new context if we don't have one.
     mParserContext =
-        MakeUnique<CParserContext>(mUnusedInput, mCommand, aLastCall);
+        std::make_unique<CParserContext>(mUnusedInput, mCommand, aLastCall);
 
     mUnusedInput.Truncate();
   } else if (aLastCall) {
@@ -1041,6 +1041,13 @@ nsresult nsParser::OnStopRequest(nsIRequest* request, nsresult status) {
   nsresult rv = NS_OK;
 
   mStreamStatus = status;
+
+  // If the load was aborted (because we were removed from the DOM tree for
+  // instance) we should abort the parser and terminate early. Resuming the
+  // parse may trigger synchronous script execution here.
+  if (status == NS_BINDING_ABORTED) {
+    return Terminate();
+  }
 
   // If there are scripts executing, this is probably due to a synchronous
   // XMLHttpRequest, see bug 460706 and 1938290.

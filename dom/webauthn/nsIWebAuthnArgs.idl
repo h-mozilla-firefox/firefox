@@ -11,6 +11,10 @@ interface nsIWebAuthnRegisterArgs : nsISupports {
     // TODO(Bug 1820035) The origin is only used for prompt callbacks. Refactor and remove.
     readonly attribute AString origin;
 
+    readonly attribute AUTF8String topOrigin;
+
+    readonly attribute boolean isCrossOrigin;
+
     readonly attribute Array<octet> challenge;
 
     readonly attribute ACString clientDataJSON;
@@ -76,6 +80,10 @@ interface nsIWebAuthnSignArgs : nsISupports {
     // TODO(Bug 1820035) The origin is only used for prompt callbacks. Refactor and remove.
     readonly attribute AString origin;
 
+    readonly attribute AUTF8String topOrigin;
+
+    readonly attribute boolean isCrossOrigin;
+
     // The spec only asks for the ID field of a PublicKeyCredentialRpEntity here
     readonly attribute AString rpId;
 
@@ -121,4 +129,10 @@ interface nsIWebAuthnSignArgs : nsISupports {
     readonly attribute boolean conditionallyMediated;
 
     readonly attribute boolean privateBrowsing;
+
+    // Returns a copy of this nsIWebAuthnSignArgs identical to the original
+    // except that the allow list is replaced with the single given credential
+    // id. Used when promoting a conditional get via autofill credential
+    // selection.
+    nsIWebAuthnSignArgs cloneWithSelectedCredential(in Array<octet> aCredentialId);
 };

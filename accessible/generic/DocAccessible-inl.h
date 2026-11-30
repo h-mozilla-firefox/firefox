@@ -7,10 +7,11 @@
 
 #include "DocAccessible.h"
 #include "LocalAccessible-inl.h"
-#include "nsAccessibilityService.h"
 #include "NotificationController.h"
 #include "States.h"
 #include "mozilla/dom/DocumentInlines.h"
+#include "nsAccUtils.h"
+#include "nsAccessibilityService.h"
 
 #ifdef A11Y_LOG
 #  include "Logging.h"
@@ -21,13 +22,8 @@ namespace a11y {
 
 inline LocalAccessible* DocAccessible::AccessibleOrTrueContainer(
     nsINode* aNode, bool aNoContainerIfPruned) const {
-  // HTML comboboxes have no-content list accessible as an intermediate
-  // containing all options.
   LocalAccessible* container =
       GetAccessibleOrContainer(aNode, aNoContainerIfPruned);
-  if (container && container->IsHTMLCombobox()) {
-    return container->LocalFirstChild();
-  }
   return container;
 }
 
@@ -70,9 +66,10 @@ inline void DocAccessible::UpdateText(nsIContent* aTextNode) {
   MOZ_ASSERT(aTextNode->IsText());
 
   // Ignore the notification if initial tree construction hasn't been done yet.
-  if (mNotificationController && HasLoadState(eTreeConstructed)) {
-    mNotificationController->ScheduleTextUpdate(aTextNode);
+  if (!mNotificationController || !HasLoadState(eTreeConstructed)) {
+    return;
   }
+  mNotificationController->ScheduleTextUpdate(aTextNode);
 }
 
 inline void DocAccessible::NotifyOfLoad(uint32_t aLoadEventType) {
@@ -90,10 +87,17 @@ inline void DocAccessible::NotifyOfLoad(uint32_t aLoadEventType) {
 
 inline void DocAccessible::MaybeNotifyOfValueChange(
     LocalAccessible* aAccessible) {
-  if (aAccessible->IsCombobox() || aAccessible->IsPassword() ||
-      aAccessible->Role() == roles::ENTRY ||
-      aAccessible->Role() == roles::SPINBUTTON) {
-    FireDelayedEvent(nsIAccessibleEvent::EVENT_TEXT_VALUE_CHANGE, aAccessible);
+  // aAccessible might not itself fire value change events; e.g. it could be an
+  // intervening generic between a text leaf and an ancestor combobox. Walk up
+  // while an ancestor's value might depend on aAccessible.
+  for (LocalAccessible* acc = aAccessible; acc; acc = acc->LocalParent()) {
+    if (nsAccUtils::ShouldFireValueChangeForDescendantChanges(acc)) {
+      FireDelayedEvent(nsIAccessibleEvent::EVENT_TEXT_VALUE_CHANGE, acc);
+      return;
+    }
+    if (!acc->HasValueDependent()) {
+      return;
+    }
   }
 }
 

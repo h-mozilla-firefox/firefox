@@ -4,14 +4,15 @@
 
 #include "gfxGradientCache.h"
 
-#include "MainThreadUtils.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/StaticMutex.h"
-#include "nsTArray.h"
-#include "PLDHashTable.h"
-#include "nsExpirationTracker.h"
-#include "nsClassHashtable.h"
 #include <time.h>
+
+#include "MainThreadUtils.h"
+#include "PLDHashTable.h"
+#include "mozilla/StaticMutex.h"
+#include "mozilla/gfx/2D.h"
+#include "nsClassHashtable.h"
+#include "nsExpirationTracker.h"
+#include "nsTArray.h"
 
 namespace mozilla {
 namespace gfx {
@@ -157,7 +158,8 @@ class GradientCache final
         return nullptr;
       }
 
-      auto data = MakeUnique<GradientCacheData>(stops, GradientCacheKey(&aKey));
+      auto data =
+          std::make_unique<GradientCacheData>(stops, GradientCacheKey(&aKey));
       nsresult rv = sInstance->AddObjectLocked(data.get(), lock);
       if (NS_FAILED(rv)) {
         // We are OOM, and we cannot track this object. We don't want to store

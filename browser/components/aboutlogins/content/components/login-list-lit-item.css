@@ -24,6 +24,7 @@
 .list-item.keyboard-selected {
   border-inline-start-color: var(--border-color);
   background-color: var(--button-background-color-hover);
+  color: var(--button-text-color-hover);
 }
 
 .list-item.selected {
@@ -75,7 +76,7 @@
   fill-opacity: 0.75;
 
   :host([notificationIcon="breached"]) & {
-    fill: var(--red-60);
+    fill: var(--icon-color-critical);
     fill-opacity: 1;
   }
 }

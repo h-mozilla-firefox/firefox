@@ -69,6 +69,8 @@ const modifiedStyleSheets = new WeakMap();
  */
 class StyleSheetsManager extends EventEmitter {
   #abortController;
+  // Map<resourceId, Promise<string>>
+  #initialExternalStyleSheetTextMap = new Map();
   // Map<resourceId, AbortController>
   #mqlChangeAbortControllerMap = new Map();
   #styleSheetCount = 0;
@@ -398,6 +400,10 @@ class StyleSheetsManager extends EventEmitter {
    * @returns {string}
    */
   async getText(resourceId) {
+    if (!this.#styleSheetMap.has(resourceId)) {
+      return "";
+    }
+
     const styleSheet = this.#styleSheetMap.get(resourceId);
 
     const modifiedText = modifiedStyleSheets.get(styleSheet);
@@ -408,7 +414,29 @@ class StyleSheetsManager extends EventEmitter {
       return modifiedText;
     }
 
-    return getStyleSheetText(styleSheet);
+    if (
+      styleSheet.href &&
+      this.#initialExternalStyleSheetTextMap.has(resourceId)
+    ) {
+      return this.#initialExternalStyleSheetTextMap.get(resourceId);
+    }
+
+    const getTextPromise = getStyleSheetText(styleSheet);
+    // If this is an external stylesheet, cache the promise that gets its text so we
+    // avoid having (potentially a lot of) concurrent network requests that would cause
+    // a spike in memory usage (see Bug 2034445)
+    if (
+      styleSheet.href &&
+      !this.#initialExternalStyleSheetTextMap.has(resourceId)
+    ) {
+      this.#initialExternalStyleSheetTextMap.set(resourceId, getTextPromise);
+      // Remove the promise from the Map if it rejects
+      getTextPromise.catch(() => {
+        this.#initialExternalStyleSheetTextMap.delete(resourceId);
+      });
+    }
+
+    return getTextPromise;
   }
 
   /**
@@ -457,7 +485,7 @@ class StyleSheetsManager extends EventEmitter {
     if (kind !== UPDATE_PRESERVING_RULES) {
       ({ atRules, ruleCount } =
         this.getStyleSheetRuleCountAndAtRules(styleSheet));
-      this.#notifyPropertyChanged(resourceId, "ruleCount", ruleCount);
+      this.#notifyPropertyChanged(resourceId, "ruleCount", ruleCount, cause);
     }
 
     if (transition) {
@@ -898,12 +926,14 @@ class StyleSheetsManager extends EventEmitter {
    *        The property that was changed
    * @param {string} value
    *        The value of the property
+   * @param {cause} value
+   *        The panel which initiated the change notification. This is optional.
    */
-  #notifyPropertyChanged(resourceId, property, value) {
+  #notifyPropertyChanged(resourceId, property, value, cause = "") {
     this.#onStyleSheetUpdated({
       resourceId,
       updateKind: "property-change",
-      updates: { resourceUpdates: { [property]: value } },
+      updates: { resourceUpdates: { [property]: value, event: { cause } } },
     });
   }
 
@@ -1011,6 +1041,9 @@ class StyleSheetsManager extends EventEmitter {
     if (this.#mqlChangeAbortControllerMap.has(existingResourceId)) {
       this.#mqlChangeAbortControllerMap.get(existingResourceId).abort();
       this.#mqlChangeAbortControllerMap.delete(existingResourceId);
+    }
+    if (this.#initialExternalStyleSheetTextMap.has(existingResourceId)) {
+      this.#initialExternalStyleSheetTextMap.delete(existingResourceId);
     }
 
     for (const onDestroyed of this.#watchListeners.onDestroyed) {

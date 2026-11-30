@@ -13,8 +13,7 @@ NS_IMPL_NS_NEW_HTML_ELEMENT(BR)
 
 namespace mozilla::dom {
 
-HTMLBRElement::HTMLBRElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+HTMLBRElement::HTMLBRElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : nsGenericHTMLElement(std::move(aNodeInfo)) {}
 
 HTMLBRElement::~HTMLBRElement() = default;
@@ -69,8 +68,7 @@ void HTMLBRElement::MapAttributesIntoRule(MappedDeclarationsBuilder& aBuilder) {
   nsGenericHTMLElement::MapCommonAttributesInto(aBuilder);
 }
 
-NS_IMETHODIMP_(bool)
-HTMLBRElement::IsAttributeMapped(const nsAtom* aAttribute) const {
+bool HTMLBRElement::IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const {
   static const MappedAttributeEntry attributes[] = {{nsGkAtoms::clear},
                                                     {nullptr}};
 

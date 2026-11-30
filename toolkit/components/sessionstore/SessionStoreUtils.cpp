@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include "FrameMetrics.h"
 #include "js/Array.h"  // JS::GetArrayLength, JS::IsArrayObject
 #include "js/JSON.h"
 #include "js/Object.h"
@@ -218,11 +219,11 @@ void SessionStoreUtils::RestoreScrollPosition(
   if (nsCOMPtr<Document> doc = aWindow.GetExtantDoc()) {
     if (nsPresContext* presContext = doc->GetPresContext()) {
       if (presContext->IsRootContentDocumentCrossProcess()) {
-        // Use eMainThread so this takes precedence over session history
+        // Use MainThread so this takes precedence over session history
         // (ScrollFrameHelper::ScrollToRestoredPosition()).
         presContext->PresShell()->ScrollToVisual(
             CSSPoint::ToAppUnits(CSSPoint(pos_X, pos_Y)),
-            layers::FrameMetrics::eMainThread, ScrollMode::Instant);
+            layers::ScrollOffsetUpdateType::MainThread, ScrollMode::Instant);
       }
     }
   }
@@ -471,7 +472,7 @@ static uint32_t SizeOfFormEntry(const FormEntryValue& aValue) {
         }
       };
 
-      auto ceTuple = aValue.get_CustomElementTuple();
+      const auto& ceTuple = aValue.get_CustomElementTuple();
       size += customElementTupleSize(ceTuple.value());
       size += customElementTupleSize(ceTuple.state());
       break;
@@ -764,7 +765,7 @@ void SessionStoreUtils::CollectFromTextAreaElement(Document& aDocument,
                                                    ArgsT&&... args) {
   RefPtr<ContentList> textlist =
       NS_GetContentList(&aDocument, kNameSpaceID_XHTML, u"textarea"_ns);
-  uint32_t length = textlist->Length(true);
+  uint32_t length = textlist->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(textlist->Item(i), "null item in node list!");
 
@@ -802,7 +803,7 @@ void SessionStoreUtils::CollectFromInputElement(Document& aDocument,
                                                 ArgsT&&... args) {
   RefPtr<ContentList> inputlist =
       NS_GetContentList(&aDocument, kNameSpaceID_XHTML, u"input"_ns);
-  uint32_t length = inputlist->Length(true);
+  uint32_t length = inputlist->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(inputlist->Item(i), "null item in node list!");
     if (const auto* formControl =
@@ -874,7 +875,7 @@ void SessionStoreUtils::CollectFromSelectElement(Document& aDocument,
                                                  ArgsT&&... args) {
   RefPtr<ContentList> selectlist =
       NS_GetContentList(&aDocument, kNameSpaceID_XHTML, u"select"_ns);
-  uint32_t length = selectlist->Length(true);
+  uint32_t length = selectlist->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(selectlist->Item(i), "null item in node list!");
     RefPtr<HTMLSelectElement> select =
@@ -937,7 +938,7 @@ template <typename... ArgsT>
 void SessionStoreUtils::CollectFromFormAssociatedCustomElement(
     Document& aDocument, uint16_t& aGeneratedCount, ArgsT&&... args) {
   RefPtr<ContentList> faceList = GetFormAssociatedCustomElements(&aDocument);
-  uint32_t length = faceList->Length(true);
+  uint32_t length = faceList->Length();
   for (uint32_t i = 0; i < length; ++i) {
     MOZ_ASSERT(faceList->Item(i), "null item in node list!");
     RefPtr<Element> element = faceList->Item(i);

@@ -31,9 +31,12 @@
     --toolbarbutton-padding-inner: var(--toolbarbutton-padding-inner-compact);
     --bookmark-block-padding: 1px;
   }
+  &:where([mini-window]) {
+    --toolbarbutton-padding-inner: var(--toolbarbutton-padding-inner-compact);
+    --toolbarbutton-padding-outer: 3px;
+  }
 
   /* Smart window properties */
-  --smartwindow-ai-toggle-padding: 4px;
   --smartwindow-ask-btn-gradient: linear-gradient(
     117deg,
     rgba(50, 27, 253, 0.3) -17.87%,
@@ -44,10 +47,7 @@
   --smartwindow-ask-btn-bg-opened: transparent;
   --smartwindow-ask-btn-bg-opened-dark: #321342; /* color of the chrome to simulate a transparent background - needed due to gradient borders */
   --smartwindow-ask-btn-bg-opened-hover: var(--color-violet-20);
-  --smartwindow-ask-btn-bg-opened-hover-dark: linear-gradient(
-    color-mix(in srgb, var(--smartwindow-ask-btn-bg-opened-dark) 85%, white),
-    color-mix(in srgb, var(--smartwindow-ask-btn-bg-opened-dark) 85%, white)
-  );
+  --smartwindow-ask-btn-bg-opened-hover-dark: image(color-mix(in srgb, var(--smartwindow-ask-btn-bg-opened-dark) 85%, white));
   --smartwindow-ask-btn-text-color: light-dark(var(--color-violet-80), var(--color-white));
   --smartwindow-ask-btn-text-color-opened: light-dark(var(--color-violet-80), var(--color-violet-10));
   --smartwindow-ask-btn-border-color: light-dark(var(--color-white), transparent);
@@ -61,7 +61,7 @@
   --smartwindow-ask-btn-text-color-hover: var(--smartwindow-ask-btn-text-color);
   --smartwindow-ask-btn-bg-hover: transparent;
   --smartwindow-ask-btn-text-color-opened-hover: var(--smartwindow-ask-btn-text-color-opened);
-  --smartwindow-ask-btn-bg-opened-image: linear-gradient(var(--smartwindow-ask-btn-bg-opened), var(--smartwindow-ask-btn-bg-opened));
+  --smartwindow-ask-btn-bg-opened-image: image(var(--smartwindow-ask-btn-bg-opened));
   --smartwindow-ask-btn-bg-opened-hover-image: none;
   --smartwindow-ask-btn-bg-image-opened-active: var(--smartwindow-ask-btn-gradient);
   --smartwindow-ask-btn-text-color-opened-active: var(--smartwindow-ask-btn-text-color);
@@ -69,11 +69,11 @@
   --smartwindow-ask-btn-text-color-active: var(--smartwindow-ask-btn-text-color-opened);
   --smartwindow-ask-btn-icon-height: var(--size-item-small);
   --smartwindow-ask-btn-icon-width: var(--size-item-small);
-  /* could instead use --size-item-small (OS-specific 6, 7, or 8) */
-  --smartwindow-ask-btn-inner-padding-inline: 8px;
+  --smartwindow-ask-btn-inner-padding-inline: var(--space-small);
 
-  --smartwindow-ask-btn-inline-start-padding: 4px;
-  --smartwindow-ask-btn-text-icon-gap: 6px;
+  --smartwindow-ask-btn-inline-start-padding: var(--space-xsmall);
+  --smartwindow-ask-btn-text-icon-gap: var(--space-small);
+
   --smartwindow-toggle-shadow-color: light-dark(
     color-mix(in srgb, var(--color-violet-60) 20%, transparent),
     color-mix(in srgb, var(--color-violet-40) 20%, transparent)
@@ -81,8 +81,7 @@
 
   @media (prefers-color-scheme: dark) {
     --smartwindow-ask-btn-gradient: linear-gradient(83deg, #5119dc 0.73%, var(--color-violet-30) 98.05%);
-    --smartwindow-ask-btn-bg-opened-image:
-      linear-gradient(var(--smartwindow-ask-btn-bg-opened-dark), var(--smartwindow-ask-btn-bg-opened-dark)), var(--smartwindow-ask-btn-gradient);
+    --smartwindow-ask-btn-bg-opened-image: image(var(--smartwindow-ask-btn-bg-opened-dark)), var(--smartwindow-ask-btn-gradient);
     --smartwindow-ask-btn-bg-opened-hover-image: var(--smartwindow-ask-btn-bg-opened-hover-dark), var(--smartwindow-ask-btn-gradient);
     --smartwindow-ask-btn-bg-opened-clip: padding-box, border-box;
   }
@@ -131,8 +130,12 @@
 /* Primary toolbar buttons */
 
 .toolbarbutton-1 {
-  :root:not([customizing]) &[disabled] {
+  &[disabled] {
     opacity: var(--toolbarbutton-opacity-disabled);
+
+    :root[customizing] & {
+      opacity: 1;
+    }
   }
 
   /* Special-case the overflow and the hamburger button so they show up disabled
@@ -143,7 +146,7 @@
 
   > .toolbarbutton-icon,
   > .toolbarbutton-badge-stack > .toolbarbutton-icon {
-    width: 16px;
+    width: var(--icon-size-small);
   }
 }
 
@@ -176,7 +179,40 @@
   }
 }
 
+/* A mini window is narrow enough that the navigation buttons have to go
+   before the address bar does. The rest of its chrome is hidden in
+   browser-shared.css. */
+:root[mini-window] {
+  /* Cropped mini window's dont have any business navigating - they are meant
+     to be ephemeral states of the tab. */
+  &[cropped-mini-window] {
+    #back-button,
+    #forward-button {
+      display: none;
+    }
+  }
+
+  @media (width < 400px) {
+    #back-button,
+    #forward-button,
+    #stop-reload-button {
+      display: none;
+    }
+  }
+}
+
+#mini-window-audio-button {
+  display: none;
+
+  :root[mini-window] &:is([soundplaying], [muted]) {
+    display: revert;
+  }
+}
+
 toolbar .toolbarbutton-1 {
+  /* horizontal padding + actual icon width */
+  --toolbarbutton-icon-size: calc(2 * var(--toolbarbutton-padding-inner) + 16px);
+
   appearance: none;
   margin: 0;
   padding: 0 var(--toolbarbutton-padding-outer);
@@ -204,9 +240,8 @@ toolbar .toolbarbutton-1 {
   }
 
   > .toolbarbutton-icon {
-    /* horizontal padding + actual icon width */
-    width: calc(2 * var(--toolbarbutton-padding-inner) + 16px);
-    height: calc(2 * var(--toolbarbutton-padding-inner) + 16px);
+    width: var(--toolbarbutton-icon-size);
+    height: var(--toolbarbutton-icon-size);
   }
 
   > .toolbarbutton-text {
@@ -223,7 +258,22 @@ toolbar .toolbarbutton-1 {
     }
   }
 
+  &[disabled] {
+    > :is(.toolbarbutton-icon, .toolbarbutton-text, .toolbarbutton-badge-stack) {
+      background-color: var(--toolbarbutton-background-color-disabled);
+    }
+  }
+
+  :root:not([customizing]) &[disabled] > :is(.toolbarbutton-icon, .toolbarbutton-text, .toolbarbutton-badge-stack),
+  &:is(#nav-bar-overflow-button, #PanelUI-menu-button)[disabled] > :is(.toolbarbutton-icon, .toolbarbutton-text, .toolbarbutton-badge-stack) {
+    outline-color: var(--toolbarbutton-outline-color-disabled);
+  }
+
   &:not([disabled]) {
+    > :is(.toolbarbutton-icon, .toolbarbutton-text, .toolbarbutton-badge-stack) {
+      background-color: var(--toolbarbutton-background-color);
+    }
+
     &:hover > :is(.toolbarbutton-icon, .toolbarbutton-text, .toolbarbutton-badge-stack) {
       background-color: var(--toolbarbutton-background-color-hover);
       color: inherit;
@@ -256,11 +306,11 @@ toolbar .toolbarbutton-1 {
 
 #PanelUI-menu-button {
   /* Adds padding to end of toolbar while making that space click the first button */
-  padding-inline-end: var(--toolbar-padding-inline);
+  padding-inline-end: var(--toolbar-end-edge-padding, var(--toolbar-padding-inline));
 }
 
 toolbar .toolbaritem-combined-buttons {
-  margin-inline: 2px;
+  margin-inline: var(--space-xxsmall);
 
   > .toolbarbutton-1 {
     padding-inline: 0;
@@ -268,16 +318,18 @@ toolbar .toolbaritem-combined-buttons {
 
   > .toolbarbutton-combined-buttons-dropmarker > .toolbarbutton-icon {
     /* same height as regular buttons, but narrower, and for a 12x12 image */
-    padding-inline: 2px;
-    padding-block: calc(var(--toolbarbutton-padding-inner) + (16px - 12px) / 2);
-    width: calc(2 * 2px + 12px);
+    --toolbarbutton-icon-dimension: var(--icon-size-xsmall);
+
+    padding-inline: var(--space-xxsmall);
+    padding-block: calc(var(--toolbarbutton-padding-inner) + (16px - var(--toolbarbutton-icon-dimension)) / 2);
+    width: calc(2 * var(--space-xxsmall) + var(--toolbarbutton-icon-dimension));
   }
 }
 
 .toolbaritem-combined-buttons {
   > separator {
     width: 0;
-    height: 16px;
+    height: var(--icon-size-small);
     pointer-events: none;
 
     /* place the border on a pseudo-element so that
@@ -288,10 +340,13 @@ toolbar .toolbaritem-combined-buttons {
     }
 
     toolbar & {
+      /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
       color: light-dark(color-mix(in srgb, currentColor 20%, transparent), color-mix(in srgb, currentColor 30%, transparent));
     }
   }
 
+  /* Small subtree */
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/no-has-selector */
   > separator:has(+ toolbarbutton:not([disabled]):hover),
   > toolbarbutton:not([disabled]):hover + separator {
     opacity: 0;
@@ -336,18 +391,25 @@ toolbar .toolbaritem-combined-buttons {
   }
 
   > .toolbarbutton-animatable-box {
+    --animatable-image-frame-dimension: 16px; /* Size of each frame within the SVG sprite chevron-animation.svg */
+
     visibility: hidden;
-    top: calc(50% - 8px); /* Vertically center the 16px tall animatable image */
-    width: 16px; /* Width of each frame within the SVG sprite */
-    height: 16px; /* Height of each frame within the SVG sprite */
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
+    top: calc(50% - calc(var(--animatable-image-frame-dimension) / 2));
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
+    width: var(--animatable-image-frame-dimension);
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
+    height: var(--animatable-image-frame-dimension);
     -moz-context-properties: fill, stroke;
     fill: var(--toolbarbutton-icon-fill);
     stroke: var(--toolbarbutton-icon-fill-attention);
 
     > .toolbarbutton-animatable-image {
       background-image: url("chrome://browser/skin/chevron-animation.svg");
+      /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
       width: 848px;
-      height: 16px;
+      /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
+      height: var(--animatable-image-frame-dimension);
       transform: translateX(0);
     }
   }
@@ -380,7 +442,7 @@ toolbar .toolbaritem-combined-buttons {
   }
 }
 
-/* Combined Stop and Reload button with animation */
+/* Combined Stop and Reload button */
 
 #reload-button:not([displaystop]) + #stop-button,
 #reload-button[displaystop] {
@@ -391,129 +453,33 @@ toolbar .toolbaritem-combined-buttons {
    to prevent users from accidentally clicking it. We don't however need
    to show this disabled state, as the flicker that it generates is short
    enough to be visible but not long enough to explain anything to users. */
-#reload-button[disabled]:not(:-moz-window-inactive) > .toolbarbutton-icon {
-  opacity: 1 !important;
-}
+#reload-button[disabled]:not(:-moz-window-inactive) {
+  opacity: 1;
 
-@keyframes stop-to-reload {
-  /* pause on the first frame (step 0) for 6 frames of time */
-  from {
-    /* 0 */
-    transform: translateX(0);
-  }
-  /* resume at 7/35 and animate across the next 14 frames */
-  17.14% {
-    animation-timing-function: steps(14);
-    transform: translateX(calc(0 * -20px));
-  }
-  /* pause on the last frame for the remainder of the duration */
-  54.29% {
-    transform: translateX(calc(14 * -20px));
-  }
-  to {
-    /* end state for animation: */
-    transform: translateX(calc(var(--anim-frames) * -20px));
-  }
-}
+  @media (forced-colors) {
+    color: inherit;
+    fill: var(--toolbarbutton-icon-fill);
 
-@keyframes reload-to-stop {
-  /* pause on the first frame (step 0) for 6 frames of time */
-  from {
-    /* 0 */
-    transform: translateX(0);
-    animation-timing-function: steps(12);
-  }
-  /* pause at 13/15 for 3 frames */
-  86.67% {
-    transform: translateX(calc(var(--anim-frames) * -20px));
-  }
-  to {
-    /* end state for animation: */
-    transform: translateX(calc(var(--anim-frames) * -20px));
-  }
-}
+    > .toolbarbutton-icon {
+      outline-color: var(--toolbarbutton-outline-color);
+    }
 
-:is(#reload-button, #stop-button) > .toolbarbutton-animatable-box {
-  top: calc(50% - 10px); /* Vertically center the 20px tall animatable image */
-  width: 20px; /* Width of each frame within the SVG sprite */
-  height: 20px; /* Height of each frame within the SVG sprite */
-
-  /* The animations for the reload-button and stop-button are disabled
-     outside of the nav-bar due to bug 1382894. */
-  :not(#nav-bar-customization-target) > #stop-reload-button > & {
-    display: none;
-  }
-}
-
-#stop-reload-button[animate] {
-  > #reload-button > .toolbarbutton-icon,
-  > #reload-button[displaystop] + #stop-button > .toolbarbutton-icon {
-    fill: transparent;
+    &:hover {
+      fill: var(--toolbarbutton-icon-fill-hover);
+    }
   }
 
-  > #reload-button,
-  > #stop-button {
-    position: relative;
+  &:hover > .toolbarbutton-icon {
+    background-color: var(--toolbarbutton-background-color-hover);
   }
-
-  > #reload-button > .toolbarbutton-animatable-box > .toolbarbutton-animatable-image {
-    background-image: url("chrome://browser/skin/stop-to-reload.svg");
-    /* transition from stop icon to reload icon
-       pause at frame 0 for 6 ticks,
-       pause at frame 15 for 16 ticks
-       total 35 steps */
-    --anim-frames: 14;
-    --anim-steps: calc(var(--anim-frames) + 21); /* Add steps for doing the pause at the start and end */
-    width: calc(20px * (var(--anim-frames) + 1));
-    height: 20px;
-
-    /* initial state for animation */
-    transform: translateX(0);
-  }
-
-  > #reload-button:not([displaystop]) > .toolbarbutton-animatable-box > .toolbarbutton-animatable-image {
-    animation-name: stop-to-reload;
-  }
-
-  > #reload-button[displaystop] + #stop-button > .toolbarbutton-animatable-box > .toolbarbutton-animatable-image {
-    background-image: url("chrome://browser/skin/reload-to-stop.svg");
-    /* transition from reload icon to stop icon
-       pause at end for 3 frames of time
-       pause at ...
-       total 15 steps */
-    --anim-frames: 12;
-    --anim-steps: calc(var(--anim-frames) + 3); /* Add steps for doing the pause at the start and end */
-    width: calc(20px * (var(--anim-frames) + 1));
-    height: 20px;
-
-    /* initial state for animation */
-    transform: translateX(0);
-
-    animation-name: reload-to-stop;
-    animation-duration: calc(var(--anim-steps) * 16.667ms);
-  }
-}
-
-#reload-button:not([displaystop]) > .toolbarbutton-animatable-box > .toolbarbutton-animatable-image {
-  animation-duration: calc(var(--anim-steps) * 16.667ms);
-}
-
-#reload-button > .toolbarbutton-animatable-box > .toolbarbutton-animatable-image {
-  transform: translateX(-700px);
-}
-
-#reload-button[displaystop] + #stop-button > .toolbarbutton-animatable-box > .toolbarbutton-animatable-image {
-  animation-timing-function: steps(15);
-  animation-duration: 0.25s;
-  transform: translateX(-300px);
 }
 
 /* Bookmark buttons */
 
 #personal-toolbar-empty-description,
 toolbarbutton.bookmark-item:not(.subviewbutton) {
-  margin: 2px;
-  padding: var(--bookmark-block-padding) 4px;
+  margin: var(--space-xxsmall);
+  padding: var(--bookmark-block-padding) var(--space-xsmall);
 }
 
 #PersonalToolbar {
@@ -527,7 +493,7 @@ toolbarbutton.bookmark-item:not(.subviewbutton) {
   }
 
   .toolbarbutton-1 {
-    margin-block: 2px;
+    margin-block: var(--space-xxsmall);
 
     /* Allow icons to grow with the toolbar to match bookmark item heights
      *
@@ -575,8 +541,8 @@ toolbarbutton.bookmark-item:not(.subviewbutton) {
 }
 
 .bookmark-item > .toolbarbutton-icon {
-  width: 16px;
-  height: 16px;
+  width: var(--icon-size-small);
+  height: var(--icon-size-small);
 
   #PlacesToolbarItems > & {
     margin-inline-end: 0;
@@ -585,9 +551,6 @@ toolbarbutton.bookmark-item:not(.subviewbutton) {
 
 /* This rule applies to bookmark menu items too */
 .bookmark-item > label {
-  /* Ensure we use the direction of the bookmarks label instead of the
-     browser locale. */
-  unicode-bidi: plaintext;
   /* Preserve whitespace in bookmark names. */
   white-space: pre;
 }
@@ -623,7 +586,7 @@ toolbar:not(#TabsToolbar) > #personal-bookmarks {
 
 /* Force the display of the label for bookmarks */
 .bookmark-item > .toolbarbutton-text {
-  display: flex !important;
+  display: block !important;
 }
 
 #PlacesToolbar,
@@ -643,7 +606,7 @@ toolbar:not(#TabsToolbar) > #personal-bookmarks {
 #PersonalToolbar #aboutwelcome-button > .toolbarbutton-icon,
 #PersonalToolbar #fxms-bmb-button > .toolbarbutton-icon,
 #OtherBookmarks.bookmark-item[container] > .toolbarbutton-icon {
-  margin-inline-end: 4px;
+  margin-inline-end: var(--space-xsmall);
 }
 
 /* The wrapper selector hides the item in the customize palette, where each
@@ -661,7 +624,7 @@ toolbarseparator {
   #PlacesToolbarItems > & {
     /* Make separators wider so they're easier to drag. Make them also a bit
      * smaller visually on the vertical axis */
-    padding: 4px;
+    padding: var(--space-xsmall);
   }
 }
 
@@ -674,6 +637,7 @@ toolbarseparator {
     margin-top: -1px !important;
 
     :root[uidensity="touch"] & {
+      /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
       margin-top: -4px !important;
     }
   }
@@ -681,19 +645,22 @@ toolbarseparator {
   /* Remove a pixel of margin on the end so that the badge doesn't
    * overflow the toolbar and push the button into the overflow menu. */
   :root[uidensity="compact"] & {
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
     margin-inline-end: -7px !important;
   }
 
   /* Alternative style for .toolbarbutton-badge used by CFR notifications */
   &.feature-callout {
-    width: 14px;
-    height: 14px;
+    width: var(--toolbarbutton-badge-size);
+    height: var(--toolbarbutton-badge-size);
     min-width: auto;
     box-shadow: none;
     border: none;
     padding: 0;
     display: block;
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
     margin: -7px 0 0 !important;
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
     margin-inline-end: -6px !important;
     background: url(chrome://global/skin/icons/badge-blue.svg);
   }
@@ -704,14 +671,17 @@ toolbarseparator {
 toolbarpaletteitem[place="toolbar"][id^="wrapper-customizableui-special-spring"],
 toolbarspring {
   flex: 1;
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
   min-width: 28px;
+  /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
   max-width: 112px;
 
   #nav-bar &:where(:not(#vertical-spacer)) {
+    /* stylelint-disable-next-line stylelint-plugin-mozilla/use-design-tokens */
     flex: 80 80;
     /* Ensure flexible spacers don't shrink to nothing so they can be
      * manipulated in customize mode. */
-    min-width: 10px;
+    min-width: var(--size-item-xsmall);
   }
 }
 
@@ -735,6 +705,7 @@ toolbar[keyNav]:not([collapsed], [customizing]) toolbartabstop,
   &:not(:is([overflowedItem="true"], [cui-areatype="panel"])) {
     > .toolbarbutton-icon {
       width: calc(2 * var(--toolbarbutton-padding-inner) + var(--size-image-small));
+      max-width: var(--size-image-large);
       padding-block: 0;
     }
 
@@ -745,8 +716,9 @@ toolbar[keyNav]:not([collapsed], [customizing]) toolbartabstop,
 
   toolbarpaletteitem[place="palette"] > & > .toolbarbutton-icon,
   toolbarpaletteitem[place="palette"] > & > .toolbarbutton-badge-stack > .toolbarbutton-icon {
-    min-height: 16px;
-    max-height: 16px;
+    min-height: var(--icon-size-small);
+    max-height: var(--icon-size-small);
+    max-width: var(--size-image-small);
   }
 }
 
@@ -754,7 +726,6 @@ toolbar[keyNav]:not([collapsed], [customizing]) toolbartabstop,
 #smartwindow-ask-button {
   align-items: center;
   padding-inline-start: var(--smartwindow-ask-btn-inline-start-padding);
-  padding-inline-end: var(--toolbar-padding-inline);
 }
 
 #smartwindow-ask-button-inner {
@@ -775,7 +746,7 @@ toolbar[keyNav]:not([collapsed], [customizing]) toolbartabstop,
   --toolbarbutton-background-color-hover: transparent;
   --toolbarbutton-background-color-active: transparent;
   --toolbarbutton-border-radius: 0;
-  --toolbarbutton-padding-outer: var(--space-small);
+  --toolbarbutton-padding-outer: var(--toolbarbutton-padding-inner);
 
   #smartwindow-ask-button:hover > & {
     color: var(--smartwindow-ask-btn-text-color-hover);
@@ -852,6 +823,29 @@ toolbar[keyNav]:not([collapsed], [customizing]) toolbartabstop,
     > .toolbarbutton-text {
       outline: none;
     }
+  }
+}
+
+/* Smart Window auto tab grouping button */
+#smartwindow-group-tabs-button {
+  align-items: center;
+  -moz-user-focus: normal;
+  align-self: center;
+
+  &:focus-visible {
+    outline: var(--focus-outline);
+
+    > .toolbarbutton-icon {
+      outline: none;
+    }
+  }
+
+  & > .toolbarbutton-icon {
+    -moz-context-properties: fill, fill-opacity;
+  }
+
+  &[aria-expanded="true"] > .toolbarbutton-icon {
+    background-color: var(--toolbarbutton-background-color-active);
   }
 }
 

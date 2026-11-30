@@ -5,15 +5,16 @@
 #ifndef mozilla_net_HttpBaseChannel_h
 #define mozilla_net_HttpBaseChannel_h
 
+#include <mozilla/Maybe.h>
+
 #include <utility>
 
 #include "OpaqueResponseUtils.h"
 #include "mozilla/AtomicBitfields.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/CompactPair.h"
-#include "mozilla/dom/DOMTypes.h"
 #include "mozilla/DataMutex.h"
-#include <mozilla/Maybe.h>
+#include "mozilla/dom/DOMTypes.h"
 #include "mozilla/net/DNS.h"
 #include "mozilla/net/NeckoChannelParams.h"
 #include "mozilla/net/NeckoCommon.h"
@@ -58,6 +59,7 @@ namespace mozilla {
 namespace dom {
 class PerformanceStorage;
 class ContentParent;
+enum class NoCorsMediaRequestState : uint8_t;
 }  // namespace dom
 
 class LogCollector;
@@ -161,6 +163,10 @@ class HttpBaseChannel : public nsHashPropertyBag,
   NS_IMETHOD GetBlockAuthPrompt(bool* aValue) override;
   NS_IMETHOD SetBlockAuthPrompt(bool aValue) override;
   NS_IMETHOD GetCanceled(bool* aCanceled) override;
+  NS_IMETHOD GetParentProcessChannelHandle(
+      mozilla::dom::ParentProcessChannelHandle** aValue) override;
+  NS_IMETHOD SetParentProcessChannelHandle(
+      mozilla::dom::ParentProcessChannelHandle* aValue) override;
 
   // nsIEncodedChannel
   NS_IMETHOD GetApplyConversion(bool* value) override;
@@ -248,8 +254,6 @@ class HttpBaseChannel : public nsHashPropertyBag,
   NS_IMETHOD SetDocumentURI(nsIURI* aDocumentURI) override;
   NS_IMETHOD GetRequestVersion(uint32_t* major, uint32_t* minor) override;
   NS_IMETHOD GetResponseVersion(uint32_t* major, uint32_t* minor) override;
-  NS_IMETHOD SetCookieHeaders(
-      const nsTArray<nsCString>& aCookieHeaders) override;
   NS_IMETHOD GetThirdPartyFlags(uint32_t* aForce) override;
   NS_IMETHOD SetThirdPartyFlags(uint32_t aForce) override;
   NS_IMETHOD GetForceAllowThirdPartyCookie(bool* aForce) override;
@@ -283,12 +287,10 @@ class HttpBaseChannel : public nsHashPropertyBag,
   NS_IMETHOD GetEffectiveTRRMode(
       nsIRequest::TRRMode* aEffectiveTRRMode) override;
   NS_IMETHOD GetTrrSkipReason(nsITRRSkipReason::value* aTrrSkipReason) override;
-  NS_IMETHOD GetIsLoadedBySocketProcess(bool* aResult) override;
   NS_IMETHOD GetIsOCSP(bool* value) override;
   NS_IMETHOD SetIsOCSP(bool value) override;
   NS_IMETHOD GetTlsFlags(uint32_t* aTlsFlags) override;
   NS_IMETHOD SetTlsFlags(uint32_t aTlsFlags) override;
-  NS_IMETHOD GetApiRedirectToURI(nsIURI** aApiRedirectToURI) override;
   [[nodiscard]] virtual nsresult AddSecurityMessage(
       const nsAString& aMessageTag, const nsAString& aMessageCategory);
   NS_IMETHOD TakeAllSecurityMessages(
@@ -500,6 +502,11 @@ class HttpBaseChannel : public nsHashPropertyBag,
 
   bool IsDeliveringAltData() const { return LoadDeliveringAltData(); }
 
+  // The principal, and its origin, used to bind alternative (bytecode) cache
+  // data to the principal that produced it.
+  nsIPrincipal* GetAltDataBindingPrincipal();
+  nsresult GetAltDataBindingOrigin(nsACString& aOrigin);
+
   static void PropagateReferenceIfNeeded(nsIURI* aURI,
                                          nsCOMPtr<nsIURI>& aRedirectURI);
 
@@ -526,8 +533,15 @@ class HttpBaseChannel : public nsHashPropertyBag,
                                    int64_t aContentLength = -1,
                                    bool aSetContentLengthHeader = false);
 
-  void SetUploadStreamHasHeaders(bool hasHeaders) {
-    StoreUploadStreamHasHeaders(hasHeaders);
+  void SetUploadStreamIsStreaming(bool aIsStreaming) {
+    StoreUploadStreamIsStreaming(aIsStreaming);
+  }
+  bool UploadStreamIsStreaming() const { return LoadUploadStreamIsStreaming(); }
+
+  // Transfers ownership of the upload stream to the caller, leaving the
+  // request method and headers untouched.
+  already_AddRefed<nsIInputStream> TakeUploadStream() {
+    return mUploadStream.forget();
   }
 
   virtual nsresult SetReferrerHeader(const nsACString& aReferrer,
@@ -565,7 +579,7 @@ class HttpBaseChannel : public nsHashPropertyBag,
     Maybe<dom::TimedChannelInfo> timedChannelInfo;
     nsCOMPtr<nsIInputStream> uploadStream;
     uint64_t uploadStreamLength = 0;
-    bool uploadStreamHasHeaders = false;
+    bool uploadStreamIsStreaming = false;
     Maybe<nsCString> contentType;
     Maybe<nsCString> contentLength;
 
@@ -616,6 +630,12 @@ class HttpBaseChannel : public nsHashPropertyBag,
   }
 
  protected:
+  nsCString GetSecPurpose() const {
+    nsCString secPurpose;
+    (void)mRequestHead.GetHeader(nsHttp::Sec_Purpose, secPurpose);
+    return secPurpose;
+  }
+
   nsresult GetTopWindowURI(nsIURI* aURIBeingLoaded, nsIURI** aTopWindowURI);
 
   // Handle notifying listener, removing from loadgroup if request failed.
@@ -629,6 +649,9 @@ class HttpBaseChannel : public nsHashPropertyBag,
   virtual void DoAsyncAbort(nsresult aStatus) = 0;
 
   void MaybeReportTimingData();
+  // Reports timing data for this channel if aNewChannel, the target of a
+  // redirect, will not report it itself (e.g. moz-extension: channels).
+  void MaybeReportTimingDataForRedirect(nsISupports* aNewChannel);
   nsIURI* GetReferringPage();
   nsPIDOMWindowInner* GetInnerDOMWindow();
 
@@ -683,6 +706,11 @@ class HttpBaseChannel : public nsHashPropertyBag,
 
   bool IsBrowsingContextDiscarded() const;
 
+  // Sets cookies on the cookie service using consumer-provided Set-Cookie
+  // header values, but using this channel's other information (URI,
+  // prompters, date headers etc).
+  nsresult SetCookieHeaders(const nsTArray<nsCString>& aCookieHeaders);
+
   nsresult ProcessCrossOriginEmbedderPolicyHeader();
 
   nsresult ProcessCrossOriginResourcePolicyHeader();
@@ -705,12 +733,18 @@ class HttpBaseChannel : public nsHashPropertyBag,
   OpaqueResponse PerformOpaqueResponseSafelistCheckAfterSniff(
       const nsACString& aContentType, bool aNoSniff);
 
+  dom::NoCorsMediaRequestState NoCorsMediaRequestState();
+  void RecordSubsequentNoCorsRequestState();
+
   bool NeedOpaqueResponseAllowedCheckAfterSniff() const;
   void BlockOpaqueResponseAfterSniff(
       const nsAString& aReason,
       const OpaqueResponseBlockedTelemetryReason aTelemetryReason);
   void AllowOpaqueResponseAfterSniff();
   void SetChannelBlockedByOpaqueResponse();
+  // Called when ORB allows a response after its asynchronous validation.
+  // Subclasses that retained state pending the validation can release it here.
+  virtual void OnOpaqueResponseAllowed() {}
   bool Http3Allowed() const;
 
   virtual void ExplicitSetUploadStreamLength(uint64_t aContentLength,
@@ -745,6 +779,8 @@ class HttpBaseChannel : public nsHashPropertyBag,
   nsCOMPtr<nsIEventTarget> mCurrentThread;
 
   RefPtr<OpaqueResponseBlocker> mORB;
+
+  RefPtr<mozilla::dom::ParentProcessChannelHandle> mParentProcessChannelHandle;
 
  private:
   // Proxy release all members above on main thread.
@@ -908,7 +944,6 @@ class HttpBaseChannel : public nsHashPropertyBag,
     (uint32_t, ResponseHeadersModified, 1),
     (uint32_t, AllowSTS, 1),
     (uint32_t, ThirdPartyFlags, 3),
-    (uint32_t, UploadStreamHasHeaders, 1),
     (uint32_t, ChannelIsForDownload, 1),
     (uint32_t, TracingEnabled, 1),
     (uint32_t, ReportTiming, 1),
@@ -928,6 +963,12 @@ class HttpBaseChannel : public nsHashPropertyBag,
     (uint32_t, ResponseTimeoutEnabled, 1),
     // A flag that should be false only if a cross-domain redirect occurred
     (uint32_t, AllRedirectsSameOrigin, 1),
+
+    // Like AllRedirectsSameOrigin, but internal redirects (e.g. a service
+    // worker substituting a response from a different URL) do not count as
+    // cross-origin. Used for canvas/CSS/media tainting, which must only treat a
+    // real cross-origin *network* redirect as a trust-boundary crossing.
+    (uint32_t, AllRedirectsSameOriginIgnoringInternal, 1),
 
     // Is 1 if no redirects have occured or if all redirects
     // pass the Resource Timing timing-allow-check
@@ -981,17 +1022,17 @@ class HttpBaseChannel : public nsHashPropertyBag,
     // retry requests without proxies.
     (uint32_t, BypassProxy, 1),
 
-    // Indicate whether the response of this channel is coming from
-    // socket process.
-    (uint32_t, LoadedBySocketProcess, 1),
-
     // Indicates whether the user-agent header has been modifed since the channel
     // was created.
     (uint32_t, IsUserAgentHeaderModified, 1),
 
     // Indicates whether the user-agent header is outdated and can not be used as
     // a user agent value.
-    (uint32_t, IsUserAgentHeaderOutdated, 1)
+    (uint32_t, IsUserAgentHeaderOutdated, 1),
+
+    // True if the upload stream is from a JS ReadableStream and must not be
+    // normalized, buffered, or cloned.
+    (uint32_t, UploadStreamIsStreaming, 1)
   ))
   // clang-format on
 
@@ -1194,7 +1235,7 @@ nsresult HttpAsyncAborter<T>::AsyncCall(void (T::*funcPtr)(),
 
   RefPtr<nsRunnableMethod<T>> event =
       NewRunnableMethod("net::HttpAsyncAborter::AsyncCall", mThis, funcPtr);
-  rv = NS_DispatchToCurrentThread(event);
+  rv = DispatchToCurrent(event);
   if (NS_SUCCEEDED(rv) && retval) {
     *retval = event;
   }

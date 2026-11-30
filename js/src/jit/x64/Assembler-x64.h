@@ -178,6 +178,10 @@ static constexpr Register RegExpSearcherRegExpReg = CallTempReg1;
 static constexpr Register RegExpSearcherStringReg = CallTempReg2;
 static constexpr Register RegExpSearcherLastIndexReg = CallTempReg3;
 
+// Register used by the bailout tail and bailout stubs during stack
+// reconstruction.
+static constexpr Register BailoutStubHandlerReg = CallTempReg0;
+
 class ABIArgGenerator : public ABIArgGeneratorShared {
 #if defined(XP_WIN)
   unsigned regIndex_;
@@ -218,7 +222,7 @@ static constexpr Register ABINonArgReturnVolatileReg = r10;
 static constexpr Register InstanceReg = r14;
 static constexpr Register HeapReg = r15;
 
-// Registers used for asm.js/wasm table calls. These registers must be disjoint
+// Registers used for wasm table calls. These registers must be disjoint
 // from the ABI argument registers, InstanceReg and each other.
 static constexpr Register WasmTableCallScratchReg0 = ABINonArgReg0;
 static constexpr Register WasmTableCallScratchReg1 = ABINonArgReg1;
@@ -693,6 +697,21 @@ class Assembler : public AssemblerX86Shared {
   }
   void andq(Imm32 imm, Register dest) {
     masm.andq_ir(imm.value, dest.encoding());
+  }
+  void andq(Imm32 imm, const Operand& dest) {
+    switch (dest.kind()) {
+      case Operand::REG:
+        masm.andq_ir(imm.value, dest.reg());
+        break;
+      case Operand::MEM_REG_DISP:
+        masm.andq_im(imm.value, dest.disp(), dest.base());
+        break;
+      case Operand::MEM_ADDRESS32:
+        masm.andq_im(imm.value, dest.address());
+        break;
+      default:
+        MOZ_CRASH("unexpected operand kind");
+    }
   }
   void andq(const Operand& src, Register dest) {
     switch (src.kind()) {
@@ -1202,6 +1221,9 @@ class Assembler : public AssemblerX86Shared {
 
   // Do not mask shared implementations.
   using AssemblerX86Shared::call;
+
+  void rdsspq(const Register& reg) { masm.rdsspq_r(reg.encoding()); }
+  void incsspq(const Register& reg) { masm.incsspq_r(reg.encoding()); }
 
   void vcvttsd2sq(FloatRegister src, Register dest) {
     masm.vcvttsd2sq_rr(src.encoding(), dest.encoding());

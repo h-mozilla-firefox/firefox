@@ -38,6 +38,8 @@ user_pref("dom.allow_scripts_to_close_windows", true);
 user_pref("dom.disable_open_during_load", false);
 user_pref("dom.disable_window_flip", true);
 user_pref("dom.disable_window_move_resize", true);
+// Enough so that they survive across the warm page reloads, and then some.
+user_pref("layout.css.stylesheet-cache.timeout_ms", 1000000);
 // required to prevent non-local access to push.services.mozilla.com
 user_pref("dom.push.connection.enabled", false);
 user_pref("extensions.autoDisableScopes", 10);
@@ -80,6 +82,8 @@ user_pref("toolkit.telemetry.server", "https://127.0.0.1/telemetry-dummy/");
 user_pref("telemetry.fog.test.localhost_port", -1);
 user_pref("telemetry.fog.test.activity_limit", -1);
 user_pref("telemetry.fog.test.inactivity_limit", -1);
+// Slow down early "events" pings to make testing easier.
+user_pref("telemetry.fog.test.decelerate_early_events", true);
 // The telemetry system sometimes uses a separate program to send telemetry
 // pings, particularly in the case when Firefox is shutting down. The prefs above
 // prevent telemetry from being sent anywhere useful, but even so the process would
@@ -99,3 +103,8 @@ user_pref("browser.tabs.remote.systemTriggeredAboutBlankAnywhere", true);
 user_pref("media.webspeech.synth.dont_notify_on_error", true);
 // Turn off update
 user_pref("app.update.disabledForTesting", true);
+
+// Turn off remote settings improvements and nimbus
+user_pref("nimbus.rollouts.enabled", false);
+user_pref("app.shield.optoutstudies.enabled", false);
+user_pref("services.sync.prefs.sync.app.shield.optoutstudies.enabled", false);

@@ -11,6 +11,7 @@
 #include "IDBDatabase.h"
 #include "IDBEvents.h"
 #include "IDBFactory.h"
+#include "IDBGetAllOptions.h"
 #include "IDBIndex.h"
 #include "IDBKeyRange.h"
 #include "IDBRequest.h"
@@ -76,14 +77,13 @@ Result<IndexUpdateInfo, nsresult> MakeIndexUpdateInfo(
 }  // namespace
 
 struct IDBObjectStore::StructuredCloneWriteInfo {
-  JSAutoStructuredCloneBuffer mCloneBuffer;
+  JSStructuredCloneData mCloneData;
   nsTArray<StructuredCloneFileChild> mFiles;
   IDBDatabase* mDatabase;
   uint64_t mOffsetToKeyProp;
 
   explicit StructuredCloneWriteInfo(IDBDatabase* aDatabase)
-      : mCloneBuffer(JS::StructuredCloneScope::DifferentProcessForIndexedDB,
-                     nullptr, nullptr),
+      : mCloneData(JS::StructuredCloneScope::DifferentProcessForIndexedDB),
         mDatabase(aDatabase),
         mOffsetToKeyProp(0) {
     MOZ_ASSERT(aDatabase);
@@ -92,7 +92,7 @@ struct IDBObjectStore::StructuredCloneWriteInfo {
   }
 
   StructuredCloneWriteInfo(StructuredCloneWriteInfo&& aCloneWriteInfo) noexcept
-      : mCloneBuffer(std::move(aCloneWriteInfo.mCloneBuffer)),
+      : mCloneData(std::move(aCloneWriteInfo.mCloneData)),
         mFiles(std::move(aCloneWriteInfo.mFiles)),
         mDatabase(aCloneWriteInfo.mDatabase),
         mOffsetToKeyProp(aCloneWriteInfo.mOffsetToKeyProp) {
@@ -374,9 +374,11 @@ nsresult GetAddInfoCallback(JSContext* aCx, void* aClosure) {
 
   data->mCloneWriteInfo.mOffsetToKeyProp = 0;
 
-  if (!data->mCloneWriteInfo.mCloneBuffer.write(aCx, data->mValue,
-                                                &kStructuredCloneCallbacks,
-                                                &data->mCloneWriteInfo)) {
+  if (!JS_WriteStructuredClone(
+          aCx, data->mValue, &data->mCloneWriteInfo.mCloneData,
+          JS::StructuredCloneScope::DifferentProcessForIndexedDB,
+          JS::CloneDataPolicy(), &kStructuredCloneCallbacks,
+          &data->mCloneWriteInfo, JS::UndefinedHandleValue)) {
     return NS_ERROR_DOM_DATA_CLONE_ERR;
   }
 
@@ -384,13 +386,6 @@ nsresult GetAddInfoCallback(JSContext* aCx, void* aClosure) {
 }
 
 using indexedDB::WrapAsJSObject;
-
-template <typename T>
-JSObject* WrapAsJSObject(JSContext* const aCx, T& aBaseObject) {
-  JS::Rooted<JSObject*> result(aCx);
-  const bool res = WrapAsJSObject(aCx, aBaseObject, &result);
-  return res ? static_cast<JSObject*>(result) : nullptr;
-}
 
 JSObject* CopyingStructuredCloneReadCallback(
     JSContext* aCx, JSStructuredCloneReader* aReader,
@@ -760,10 +755,17 @@ bool IDBObjectStore::DeserializeValue(
       nullptr,
       nullptr};
 
+  // Make sure the object is cleared at the end of this function.
+  // Since we moved all the file/DB handles, JS objects, ... to the JS value,
+  // the object can be considered as moved and not usable anymore: clear it to
+  // release now unused memory.
+  auto guard = MakeScopeExit(
+      [&aCloneReadInfo]() { ClearCloneReadInfo(aCloneReadInfo); });
+
   // FIXME: Consider to use StructuredCloneHolder here and in other
   //        deserializing methods.
   return JS_ReadStructuredClone(
-      aCx, aCloneReadInfo.Data(), JS_STRUCTURED_CLONE_VERSION,
+      aCx, aCloneReadInfo.Data(),
       JS::StructuredCloneScope::DifferentProcessForIndexedDB, aValue,
       JS::CloneDataPolicy(), &callbacks, &aCloneReadInfo);
 }
@@ -940,7 +942,7 @@ RefPtr<IDBRequest> IDBObjectStore::AddOrPut(JSContext* aCx,
   }
 
   // Total structured clone size in bytes.
-  const size_t structuredCloneSize = cloneWriteInfo.mCloneBuffer.data().Size();
+  const size_t structuredCloneSize = cloneWriteInfo.mCloneData.Size();
 
   // Bug 1783242 introduced the use of shared memory for serializing large
   // JSStructuredCloneData, which required adjusting IPC message size estimation
@@ -1005,8 +1007,7 @@ RefPtr<IDBRequest> IDBObjectStore::AddOrPut(JSContext* aCx,
 
   ObjectStoreAddPutParams commonParams;
   commonParams.objectStoreId() = Id();
-  commonParams.cloneInfo().data().data =
-      std::move(cloneWriteInfo.mCloneBuffer.data());
+  commonParams.cloneInfo().data().data = std::move(cloneWriteInfo.mCloneData);
   commonParams.cloneInfo().offsetToKeyProp() = cloneWriteInfo.mOffsetToKeyProp;
   commonParams.key() = key;
   commonParams.indexUpdateInfos() = std::move(updateInfos);
@@ -1087,9 +1088,24 @@ RefPtr<IDBRequest> IDBObjectStore::AddOrPut(JSContext* aCx,
   return request;
 }
 
+RequestParams IDBObjectStore::CreateRequestParams(
+    GetRequestType aType, const indexedDB::GetAllOptions& aOptions) {
+  const int64_t id = Id();
+  switch (aType) {
+    case GetRequestType::Value:
+      return ObjectStoreGetAllParams(id, aOptions);
+    case GetRequestType::Key:
+      return ObjectStoreGetAllKeysParams(id, aOptions);
+    case GetRequestType::Record:
+      return ObjectStoreGetAllRecordsParams(id, aOptions);
+  }
+  MOZ_CRASH("Unexpected GetRequestType");
+}
+
+template <typename ParseFn>
 RefPtr<IDBRequest> IDBObjectStore::GetAllInternal(
-    bool aKeysOnly, JSContext* aCx, JS::Handle<JS::Value> aKey,
-    const Optional<uint32_t>& aLimit, ErrorResult& aRv) {
+    GetRequestType aType, JSContext* aCx, const ParseFn& aParseOptionsFn,
+    ErrorResult& aRv) {
   AssertIsOnOwningThread();
 
   if (mDeletedSpec) {
@@ -1102,51 +1118,55 @@ RefPtr<IDBRequest> IDBObjectStore::GetAllInternal(
     return nullptr;
   }
 
-  RefPtr<IDBKeyRange> keyRange;
-  IDBKeyRange::FromJSVal(aCx, aKey, &keyRange, aRv,
-                         mTransaction.unsafeGetRawPtr());
-  if (NS_WARN_IF(aRv.Failed())) {
+  auto parsedOptionsResult = aParseOptionsFn();
+  if (parsedOptionsResult.isErr()) {
+    aRv = parsedOptionsResult.unwrapErr();
     return nullptr;
   }
 
-  const int64_t id = Id();
+  const auto& parsedOptions = parsedOptionsResult.unwrap();
 
-  Maybe<SerializedKeyRange> optionalKeyRange;
-  if (keyRange) {
-    SerializedKeyRange serializedKeyRange;
-    keyRange->ToSerialized(serializedKeyRange);
-    optionalKeyRange.emplace(serializedKeyRange);
-  }
-
-  const uint32_t limit = aLimit.WasPassed() ? aLimit.Value() : 0;
-
-  RequestParams params;
-  if (aKeysOnly) {
-    params = ObjectStoreGetAllKeysParams(id, optionalKeyRange, limit);
-  } else {
-    params = ObjectStoreGetAllParams(id, optionalKeyRange, limit);
-  }
+  const RequestParams params = CreateRequestParams(aType, parsedOptions);
 
   auto request = GenerateRequest(aCx, this).unwrap();
 
-  if (aKeysOnly) {
-    IDB_LOG_MARK_CHILD_TRANSACTION_REQUEST(
-        "database(%s).transaction(%s).objectStore(%s)."
-        "getAllKeys(%s, %s)",
-        "IDBObjectStore.getAllKeys(%.0s%.0s%.0s%.0s%.0s)",
-        mTransaction->LoggingSerialNumber(), request->LoggingSerialNumber(),
-        IDB_LOG_STRINGIFY(mTransaction->Database()),
-        IDB_LOG_STRINGIFY(*mTransaction), IDB_LOG_STRINGIFY(this),
-        IDB_LOG_STRINGIFY(keyRange), IDB_LOG_STRINGIFY(aLimit));
-  } else {
-    IDB_LOG_MARK_CHILD_TRANSACTION_REQUEST(
-        "database(%s).transaction(%s).objectStore(%s)."
-        "getAll(%s, %s)",
-        "IDBObjectStore.getAll(%.0s%.0s%.0s%.0s%.0s)",
-        mTransaction->LoggingSerialNumber(), request->LoggingSerialNumber(),
-        IDB_LOG_STRINGIFY(mTransaction->Database()),
-        IDB_LOG_STRINGIFY(*mTransaction), IDB_LOG_STRINGIFY(this),
-        IDB_LOG_STRINGIFY(keyRange), IDB_LOG_STRINGIFY(aLimit));
+  switch (aType) {
+    case GetRequestType::Key:
+      IDB_LOG_MARK_CHILD_TRANSACTION_REQUEST(
+          "database(%s).transaction(%s).objectStore(%s)."
+          "getAllKeys(%s, %s, %s)",
+          "IDBObjectStore.getAllKeys(%.0s%.0s%.0s%.0s%.0s%.0s)",
+          mTransaction->LoggingSerialNumber(), request->LoggingSerialNumber(),
+          IDB_LOG_STRINGIFY(mTransaction->Database()),
+          IDB_LOG_STRINGIFY(*mTransaction), IDB_LOG_STRINGIFY(this),
+          IDB_LOG_STRINGIFY(parsedOptions.optionalKeyRange()),
+          IDB_LOG_STRINGIFY(parsedOptions.limit()),
+          IDB_LOG_STRINGIFY(parsedOptions.direction()));
+      break;
+    case GetRequestType::Value:
+      IDB_LOG_MARK_CHILD_TRANSACTION_REQUEST(
+          "database(%s).transaction(%s).objectStore(%s)."
+          "getAll(%s, %s, %s)",
+          "IDBObjectStore.getAll(%.0s%.0s%.0s%.0s%.0s%.0s)",
+          mTransaction->LoggingSerialNumber(), request->LoggingSerialNumber(),
+          IDB_LOG_STRINGIFY(mTransaction->Database()),
+          IDB_LOG_STRINGIFY(*mTransaction), IDB_LOG_STRINGIFY(this),
+          IDB_LOG_STRINGIFY(parsedOptions.optionalKeyRange()),
+          IDB_LOG_STRINGIFY(parsedOptions.limit()),
+          IDB_LOG_STRINGIFY(parsedOptions.direction()));
+      break;
+    case GetRequestType::Record:
+      IDB_LOG_MARK_CHILD_TRANSACTION_REQUEST(
+          "database(%s).transaction(%s).objectStore(%s)."
+          "getAllRecords(%s, %s, %s)",
+          "IDBObjectStore.getAllRecords(%.0s%.0s%.0s%.0s%.0s%.0s)",
+          mTransaction->LoggingSerialNumber(), request->LoggingSerialNumber(),
+          IDB_LOG_STRINGIFY(mTransaction->Database()),
+          IDB_LOG_STRINGIFY(*mTransaction), IDB_LOG_STRINGIFY(this),
+          IDB_LOG_STRINGIFY(parsedOptions.optionalKeyRange()),
+          IDB_LOG_STRINGIFY(parsedOptions.limit()),
+          IDB_LOG_STRINGIFY(parsedOptions.direction()));
+      break;
   }
 
   // TODO: This is necessary to preserve request ordering only. Proper
@@ -1242,21 +1262,38 @@ RefPtr<IDBRequest> IDBObjectStore::Clear(JSContext* aCx, ErrorResult& aRv) {
 }
 
 RefPtr<IDBRequest> IDBObjectStore::GetAll(JSContext* aCx,
-                                          JS::Handle<JS::Value> aKey,
+                                          JS::Handle<JS::Value> aQueryOrOptions,
                                           const Optional<uint32_t>& aLimit,
                                           ErrorResult& aRv) {
   AssertIsOnOwningThread();
 
-  return GetAllInternal(/* aKeysOnly */ false, aCx, aKey, aLimit, aRv);
+  auto parseOptions = [&] {
+    return GetAllOptionsFromQueryOrOptions(aCx, aQueryOrOptions, aLimit,
+                                           mTransaction.unsafeGetRawPtr());
+  };
+  return GetAllInternal(GetRequestType::Value, aCx, parseOptions, aRv);
 }
 
-RefPtr<IDBRequest> IDBObjectStore::GetAllKeys(JSContext* aCx,
-                                              JS::Handle<JS::Value> aKey,
-                                              const Optional<uint32_t>& aLimit,
-                                              ErrorResult& aRv) {
+RefPtr<IDBRequest> IDBObjectStore::GetAllKeys(
+    JSContext* aCx, JS::Handle<JS::Value> aQueryOrOptions,
+    const Optional<uint32_t>& aLimit, ErrorResult& aRv) {
   AssertIsOnOwningThread();
 
-  return GetAllInternal(/* aKeysOnly */ true, aCx, aKey, aLimit, aRv);
+  auto parseOptions = [&] {
+    return GetAllOptionsFromQueryOrOptions(aCx, aQueryOrOptions, aLimit,
+                                           mTransaction.unsafeGetRawPtr());
+  };
+  return GetAllInternal(GetRequestType::Key, aCx, parseOptions, aRv);
+}
+
+RefPtr<IDBRequest> IDBObjectStore::GetAllRecords(
+    JSContext* aCx, const IDBGetAllOptions& aOptions, ErrorResult& aRv) {
+  AssertIsOnOwningThread();
+
+  auto parseOptions = [&] {
+    return GetAllOptionsFromArg(aCx, aOptions, mTransaction.unsafeGetRawPtr());
+  };
+  return GetAllInternal(GetRequestType::Record, aCx, parseOptions, aRv);
 }
 
 RefPtr<IDBRequest> IDBObjectStore::OpenCursor(JSContext* aCx,
@@ -1903,7 +1940,7 @@ void IDBObjectStore::NoteDeletion() {
   }
 
   // Copy the spec here.
-  mDeletedSpec = MakeUnique<ObjectStoreSpec>(*mSpec);
+  mDeletedSpec = std::make_unique<ObjectStoreSpec>(*mSpec);
   mDeletedSpec->indexes().Clear();
 
   mSpec = mDeletedSpec.get();

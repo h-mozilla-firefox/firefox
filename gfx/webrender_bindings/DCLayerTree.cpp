@@ -7,33 +7,36 @@
 // -
 
 #include <d3d11.h>
-#include <dcomp.h>
 #include <d3d11_1.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
+#include <dcomp.h>
 #include <dxgi1_2.h>
 
 // -
 
-#include "gfxWindowsPlatform.h"
 #include "GLContext.h"
 #include "GLContextEGL.h"
-#include "mozilla/gfx/DeviceManagerDx.h"
-#include "mozilla/gfx/Logging.h"
-#include "mozilla/gfx/gfxVars.h"
-#include "mozilla/gfx/GPUParent.h"
-#include "mozilla/gfx/Matrix.h"
-#include "mozilla/gfx/StackArray.h"
-#include "mozilla/layers/CompositeProcessD3D11FencesHolderMap.h"
+#include "WinUtils.h"
+#include "gfxWindowsPlatform.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/StaticPtr.h"
+#include "mozilla/WindowsVersion.h"
+#include "mozilla/gfx/DeviceManagerDx.h"
+#include "mozilla/gfx/GPUParent.h"
+#include "mozilla/gfx/Logging.h"
+#include "mozilla/gfx/Matrix.h"
+#include "mozilla/gfx/StackArray.h"
+#include "mozilla/gfx/Types.h"
+#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/glean/GfxMetrics.h"
+#include "mozilla/layers/CompositeProcessFencesHolderMap.h"
+#include "mozilla/layers/FenceD3D11.h"
 #include "mozilla/webrender/RenderD3D11TextureHost.h"
 #include "mozilla/webrender/RenderDcompSurfaceTextureHost.h"
 #include "mozilla/webrender/RenderTextureHost.h"
 #include "mozilla/webrender/RenderThread.h"
-#include "mozilla/WindowsVersion.h"
-#include "mozilla/glean/GfxMetrics.h"
 #include "nsPrintfCString.h"
-#include "WinUtils.h"
 
 // -
 
@@ -235,8 +238,8 @@ UniquePtr<DCLayerTree> DCLayerTree::Create(gl::GLContext* aGL,
     return nullptr;
   }
 
-  auto layerTree = MakeUnique<DCLayerTree>(aGL, aEGLConfig, aDevice, aCtx,
-                                           aHwnd, dCompDevice);
+  auto layerTree = std::make_unique<DCLayerTree>(aGL, aEGLConfig, aDevice, aCtx,
+                                                 aHwnd, dCompDevice);
   if (!layerTree->Initialize(aHwnd, aError)) {
     return nullptr;
   }
@@ -264,7 +267,7 @@ DCLayerTree::DCLayerTree(gl::GLContext* aGL, EGLConfig aEGLConfig,
 
   if (gfx::gfxVars::UseWebRenderCompositor()) {
     MOZ_ASSERT(StaticPrefs::gfx_webrender_layer_compositor());
-    mCompositorKind = Some(WebRenderOsCompositorKind::LayerCompositor);
+    mUseLayerCompositor = true;
   }
 }
 
@@ -324,7 +327,7 @@ bool DCLayerTree::Initialize(HWND aHwnd, nsACString& aError) {
   if (gfx::gfxVars::UseWebRenderDCompVideoHwOverlayWin() ||
       gfx::gfxVars::UseWebRenderDCompVideoSwOverlayWin()) {
     if (!InitializeVideoOverlaySupport()) {
-      RenderThread::Get()->HandleWebRenderError(WebRenderError::VIDEO_OVERLAY);
+      RenderThread::Get()->NotifyWebRenderError(WebRenderError::VIDEO_OVERLAY);
     }
   }
   if (!sGpuOverlayInfo) {
@@ -396,7 +399,7 @@ bool DCLayerTree::InitializeVideoOverlaySupport() {
     return true;
   }
 
-  UniquePtr<GpuOverlayInfo> info = MakeUnique<GpuOverlayInfo>();
+  auto info = std::make_unique<GpuOverlayInfo>();
 
   RefPtr<IDXGIDevice> dxgiDevice;
   RefPtr<IDXGIAdapter> adapter;
@@ -565,17 +568,12 @@ void DCLayerTree::WaitForCommitCompletion() {
   mCompositionDevice->WaitForCommitCompletion();
 }
 
-bool DCLayerTree::UseCompositor() const { return mCompositorKind.isSome(); }
-
-bool DCLayerTree::UseLayerCompositor() const {
-  return mCompositorKind.isSome() &&
-         mCompositorKind.ref() == WebRenderOsCompositorKind::LayerCompositor;
-}
+bool DCLayerTree::UseLayerCompositor() const { return mUseLayerCompositor; }
 
 void DCLayerTree::DisableNativeCompositor() {
   MOZ_ASSERT(mCurrentLayers.empty());
 
-  mCompositorKind = Nothing();
+  mUseLayerCompositor = false;
   ReleaseNativeCompositorResources();
   mPrevLayers.clear();
   mRootVisual->RemoveAllVisuals();
@@ -669,21 +667,15 @@ void DCLayerTree::CompositorEndFrame() {
     MOZ_RELEASE_ASSERT(surface_it != mDCSurfaces.end());
     const auto surface = surface_it->second.get();
     if (!same) {
-      const auto visual = surface->GetRootVisual();
-      if (UseLayerCompositor()) {
-        // Layer compositor expects front to back.
-        mRootVisual->AddVisual(visual, true, nullptr);
-      } else {
-        // Native compositor expects back to front.
-        mRootVisual->AddVisual(visual, false, nullptr);
-      }
+      // WebRender adds surfaces back to front.
+      mRootVisual->AddVisual(surface->GetRootVisual(), false, nullptr);
     }
   }
 
   mPrevLayers.swap(mCurrentLayers);
   mCurrentLayers.clear();
 
-  if (!same || !UseLayerCompositor()) {
+  if (!same) {
     mPendingCommit = true;
   }
 
@@ -755,22 +747,6 @@ void DCLayerTree::PresentSwapChain(wr::NativeSurfaceId aId,
   }
 }
 
-void DCLayerTree::Bind(wr::NativeTileId aId, wr::DeviceIntPoint* aOffset,
-                       uint32_t* aFboId, wr::DeviceIntRect aDirtyRect,
-                       wr::DeviceIntRect aValidRect) {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
-}
-
-void DCLayerTree::Unbind() {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
-}
-
-void DCLayerTree::CreateSurface(wr::NativeSurfaceId aId,
-                                wr::DeviceIntPoint aVirtualOffset,
-                                wr::DeviceIntSize aTileSize, bool aIsOpaque) {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
-}
-
 void DCLayerTree::CreateSwapChainSurface(wr::NativeSurfaceId aId,
                                          wr::DeviceIntSize aSize,
                                          bool aIsOpaque,
@@ -782,7 +758,8 @@ void DCLayerTree::CreateSwapChainSurface(wr::NativeSurfaceId aId,
 
   UniquePtr<DCSurface> surface;
   if (UseDCLayerDCompositionTexture()) {
-    surface = MakeUnique<DCLayerDCompositionTexture>(aSize, aIsOpaque, this);
+    surface =
+        std::make_unique<DCLayerDCompositionTexture>(aSize, aIsOpaque, this);
     if (!surface->Initialize()) {
       gfxCriticalNote << "Failed to initialize DCLayerDCompositionTexture: "
                       << wr::AsUint64(aId);
@@ -793,14 +770,15 @@ void DCLayerTree::CreateSwapChainSurface(wr::NativeSurfaceId aId,
       (aNeedsSyncDcompCommit ||
        StaticPrefs::
            gfx_webrender_layer_compositor_force_composition_surface_AtStartup())) {
-    surface = MakeUnique<DCLayerCompositionSurface>(aSize, aIsOpaque, this);
+    surface =
+        std::make_unique<DCLayerCompositionSurface>(aSize, aIsOpaque, this);
     if (!surface->Initialize()) {
       gfxCriticalNote << "Failed to initialize DCLayerSurface: "
                       << wr::AsUint64(aId);
       RenderThread::Get()->HandleWebRenderError(WebRenderError::NEW_SURFACE);
     }
   } else {
-    surface = MakeUnique<DCSwapChain>(aSize, aIsOpaque, this);
+    surface = std::make_unique<DCSwapChain>(aSize, aIsOpaque, this);
     if (!surface->Initialize()) {
       gfxCriticalNote << "Failed to initialize DCSwapChain: "
                       << wr::AsUint64(aId);
@@ -831,7 +809,7 @@ void DCLayerTree::CreateExternalSurface(wr::NativeSurfaceId aId,
   auto it = mDCSurfaces.find(aId);
   MOZ_RELEASE_ASSERT(it == mDCSurfaces.end());
 
-  auto surface = MakeUnique<DCExternalSurfaceWrapper>(aIsOpaque, this);
+  auto surface = std::make_unique<DCExternalSurfaceWrapper>(aIsOpaque, this);
   if (!surface->Initialize()) {
     gfxCriticalNote << "Failed to initialize DCExternalSurfaceWrapper: "
                     << wr::AsUint64(aId);
@@ -848,14 +826,6 @@ void DCLayerTree::DestroySurface(NativeSurfaceId aId) {
 
   mRootVisual->RemoveVisual(surface->GetRootVisual());
   mDCSurfaces.erase(surface_it);
-}
-
-void DCLayerTree::CreateTile(wr::NativeSurfaceId aId, int32_t aX, int32_t aY) {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
-}
-
-void DCLayerTree::DestroyTile(wr::NativeSurfaceId aId, int32_t aX, int32_t aY) {
-  MOZ_ASSERT_UNREACHABLE("Unexpected to be called!");
 }
 
 void DCLayerTree::AttachExternalImage(wr::NativeSurfaceId aId,
@@ -1423,7 +1393,7 @@ void DCLayerTree::SetUsedOverlayTypeInFrame(DCompOverlayTypes aTypes) {
 DCSurface::DCSurface(bool aIsOpaque, DCLayerTree* aDCLayerTree)
     : mDCLayerTree(aDCLayerTree), mIsOpaque(aIsOpaque) {}
 
-DCSurface::~DCSurface() {}
+DCSurface::~DCSurface() = default;
 
 bool DCSurface::IsUpdated(const wr::CompositorSurfaceTransform& aTransform,
                           const wr::DeviceIntRect& aClipRect,
@@ -1520,18 +1490,51 @@ bool DCLayerDCompositionTexture::Initialize() {
   if (!AllocateTextures()) {
     return false;
   }
+
+  // Prefer a stable visual content object whose backing composition texture
+  // can be changed on each present. Keep the existing path on systems that
+  // do not implement IDCompositionDevice5.
+  const auto dcomp = mDCLayerTree->GetCompositionDevice();
+  const auto dcomp5 = QI<IDCompositionDevice5>::From(dcomp);
+  if (dcomp5) {
+    RefPtr<IDCompositionDynamicTexture> dynamicTexture;
+    HRESULT hr = dcomp5->CreateDynamicTexture(getter_AddRefs(dynamicTexture));
+    if (SUCCEEDED(hr) && dynamicTexture) {
+      hr = mContentVisual->SetContent(dynamicTexture);
+      if (SUCCEEDED(hr)) {
+        mDCompositionDynamicTexture = dynamicTexture;
+      } else {
+        gfxCriticalNoteOnce << "SetContent(dynamic texture) failed: "
+                            << gfx::hexa(hr);
+      }
+    } else {
+      gfxCriticalNoteOnce << "CreateDynamicTexture failed: " << gfx::hexa(hr);
+    }
+  }
+
   return true;
 }
 
 bool DCLayerDCompositionTexture::AllocateTextures() {
   MOZ_ASSERT(mAvailableTextureHolders.empty());
+  for (size_t i = 0; i < mSwapChainBufferCount; ++i) {
+    auto holder = AllocateTexture();
+    if (!holder) {
+      return false;
+    }
+    mAvailableTextureHolders.push_back(std::move(holder));
+  }
+  return true;
+}
 
+UniquePtr<DCLayerDCompositionTexture::TextureHolder>
+DCLayerDCompositionTexture::AllocateTexture() {
   HRESULT hr;
   const auto device = mDCLayerTree->GetDevice();
   const auto dcomp = mDCLayerTree->GetCompositionDevice();
   const auto dcomp4 = QI<IDCompositionDevice4>::From(dcomp);
   if (!dcomp4) {
-    return false;
+    return nullptr;
   }
 
   const auto gl = mDCLayerTree->GetGLContext();
@@ -1546,103 +1549,112 @@ bool DCLayerDCompositionTexture::AllocateTextures() {
   desc.MiscFlags =
       D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
-  for (size_t i = 0; i < mSwapChainBufferCount; i++) {
-    // Allocate ID3D11Texture2D
-    RefPtr<ID3D11Texture2D> texture;
-    hr = device->CreateTexture2D(&desc, nullptr, getter_AddRefs(texture));
-    if (FAILED(hr)) {
-      gfxCriticalNoteOnce << "CreateTexture2D failed:  " << gfx::hexa(hr);
-      return false;
-    }
-
-    // Allocate IDCompositionTexture
-    RefPtr<IDCompositionTexture> dcompTexture;
-    hr =
-        dcomp4->CreateCompositionTexture(texture, getter_AddRefs(dcompTexture));
-    if (FAILED(hr)) {
-      gfxCriticalNoteOnce << "CreateCompositionTexture failed:  "
-                          << gfx::hexa(hr);
-      return false;
-    }
-
-    const auto alphaMode =
-        mIsOpaque ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
-    dcompTexture->SetAlphaMode(alphaMode);
-    // XXX
-    // dcompTexture->SetColorSpace();
-
-    // Allocate mEGLSurface
-    EGLSurface surface = EGL_NO_SURFACE;
-    const EGLint pbuffer_attribs[]{LOCAL_EGL_WIDTH, mSize.width,
-                                   LOCAL_EGL_HEIGHT, mSize.height,
-                                   LOCAL_EGL_NONE};
-    const auto buffer = reinterpret_cast<EGLClientBuffer>(texture.get());
-
-    surface = egl->fCreatePbufferFromClientBuffer(
-        LOCAL_EGL_D3D_TEXTURE_ANGLE, buffer, eglConfig, pbuffer_attribs);
-    if (!surface) {
-      EGLint err = egl->mLib->fGetError();
-      gfxCriticalNote << "Failed to create Pbuffer error: " << gfx::hexa(err)
-                      << " Size : "
-                      << LayoutDeviceIntSize(mSize.width, mSize.height);
-      return false;
-    }
-
-    auto textureHolder =
-        MakeUnique<TextureHolder>(texture, dcompTexture, surface);
-    mAvailableTextureHolders.push_back(std::move(textureHolder));
+  // Allocate ID3D11Texture2D
+  RefPtr<ID3D11Texture2D> texture;
+  hr = device->CreateTexture2D(&desc, nullptr, getter_AddRefs(texture));
+  if (FAILED(hr)) {
+    gfxCriticalNoteOnce << "CreateTexture2D failed:  " << gfx::hexa(hr);
+    return nullptr;
   }
 
-  MOZ_ASSERT(mAvailableTextureHolders.size() == mSwapChainBufferCount);
+  // Allocate IDCompositionTexture
+  RefPtr<IDCompositionTexture> dcompTexture;
+  hr = dcomp4->CreateCompositionTexture(texture, getter_AddRefs(dcompTexture));
+  if (FAILED(hr)) {
+    gfxCriticalNoteOnce << "CreateCompositionTexture failed:  "
+                        << gfx::hexa(hr);
+    return nullptr;
+  }
 
-  return true;
+  const auto alphaMode =
+      mIsOpaque ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
+  dcompTexture->SetAlphaMode(alphaMode);
+  // XXX
+  // dcompTexture->SetColorSpace();
+
+  // Allocate mEGLSurface
+  EGLSurface surface = EGL_NO_SURFACE;
+  const EGLint pbuffer_attribs[]{LOCAL_EGL_WIDTH, mSize.width, LOCAL_EGL_HEIGHT,
+                                 mSize.height, LOCAL_EGL_NONE};
+  const auto buffer = reinterpret_cast<EGLClientBuffer>(texture.get());
+
+  surface = egl->fCreatePbufferFromClientBuffer(
+      LOCAL_EGL_D3D_TEXTURE_ANGLE, buffer, eglConfig, pbuffer_attribs);
+  if (!surface) {
+    EGLint err = egl->mLib->fGetError();
+    gfxCriticalNote << "Failed to create Pbuffer error: " << gfx::hexa(err)
+                    << " Size : "
+                    << LayoutDeviceIntSize(mSize.width, mSize.height);
+    return nullptr;
+  }
+
+  return std::make_unique<TextureHolder>(texture, dcompTexture, surface);
+}
+
+void DCLayerDCompositionTexture::DestroyTexture(
+    UniquePtr<TextureHolder> aHolder) {
+  const auto gl = mDCLayerTree->GetGLContext();
+  const auto& gle = gl::GLContextEGL::Cast(gl);
+  if (aHolder->mEGLSurface != EGL_NO_SURFACE) {
+    if (gle->GetEGLSurfaceOverride() == aHolder->mEGLSurface) {
+      gle->SetEGLSurfaceOverride(EGL_NO_SURFACE);
+    }
+    gle->mEgl->fDestroySurface(aHolder->mEGLSurface);
+  }
 }
 
 void DCLayerDCompositionTexture::DestroyTextures() {
-  const auto gl = mDCLayerTree->GetGLContext();
-  const auto& gle = gl::GLContextEGL::Cast(gl);
-  const auto& egl = gle->mEgl;
-
   if (mCurrentTextureHolder) {
-    mAvailableTextureHolders.push_back(std::move(mCurrentTextureHolder));
+    DestroyTexture(std::move(mCurrentTextureHolder));
   }
-
   if (mPresentingTextureHolder) {
-    mAvailableTextureHolders.push_back(std::move(mPresentingTextureHolder));
+    DestroyTexture(std::move(mPresentingTextureHolder));
   }
-
   while (!mAvailableTextureHolders.empty()) {
-    auto& front = mAvailableTextureHolders.front();
-
-    if (front->mEGLSurface) {
-      if (gle->GetEGLSurfaceOverride() == front->mEGLSurface) {
-        gle->SetEGLSurfaceOverride(EGL_NO_SURFACE);
-      }
-      egl->fDestroySurface(front->mEGLSurface);
-      front->mEGLSurface = EGL_NO_SURFACE;
-    }
-
+    auto holder = std::move(mAvailableTextureHolders.front());
     mAvailableTextureHolders.pop_front();
+    DestroyTexture(std::move(holder));
   }
-
-  MOZ_ASSERT(!mCurrentTextureHolder);
-  MOZ_ASSERT(!mPresentingTextureHolder);
-  MOZ_ASSERT(mAvailableTextureHolders.empty());
 }
 
 UniquePtr<DCLayerDCompositionTexture::TextureHolder>
 DCLayerDCompositionTexture::GetNextTexture() {
-  MOZ_ASSERT(!mAvailableTextureHolders.empty());
+  // Rotation alone does not guarantee DWM has finished reading a buffer.
+  const auto ctx = mDCLayerTree->GetDeviceContext();
+  const auto ctx4 = QI<ID3D11DeviceContext4>::From(ctx);
+  const size_t count = mAvailableTextureHolders.size();
+  for (size_t i = 0; i < count; ++i) {
+    auto holder = std::move(mAvailableTextureHolders.front());
+    mAvailableTextureHolders.pop_front();
+    if (!holder->mHasBeenPresented) {
+      return holder;
+    }
 
-  if (mAvailableTextureHolders.empty()) {
-    return nullptr;
+    UINT64 value = 0;
+    RefPtr<ID3D11Fence> fence;
+    HRESULT hr = holder->mDCompositionTexture->GetAvailableFence(
+        &value, __uuidof(ID3D11Fence), getter_AddRefs(fence));
+    if (SUCCEEDED(hr) && fence) {
+      const UINT64 completed = fence->GetCompletedValue();
+      // UINT64_MAX indicates device removal, not a completed wait.
+      if (completed != UINT64_MAX &&
+          (completed >= value ||
+           (ctx4 && SUCCEEDED(ctx4->Wait(fence, value))))) {
+        return holder;
+      }
+    }
+    mAvailableTextureHolders.push_back(std::move(holder));
   }
 
-  UniquePtr<TextureHolder> textureHolder =
-      std::move(mAvailableTextureHolders.front());
-  mAvailableTextureHolders.pop_front();
-
-  return textureHolder;
+  // A null available fence means the texture is still displayed or queued.
+  // Replace one such buffer rather than writing to it or growing the pool.
+  // DWM retains the composition texture for as long as it needs it.
+  if (!mAvailableTextureHolders.empty()) {
+    auto holder = std::move(mAvailableTextureHolders.front());
+    mAvailableTextureHolders.pop_front();
+    DestroyTexture(std::move(holder));
+  }
+  return AllocateTexture();
 }
 
 void DCLayerDCompositionTexture::UpdateCurrentTexture() {
@@ -1657,16 +1669,26 @@ void DCLayerDCompositionTexture::UpdateCurrentTexture() {
 
 void DCLayerDCompositionTexture::Bind(const wr::DeviceIntRect* aDirtyRects,
                                       size_t aNumDirtyRects) {
+  const auto gl = mDCLayerTree->GetGLContext();
+  const auto& gle = gl::GLContextEGL::Cast(gl);
+  // Submit pending ANGLE work before inserting a D3D wait and copy on the
+  // same immediate context. Neither operation changes ANGLE's cached state.
+  gl->fFlush();
   UpdateCurrentTexture();
-
-  if (!mCurrentTextureHolder ||
-      (mCurrentTextureHolder->mEGLSurface == EGL_NO_SURFACE)) {
+  if (!mCurrentTextureHolder) {
+    gfxCriticalNoteOnce << "Failed to acquire a composition texture buffer";
+    RenderThread::Get()->HandleWebRenderError(WebRenderError::NEW_SURFACE);
     return;
   }
 
-  const auto gl = mDCLayerTree->GetGLContext();
-  const auto& gle = gl::GLContextEGL::Cast(gl);
-
+  // A new or resized layer is fully rendered by WrLayerCompositor::begin_frame.
+  MOZ_ASSERT_IF(aNumDirtyRects > 0, mPresentingTextureHolder);
+  if (aNumDirtyRects > 0 && mPresentingTextureHolder) {
+    // Every backing buffer must contain the whole latest frame: DWM may read
+    // outside the damage hint. Copy before drawing the new dirty region.
+    mDCLayerTree->GetDeviceContext()->CopyResource(
+        mCurrentTextureHolder->mTexture, mPresentingTextureHolder->mTexture);
+  }
   gle->SetEGLSurfaceOverride(mCurrentTextureHolder->mEGLSurface);
 }
 
@@ -1683,15 +1705,48 @@ void DCLayerDCompositionTexture::Present(const wr::DeviceIntRect* aDirtyRects,
     return;
   }
 
+  const bool firstPresent = !mPresentingTextureHolder;
   if (mPresentingTextureHolder) {
     mAvailableTextureHolders.push_back(std::move(mPresentingTextureHolder));
   }
-  MOZ_ASSERT(!mPresentingTextureHolder);
-
   mPresentingTextureHolder = std::move(mCurrentTextureHolder);
-  MOZ_ASSERT(!mCurrentTextureHolder);
-  MOZ_ASSERT(mPresentingTextureHolder);
+  mPresentingTextureHolder->mHasBeenPresented = true;
+  mDCLayerTree->GetGLContext()->fFlush();
 
+  if (mDCompositionDynamicTexture) {
+    HRESULT hr;
+    const auto texture = mPresentingTextureHolder->mDCompositionTexture;
+    if (firstPresent || aNumDirtyRects == 0) {
+      // Empty dirty-rect input means full rendering in the layer compositor.
+      // The three-argument API with zero rects instead means no damage.
+      hr = mDCompositionDynamicTexture->SetTexture(texture);
+    } else {
+      StackArray<D2D_RECT_L, 1> rects(aNumDirtyRects);
+      size_t count = 0;
+      for (size_t i = 0; i < aNumDirtyRects; ++i) {
+        const auto& rect = aDirtyRects[i];
+        const int left = std::clamp(rect.min.x, 0, mSize.width);
+        const int top = std::clamp(rect.min.y, 0, mSize.height);
+        const int right = std::clamp(rect.max.x, 0, mSize.width);
+        const int bottom = std::clamp(rect.max.y, 0, mSize.height);
+        if (left < right && top < bottom) {
+          rects[count++] = D2D_RECT_L{left, top, right, bottom};
+        }
+      }
+      hr =
+          mDCompositionDynamicTexture->SetTexture(texture, rects.data(), count);
+    }
+    if (SUCCEEDED(hr)) {
+      // PresentSwapChain() schedules Commit() even if visual content is stable.
+      return;
+    }
+    gfxCriticalNoteOnce << "Dynamic texture SetTexture failed: "
+                        << gfx::hexa(hr);
+    mDCompositionDynamicTexture = nullptr;
+  }
+
+  // The copied buffer is complete, so fallback remains correct after partial
+  // drawing; only DWM's incremental damage optimization is lost.
   mContentVisual->SetContent(mPresentingTextureHolder->mDCompositionTexture);
 }
 
@@ -2121,7 +2176,8 @@ DCSurfaceDCompositionTextureOverlay::DCSurfaceDCompositionTextureOverlay(
     bool aIsOpaque, DCLayerTree* aDCLayerTree)
     : DCSurface(aIsOpaque, aDCLayerTree) {}
 
-DCSurfaceDCompositionTextureOverlay::~DCSurfaceDCompositionTextureOverlay() {}
+DCSurfaceDCompositionTextureOverlay::~DCSurfaceDCompositionTextureOverlay() =
+    default;
 
 void DCSurfaceDCompositionTextureOverlay::AttachExternalImage(
     wr::ExternalImageId aExternalImage) {
@@ -2235,20 +2291,9 @@ void DCSurfaceVideo::AttachExternalImage(wr::ExternalImageId aExternalImage) {
     const auto format = texture->GetFormat();
     nsPrintfCString str("AttachExternalImage: SurfaceFormat %d", (int)format);
     PROFILER_MARKER_TEXT("DCSurfaceVideo", GRAPHICS, {}, str);
-    switch (format) {
-      case gfx::SurfaceFormat::R10G10B10A2_UINT32:
-      case gfx::SurfaceFormat::R10G10B10X2_UINT32:
-      case gfx::SurfaceFormat::R16G16B16A16F:
-      case gfx::SurfaceFormat::P010:
-      case gfx::SurfaceFormat::P016: {
-        const auto* dxgiTexture = texture->AsRenderDXGITextureHost();
-        mContentIsHDR = dxgiTexture && gfx::IsHDRTransferFunction(
-                                           dxgiTexture->GetTransferFunction());
-        break;
-      }
-      default:
-        break;
-    }
+    const auto* dxgiTexture = texture->AsRenderDXGITextureHost();
+    mContentIsHDR = dxgiTexture && gfx::IsHDRTransferFunction(
+                                       dxgiTexture->GetTransferFunction());
   }
 
   // XXX if software decoded video frame format is nv12, it could be used as
@@ -2347,9 +2392,10 @@ bool DCSurfaceVideo::CalculateSwapChainSize(gfx::Matrix& aTransform) {
   if (profiler_thread_is_being_profiled_for_markers()) {
     nsPrintfCString str(
         "useVpAutoHDR %d gfxVars %d contentIsHDR %d monitor %d driver %d "
-        "charging %d failed %d",
+        "charging %d failed %d isDRM %d",
         useVpAutoHDR, gfx::gfxVars::WebRenderOverlayVpAutoHDR(), contentIsHDR,
-        monitorIsHDR, driverSupportsAutoHDR, powerIsCharging, mVpAutoHDRFailed);
+        monitorIsHDR, driverSupportsAutoHDR, powerIsCharging, mVpAutoHDRFailed,
+        isDRM);
     PROFILER_MARKER_TEXT("DCSurfaceVideo", GRAPHICS, {}, str);
   }
 
@@ -2541,7 +2587,7 @@ DXGI_FORMAT DCSurfaceVideo::GetSwapChainFormat(bool aUseVpAutoHDR,
                                                bool aUseRGB10A2,
                                                bool aUseRGBA16F) {
   if (aUseVpAutoHDR) {
-    return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    return DXGI_FORMAT_R10G10B10A2_UNORM;
   }
   if (aUseRGB10A2) {
     return DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -2748,8 +2794,7 @@ static Maybe<DXGI_COLOR_SPACE_TYPE> GetSourceDXGIColorSpace(
 }
 
 static Maybe<DXGI_COLOR_SPACE_TYPE> GetOutputDXGIColorSpace(
-    DXGI_FORMAT aSwapChainFormat, DXGI_COLOR_SPACE_TYPE aInputColorSpace,
-    bool aUseVpAutoHDR) {
+    DXGI_FORMAT aSwapChainFormat, DXGI_COLOR_SPACE_TYPE aInputColorSpace) {
   switch (aSwapChainFormat) {
     case DXGI_FORMAT_NV12:
     case DXGI_FORMAT_YUY2:
@@ -2776,11 +2821,6 @@ static Maybe<DXGI_COLOR_SPACE_TYPE> GetOutputDXGIColorSpace(
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     case DXGI_FORMAT_B8G8R8X8_UNORM:
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-      // Refactor note - not sure if mUseVpAutoHDR is ever true here,
-      // it may only ever use DXGI_FORMAT_R16G16B16A16_FLOAT.
-      if (aUseVpAutoHDR) {
-        return Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
-      }
       return Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     default:
       return Nothing();
@@ -2820,6 +2860,856 @@ static DXGI_HDR_METADATA_HDR10 ToStreamHDR10Metadata(
   return hdr10;
 }
 
+static const char kShaderBltYUVHLGToRGBPQ_VS[] = R"(
+  struct VS_INPUT {
+    float4 position : POSITION;
+    float2 texCoord : TEXCOORD0;
+  };
+
+  struct PS_INPUT {
+    float4 position : SV_POSITION;
+    float2 texCoord : TEXCOORD0;
+  };
+
+  PS_INPUT main(VS_INPUT input) {
+    PS_INPUT output;
+    output.position = input.position;
+    output.texCoord = input.texCoord;
+    return output;
+  }
+)";
+
+static constexpr uint32_t MODE_BT709 = 0x00;
+static constexpr uint32_t MODE_PQ = 0x01;
+static constexpr uint32_t MODE_HLG = 0x02;
+
+struct psConstants {
+  // Converts from encoded YUV to encoded RGB (same transfer function).
+  color::mat4 yuvToRgbMatrix;
+  // Converts from one color space to another (e.g. BT.2020 to BT.709).
+  color::mat4 colorSpaceMatrix;
+  // Tonemapping parameters for Reinhard tonemapping curve.
+  // Based on equation 4 in
+  // "Photographic Tone Reproduction for Digital Images" by Reinhard et al
+  // https://www-old.cs.utah.edu/docs/techreports/2002/pdf/UUCS-02-001.pdf
+  float tonemapping[2];
+  // Conversion factor between display-referred HLG and scene-referred PQ.
+  float pqMultiplier;
+  // Which conversion mode to use, see MODE_* enum values above.
+  uint32_t inputMode;
+  uint32_t outputMode;
+  // align the size of this struct to 16 bytes for HLSL constant buffer packing
+  // rules.
+  uint32_t padding[3];
+};
+
+static const char kShaderBltYUVHLGToRGBPQ_PS[] = R"(
+  Texture2D texY : register(t0);
+  Texture2D texUV : register(t1);
+  SamplerState samplerLinear : register(s0);
+
+  static const uint MODE_BT709 = 0;
+  static const uint MODE_PQ = 1;
+  static const uint MODE_HLG = 2;
+
+  cbuffer Constants : register(b0) {
+    float4x4 yuvToRgbMatrix;
+    float4x4 colorSpaceMatrix;
+    float2 tonemapping;
+    float pqMultiplier;
+    uint inputMode;
+    uint outputMode;
+  };
+
+  struct PS_INPUT {
+    float4 position : SV_POSITION;
+    float2 texCoord : TEXCOORD0;
+  };
+
+  float3 BT709toLinear(float3 rgb) {
+    // EOTF for BT.709
+    return lerp((rgb / 4.5f), pow((rgb + 0.099f) / 1.099f, 1.0f / 0.45f), step(0.081f, rgb));
+  }
+
+  float3 HLGtoLinear(float3 rgb) {
+    // EOTF for HLG (ITU-R BT.2100)
+    const float a = 0.17883277f;
+    const float b = 0.28466892f;
+    const float c = 0.55991073f;
+
+    return lerp((rgb * rgb) * 4.0f, exp((rgb - c) / a) + b, step(0.5f, rgb));
+  }
+
+  float3 PQToLinear(float3 rgb) {
+    // EOTF for PQ (ST.2084)
+    const float m1 = 0.1593017578f;
+    const float m2 = 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+
+    float3 y = pow(max(rgb, 0.0f), 1.0f / m2);
+    float3 l = pow(max((y - c1) / (c2 - c3 * y), 0.0f), 1.0f / m1) * (1.0f / pqMultiplier);
+    return l;
+  }
+
+  float3 LinearToPQ(float3 rgb) {
+    // OETF / Inverse EOTF for PQ (ST.2084)
+    const float m1 = 0.1593017578f;
+    const float m2 = 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+
+    float3 y = pow(max(rgb, 0.0f) * pqMultiplier, m1);
+    float3 pq = pow((c1 + c2 * y) / (1.0f + c3 * y), m2);
+    return pq;
+  }
+
+  float3 LinearToBT709(float3 rgb) {
+    // EOTF for BT.709
+    return lerp((rgb * 4.5f), 1.099f * pow(rgb, 0.45f) - 0.099f, step(0.018f, rgb));
+  }
+
+  float3 tonemap(float3 color, float a, float b) {
+    float m = max(color.x, max(color.y, color.z));
+    return color * (1.0f + a * m) / (1.0f + b * m);
+  }
+
+  float4 main(PS_INPUT input) : SV_TARGET {
+    float2 uv = input.texCoord;
+
+    float y = texY.Sample(samplerLinear, uv).x;
+    float2 chroma = texUV.Sample(samplerLinear, uv).xy;
+
+    float3 srcYUV = float3(y, chroma.x, chroma.y);
+
+    float3 srcRGB = mul(float4(srcYUV, 1.0), yuvToRgbMatrix).xyz;
+    // Clamp to avoid negative values for narrow range YUV to RGB conversion.
+    srcRGB = max(srcRGB, 0.0f);
+
+    float3 srcLinearRGB;
+    switch(inputMode) {
+      default:
+      case MODE_BT709:
+        srcLinearRGB = BT709toLinear(srcRGB);
+        break;
+      case MODE_HLG:
+        srcLinearRGB = HLGtoLinear(srcRGB);
+        break;
+      case MODE_PQ:
+        srcLinearRGB = PQToLinear(srcRGB);
+        break;
+    }
+
+    float3 dstLinearRGB = mul(colorSpaceMatrix, float4(srcLinearRGB, 1.0)).xyz;
+
+    float3 dstTonemappedRGB = tonemap(dstLinearRGB, tonemapping.x, tonemapping.y);
+
+    float3 dstRGB;
+    switch(outputMode) {
+      default:
+      case MODE_PQ:
+        dstRGB = LinearToPQ(dstTonemappedRGB);
+        break;
+      case MODE_BT709:
+        dstRGB = LinearToBT709(dstTonemappedRGB);
+        break;
+    }
+
+    return float4(dstRGB, 1.0f);
+  }
+)";
+
+bool DCSurfaceVideo::ShaderBltSetup() {
+  // Compile the pixel shader
+  HRESULT hr;
+  const auto device = mDCLayerTree->GetDevice();
+  if (!mShaderBltVSBlob) {
+    RefPtr<ID3DBlob> errorBlob;
+    hr = D3DCompile(
+        kShaderBltYUVHLGToRGBPQ_VS, strlen(kShaderBltYUVHLGToRGBPQ_VS), nullptr,
+        nullptr, nullptr, "main", "vs_5_0", 0, 0,
+        getter_AddRefs(mShaderBltVSBlob), getter_AddRefs(errorBlob));
+    if (FAILED(hr)) {
+      if (errorBlob) {
+        gfxCriticalNoteOnce
+            << "Vertex shader compilation error: "
+            << static_cast<const char*>(errorBlob->GetBufferPointer());
+      } else {
+        gfxCriticalNoteOnce << "Failed to compile vertex shader: hresult="
+                            << gfx::hexa(hr);
+      }
+      return false;
+    }
+    hr = device->CreateVertexShader(mShaderBltVSBlob->GetBufferPointer(),
+                                    mShaderBltVSBlob->GetBufferSize(), nullptr,
+                                    getter_AddRefs(mShaderBltVertexShader));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create vertex shader: hresult="
+                          << gfx::hexa(hr);
+      return false;
+    }
+  }
+
+  if (!mShaderBltPSBlob) {
+    RefPtr<ID3DBlob> errorBlob;
+    hr = D3DCompile(
+        kShaderBltYUVHLGToRGBPQ_PS, strlen(kShaderBltYUVHLGToRGBPQ_PS), nullptr,
+        nullptr, nullptr, "main", "ps_5_0", 0, 0,
+        getter_AddRefs(mShaderBltPSBlob), getter_AddRefs(errorBlob));
+    if (FAILED(hr)) {
+      if (errorBlob) {
+        gfxCriticalNoteOnce
+            << "Pixel shader compilation error: "
+            << static_cast<const char*>(errorBlob->GetBufferPointer());
+      } else {
+        gfxCriticalNoteOnce << "Failed to compile pixel shader: hresult="
+                            << gfx::hexa(hr);
+      }
+      return false;
+    }
+    hr = device->CreatePixelShader(mShaderBltPSBlob->GetBufferPointer(),
+                                   mShaderBltPSBlob->GetBufferSize(), nullptr,
+                                   getter_AddRefs(mShaderBltPixelShader));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create pixel shader: hresult="
+                          << gfx::hexa(hr);
+      return false;
+    }
+  }
+
+  if (!mShaderBltIndexBuffer) {
+    uint16_t vsIndices[] = {0, 1, 2, 0, 2, 3};
+    D3D11_BUFFER_DESC indexBufferDesc = {};
+    indexBufferDesc.Usage = D3D11_USAGE_DEFAULT;
+    indexBufferDesc.ByteWidth = sizeof(vsIndices);
+    indexBufferDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA indexInitData = {};
+    indexInitData.pSysMem = vsIndices;
+    hr = device->CreateBuffer(&indexBufferDesc, &indexInitData,
+                              getter_AddRefs(mShaderBltIndexBuffer));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create index buffer";
+      return false;
+    }
+  }
+
+  if (!mShaderBltVertexBuffer) {
+    D3D11_BUFFER_DESC vsBufferDesc = {};
+    vsBufferDesc.Usage = D3D11_USAGE_DEFAULT;
+    vsBufferDesc.ByteWidth = sizeof(float[4][6]);
+    vsBufferDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    hr = device->CreateBuffer(&vsBufferDesc, nullptr,
+                              getter_AddRefs(mShaderBltVertexBuffer));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create vertex buffer";
+      return false;
+    }
+  }
+
+  if (!mShaderBltInputLayout) {
+    // Set input layout
+    D3D11_INPUT_ELEMENT_DESC layout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
+         D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16,
+         D3D11_INPUT_PER_VERTEX_DATA, 0}};
+    hr = device->CreateInputLayout(layout, 2,
+                                   mShaderBltVSBlob->GetBufferPointer(),
+                                   mShaderBltVSBlob->GetBufferSize(),
+                                   getter_AddRefs(mShaderBltInputLayout));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create input layout";
+      return false;
+    }
+  }
+
+  if (!mShaderBltRasterizerState) {
+    D3D11_RASTERIZER_DESC rasterizerDesc = {};
+    rasterizerDesc.FillMode = D3D11_FILL_SOLID;
+    rasterizerDesc.CullMode = D3D11_CULL_NONE;
+    hr = device->CreateRasterizerState(
+        &rasterizerDesc, getter_AddRefs(mShaderBltRasterizerState));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create rasterizer state";
+      return false;
+    }
+  }
+
+  if (!mShaderBltBlendState) {
+    D3D11_BLEND_DESC blendDesc = {};
+    blendDesc.RenderTarget[0].BlendEnable = FALSE;
+    blendDesc.RenderTarget[0].RenderTargetWriteMask =
+        D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = device->CreateBlendState(&blendDesc,
+                                  getter_AddRefs(mShaderBltBlendState));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create blend state";
+      return false;
+    }
+  }
+
+  if (!mShaderBltConstantBuffer) {
+    D3D11_BUFFER_DESC cbDesc = {};
+    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.ByteWidth = sizeof(psConstants);
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    hr = device->CreateBuffer(&cbDesc, nullptr,
+                              getter_AddRefs(mShaderBltConstantBuffer));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create constant buffer";
+      return false;
+    }
+  }
+
+  if (!mShaderBltSamplerState) {
+    D3D11_SAMPLER_DESC samplerDesc = {};
+    samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    hr = device->CreateSamplerState(&samplerDesc,
+                                    getter_AddRefs(mShaderBltSamplerState));
+    if (FAILED(hr)) {
+      gfxCriticalNoteOnce << "Failed to create sampler state";
+      return false;
+    }
+  }
+
+  return true;
+}
+
+class SavedD3D11State {
+  RefPtr<ID3D11DeviceContext> context;
+  RefPtr<ID3D11Buffer> vertexBuffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+  UINT vertexBufferStrides[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+  UINT vertexBufferOffsets[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+  RefPtr<ID3D11InputLayout> inputLayout;
+  RefPtr<ID3D11Buffer> indexBuffer;
+  DXGI_FORMAT indexBufferFormat;
+  UINT indexBufferOffset;
+  D3D11_PRIMITIVE_TOPOLOGY primitiveTopology;
+  RefPtr<ID3D11VertexShader> vertexShader;
+  RefPtr<ID3D11ClassInstance>
+      vertexShaderClassInstances[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+  UINT vertexShaderClassInstanceCount;
+  RefPtr<ID3D11ShaderResourceView>
+      vertexShaderResources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+  RefPtr<ID3D11Buffer>
+      vertexConstantBuffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+  RefPtr<ID3D11PixelShader> pixelShader;
+  RefPtr<ID3D11ClassInstance>
+      pixelShaderClassInstances[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+  UINT pixelShaderClassInstanceCount;
+  RefPtr<ID3D11ShaderResourceView>
+      pixelShaderResources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+  RefPtr<ID3D11Buffer>
+      pixelConstantBuffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+  RefPtr<ID3D11SamplerState>
+      pixelSamplerStates[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+  UINT viewportsCount = 0;
+  D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_MAX_INDEX + 1];
+  UINT scissorRectsCount = 0;
+  D3D11_RECT scissorRects[D3D11_VIEWPORT_AND_SCISSORRECT_MAX_INDEX + 1];
+  RefPtr<ID3D11RasterizerState> rasterizerState;
+  RefPtr<ID3D11RenderTargetView>
+      renderTargetViews[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+  RefPtr<ID3D11DepthStencilView> depthStencilView;
+  RefPtr<ID3D11DepthStencilState> depthStencilState;
+  UINT stencilRef;
+  RefPtr<ID3D11BlendState> blendState;
+  FLOAT blendFactors[4];
+  UINT sampleMask;
+
+ public:
+  explicit SavedD3D11State(RefPtr<ID3D11DeviceContext> _context) {
+    AUTO_PROFILER_MARKER("ShaderBlt::SavedD3D11State begin", GRAPHICS);
+    context = _context;
+    ID3D11Buffer*
+        savedVertexBuffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11Buffer* savedVertexConstantBuffers
+        [D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+    ID3D11ClassInstance* savedVertexClassInstances
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11ShaderResourceView* savedVertexShaderResources
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11Buffer* savedPixelConstantBuffers
+        [D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+    ID3D11ClassInstance* savedPixelShaderClassInstances
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11ShaderResourceView* savedPixelShaderResources
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11SamplerState*
+        savedPixelSamplerStates[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+    ID3D11RenderTargetView*
+        savedRenderTargetViews[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+
+    context->IAGetInputLayout(getter_AddRefs(inputLayout));
+    context->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+                                savedVertexBuffers, vertexBufferStrides,
+                                vertexBufferOffsets);
+    context->IAGetIndexBuffer(getter_AddRefs(indexBuffer), &indexBufferFormat,
+                              &indexBufferOffset);
+    context->IAGetPrimitiveTopology(&primitiveTopology);
+    context->VSGetShader(getter_AddRefs(vertexShader),
+                         savedVertexClassInstances,
+                         &vertexShaderClassInstanceCount);
+    context->VSGetConstantBuffers(
+        0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT,
+        savedVertexConstantBuffers);
+    context->VSGetShaderResources(0,
+                                  D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
+                                  savedVertexShaderResources);
+    context->PSGetShader(getter_AddRefs(pixelShader),
+                         savedPixelShaderClassInstances,
+                         &pixelShaderClassInstanceCount);
+    context->PSGetConstantBuffers(
+        0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT,
+        savedPixelConstantBuffers);
+    context->PSGetShaderResources(0,
+                                  D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
+                                  savedPixelShaderResources);
+    context->PSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT,
+                           savedPixelSamplerStates);
+    context->RSGetViewports(&viewportsCount, viewports);
+    context->RSGetScissorRects(&scissorRectsCount, scissorRects);
+    context->RSGetState(getter_AddRefs(rasterizerState));
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                                savedRenderTargetViews,
+                                getter_AddRefs(depthStencilView));
+    context->OMGetBlendState(getter_AddRefs(blendState), blendFactors,
+                             &sampleMask);
+    context->OMGetDepthStencilState(getter_AddRefs(depthStencilState),
+                                    &stencilRef);
+
+    for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      vertexBuffers[i] = dont_AddRef(savedVertexBuffers[i]);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      vertexShaderClassInstances[i] = dont_AddRef(savedVertexClassInstances[i]);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+         ++i) {
+      vertexConstantBuffers[i] = dont_AddRef(savedVertexConstantBuffers[i]);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      vertexShaderResources[i] = dont_AddRef(savedVertexShaderResources[i]);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      pixelShaderClassInstances[i] =
+          dont_AddRef(savedPixelShaderClassInstances[i]);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+         ++i) {
+      pixelConstantBuffers[i] = dont_AddRef(savedPixelConstantBuffers[i]);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      pixelShaderResources[i] = dont_AddRef(savedPixelShaderResources[i]);
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+      pixelSamplerStates[i] = dont_AddRef(savedPixelSamplerStates[i]);
+    }
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+      renderTargetViews[i] = dont_AddRef(savedRenderTargetViews[i]);
+    }
+  }
+
+  ~SavedD3D11State() {
+    AUTO_PROFILER_MARKER("ShaderBlt::SavedD3D11State end", GRAPHICS);
+    ID3D11Buffer*
+        savedVertexBuffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11Buffer* savedVertexConstantBuffers
+        [D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+    ID3D11ClassInstance* savedVertexShaderClassInstances
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11ShaderResourceView* savedVertexShaderResources
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11Buffer* savedPixelConstantBuffers
+        [D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+    ID3D11ClassInstance* savedPixelShaderClassInstances
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11ShaderResourceView* savedPixelShaderResources
+        [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11SamplerState*
+        savedPixelSamplerStates[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+    ID3D11RenderTargetView*
+        savedRenderTargetViews[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+
+    for (UINT i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      savedVertexBuffers[i] = vertexBuffers[i];
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      savedVertexShaderClassInstances[i] = vertexShaderClassInstances[i];
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+         ++i) {
+      savedVertexConstantBuffers[i] = vertexConstantBuffers[i];
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      savedVertexShaderResources[i] = vertexShaderResources[i];
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      savedPixelShaderClassInstances[i] = pixelShaderClassInstances[i];
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+         ++i) {
+      savedPixelConstantBuffers[i] = pixelConstantBuffers[i];
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+      savedPixelShaderResources[i] = pixelShaderResources[i];
+    }
+    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; ++i) {
+      savedPixelSamplerStates[i] = pixelSamplerStates[i];
+    }
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+      savedRenderTargetViews[i] = renderTargetViews[i];
+    }
+
+    context->IASetVertexBuffers(0, 1, savedVertexBuffers, vertexBufferStrides,
+                                vertexBufferOffsets);
+    context->IASetInputLayout(inputLayout);
+    context->IASetIndexBuffer(indexBuffer, indexBufferFormat,
+                              indexBufferOffset);
+    context->IASetPrimitiveTopology(primitiveTopology);
+    context->VSSetShader(vertexShader, savedVertexShaderClassInstances,
+                         vertexShaderClassInstanceCount);
+    context->VSSetShaderResources(0, 2, savedVertexShaderResources);
+    context->VSSetConstantBuffers(0, 1, savedVertexConstantBuffers);
+    context->PSSetShader(pixelShader, savedPixelShaderClassInstances,
+                         pixelShaderClassInstanceCount);
+    context->PSSetShaderResources(0, 2, savedPixelShaderResources);
+    context->PSSetConstantBuffers(0, 1, savedPixelConstantBuffers);
+    context->PSSetSamplers(0, 2, savedPixelSamplerStates);
+    context->RSSetViewports(viewportsCount, viewports);
+    context->RSSetScissorRects(scissorRectsCount, scissorRects);
+    context->RSSetState(rasterizerState);
+    context->OMSetRenderTargets(1, savedRenderTargetViews, depthStencilView);
+    context->OMSetDepthStencilState(depthStencilState, stencilRef);
+    context->OMSetBlendState(blendState, blendFactors, sampleMask);
+  }
+};
+
+// Shader-based YUV->RGB blit, this is a fallback for VideoProcessorBlt when it
+// doesn't support certain format combinations (notably HLG to PQ).
+bool DCSurfaceVideo::ShaderBlt(const RECT& sourceRect,
+                               DXGI_COLOR_SPACE_TYPE outputColorSpace,
+                               const RECT& destRect) {
+  HRESULT hr;
+  const auto device = mDCLayerTree->GetDevice();
+  const auto texture = mRenderTextureHost->AsRenderDXGITextureHost();
+  auto yuvColorSpace = texture->GetYUVColorSpace();
+  auto ranged = gfx::FromYUVRangedColorSpace(yuvColorSpace);
+  // Update constant buffer with the color transforms we need,
+  // currently the P601 and P709 cases are unused because VideoProcessorBlt
+  // always succeeds for those cases, but are included for completeness.
+  uint32_t inputMode = 0;
+  uint32_t outputMode = 0;
+  float const* m;
+  switch (ranged.transferFunction) {
+    default:
+      gfxCriticalNoteOnce << "ShaderBlt: Unhandled input transfer function "
+                          << static_cast<int>(ranged.transferFunction)
+                          << ", treating as BT709 transfer function";
+      FMT_FALLTHROUGH;
+    case gfx::TransferFunction::BT709:
+      inputMode = MODE_BT709;
+      break;
+    case gfx::TransferFunction::HLG:
+      inputMode = MODE_HLG;
+      break;
+    case gfx::TransferFunction::PQ:
+      inputMode = MODE_PQ;
+      break;
+  }
+
+  static const float yuvToRgbMatrixP709Studio[16] = {
+      1.164384f,  -0.000000f, 1.792741f, -0.972945f, 1.164384f,  -0.213249f,
+      -0.532909f, 0.301483f,  1.164384f, 2.112402f,  -0.000000f, -1.133402f,
+      0.000000f,  0.000000f,  0.000000f, 1.000000f};
+
+  static const float yuvToRgbMatrixP709Full[16] = {
+      1.000000f,  -0.000000f, 1.574800f, -0.790488f, 1.000000f,  -0.187324f,
+      -0.468124f, 0.329010f,  1.000000f, 1.855600f,  -0.000000f, -0.931439f,
+      0.000000f,  0.000000f,  0.000000f, 1.000000f};
+
+  static const float yuvToRgbMatrixP601Studio[16] = {
+      1.164384f,  -0.000000f, 1.596027f, -0.874202f, 1.164384f, -0.391762f,
+      -0.812968f, 0.531668f,  1.164384f, 2.017232f,  0.000000f, -1.085631f,
+      0.000000f,  0.000000f,  0.000000f, 1.000000f};
+
+  static const float yuvToRgbMatrixP601Full[16] = {
+      1.0000f,    0.000000f,  1.402000f, -0.701000f, 1.0000f,    -0.344136f,
+      -0.714136f, 0.5271972f, 1.0000f,   1.772000f,  -0.000000f, -0.861777f,
+      0.000000f,  0.000000f,  0.000000f, 1.000000f};
+
+  static const float yuvToRgbMatrixP2020Studio[16] = {
+      1.168932f,  0.000000f, 1.685231f, -0.915688f, 1.168932f,  -0.188058f,
+      -0.652965f, 0.347458f, 1.168932f, 2.150139f,  -0.000000f, -1.148145f,
+      0.000000f,  0.000000f, 0.000000f, 1.000000f};
+
+  static const float yuvToRgbMatrixP2020Full[16] = {
+      1.000000f,  -0.000000f, 1.474600f, -0.737311f, 1.000000f,  -0.164553f,
+      -0.571353f, 0.367959f,  1.000000f, 1.881400f,  -0.000000f, -0.940714f,
+      0.000000f,  0.000000f,  0.000000f, 1.000000f};
+
+  auto markerInputColorSpaceName = "unknown";
+  switch (ranged.space) {
+    default:
+      gfxCriticalNoteOnce << "ShaderBlt: Unhandled input color space "
+                          << static_cast<int>(ranged.space)
+                          << ", treating as BT709 limited color space";
+      FMT_FALLTHROUGH;
+    case gfx::YUVColorSpace::BT709:
+      markerInputColorSpaceName = "BT709";
+      if (ranged.range == gfx::ColorRange::FULL) {
+        m = yuvToRgbMatrixP709Full;
+      } else {
+        m = yuvToRgbMatrixP709Studio;
+      }
+      break;
+    case gfx::YUVColorSpace::BT601:
+      markerInputColorSpaceName = "BT601";
+      if (ranged.range == gfx::ColorRange::FULL) {
+        m = yuvToRgbMatrixP601Full;
+      } else {
+        m = yuvToRgbMatrixP601Studio;
+      }
+      break;
+    case gfx::YUVColorSpace::BT2020:
+      if (inputMode == MODE_BT709) {
+        markerInputColorSpaceName = "BT2020";
+      } else if (inputMode == MODE_HLG) {
+        markerInputColorSpaceName = "BT2100HLG";
+      } else if (inputMode == MODE_PQ) {
+        markerInputColorSpaceName = "BT2100PQ";
+      }
+      if (ranged.range == gfx::ColorRange::FULL) {
+        m = yuvToRgbMatrixP2020Full;
+      } else {
+        m = yuvToRgbMatrixP2020Studio;
+      }
+      break;
+  }
+
+  auto markerOutputColorSpaceName = "unknown";
+  switch (outputColorSpace) {
+    default:
+      gfxCriticalNoteOnce << "ShaderBlt: Unhandled output color space "
+                          << static_cast<int>(outputColorSpace)
+                          << ", treating as BT709 output color space";
+      FMT_FALLTHROUGH;
+    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
+      markerOutputColorSpaceName = "BT709";
+      outputMode = MODE_BT709;
+      break;
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+      markerOutputColorSpaceName = "BT2100PQ";
+      outputMode = MODE_PQ;
+      break;
+  }
+
+  if (profiler_thread_is_being_profiled_for_markers()) {
+    nsPrintfCString str("%s -> %s", markerInputColorSpaceName,
+                        markerOutputColorSpaceName);
+    PROFILER_MARKER_TEXT("DCSurfaceVideo::ShaderBlt", GRAPHICS, {}, str);
+  }
+
+  RefPtr<ID3D11Texture2D> inputTexture = texture->GetD3D11Texture2DWithGL();
+  RefPtr<ID3D11Texture2D> outputTexture;
+  mVideoSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                             (void**)getter_AddRefs(outputTexture));
+  if (!inputTexture || !outputTexture) {
+    gfxCriticalNoteOnce << "Failed to get D3D11Texture2D for ShaderBlt";
+    return false;
+  }
+  RefPtr<ID3D11DeviceContext> context;
+  device->GetImmediateContext(getter_AddRefs(context));
+  if (!context) {
+    gfxCriticalNoteOnce << "Failed to get D3D11DeviceContext for ShaderBlt";
+    return false;
+  }
+
+  if (!ShaderBltSetup()) {
+    return false;
+  }
+
+  D3D11_TEXTURE2D_DESC inputTextureDesc = {};
+  inputTexture->GetDesc(&inputTextureDesc);
+  RefPtr<ID3D11ShaderResourceView> yResourceView;
+  RefPtr<ID3D11ShaderResourceView> uvResourceView;
+  D3D11_SHADER_RESOURCE_VIEW_DESC ySRVDesc = {};
+  D3D11_SHADER_RESOURCE_VIEW_DESC uvSRVDesc = {};
+  ySRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  ySRVDesc.Texture2D.MostDetailedMip = 0;
+  ySRVDesc.Texture2D.MipLevels = 1;
+  uvSRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  uvSRVDesc.Texture2D.MostDetailedMip = 0;
+  uvSRVDesc.Texture2D.MipLevels = 1;
+  switch (inputTextureDesc.Format) {
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
+      ySRVDesc.Format = DXGI_FORMAT_R16_UNORM;
+      uvSRVDesc.Format = DXGI_FORMAT_R16G16_UNORM;
+      break;
+    case DXGI_FORMAT_NV12:
+      ySRVDesc.Format = DXGI_FORMAT_R8_UNORM;
+      uvSRVDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+      break;
+    default:
+      ySRVDesc.Format = DXGI_FORMAT_R8_UNORM;
+      uvSRVDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+      gfxCriticalNoteOnce << "Unhandled inputTextureDesc.Format "
+                          << static_cast<int>(inputTextureDesc.Format);
+      break;
+  }
+  hr = device->CreateShaderResourceView(inputTexture, &ySRVDesc,
+                                        getter_AddRefs(yResourceView));
+  if (FAILED(hr)) {
+    gfxCriticalNoteOnce << "Failed to create Y shader resource view (format "
+                        << static_cast<int>(ySRVDesc.Format)
+                        << ") for input texture (format "
+                        << static_cast<int>(inputTextureDesc.Format) << ")";
+    return false;
+  }
+  hr = device->CreateShaderResourceView(inputTexture, &uvSRVDesc,
+                                        getter_AddRefs(uvResourceView));
+  if (FAILED(hr)) {
+    gfxCriticalNoteOnce << "Failed to create UV shader resource view (format "
+                        << static_cast<int>(uvSRVDesc.Format)
+                        << ") for input texture (format "
+                        << static_cast<int>(inputTextureDesc.Format) << ")";
+    return false;
+  }
+
+  // Create and set render target view for output texture
+  RefPtr<ID3D11RenderTargetView> rtView;
+  D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+  D3D11_TEXTURE2D_DESC outputDesc;
+  outputTexture->GetDesc(&outputDesc);
+  rtvDesc.Format = outputDesc.Format;
+  rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+  rtvDesc.Texture2D.MipSlice = 0;
+
+  hr = device->CreateRenderTargetView(outputTexture, &rtvDesc,
+                                      getter_AddRefs(rtView));
+  if (FAILED(hr)) {
+    gfxCriticalNoteOnce << "Failed to create render target view";
+    return false;
+  }
+
+  // Set up shader resources
+  float scale[2] = {
+      1.0f / static_cast<float>(inputTextureDesc.Width),
+      1.0f / static_cast<float>(inputTextureDesc.Height),
+  };
+  float offset[2] = {0.0f * scale[0], 0.0f * scale[1]};
+  float vertexData[4][6] = {
+      // position[4]    texCoord[2]
+      {-1.0f, -1.0f, 0.1f, 1.0f, sourceRect.left * scale[0] + offset[0],
+       sourceRect.bottom * scale[1] + offset[1]},
+      {1.0f, -1.0f, 0.1f, 1.0f, sourceRect.right * scale[0] + offset[0],
+       sourceRect.bottom * scale[1] + offset[1]},
+      {-1.0f, 1.0f, 0.1f, 1.0f, sourceRect.left * scale[0] + offset[0],
+       sourceRect.top * scale[1] + offset[1]},
+      {1.0f, 1.0f, 0.1f, 1.0f, sourceRect.right * scale[0] + offset[0],
+       sourceRect.top * scale[1] + offset[1]}};
+  context->UpdateSubresource(mShaderBltVertexBuffer, 0, nullptr, vertexData[0],
+                             0, 0);
+
+  color::mat4 yuvToRgb = color::mat4{{color::vec4{{m[0], m[1], m[2], m[3]}},
+                                      {{m[4], m[5], m[6], m[7]}},
+                                      {{m[8], m[9], m[10], m[11]}},
+                                      {{m[12], m[13], m[14], m[15]}}}};
+
+  // This is identity for now, if converting between BT2020 and BT709 we would
+  // need to set it.
+  color::mat4 linearColor = color::mat4::Identity();
+
+  // Set Reinhard tonemapping based on content and display luminance.
+  //
+  // Currently this is unused functionality - to configure this properly we will
+  // need to get the content luminance from the video stream and the display
+  // luminance from the screen info. For now we just set it to 1.0f for both
+  // which is a no-op.
+  const float luminanceContent = 1.0f;
+  const float luminanceDisplay = 1.0f;
+  float a = 0.0f;
+  float b = 0.0f;
+  if (luminanceContent <= luminanceDisplay) {
+    // No op - the content fits within display limits
+    a = 0.0f;
+    b = 0.0f;
+  } else {
+    // Use tonemapping to make content fit in display limits.
+    a = luminanceDisplay / (luminanceContent * luminanceContent);
+    b = 1.0f / luminanceDisplay;
+  }
+
+  // This is the ratio of reference white in PQ (scene-referred) to HLG
+  // (display-referred)
+  const float pqMultiplier = 80.0f / 10000.0f;
+
+  psConstants constants = {.yuvToRgbMatrix = yuvToRgb,
+                           .colorSpaceMatrix = linearColor,
+                           .tonemapping = {a, b},
+                           .pqMultiplier = pqMultiplier,
+                           .inputMode = inputMode,
+                           .outputMode = outputMode};
+  context->UpdateSubresource(mShaderBltConstantBuffer, 0, nullptr, &constants,
+                             0, 0);
+
+  UINT vertexBufferStride = sizeof(vertexData[0]);
+  UINT vertexBufferOffset = 0;
+  // Set viewport for destination rectangle
+  D3D11_VIEWPORT vp = {};
+  vp.TopLeftX = static_cast<FLOAT>(destRect.left);
+  vp.TopLeftY = static_cast<FLOAT>(destRect.top);
+  vp.Width = static_cast<FLOAT>(destRect.right - destRect.left);
+  vp.Height = static_cast<FLOAT>(destRect.bottom - destRect.top);
+  vp.MinDepth = 0.0f;
+  vp.MaxDepth = 1.0f;
+  ID3D11ShaderResourceView* srvs[] = {yResourceView, uvResourceView};
+  ID3D11SamplerState* samplers[] = {mShaderBltSamplerState,
+                                    mShaderBltSamplerState};
+  ID3D11Buffer* psConstantBuffers[1] = {mShaderBltConstantBuffer};
+  ID3D11Buffer* vertexBuffers[1] = {mShaderBltVertexBuffer};
+  ID3D11RenderTargetView* rtViews[1] = {rtView};
+
+  {
+    // Save D3D11 state
+    SavedD3D11State savedState(context);
+
+    // Set state for the shader
+    context->IASetVertexBuffers(0, 1, vertexBuffers, &vertexBufferStride,
+                                &vertexBufferOffset);
+    context->IASetInputLayout(mShaderBltInputLayout);
+    context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R16_UINT, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context->VSSetShader(mShaderBltVertexShader, nullptr, 0);
+    context->VSSetSamplers(0, 0, nullptr);
+    context->VSSetShaderResources(0, 0, nullptr);
+    context->VSSetConstantBuffers(0, 0, nullptr);
+    context->PSSetShader(mShaderBltPixelShader, nullptr, 0);
+    context->PSSetSamplers(0, 2, samplers);
+    context->PSSetShaderResources(0, 2, srvs);
+    context->PSSetConstantBuffers(0, 1, psConstantBuffers);
+    context->RSSetViewports(1, &vp);
+    context->RSSetScissorRects(0, nullptr);
+    context->RSSetState(mShaderBltRasterizerState);
+    context->OMSetRenderTargets(1, rtViews, nullptr);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->OMSetBlendState(mShaderBltBlendState, nullptr, 0xffffffff);
+
+    // Draw the quad
+    context->Draw(4, 0);
+
+    // D3D11 state will be restored when savedState goes out of scope
+  }
+
+  return true;
+}
+
 bool DCSurfaceVideo::CallVideoProcessorBlt() {
   MOZ_ASSERT(mRenderTextureHost);
 
@@ -2847,9 +3737,10 @@ bool DCSurfaceVideo::CallVideoProcessorBlt() {
   }
 
   if (texture->mFencesHolderId.isSome()) {
-    auto* fencesHolderMap = layers::CompositeProcessD3D11FencesHolderMap::Get();
+    auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
     MOZ_ASSERT(fencesHolderMap);
-    fencesHolderMap->WaitWriteFence(texture->mFencesHolderId.ref(), device);
+    auto fence = fencesHolderMap->GetWriteFence(texture->mFencesHolderId.ref());
+    layers::FenceD3D11::WaitD3D11Fence(fence, device);
   }
 
   RefPtr<IDXGISwapChain3> swapChain3;
@@ -2877,7 +3768,7 @@ bool DCSurfaceVideo::CallVideoProcessorBlt() {
                                                     inputColorSpace);
 
   Maybe<DXGI_COLOR_SPACE_TYPE> outputColorSpaceRef =
-      GetOutputDXGIColorSpace(mSwapChainFormat, inputColorSpace, mUseVpAutoHDR);
+      GetOutputDXGIColorSpace(mSwapChainFormat, inputColorSpace);
   if (outputColorSpaceRef.isNothing()) {
     gfxCriticalNoteOnce << "Unrecognized DXGI mSwapChainFormat, unsure of "
                            "correct DXGI colorspace: "
@@ -2885,8 +3776,12 @@ bool DCSurfaceVideo::CallVideoProcessorBlt() {
     return false;
   }
   DXGI_COLOR_SPACE_TYPE outputColorSpace = outputColorSpaceRef.ref();
+  DXGI_COLOR_SPACE_TYPE swapChainColorSpace = outputColorSpace;
+  if (mUseVpAutoHDR) {
+    swapChainColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  }
 
-  hr = swapChain3->SetColorSpace1(outputColorSpace);
+  hr = swapChain3->SetColorSpace1(swapChainColorSpace);
   if (FAILED(hr)) {
     gfxCriticalNoteOnce << "SetColorSpace1 failed: " << gfx::hexa(hr);
     RenderThread::Get()->NotifyWebRenderError(
@@ -2968,6 +3863,11 @@ bool DCSurfaceVideo::CallVideoProcessorBlt() {
   videoContext->VideoProcessorSetStreamSourceRect(videoProcessor, 0, TRUE,
                                                   &sourceRect);
 
+  if (outputColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+      StaticPrefs::gfx_color_management_hdr_yuv_to_rgb_video_shader_always()) {
+    return ShaderBlt(sourceRect, outputColorSpace, destRect);
+  }
+
   if (!mOutputView) {
     RefPtr<ID3D11Texture2D> backBuf;
     mVideoSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D),
@@ -3036,6 +3936,10 @@ bool DCSurfaceVideo::CallVideoProcessorBlt() {
                                        &stream);
   if (hr == E_NOTIMPL &&
       outputColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+    if (StaticPrefs::
+            gfx_color_management_hdr_yuv_to_rgb_video_shader_fallback()) {
+      return ShaderBlt(sourceRect, outputColorSpace, destRect);
+    }
     if (inputColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020 ||
         inputColorSpace == DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020) {
       // If YUV BT2100 HLG conversion to RGB BT2100 PQ is not working, we have
@@ -3110,6 +4014,17 @@ void DCSurfaceVideo::ReleaseDecodeSwapChainResources() {
   }
   mUseVpAutoHDR = false;
   mUseHDR = false;
+  mShaderBltVertexShader = nullptr;
+  mShaderBltVSBlob = nullptr;
+  mShaderBltPixelShader = nullptr;
+  mShaderBltPSBlob = nullptr;
+  mShaderBltIndexBuffer = nullptr;
+  mShaderBltVertexBuffer = nullptr;
+  mShaderBltInputLayout = nullptr;
+  mShaderBltRasterizerState = nullptr;
+  mShaderBltBlendState = nullptr;
+  mShaderBltConstantBuffer = nullptr;
+  mShaderBltSamplerState = nullptr;
 }
 
 DCSurfaceHandle::DCSurfaceHandle(bool aIsOpaque, DCLayerTree* aDCLayerTree)

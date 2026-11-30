@@ -1,4 +1,4 @@
-# Copyright © 2018-2024, VideoLAN and dav1d authors
+# Copyright © 2018-2026, VideoLAN and dav1d authors
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -23,7 +23,7 @@
 # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 project('dav1d', ['c'],
-    version: '1.5.3',
+    version: '1.5.4',
     default_options: ['c_std=c99',
                       'warning_level=2',
                       'buildtype=release',
@@ -75,6 +75,7 @@ is_asm_enabled = (get_option('enable_asm') == true and
      host_machine.cpu_family() == 'x86' or
      (host_machine.cpu_family() == 'x86_64' and cc.get_define('__ILP32__').strip() == '')))
 cdata.set10('HAVE_ASM', is_asm_enabled)
+cdata.set10('CONFIG_ASM_DEBUG', get_option('asm_debug'))
 
 if is_asm_enabled and get_option('b_sanitize') == 'memory'
     error('asm causes false positive with memory sanitizer. Use \'-Denable_asm=false\'.')
@@ -146,7 +147,7 @@ if host_machine.system() == 'windows'
     rc_data.set('API_VERSION_MAJOR', dav1d_api_version_major)
     rc_data.set('API_VERSION_MINOR', dav1d_api_version_minor)
     rc_data.set('API_VERSION_REVISION', dav1d_api_version_revision)
-    rc_data.set('COPYRIGHT_YEARS', '2018-2025')
+    rc_data.set('COPYRIGHT_YEARS', '2018-2026')
 else
     thread_dependency = dependency('threads')
     thread_compat_dep = []

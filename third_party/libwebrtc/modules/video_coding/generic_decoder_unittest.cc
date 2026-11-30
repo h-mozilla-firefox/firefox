@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "api/field_trials.h"
+#include "api/environment/environment.h"
 #include "api/rtp_packet_infos.h"
 #include "api/scoped_refptr.h"
 #include "api/units/time_delta.h"
@@ -29,6 +29,7 @@
 #include "api/video/video_content_type.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_frame_type.h"
+#include "api/video/video_rotation.h"
 #include "api/video/video_timing.h"
 #include "api/video_codecs/video_decoder.h"
 #include "common_video/include/corruption_score_calculator.h"
@@ -36,7 +37,7 @@
 #include "modules/video_coding/include/video_coding_defines.h"
 #include "modules/video_coding/timing/timing.h"
 #include "system_wrappers/include/clock.h"
-#include "test/create_test_field_trials.h"
+#include "test/create_test_environment.h"
 #include "test/fake_decoder.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
@@ -55,7 +56,7 @@ class MockCorruptionScoreCalculator : public CorruptionScoreCalculator {
   MOCK_METHOD(void,
               CalculateCorruptionScore,
               (const VideoFrame& frame,
-               const FrameInstrumentationData& frame_instrumentation_data,
+               FrameInstrumentationData frame_instrumentation_data,
                VideoContentType content_type),
               (override));
 };
@@ -93,12 +94,13 @@ class GenericDecoderTest : public ::testing::Test {
   GenericDecoderTest()
       : time_controller_(Timestamp::Zero()),
         clock_(time_controller_.GetClock()),
-        field_trials_(CreateTestFieldTrials()),
-        timing_(time_controller_.GetClock(), field_trials_),
+        env_(CreateTestEnvironment({.time = clock_})),
+        timing_(env_,
+                /*render_delay=*/TimeDelta::Millis(10)),
         decoder_(time_controller_.GetTaskQueueFactory()),
         vcm_callback_(&timing_,
                       time_controller_.GetClock(),
-                      field_trials_,
+                      env_.field_trials(),
                       &corruption_score_calculator_),
         generic_decoder_(&decoder_) {}
 
@@ -114,7 +116,7 @@ class GenericDecoderTest : public ::testing::Test {
 
   GlobalSimulatedTimeController time_controller_;
   Clock* const clock_;
-  FieldTrials field_trials_;
+  Environment env_;
   VCMTiming timing_;
   test::FakeDecoder decoder_;
   VCMDecodedFrameCallback vcm_callback_;
@@ -256,6 +258,7 @@ TEST_F(GenericDecoderTest, UsesMappedColorSpaceIfSet) {
   FrameInfo frame_info;
   frame_info.rtp_timestamp = kRtpTimestamp;
   frame_info.decode_start = Timestamp::Zero();
+  frame_info.rotation = kVideoRotation_0;
   frame_info.content_type = VideoContentType::UNSPECIFIED;
   frame_info.frame_type = VideoFrameType::kVideoFrameKey;
   frame_info.color_space = kMappedColorSpace;
@@ -324,6 +327,7 @@ TEST_F(GenericDecoderTest, UsesDecoderColorSpaceIfNoneMapped) {
   FrameInfo frame_info;
   frame_info.rtp_timestamp = kRtpTimestamp;
   frame_info.decode_start = Timestamp::Zero();
+  frame_info.rotation = kVideoRotation_0;
   frame_info.content_type = VideoContentType::UNSPECIFIED;
   frame_info.frame_type = VideoFrameType::kVideoFrameKey;
   frame_info.color_space = std::nullopt;

@@ -96,8 +96,11 @@ if CONFIG["MOZ_CRASHREPORTER"]:
         UNIFIED_SOURCES += [
             "mac_utils.mm",
         ]
+        SOURCE_HEADERS += [
+            "mac_utils.h",
+        ]
 
-    EXTRA_JS_MODULES += [
+    MOZ_SRC_FILES += [
         "CrashReports.sys.mjs",
         "CrashSubmit.sys.mjs",
     ]
@@ -142,3 +145,13 @@ else:
 
 with Files("**"):
     BUG_COMPONENT = ("Toolkit", "Crash Reporting")
+
+LICENSED_UNDER += ["google-bsd"]
+LICENSED_UNDER["google-bsd"].paths = [
+    "google-breakpad",
+]
+
+SOURCE_HEADERS += [
+    "ExtraFileParser.h",
+    "nsExceptionHandlerUtils.h",
+]

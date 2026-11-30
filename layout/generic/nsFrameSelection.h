@@ -5,9 +5,13 @@
 #ifndef nsFrameSelection_h_
 #define nsFrameSelection_h_
 
+#include <fmt/format.h>
 #include <stdint.h>
 
+#include <iterator>
+
 #include "WordMovementType.h"
+#include "mozilla/Array.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/CaretAssociationHint.h"
@@ -28,7 +32,9 @@
 #include "nsISelectionListener.h"
 #include "nsITableCellLayout.h"
 
-class nsRange;
+namespace mozilla::dom {
+class Range;
+}  // namespace mozilla::dom
 
 #define BIDI_LEVEL_UNDEFINED mozilla::intl::BidiEmbeddingLevel(0x80)
 
@@ -48,6 +54,19 @@ struct SelectionDetails {
     while (next) {
       next = std::move(next->mNext);
     }
+  }
+
+  friend auto format_as(const SelectionDetails& aDetails) {
+    return fmt::format(
+        "{{ mStart={}, mSelectionType={} }}",
+        aDetails.mStart == aDetails.mEnd
+            ? fmt::format("mEnd={}", aDetails.mStart)
+            : fmt::format("{}, mEnd={}", aDetails.mStart, aDetails.mEnd),
+        aDetails.mSelectionType);
+  }
+  friend std::ostream& operator<<(std::ostream& aStream,
+                                  const SelectionDetails& aDetails) {
+    return aStream << format_as(aDetails);
   }
 
   int32_t mStart;
@@ -254,12 +273,63 @@ enum class TableSelectionMode : uint32_t {
   AllCells, /* All the cells in a table are being selected. */
 };
 
+struct SelectionLimiters {
+  /**
+   * Return true if aContainerNode is in the limiters if one of them is set.
+   *
+   * Note that this returns true when aContainerNode may be in the scope of
+   * an independent selection.  Therefore, even if this returns `true`,
+   * aContainerNode may not be valid container node for a selection managed
+   * by this owner.
+   */
+  [[nodiscard]] bool NodeIsInLimiters(const nsINode* aContainerNode) const;
+
+  /**
+   * Return true if aRange is completely in the limiters if one of them is set.
+   *
+   * Note that this returns true when aContainerNode may be in the scope of
+   * an independent selection.  Therefore, even if this returns `true`,
+   * aRange may not be a valid range for a selection managed by this owner.
+   */
+  [[nodiscard]] bool RangeInLimiters(const dom::AbstractRange& aRange) const {
+    return NodeIsInLimiters(aRange.GetStartContainer()) &&
+           (aRange.GetStartContainer() == aRange.GetEndContainer() ||
+            NodeIsInLimiters(aRange.GetEndContainer()));
+  }
+
+  [[nodiscard]] bool HasLimiters() const {
+    return mIndependentSelectionRootElement || mAncestorLimiter;
+  }
+
+  friend inline std::string format_as(const SelectionLimiters& aLimiters) {
+    return fmt::format(
+        "{{ mIndependentSelectionRootElement={}, mAncestorLimiter={} }}",
+        ToString(aLimiters.mIndependentSelectionRootElement),
+        ToString(aLimiters.mAncestorLimiter));
+  }
+
+  friend inline std::ostream& operator<<(std::ostream& aStream,
+                                         const SelectionLimiters& aLimiters) {
+    return aStream << format_as(aLimiters);
+  }
+
+  // The independent selection root element if and only if the
+  // nsFrameSelection instance is for an independent selection.
+  RefPtr<dom::Element> mIndependentSelectionRootElement;
+  // Limit selection navigation to a descendant of this element.
+  // This is typically the focused editing host if set unless it's the root
+  // element of the document.
+  RefPtr<dom::Element> mAncestorLimiter;
+};
+
 }  // namespace mozilla
 
 class nsFrameSelection final {
  public:
   friend std::ostream& operator<<(std::ostream&, const nsFrameSelection&);
 
+  using AllowRangeCrossShadowBoundary =
+      mozilla::dom::AllowRangeCrossShadowBoundary;
   using CaretAssociationHint = mozilla::CaretAssociationHint;
   using Element = mozilla::dom::Element;
 
@@ -298,11 +368,9 @@ class nsFrameSelection final {
                                           FocusMode aFocusMode,
                                           CaretAssociationHint aHint);
 
- public:
   [[nodiscard]] bool IsAvailable() const {
-    // mDomSelections is initialized at construction and cleared if the cycle
-    // collector unlink them so that if the first selection is available, the
-    // others should be fine.
+    // The normal selection is created at construction and cleared if the
+    // cycle collector unlinks the selections.
     return !!mDomSelections[0];
   }
 
@@ -393,7 +461,6 @@ class nsFrameSelection final {
    */
   nsresult SelectCellElement(nsIContent* aCell);
 
- public:
   /**
    * Remove cells from selection inside of the given cell range.
    *
@@ -492,6 +559,13 @@ class nsFrameSelection final {
       mozilla::SelectionType aSelectionType) const;
 
   /**
+   * Like GetSelection(), but returns null for selections not created yet
+   * instead of creating them.
+   */
+  [[nodiscard]] mozilla::dom::Selection* GetExistingSelection(
+      mozilla::SelectionType aSelectionType) const;
+
+  /**
    * Convenience method to access the `eNormal` Selection.
    */
   [[nodiscard]] mozilla::dom::Selection& NormalSelection() const {
@@ -577,12 +651,23 @@ class nsFrameSelection final {
    * aContainerNode may not be valid container node for a selection managed
    * by this instance.
    */
-  [[nodiscard]] bool NodeIsInLimiters(const nsINode* aContainerNode) const;
+  [[nodiscard]] bool NodeIsInLimiters(const nsINode* aContainerNode) const {
+    return mLimiters.NodeIsInLimiters(aContainerNode);
+  }
 
-  [[nodiscard]] static bool NodeIsInLimiters(
-      const nsINode* aContainerNode,
-      const Element* aIndependentSelectionLimiterElement,
-      const Element* aSelectionAncestorLimiter);
+  /**
+   * Return true if the both start and end containers of aRange are in the
+   * limiters.
+   *
+   * Note that this returns true when aRange may be in the scope of an
+   * independent selection.  Therefore, even if this returns `true`,
+   * aRange may not be valid editable range in the UA shadow of the text
+   * control element.
+   */
+  [[nodiscard]] bool RangeInLimiters(
+      const mozilla::dom::AbstractRange& aRange) const {
+    return mLimiters.RangeInLimiters(aRange);
+  }
 
   /**
    * GetFrameToPageSelect() returns a frame which is ancestor limit of
@@ -867,6 +952,10 @@ class nsFrameSelection final {
            GetClickCountInDelayedCaretData() < 2;
   }
 
+  [[nodiscard]] const mozilla::SelectionLimiters& LimitersRef() const {
+    return mLimiters;
+  }
+
   /**
    * Returns the selection root element if and only if the instance is for an
    * independent selection.  Currently, this is a native anonymous `<div>` for
@@ -981,11 +1070,25 @@ class nsFrameSelection final {
 
   [[nodiscard]] mozilla::PresShell* GetPresShell() const { return mPresShell; }
 
+  [[nodiscard]] nsISelectionController* GetSelectionController() const;
+
   void DisconnectFromPresShell();
   MOZ_CAN_RUN_SCRIPT nsresult ClearNormalSelection();
 
   // Table selection support.
   static nsITableCellLayout* GetCellLayout(const nsIContent* aCellContent);
+
+  /**
+   * Called when eFocus event of aDocument will be dispatched to the DOM.
+   */
+  static void WillFocusDocument(mozilla::PresShell& aPresShell,
+                                mozilla::dom::Document& aDocument);
+
+  /**
+   * Called when eBlur event of aDocument will be dispatched to the DOM.
+   */
+  static void WillBlurDocument(mozilla::PresShell& aPresShell,
+                               mozilla::dom::Document& aDocument);
 
  private:
   ~nsFrameSelection();
@@ -1172,7 +1275,7 @@ class nsFrameSelection final {
                                  int32_t& aColIndex);
 
   [[nodiscard]] static nsIContent* GetFirstCellNodeInRange(
-      const nsRange* aRange);
+      const mozilla::dom::Range* aRange);
   // Returns non-null table if in same table, null otherwise
   [[nodiscard]] static nsIContent* IsInSameTable(const nsIContent* aContent1,
                                                  const nsIContent* aContent2);
@@ -1181,9 +1284,12 @@ class nsFrameSelection final {
 
   ////////////BEGIN nsFrameSelection members
 
-  RefPtr<mozilla::dom::Selection>
-      mDomSelections[sizeof(mozilla::kPresentSelectionTypes) /
-                     sizeof(mozilla::SelectionType)];
+  // Indexed like kPresentSelectionTypes. Only the normal selection exists from
+  // the start; GetSelection() creates the others when first asked for. The
+  // eHighlight entry stays empty, highlights are in mHighlightSelections.
+  mutable mozilla::Array<RefPtr<mozilla::dom::Selection>,
+                         std::size(mozilla::kPresentSelectionTypes)>
+      mDomSelections;
 
   nsTArray<
       mozilla::CompactPair<RefPtr<nsAtom>, RefPtr<mozilla::dom::Selection>>>
@@ -1193,12 +1299,14 @@ class nsFrameSelection final {
     // Get our first range, if its first selected node is a cell.  If this does
     // not return null, then the first node in the returned range is a cell
     // (according to GetFirstCellNodeInRange).
-    nsRange* GetFirstCellRange(const mozilla::dom::Selection& aNormalSelection);
+    mozilla::dom::Range* GetFirstCellRange(
+        const mozilla::dom::Selection& aNormalSelection);
 
     // Get our next range, if its first selected node is a cell.  If this does
     // not return null, then the first node in the returned range is a cell
     // (according to GetFirstCellNodeInRange).
-    nsRange* GetNextCellRange(const mozilla::dom::Selection& aNormalSelection);
+    mozilla::dom::Range* GetNextCellRange(
+        const mozilla::dom::Selection& aNormalSelection);
 
     [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
     HandleSelection(nsINode* aParentContent, int32_t aContentOffset,
@@ -1284,7 +1392,7 @@ class nsFrameSelection final {
         const mozilla::dom::Selection& aNormalSelection,
         nsSelectionAmount aAmount);
 
-    RefPtr<nsRange> mRange;
+    RefPtr<mozilla::dom::Range> mRange;
     nsSelectionAmount mAmount = eSelectNoAmount;
   };
 
@@ -1296,17 +1404,7 @@ class nsFrameSelection final {
 
   Batching mBatching;
 
-  struct Limiters {
-    // The independent selection root element if and only if the
-    // nsFrameSelection instance is for an independent selection.
-    RefPtr<Element> mIndependentSelectionRootElement;
-    // Limit selection navigation to a descendant of this element.
-    // This is typically the focused editing host if set unless it's the root
-    // element of the document.
-    RefPtr<Element> mAncestorLimiter;
-  };
-
-  Limiters mLimiters;
+  mozilla::SelectionLimiters mLimiters;
 
   mozilla::PresShell* mPresShell = nullptr;
   // Reasons for notifications of selection changing.
@@ -1400,34 +1498,23 @@ class MOZ_RAII AutoFrameSelectionBatcher final {
 };
 
 namespace mozilla {
+
 /**
  * A struct for sharing nsFrameSelection outside of its instance.
  */
-struct LimitersAndCaretData {
+struct LimitersAndCaretData : public SelectionLimiters {
   using Element = dom::Element;
 
   LimitersAndCaretData() = default;
+  MOZ_IMPLICIT LimitersAndCaretData(const LimitersAndCaretData&) = default;
+  LimitersAndCaretData(LimitersAndCaretData&&) = default;
+  LimitersAndCaretData& operator=(const LimitersAndCaretData&) = default;
+  LimitersAndCaretData& operator=(LimitersAndCaretData&&) = default;
   explicit LimitersAndCaretData(const nsFrameSelection& aFrameSelection)
-      : mIndependentSelectionRootElement(
-            aFrameSelection.GetIndependentSelectionRootElement()),
-        mAncestorLimiter(aFrameSelection.GetAncestorLimiter()),
+      : SelectionLimiters(aFrameSelection.LimitersRef()),
         mCaretAssociationHint(aFrameSelection.GetHint()),
         mCaretBidiLevel(aFrameSelection.GetCaretBidiLevel()) {}
 
-  [[nodiscard]] bool NodeIsInLimiters(const nsINode* aContainerNode) const {
-    return nsFrameSelection::NodeIsInLimiters(
-        aContainerNode, mIndependentSelectionRootElement, mAncestorLimiter);
-  }
-  [[nodiscard]] bool RangeInLimiters(const dom::AbstractRange& aRange) const {
-    return NodeIsInLimiters(aRange.GetStartContainer()) &&
-           (!aRange.IsPositionedAndSameContainer() ||
-            NodeIsInLimiters(aRange.GetEndContainer()));
-  }
-
-  // nsFrameSelection::GetIndependentSelectionRootElement
-  RefPtr<Element> mIndependentSelectionRootElement;
-  // nsFrameSelection::GetAncestorLimiter
-  RefPtr<Element> mAncestorLimiter;
   // nsFrameSelection::GetHint
   CaretAssociationHint mCaretAssociationHint = CaretAssociationHint::Before;
   // nsFrameSelection::GetCaretBidiLevel

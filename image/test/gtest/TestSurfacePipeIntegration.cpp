@@ -2,14 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "gtest/gtest.h"
-
-#include "mozilla/gfx/2D.h"
 #include "Common.h"
 #include "Decoder.h"
 #include "DecoderFactory.h"
 #include "SourceBuffer.h"
 #include "SurfacePipe.h"
+#include "gtest/gtest.h"
+#include "mozilla/gfx/2D.h"
 
 using namespace mozilla;
 using namespace mozilla::gfx;
@@ -94,7 +93,7 @@ TEST_F(ImageSurfacePipeIntegration, SurfacePipe) {
   RefPtr<image::Decoder> decoder = CreateTrivialDecoder();
   ASSERT_TRUE(decoder != nullptr);
 
-  auto sink = MakeUnique<SurfaceSink>();
+  auto sink = std::make_unique<SurfaceSink>();
   nsresult rv = sink->Configure(
       SurfaceConfig{decoder, IntSize(100, 100), SurfaceFormat::OS_RGBA, false});
   ASSERT_NS_SUCCEEDED(rv);

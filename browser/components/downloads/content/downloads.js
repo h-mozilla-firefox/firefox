@@ -1109,7 +1109,10 @@ var DownloadsView = {
     // allows selecting multiple downloads, so in that view the menuitem will be
     // shown according to whether at least one of the selected items has a URL.
     this.contextMenu.querySelector(".downloadCopyLocationMenuItem").hidden =
-      !element._shell.download.source?.url;
+      !element._shell.isCommandEnabled("downloadsCmd_copyLocation");
+    this.contextMenu.querySelector(".downloadLinksSeparator").hidden =
+      this.contextMenu.querySelector(".downloadCopyLocationMenuItem").hidden &&
+      this.contextMenu.querySelector(".downloadOpenReferrerMenuItem").hidden;
   },
 
   _onDownloadDragStart(aEvent) {
@@ -1205,17 +1208,16 @@ class DownloadsViewItem extends DownloadsViewUI.DownloadElementShell {
         return partFile.exists();
       }
       case "downloadsCmd_copyLocation":
-        return !!this.download.source?.url;
+        return (
+          !!this.download.source?.url && !this.download.source.isDataURICleared
+        );
       case "cmd_delete":
       case "downloadsCmd_doDefault":
         return true;
       case "downloadsCmd_showBlockedInfo":
         return this.download.hasBlockedData;
     }
-    return DownloadsViewUI.DownloadElementShell.prototype.isCommandEnabled.call(
-      this,
-      aCommand
-    );
+    return super.isCommandEnabled(aCommand);
   }
 
   doCommand(aCommand) {
@@ -1433,15 +1435,14 @@ var DownloadsViewController = {
   // Other functions
 
   updateCommands() {
-    function updateCommandsForObject(object) {
-      for (let name in object) {
-        if (DownloadsViewUI.isCommandName(name)) {
-          goUpdateCommand(name);
-        }
-      }
+    const commands = [
+      ...DownloadsViewUI.getCommandNamesFrom(this),
+      ...DownloadsViewUI.getCommandNamesFrom(DownloadsViewItem),
+    ];
+
+    for (let command of commands) {
+      goUpdateCommand(command);
     }
-    updateCommandsForObject(this);
-    updateCommandsForObject(DownloadsViewItem.prototype);
   },
 
   // Selection-independent commands
@@ -1738,15 +1739,15 @@ var DownloadsBlockedSubview = {
     const { download } = DownloadsView.itemForElement(element);
 
     let e = this.elements;
-    let s = DownloadsCommon.strings;
 
     e.deleteButton.hidden =
       download.error?.becauseBlockedByContentAnalysis &&
       download.error?.reputationCheckVerdict === "Malware";
 
     e.unblockButton.hidden =
-      download.error?.becauseBlockedByContentAnalysis &&
-      download.error?.reputationCheckVerdict === "Malware";
+      (download.error?.becauseBlockedByContentAnalysis &&
+        download.error?.reputationCheckVerdict === "Malware") ||
+      !Services.prefs.getBoolPref("browser.safebrowsing.allowOverride", true);
 
     title.l10n
       ? document.l10n.setAttributes(e.title, title.l10n.id, title.l10n.args)
@@ -1763,14 +1764,18 @@ var DownloadsBlockedSubview = {
     e.details2.textContent = details[1];
 
     if (download.launchWhenSucceeded) {
-      e.unblockButton.label = s.unblockButtonOpen;
+      document.l10n.setAttributes(
+        e.unblockButton,
+        "downloads-unblock-button-open"
+      );
       e.unblockButton.command = "downloadsCmd_unblockAndOpen";
     } else {
-      e.unblockButton.label = s.unblockButtonUnblock;
+      document.l10n.setAttributes(
+        e.unblockButton,
+        "downloads-unblock-button-unblock"
+      );
       e.unblockButton.command = "downloadsCmd_unblockAndSave";
     }
-
-    e.deleteButton.label = s.unblockButtonConfirmBlock;
 
     let verdict = element.getAttribute("verdict");
     this.subview.setAttribute("verdict", verdict);

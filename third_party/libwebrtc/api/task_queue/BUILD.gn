@@ -18,12 +18,9 @@ rtc_library("task_queue") {
 
   deps = [
     "..:location",
-    "../../rtc_base:checks",
     "../../rtc_base:macromagic",
     "../../rtc_base/system:rtc_export",
     "../units:time_delta",
-    "//third_party/abseil-cpp/absl/base:config",
-    "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/functional:any_invocable",
     "//third_party/abseil-cpp/absl/strings:string_view",
   ]
@@ -122,9 +119,9 @@ rtc_library("pending_task_safety_flag") {
   ]
   deps = [
     ":task_queue",
-    "../../api:refcountedbase",
-    "../../api:scoped_refptr",
-    "../../api:sequence_checker",
+    "..:refcountedbase",
+    "..:scoped_refptr",
+    "..:sequence_checker",
     "../../rtc_base:checks",
     "../../rtc_base/system:no_unique_address",
     "../../rtc_base/system:rtc_export",
@@ -134,8 +131,7 @@ rtc_library("pending_task_safety_flag") {
 }
 
 if (rtc_include_tests) {
-  rtc_library("task_queue_default_factory_unittests") {
-    testonly = true
+  rtc_cc_test("task_queue_default_factory_unittests") {
     sources = [ "default_task_queue_factory_unittest.cc" ]
     deps = [
       ":default_task_queue_factory",
@@ -144,15 +140,13 @@ if (rtc_include_tests) {
     ]
   }
 
-  rtc_library("pending_task_safety_flag_unittests") {
-    testonly = true
+  rtc_cc_test("pending_task_safety_flag_unittests") {
     sources = [ "pending_task_safety_flag_unittest.cc" ]
     deps = [
       ":pending_task_safety_flag",
       ":task_queue",
       "..:scoped_refptr",
       "../../rtc_base:checks",
-      "../../rtc_base:logging",
       "../../rtc_base:rtc_event",
       "../../rtc_base:task_queue_for_test",
       "../../test:test_support",

@@ -2,17 +2,20 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include "nsWindowLoggedMessages.h"
+
 #include <windef.h>
 #include <winuser.h>
+
+#include <algorithm>
+#include <map>
+
+#include "WinUtils.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/Likely.h"
 #include "mozilla/StaticPrefs_storage.h"
 #include "mozilla/StaticPrefs_widget.h"
-#include "nsWindowLoggedMessages.h"
 #include "nsWindow.h"
-#include "WinUtils.h"
-#include <map>
-#include <algorithm>
 
 namespace mozilla::widget {
 
@@ -148,8 +151,8 @@ MessageSpecificData MakeMessageSpecificData(UINT event, WPARAM wParam,
             reinterpret_cast<LPNCCALCSIZE_PARAMS>(lParam);
         NCCALCSIZE_PARAMS ncCalcSizeParams = *ncCalcSizeParamsPtr;
         WINDOWPOS windowPos = *ncCalcSizeParams.lppos;
-        UniquePtr<std::pair<NCCALCSIZE_PARAMS, WINDOWPOS>> ncCalcSizeData =
-            MakeUnique<std::pair<NCCALCSIZE_PARAMS, WINDOWPOS>>(
+        auto ncCalcSizeData =
+            std::make_unique<std::pair<NCCALCSIZE_PARAMS, WINDOWPOS>>(
                 std::pair(std::move(ncCalcSizeParams), std::move(windowPos)));
         return MessageSpecificData(
             std::make_pair(shouldIndicateValidArea,

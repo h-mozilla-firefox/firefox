@@ -12,7 +12,6 @@ transforms:
     - gecko_taskgraph.transforms.task:transforms
 
 task-defaults:
-    run-on-repo-type: [hg]
     run-on-projects: []  # to make sure this never runs in CI
     shipping-phase: promote
     worker-type: balrog
@@ -47,7 +46,7 @@ tasks:
                 by-release-type:
                     beta: ["firefox-beta-cdntest", "firefox-beta-localtest"]
                     release: ["firefox-release-cdntest", "firefox-release-localtest"]
-                    esr140: ["firefox-esr140-cdntest", "firefox-esr140-localtest"]
+                    esr153: ["firefox-esr153-cdntest", "firefox-esr153-localtest"]
                     default: []
             pin-channels:
                 by-release-type:

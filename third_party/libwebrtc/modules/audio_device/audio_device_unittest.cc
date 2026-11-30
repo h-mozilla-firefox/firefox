@@ -21,10 +21,10 @@
 #include <span>
 #include <vector>
 
+#include "absl/functional/bind_front.h"
 #include "api/audio/audio_device_defines.h"
 #include "api/audio/create_audio_device_module.h"
 #include "api/environment/environment.h"
-#include "api/environment/environment_factory.h"
 #include "api/scoped_refptr.h"
 #include "api/sequence_checker.h"
 #include "api/units/time_delta.h"
@@ -33,12 +33,12 @@
 #include "rtc_base/buffer.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/event.h"
-#include "rtc_base/logging.h"
 #include "rtc_base/numerics/safe_conversions.h"
 #include "rtc_base/race_checker.h"
 #include "rtc_base/synchronization/mutex.h"
 #include "rtc_base/thread_annotations.h"
 #include "rtc_base/time_utils.h"
+#include "test/create_test_environment.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 
@@ -51,7 +51,6 @@
 using ::testing::_;
 using ::testing::AtLeast;
 using ::testing::Ge;
-using ::testing::Invoke;
 using ::testing::Mock;
 using ::testing::NiceMock;
 using ::testing::NotNull;
@@ -353,13 +352,13 @@ class MockAudioTransport : public test::MockAudioTransport {
     num_callbacks_ = num_callbacks;
     if (play_mode()) {
       ON_CALL(*this, NeedMorePlayData(_, _, _, _, _, _, _, _))
-          .WillByDefault(
-              Invoke(this, &MockAudioTransport::RealNeedMorePlayData));
+          .WillByDefault(absl::bind_front(
+              &MockAudioTransport::RealNeedMorePlayData, this));
     }
     if (rec_mode()) {
       ON_CALL(*this, RecordedDataIsAvailable(_, _, _, _, _, _, _, _, _, _))
-          .WillByDefault(
-              Invoke(this, &MockAudioTransport::RealRecordedDataIsAvailable));
+          .WillByDefault(absl::bind_front(
+              &MockAudioTransport::RealRecordedDataIsAvailable, this));
     }
   }
 
@@ -512,9 +511,11 @@ class MockAudioTransport : public test::MockAudioTransport {
 // Both the tests and the code under test are very old, unstaffed and not
 // a part of webRTC stack.
 // Here sanitizers make the tests hang, without providing usefull report.
+// It also hangs under some Linux configurations.
 // So we are just disabling them, without intention to re-enable them.
-#if defined(ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER) || \
-    defined(THREAD_SANITIZER) || defined(UNDEFINED_SANITIZER)
+#if defined(ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER) ||   \
+    defined(THREAD_SANITIZER) || defined(UNDEFINED_SANITIZER) || \
+    defined(WEBRTC_LINUX)
 #define MAYBE_AudioDeviceTest DISABLED_AudioDeviceTest
 #else
 #define MAYBE_AudioDeviceTest AudioDeviceTest
@@ -524,11 +525,7 @@ class MAYBE_AudioDeviceTest
     : public ::testing::TestWithParam<AudioDeviceModule::AudioLayer> {
  protected:
   MAYBE_AudioDeviceTest()
-      : audio_layer_(GetParam()), env_(CreateEnvironment()) {
-    LogMessage::LogToDebug(LS_INFO);
-    // Add extra logging fields here if needed for debugging.
-    LogMessage::LogTimestamps();
-    LogMessage::LogThreads();
+      : audio_layer_(GetParam()), env_(CreateTestEnvironment()) {
     audio_device_ = CreateAudioDevice();
     EXPECT_NE(audio_device_.get(), nullptr);
     AudioDeviceModule::AudioLayer audio_layer;
@@ -672,7 +669,7 @@ class MAYBE_AudioDeviceTest
 // Instead of using the test fixture, verify that the different factory methods
 // work as intended.
 TEST(MAYBE_AudioDeviceTestWin, ConstructDestructWithFactory) {
-  const Environment env = CreateEnvironment();
+  const Environment env = CreateTestEnvironment();
   scoped_refptr<AudioDeviceModule> audio_device;
   // The default environment should work for all platforms when a default ADM is
   // requested.

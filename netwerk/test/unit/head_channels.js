@@ -405,10 +405,26 @@ async function asyncStartTLSTestServer(
   });
 
   let serverBin = _getBinaryUtil(serverBinName);
+  let certDir = do_get_file(certsPath, /* allowNonexistent */ true);
+  if (!certDir.exists()) {
+    // The cert directory is not present in this build's test package (e.g.
+    // comm-central). Skip silently rather than launching a server that will
+    // fail InitializeNSS and never send the startup callback, which would
+    // cause the caller to hang until the per-test timeout fires.
+    info(
+      `asyncStartTLSTestServer: cert dir not found (${certDir.path}), ` +
+        `skipping TLS server startup`
+    );
+    return false;
+  }
+  // The server creates an NSS database in its certificate directory, so give
+  // it a per-test copy.
+  let certDirCopy = do_get_tempdir();
+  certDirCopy.append(certDir.leafName);
+  certDir.copyTo(certDirCopy.parent, null);
+  certDir = certDirCopy;
   let process = Cc["@mozilla.org/process/util;1"].createInstance(Ci.nsIProcess);
   process.init(serverBin);
-  let certDir = do_get_file(certsPath, false);
-  Assert.ok(certDir.exists(), `certificate folder (${certsPath}) should exist`);
   // Using "sql:" causes the SQL DB to be used so we can run tests on Android.
   process.run(false, ["sql:" + certDir.path, Services.appinfo.processID], 2);
 
@@ -417,6 +433,7 @@ async function asyncStartTLSTestServer(
   });
 
   await serverReady;
+  return true;
 }
 
 function _getBinaryUtil(binaryUtilName) {
@@ -561,13 +578,13 @@ class SimpleChannelListener {
 // available. xpcshell tests can import the test file "client-cert.p12" using
 // the password "password", resulting in a certificate with the common name
 // "Test End-entity" being available with a corresponding private key.
-function getTestServerCertificate() {
+async function getTestServerCertificate() {
   const certDB = Cc["@mozilla.org/security/x509certdb;1"].getService(
     Ci.nsIX509CertDB
   );
   const certFile = do_get_file("client-cert.p12");
   certDB.importPKCS12File(certFile, "password");
-  for (const cert of certDB.getCerts()) {
+  for (const cert of await certDB.getCerts()) {
     if (cert.commonName == "Test End-entity") {
       return cert;
     }
@@ -617,7 +634,9 @@ async function asyncSetupFaultyServer(callbackServer, { use0RTT = true } = {}) {
     "FaultyServer",
     "../../../security/manager/ssl/tests/unit/test_faulty_server"
   );
-  let nssComponent = Cc["@mozilla.org/psm;1"].getService(Ci.nsINSSComponent);
+  let nssComponent = Cc["@mozilla.org/network/ssl-tokens-cache;1"].getService(
+    Ci.nsISSLTokensCache
+  );
   await nssComponent.asyncClearSSLExternalAndInternalSessionCache();
   Services.prefs.setIntPref("network.http.speculative-parallel-limit", 0);
   registerCleanupFunction(() => {

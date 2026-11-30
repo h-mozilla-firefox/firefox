@@ -36,7 +36,7 @@ const lazy = {};
 ChromeUtils.defineLazyGetter(lazy, "console", () => {
   return console.createInstance({
     maxLogLevel: _logLevel, // we can't use maxLogLevelPref in workers.
-    prefix: "ML:LlamaCppPipeline",
+    prefix: "GeckoMLLlamaCppPipeline",
   });
 });
 
@@ -67,12 +67,30 @@ export class LlamaCppPipeline {
   generator = null;
   #options = {};
   #errorFactory = null;
+  #metrics = [];
+
+  /** @type {Map<any, {cancelled: boolean, reader: ReadableStreamDefaultReader|null, drained: Promise<void>|null}>} */
+  #runs = new Map();
+
+  /**
+   * Resolves once a cancelled generation has released the backend.
+   *
+   * @type {Promise<void>|null}
+   */
+  #drained = null;
 
   constructor(generator, options, errorFactory) {
     /** @type {LlamaRunner} */
     this.generator = generator;
     this.#errorFactory = errorFactory;
     this.#options = options;
+  }
+
+  #metricsSnapShot({ name, snapshot = {} }) {
+    if (!("when" in snapshot)) {
+      snapshot.when = ChromeUtils.now();
+    }
+    this.#metrics.push({ name, ...snapshot });
   }
 
   static async initialize(
@@ -183,7 +201,13 @@ export class LlamaCppPipeline {
       `Initialize: ${modelId}, ctx=${numContext}, threads=${options.n_threads}/${options.n_threads_decoding}`
     );
 
-    return new LlamaCppPipeline(generator, options, errorFactory);
+    const pipeline = new LlamaCppPipeline(generator, options, errorFactory);
+    pipeline.#metricsSnapShot({
+      name: "initializationStart",
+      snapshot: { when: startInitTime },
+    });
+    pipeline.#metricsSnapShot({ name: "initializationEnd" });
+    return pipeline;
   }
 
   /**
@@ -226,12 +250,22 @@ export class LlamaCppPipeline {
     inferenceProgressCallback = null,
     port = null
   ) {
-    try {
-      let startTime = ChromeUtils.now();
-      let endPromptTime = null;
-      let startPromptTime = startTime;
-      let startDecodingTime = null;
+    // A cancelled generation owns the backend until its thread drains.
+    await this.#drained;
 
+    const currentRun = { cancelled: false, reader: null, drained: null };
+    this.#runs.set(requestId, currentRun);
+
+    try {
+      let endPromptTime = null;
+
+      const metrics = { runTimestamps: [] };
+      const snapshot = (name, when = ChromeUtils.now()) => {
+        metrics.runTimestamps.push({ name, when });
+      };
+
+      let inputTokens = 0;
+      let outputTokens = 0;
       let output = "";
 
       lazy.console.error("Running this.generator.createGenerationStream");
@@ -250,6 +284,9 @@ export class LlamaCppPipeline {
         lazy.console.error("formated prompt ", formattedPrompt);
       }
 
+      const inferenceStartTime = ChromeUtils.now();
+      snapshot("runStart", inferenceStartTime);
+
       const stream = this.generator.createGenerationStream({
         prompt: formattedPrompt,
         maxGeneratedTokens: nPredict,
@@ -264,21 +301,39 @@ export class LlamaCppPipeline {
         stopOnEndOfGenerationTokens,
       });
 
+      // An async iterator's return() rejects while a read is outstanding,
+      // which is exactly when a cancellation arrives. Generation starts on
+      // the first read.
+      const reader = stream.getReader();
+      currentRun.reader = reader;
+      if (currentRun.cancelled) {
+        await this.#endGeneration(currentRun);
+      }
+
       let chunkStartTime = ChromeUtils.now();
       let tokenCount = 0;
-      for await (const chunk of stream) {
+      while (true) {
+        const { value: chunk, done } = await reader.read();
+        if (done) {
+          break;
+        }
+
         const isPrompt = chunk.phase == "prompt";
 
         if (isPrompt && chunk.isPhaseCompleted) {
           endPromptTime = ChromeUtils.now();
-        } else if (!startDecodingTime) {
-          startDecodingTime = ChromeUtils.now();
+        }
+
+        if (isPrompt) {
+          inputTokens += chunk.tokens.length;
+        } else {
+          outputTokens += chunk.tokens.length;
         }
 
         if (skipPrompt && isPrompt) {
           continue;
         }
-        output += chunk;
+        output += chunk.piece ?? "";
         port?.postMessage({
           tokens: chunk.tokens,
           ok: true,
@@ -307,16 +362,19 @@ export class LlamaCppPipeline {
       }
 
       const endTime = ChromeUtils.now();
-      const promptTime = endPromptTime - startPromptTime;
-      const decodingTime = endTime - startDecodingTime;
+      snapshot("runEnd", endTime);
+      const prefillEnd = endPromptTime ?? inferenceStartTime;
+      const inferenceTime = endTime - inferenceStartTime;
+      const decodingTime = endTime - prefillEnd;
+      const timeToFirstToken = prefillEnd - inferenceStartTime;
       lazy.console.debug("Decoding time", decodingTime);
-      lazy.console.debug("Prompt time", promptTime);
-      lazy.console.debug("Overall time", endTime - startTime);
+      lazy.console.debug("Time to first token", timeToFirstToken);
+      lazy.console.debug("Overall time", inferenceTime);
       lazy.console.debug("Generated", output);
 
       ChromeUtils.addProfilerMarker(
         "MLEngine:llama.cpp",
-        { startTime: startPromptTime },
+        { startTime: inferenceStartTime },
         `Prompt generation (${tokenCount} tokens generated)`
       );
 
@@ -333,7 +391,27 @@ export class LlamaCppPipeline {
         statusText: Progress.ProgressStatusText.DONE,
       });
 
-      return { done: true, finalOutput: output, ok: true, metrics: [] };
+      return {
+        done: true,
+        finalOutput: output,
+        ok: true,
+        metrics: {
+          runTimestamps: [...this.#metrics, ...metrics.runTimestamps],
+          inputTokens,
+          outputTokens,
+          inferenceTime,
+          decodingTime,
+          timeToFirstToken,
+          tokensPerSecond:
+            decodingTime > 0 && outputTokens > 0
+              ? outputTokens / (decodingTime / 1000)
+              : undefined,
+          timePerOutputToken:
+            outputTokens > 0 && decodingTime > 0
+              ? decodingTime / outputTokens
+              : undefined,
+        },
+      };
     } catch (error) {
       const backendError = this.#errorFactory(error);
       port?.postMessage({ done: true, ok: false, error: backendError });
@@ -350,6 +428,51 @@ export class LlamaCppPipeline {
       });
 
       throw backendError;
+    } finally {
+      this.#runs.delete(requestId);
+      this.#endGeneration(currentRun);
     }
+  }
+
+  /**
+   * Ends a run's generation stream, at most once per run.
+   *
+   * Cancelling a stream closes it before the backend has released its thread,
+   * so a later cancel on the same stream resolves immediately. Reusing the
+   * first promise keeps `#drained` tracking the backend rather than the
+   * stream.
+   *
+   * @param {{reader: ReadableStreamDefaultReader|null, drained: Promise<void>|null}} currentRun
+   * @returns {Promise<void>|null} Resolves once the backend is free, or null
+   *          if the run never opened a stream.
+   */
+  #endGeneration(currentRun) {
+    if (!currentRun.reader) {
+      return null;
+    }
+
+    currentRun.drained ??= currentRun.reader.cancel().catch(error => {
+      lazy.console.warn("Ending the generation stream failed", error);
+    });
+    this.#drained = currentRun.drained;
+
+    return currentRun.drained;
+  }
+
+  /**
+   * Ends an in-flight generation, leaving the run to report what it generated
+   * so far. Returns once the backend is free for the next generation.
+   *
+   * @param {string|number|null} requestId - The request to cancel. Unknown ids
+   *        are ignored: the run may have finished on its own already.
+   */
+  async cancel(requestId) {
+    const currentRun = this.#runs.get(requestId);
+    if (!currentRun) {
+      return;
+    }
+
+    currentRun.cancelled = true;
+    await this.#endGeneration(currentRun);
   }
 }

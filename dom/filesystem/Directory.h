@@ -21,16 +21,16 @@ class StringOrFileOrDirectory;
 
 class Directory final : public nsISupports, public nsWrapperCache {
  public:
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(Directory)
 
   static already_AddRefed<Directory> Constructor(const GlobalObject& aGlobal,
                                                  const nsAString& aRealPath,
                                                  ErrorResult& aRv);
 
-  static already_AddRefed<Directory> Create(nsIGlobalObject* aGlobal,
-                                            nsIFile* aDirectory,
-                                            FileSystemBase* aFileSystem = 0);
+  static already_AddRefed<Directory> Create(
+      nsIGlobalObject* aGlobal, nsIFile* aDirectory,
+      FileSystemBase* aFileSystem = nullptr);
 
   // ========= Begin WebIDL bindings. ===========
 

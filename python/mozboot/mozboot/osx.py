@@ -3,6 +3,7 @@
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import platform
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -155,16 +156,7 @@ class OSXBootstrapper(OSXAndroidBootstrapper, BaseBootstrapper):
         ensure_command_line_tools()
 
         self.ensure_homebrew_installed()
-        _, hg_modern, _ = self.is_mercurial_modern()
-        if not hg_modern:
-            print(
-                "Mercurial wasn't found or is not sufficiently modern. "
-                "It will be installed with brew"
-            )
-
         packages = ["git", "gnu-tar", "terminal-notifier", "watchman"]
-        if not hg_modern:
-            packages.append("mercurial")
         self._ensure_homebrew_packages(packages)
 
     def install_browser_packages(self, mozconfig_builder):
@@ -256,9 +248,8 @@ class OSXBootstrapper(OSXAndroidBootstrapper, BaseBootstrapper):
 
     def install_homebrew(self):
         print(BREW_INSTALL)
-        bootstrap = urlopen(
-            url=HOMEBREW_BOOTSTRAP, cafile=certifi.where(), timeout=20
-        ).read()
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
+        bootstrap = urlopen(HOMEBREW_BOOTSTRAP, context=ssl_context, timeout=20).read()
         with tempfile.NamedTemporaryFile() as tf:
             tf.write(bootstrap)
             tf.flush()
@@ -275,18 +266,3 @@ class OSXBootstrapper(OSXAndroidBootstrapper, BaseBootstrapper):
 
     def _update_package_manager(self):
         subprocess.check_call([to_optional_str(self.brew), "-v", "update"])
-
-    def _upgrade_package(self, package):
-        self._ensure_homebrew_installed()
-
-        try:
-            subprocess.check_output(
-                [to_optional_str(self.brew), "-v", "upgrade", package],
-                stderr=subprocess.STDOUT,
-            )
-        except subprocess.CalledProcessError as e:
-            if b"already installed" not in e.output:
-                raise
-
-    def upgrade_mercurial(self, current):
-        self._upgrade_package("mercurial")

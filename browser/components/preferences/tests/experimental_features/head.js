@@ -2,7 +2,7 @@
    http://creativecommons.org/publicdomain/zero/1.0/ */
 
 Services.scriptloader.loadSubScript(
-  "chrome://mochitests/content/browser/browser/components/preferences/tests/head.js",
+  "chrome://mochitests/content/browser/browser/components/preferences/tests/head-common.js",
   this
 );
 
@@ -70,10 +70,7 @@ const DEFAULT_LABS_RECIPES = [
   }),
 
   NimbusTestUtils.factories.recipe("bucketing-false", {
-    bucketConfig: {
-      ...NimbusTestUtils.factories.recipe.bucketConfig,
-      count: 0,
-    },
+    bucketConfig: NimbusTestUtils.factories.bucketConfig({ count: 0 }),
     isRollout: true,
     targeting: "true",
     isFirefoxLabsOptIn: true,
@@ -84,6 +81,10 @@ const DEFAULT_LABS_RECIPES = [
     requiresRestart: false,
   }),
 ];
+
+add_setup(function setup() {
+  registerCleanupFunction(NimbusTestUtils.disableSignatureVerification());
+});
 
 async function setupLabsTest(recipes) {
   await SpecialPowers.pushPrefEnv({
@@ -121,7 +122,7 @@ async function setupLabsTest(recipes) {
   await ExperimentAPI._rsLoader.updateRecipes("test");
 
   return async function cleanup() {
-    await NimbusTestUtils.removeStore(ExperimentAPI.manager.store);
+    await NimbusTestUtils.assert.storeIsEmpty();
     await SpecialPowers.popPrefEnv();
   };
 }

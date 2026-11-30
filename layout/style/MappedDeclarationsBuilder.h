@@ -8,6 +8,7 @@
 #define mozilla_MappedDeclarationsBuilder_h
 
 #include "NonCustomCSSPropertyId.h"
+#include "mozilla/CSSPropertyId.h"
 #include "mozilla/FontPropertyTypes.h"
 #include "mozilla/ServoBindingTypes.h"
 #include "mozilla/ServoBindings.h"
@@ -38,6 +39,7 @@ class MOZ_STACK_CLASS MappedDeclarationsBuilder final {
   }
 
   dom::Document& Document() { return mDocument; }
+  const dom::Element& Element() const { return mElement; }
 
   already_AddRefed<StyleLockedDeclarationBlock> TakeDeclarationBlock() {
     return mDecls.forget();
@@ -45,7 +47,8 @@ class MOZ_STACK_CLASS MappedDeclarationsBuilder final {
 
   // Check if we already contain a certain longhand
   bool PropertyIsSet(NonCustomCSSPropertyId aId) const {
-    return mDecls && Servo_DeclarationBlock_PropertyIsSet(mDecls, aId);
+    CSSPropertyId id{aId};
+    return mDecls && Servo_DeclarationBlock_HasProperty(mDecls, &id);
   }
 
   // Set a property to an identifier (string)
@@ -80,15 +83,13 @@ class MOZ_STACK_CLASS MappedDeclarationsBuilder final {
     }
   }
 
-  template <typename T,
-            typename = typename std::enable_if<std::is_enum<T>::value>::type>
+  template <typename T, typename = std::enable_if_t<std::is_enum_v<T>>>
   void SetKeywordValue(NonCustomCSSPropertyId aId, T aValue) {
     static_assert(EnumTypeFitsWithin<T, int32_t>::value,
                   "aValue must be an enum that fits within 32 bits");
     SetKeywordValue(aId, static_cast<int32_t>(aValue));
   }
-  template <typename T,
-            typename = typename std::enable_if<std::is_enum<T>::value>::type>
+  template <typename T, typename = std::enable_if_t<std::is_enum_v<T>>>
   void SetKeywordValueIfUnset(NonCustomCSSPropertyId aId, T aValue) {
     static_assert(EnumTypeFitsWithin<T, int32_t>::value,
                   "aValue must be an enum that fits within 32 bits");
@@ -197,8 +198,13 @@ class MOZ_STACK_CLASS MappedDeclarationsBuilder final {
   }
 
   const nsAttrValue* GetAttr(nsAtom* aName) {
-    MOZ_ASSERT(mElement.IsAttributeMapped(aName));
+    MOZ_ASSERT(mElement.IsNoNamespaceAttrMapped(aName));
     return mElement.GetParsedAttr(aName);
+  }
+
+  const nsAttrValue* GetAttr(int32_t aNamespaceID, nsAtom* aName) {
+    MOZ_ASSERT(mElement.IsAttrMapped(aNamespaceID, aName));
+    return mElement.GetParsedAttr(aName, aNamespaceID);
   }
 
  private:

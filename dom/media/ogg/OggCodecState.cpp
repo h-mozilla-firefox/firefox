@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <memory>
 
 #include "OggRLBox.h"
 #include "OpusParser.h"
@@ -24,7 +25,8 @@
 namespace mozilla {
 
 extern LazyLogModule gMediaDecoderLog;
-#define LOG(type, msg) MOZ_LOG(gMediaDecoderLog, type, msg)
+#define LOG(type, msg) \
+  MOZ_LOG_FMT(gMediaDecoderLog, type, MOZ_LOG_EXPAND_ARGS msg)
 
 using media::TimeUnit;
 
@@ -46,21 +48,21 @@ UniquePtr<OggCodecState> OggCodecState::Create(
 
   if (body_len > 6 && rlbox::memcmp(*aSandbox, aPage_t->body + 1, "vorbis", 6u)
                               .unverified_safe_because(codec_reason) == 0) {
-    codecState = MakeUnique<VorbisState>(aSandbox, aPage, aSerial);
+    codecState = std::make_unique<VorbisState>(aSandbox, aPage, aSerial);
   } else if (body_len > 8 &&
              rlbox::memcmp(*aSandbox, aPage_t->body, "OpusHead", 8u)
                      .unverified_safe_because(codec_reason) == 0) {
-    codecState = MakeUnique<OpusState>(aSandbox, aPage, aSerial);
+    codecState = std::make_unique<OpusState>(aSandbox, aPage, aSerial);
   } else if (body_len > 8 &&
              rlbox::memcmp(*aSandbox, aPage_t->body, "fishead\0", 8u)
                      .unverified_safe_because(codec_reason) == 0) {
-    codecState = MakeUnique<SkeletonState>(aSandbox, aPage, aSerial);
+    codecState = std::make_unique<SkeletonState>(aSandbox, aPage, aSerial);
   } else if (body_len > 5 &&
              rlbox::memcmp(*aSandbox, aPage_t->body, "\177FLAC", 5u)
                      .unverified_safe_because(codec_reason) == 0) {
-    codecState = MakeUnique<FlacState>(aSandbox, aPage, aSerial);
+    codecState = std::make_unique<FlacState>(aSandbox, aPage, aSerial);
   } else {
-    // Can't use MakeUnique here, OggCodecState is protected.
+    // Can't use std::make_unique here, OggCodecState is protected.
     codecState.reset(new OggCodecState(aSandbox, aPage, aSerial, false));
   }
 
@@ -519,7 +521,7 @@ bool VorbisState::IsHeader(ogg_packet* aPacket) {
 UniquePtr<MetadataTags> VorbisState::GetTags() {
   NS_ASSERTION(mComment.user_comments, "no vorbis comment strings!");
   NS_ASSERTION(mComment.comment_lengths, "no vorbis comment lengths!");
-  auto tags = MakeUnique<MetadataTags>();
+  auto tags = std::make_unique<MetadataTags>();
   for (int i = 0; i < mComment.comments; i++) {
     AddVorbisComment(tags, mComment.user_comments[i],
                      mComment.comment_lengths[i]);
@@ -743,6 +745,7 @@ bool OpusState::Init(void) {
   opusData.mHeadersBinaryBlob->AppendElements(mHeaders.PeekFront()->packet,
                                               mHeaders.PeekFront()->bytes);
   mInfo.mCodecSpecificConfig = AudioCodecSpecificVariant{std::move(opusData)};
+  SetOpusOutputChannels(mInfo);
 
   mHeaders.Erase();
   LOG(LogLevel::Debug, ("Opus decoder init"));
@@ -754,7 +757,7 @@ bool OpusState::DecodeHeader(OggPacketPtr aPacket) {
   switch (mPacketCount++) {
     // Parse the id header.
     case 0:
-      mParser = MakeUnique<OpusParser>();
+      mParser = std::make_unique<OpusParser>();
       if (!mParser->DecodeHeader(aPacket->packet, aPacket->bytes)) {
         return false;
       }
@@ -781,7 +784,7 @@ bool OpusState::DecodeHeader(OggPacketPtr aPacket) {
 
 /* Construct and return a tags hashmap from our internal array */
 UniquePtr<MetadataTags> OpusState::GetTags() {
-  auto tags = MakeUnique<MetadataTags>();
+  auto tags = std::make_unique<MetadataTags>();
   for (uint32_t i = 0; i < mParser->mTags.Length(); i++) {
     AddVorbisComment(tags, mParser->mTags[i].Data(),
                      mParser->mTags[i].Length());
@@ -908,7 +911,8 @@ bool OpusState::ReconstructOpusGranulepos(void) {
       mPrevPageGranulepos = last_gp;
       return true;
     }
-    NS_WARNING("No previous granule position to use for Opus end trimming.");
+    LOG(LogLevel::Debug,
+        ("No previous granule position to use for Opus end trimming."));
     // If we don't have a previous granule position, fall through.
     // We simply won't trim any samples from the end.
     // TODO: Are we guaranteed to have seen a previous page if there is one?
@@ -976,7 +980,7 @@ already_AddRefed<MediaRawData> OpusState::PacketOutAsMediaRawData() {
         0, std::min(endFrame - startFrame, static_cast<int64_t>(frames)));
     TimeUnit toTrim = TimeUnit(frames, 48000);
     LOG(LogLevel::Debug,
-        ("Trimming last opus packet: [%s, %s] to [%s, %s]",
+        ("Trimming last opus packet: [{}, {}] to [{}, {}]",
          data->mTime.ToString().get(), data->GetEndTime().ToString().get(),
          data->mTime.ToString().get(),
          (data->mTime + data->mDuration - toTrim).ToString().get()));
@@ -1213,7 +1217,7 @@ bool SkeletonState::DecodeIndex(ogg_packet* aPacket) {
   int64_t timeDenom =
       LittleEndian::readInt64(aPacket->packet + INDEX_TIME_DENOM_OFFSET);
   if (timeDenom <= 0) {
-    LOG(LogLevel::Debug, ("Ogg Skeleton Index packet for stream %u has "
+    LOG(LogLevel::Debug, ("Ogg Skeleton Index packet for stream {} has "
                           "non-positive timestamp denominator.",
                           serialno));
     return (mActive = false);
@@ -1247,12 +1251,12 @@ bool SkeletonState::DecodeIndex(ogg_packet* aPacket) {
     // field is possibly malicious. Don't try decoding this index, we may run
     // out of memory.
     LOG(LogLevel::Debug, ("Possibly malicious number of key points reported "
-                          "(%" PRId64 ") in index packet for stream %u.",
+                          "({}) in index packet for stream {}.",
                           numKeyPoints, serialno));
     return (mActive = false);
   }
 
-  UniquePtr<nsKeyFrameIndex> keyPoints(new nsKeyFrameIndex(startTime, endTime));
+  auto keyPoints = std::make_unique<nsKeyFrameIndex>(startTime, endTime);
 
   p = aPacket->packet + INDEX_KEYPOINT_OFFSET;
   const unsigned char* limit = aPacket->packet + aPacket->bytes;
@@ -1281,7 +1285,7 @@ bool SkeletonState::DecodeIndex(ogg_packet* aPacket) {
     mIndex.InsertOrUpdate(serialno, std::move(keyPoints));
   }
 
-  LOG(LogLevel::Debug, ("Loaded %d keypoints for Skeleton on stream %u",
+  LOG(LogLevel::Debug, ("Loaded {} keypoints for Skeleton on stream {}",
                         keyPointsRead, serialno));
   return true;
 }
@@ -1340,7 +1344,7 @@ nsresult SkeletonState::IndexedSeekTarget(const TimeUnit& aTarget,
   if (r.IsNull()) {
     return NS_ERROR_FAILURE;
   }
-  LOG(LogLevel::Debug, ("Indexed seek target for time %s is offset %" PRId64,
+  LOG(LogLevel::Debug, ("Indexed seek target for time {} is offset {}",
                         aTarget.ToString().get(), r.mKeyPoint.mOffset));
   aResult = r;
   return NS_OK;
@@ -1395,7 +1399,7 @@ bool SkeletonState::DecodeFisbone(ogg_packet* aPacket) {
   int64_t msgLength = aPacket->bytes - checked_fields_pos.value();
   char* msgProbe = (char*)aPacket->packet + checked_fields_pos.value();
   char* msgHead = msgProbe;
-  UniquePtr<MessageField> field(new MessageField());
+  auto field = std::make_unique<MessageField>();
 
   const static FieldPatternType kFieldTypeMaps[] = {
       {"Content-Type:", eContentType},
@@ -1430,8 +1434,8 @@ bool SkeletonState::DecodeFisbone(ogg_packet* aPacket) {
                 eHeaderType, [i, msgHead, msgProbe]() {
                   uint32_t nameLen =
                       strlen(kFieldTypeMaps[i].mPatternToRecognize);
-                  return MakeUnique<nsCString>(msgHead + nameLen,
-                                               msgProbe - msgHead - nameLen);
+                  return std::make_unique<nsCString>(
+                      msgHead + nameLen, msgProbe - msgHead - nameLen);
                 });
             isContentTypeParsed = i == 0 ? true : isContentTypeParsed;
           }
@@ -1487,7 +1491,7 @@ bool SkeletonState::DecodeHeader(OggPacketPtr aPacket) {
     mLength =
         LittleEndian::readInt64(aPacket->packet + SKELETON_FILE_LENGTH_OFFSET);
 
-    LOG(LogLevel::Debug, ("Skeleton segment length: %" PRId64, mLength));
+    LOG(LogLevel::Debug, ("Skeleton segment length: {}", mLength));
 
     // Initialize the serialno-to-index map.
     return true;

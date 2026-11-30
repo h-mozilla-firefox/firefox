@@ -17,10 +17,11 @@ const { ParentProcessWatcherRegistry } = ChromeUtils.importESModule(
   // which also has to be a true singleton.
   { global: "shared" }
 );
-const { getAllBrowsingContextsForContext } = ChromeUtils.importESModule(
-  "resource://devtools/server/actors/watcher/browsing-context-helpers.sys.mjs",
-  { global: "contextual" }
-);
+const { getAllBrowsingContextsForContext, isBrowsingContextPartOfContext } =
+  ChromeUtils.importESModule(
+    "resource://devtools/server/actors/watcher/browsing-context-helpers.sys.mjs",
+    { global: "contextual" }
+  );
 const {
   SESSION_TYPES,
 } = require("resource://devtools/server/actors/watcher/session-context.js");
@@ -102,7 +103,15 @@ exports.WatcherActor = class WatcherActor extends Actor {
             sessionContext.browserId
         );
       }
-      this._browserElement = browsingContext.embedderElement;
+      // Save a reference to the WebProgress interface as we keep the same instance when:
+      //  * navigating between two distinct BrowsingContext groups.
+      //    For example when navigating from parent process [about:addons] to content process [any https page].
+      //    We are navigating to a new BrowsingContext instance,
+      //    while keeping the same <browser> element.
+      //  * moving the tab between top level windows
+      //    `swapFrameLoaders` doesn't create a new WebProgress,
+      //    whereas `browsingContext.embedderElement` changes to the new <browser> element.
+      this._webProgress = browsingContext.webProgress;
     }
 
     this.watcherConnectionPrefix = conn.allocID("watcher");
@@ -155,15 +164,16 @@ exports.WatcherActor = class WatcherActor extends Actor {
   }
 
   /**
-   * If we are debugging only one Tab or Document, returns its BrowserElement.
-   * For Tabs, it will be the <browser> element used to load the web page.
+   * If we are debugging only one Tab or Document, returns its BrowsingContext.
    *
    * This is typicaly used to fetch:
-   * - its `browserId` attribute, which uniquely defines it,
-   * - its `browsingContextID` or `browsingContext`, which helps inspecting its content.
+   * - its `browserId` attribute, which uniquely defines the tab, which could navigate to many documents,
+   * - its `id` attribute, which helps identify the precise document instance currently loaded.
    */
-  get browserElement() {
-    return this._browserElement;
+  get browsingContext() {
+    // webProgress will be null when we are debugging anything but a <browser> element (i.e. a tab)
+    // for example, the browser toolbox codepath
+    return this._webProgress?.browsingContext;
   }
 
   getAllBrowsingContexts() {
@@ -175,7 +185,7 @@ exports.WatcherActor = class WatcherActor extends Actor {
    */
   isContextDestroyed() {
     if (this.sessionContext.type == "browser-element") {
-      return !this.browserElement.browsingContext;
+      return !this.browsingContext;
     } else if (this.sessionContext.type == "webextension") {
       // This is no obvious browsing context to target for extensions, so always consider it running
       return false;
@@ -209,8 +219,10 @@ exports.WatcherActor = class WatcherActor extends Actor {
 
     ParentProcessWatcherRegistry.unregisterWatcher(this.actorID);
 
+    this.#unsetWatchedByDevTools();
+
     // In case the watcher actor is leaked, prevent leaking the browser window
-    this._browserElement = null;
+    this._webProgress = null;
 
     // Destroy the actor in order to ensure destroying all its children actors.
     // As this actor is a pool with children actors, when the transport/connection closes
@@ -240,6 +252,97 @@ exports.WatcherActor = class WatcherActor extends Actor {
     };
   }
 
+  // Is this actor currently flagging all debugged BrowsingContext as "watchedByDevTools"?
+  #watchingForBrowsingContexts = false;
+
+  /**
+   * Set the BrowsingContext's `watchedByDevTools` flag on all contexts being debugged
+   * by this DevTools instance.
+   *
+   * The boolean enables gecko behaviors, such as:
+   *  - reporting the contents of HTML loaded in the docshells (via `devtools-html-content`)`,
+   *  - or capturing stacks for the network monitor.
+   */
+  #setWatchedByDevTools() {
+    if (this.#watchingForBrowsingContexts) {
+      return;
+    }
+    this.#watchingForBrowsingContexts = true;
+
+    for (const browsingContext of getAllBrowsingContextsForContext(
+      this.sessionContext,
+      { onlyTopLevelBrowsingContext: true }
+    )) {
+      browsingContext.watchedByDevTools = true;
+    }
+
+    if (this.sessionContext.type == SESSION_TYPES.ALL) {
+      // For now, the watcher doesn't spawn target actors for top level firefox
+      // windows and so `getAllBrowsingContexts` wouldn't return their
+      // BrowsingContext. But we still want to flag them as watched by devtools.
+      // bug 1785266 should revisit this and allow to clean this up, as well as
+      // the filtering done within getAllBrowsingContexts/isBrowsingContextPartOfContext.
+      for (const window of Services.ww.getWindowEnumerator()) {
+        window.browsingContext.watchedByDevTools = true;
+      }
+    }
+
+    if (
+      this.sessionContext.type == SESSION_TYPES.ALL ||
+      this.sessionContext.type == SESSION_TYPES.WEBEXTENSION
+    ) {
+      Services.obs.addObserver(this, "browsing-context-attached");
+    }
+  }
+
+  #unsetWatchedByDevTools() {
+    if (!this.#watchingForBrowsingContexts) {
+      return;
+    }
+    this.#watchingForBrowsingContexts = false;
+    for (const browsingContext of getAllBrowsingContextsForContext(
+      this.sessionContext,
+      { onlyTopLevelBrowsingContext: true }
+    )) {
+      browsingContext.watchedByDevTools = false;
+    }
+
+    if (this.sessionContext.type == SESSION_TYPES.ALL) {
+      // For now, the watcher doesn't spawn target actors for top level firefox
+      // windows and so `getAllBrowsingContexts` wouldn't return their
+      // BrowsingContext. But we still want to flag them as watched by devtools.
+      // bug 1785266 should revisit this and allow to clean this up, as well as
+      // the filtering done within getAllBrowsingContexts/isBrowsingContextPartOfContext.
+      for (const window of Services.ww.getWindowEnumerator()) {
+        window.browsingContext.watchedByDevTools = false;
+      }
+    }
+
+    if (
+      this.sessionContext.type == SESSION_TYPES.ALL ||
+      this.sessionContext.type == SESSION_TYPES.WEBEXTENSION
+    ) {
+      Services.obs.removeObserver(this, "browsing-context-attached");
+    }
+  }
+
+  observe(subject, topic) {
+    if (topic != "browsing-context-attached") {
+      return;
+    }
+    // Automatically flag any meaningful new top level BrowsingContext being created
+    // when we are using the browser toolbox, or web extension toolbox.
+    const isTopLevelBrowsingContext = !subject.parent;
+    if (
+      isTopLevelBrowsingContext &&
+      (this.sessionContext.type == SESSION_TYPES.ALL ||
+        (this.sessionContext.type == SESSION_TYPES.WEBEXTENSION &&
+          isBrowsingContextPartOfContext(subject, this.sessionContext)))
+    ) {
+      subject.watchedByDevTools = true;
+    }
+  }
+
   /**
    * Start watching for a new target type.
    *
@@ -256,13 +359,15 @@ exports.WatcherActor = class WatcherActor extends Actor {
   async watchTargets(targetType) {
     ParentProcessWatcherRegistry.watchTargets(this, targetType);
 
+    this.#setWatchedByDevTools();
+
     // When debugging a tab, ensure processing the top level target first
     // (for now, other session context types are instantiating the top level target
     // from the descriptor's getTarget method instead of the Watcher)
     let topLevelTargetProcess;
     if (this.sessionContext.type == SESSION_TYPES.BROWSER_ELEMENT) {
       topLevelTargetProcess =
-        this.browserElement.browsingContext.currentWindowGlobal?.domProcess;
+        this.browsingContext.currentWindowGlobal?.domProcess;
       if (topLevelTargetProcess) {
         await topLevelTargetProcess.getActor(this._jsActorName).watchTargets({
           watcherActorID: this.actorID,
@@ -765,6 +870,10 @@ exports.WatcherActor = class WatcherActor extends Actor {
       this._networkParentActor = new NetworkParentActor(this);
     }
 
+    return this._networkParentActor;
+  }
+
+  getExistingNetworkParentActor() {
     return this._networkParentActor;
   }
 

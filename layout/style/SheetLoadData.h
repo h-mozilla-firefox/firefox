@@ -12,7 +12,6 @@
 #include "mozilla/RefPtr.h"
 #include "mozilla/SharedSubResourceCache.h"
 #include "mozilla/css/Loader.h"
-#include "mozilla/css/SheetParsingMode.h"
 #include "mozilla/dom/CacheExpirationTime.h"
 #include "nsProxyRelease.h"
 
@@ -34,11 +33,6 @@ namespace mozilla::css {
 /*********************************************
  * Data needed to properly load a stylesheet *
  *********************************************/
-
-static_assert(eAuthorSheetFeatures == 0 && eUserSheetFeatures == 1 &&
-                  eAgentSheetFeatures == 2,
-              "sheet parsing mode constants won't fit "
-              "in SheetLoadData::mParsingMode");
 
 enum class SyncLoad : bool { No, Yes };
 
@@ -65,14 +59,14 @@ class SheetLoadData final
       nsICSSLoaderObserver* aObserver, nsIPrincipal* aTriggeringPrincipal,
       nsIReferrerInfo*, const nsAString& aNonce,
       dom::FetchPriority aFetchPriority,
-      already_AddRefed<SubResourceNetworkMetadataHolder>&& aNetworkMetadata);
+      already_AddRefed<SubResourceNetworkMetadataHolder> aNetworkMetadata);
 
   // Data for loading a sheet linked from an @import rule
   SheetLoadData(
       css::Loader*, nsIURI*, StyleSheet*, SheetLoadData* aParentData,
       nsICSSLoaderObserver* aObserver, nsIPrincipal* aTriggeringPrincipal,
       nsIReferrerInfo*,
-      already_AddRefed<SubResourceNetworkMetadataHolder>&& aNetworkMetadata);
+      already_AddRefed<SubResourceNetworkMetadataHolder> aNetworkMetadata);
 
   // Data for loading a non-document sheet
   SheetLoadData(
@@ -81,7 +75,7 @@ class SheetLoadData final
       nsICSSLoaderObserver* aObserver, nsIPrincipal* aTriggeringPrincipal,
       nsIReferrerInfo*, const nsAString& aNonce,
       dom::FetchPriority aFetchPriority,
-      already_AddRefed<SubResourceNetworkMetadataHolder>&& aNetworkMetadata);
+      already_AddRefed<SubResourceNetworkMetadataHolder> aNetworkMetadata);
 
   nsIReferrerInfo* ReferrerInfo() const { return mReferrerInfo; }
 
@@ -212,6 +206,19 @@ class SheetLoadData final
   //   * This load uses a complete cache and no necko activity happens
   bool mShouldEmulateNotificationsForCachedLoad : 1;
 
+  // Whether SheetComplete was called.
+  bool mSheetCompleteCalled : 1 = false;
+
+  // Whether we intentionally are not calling SheetComplete because nobody is
+  // listening for the load.
+  bool mIntentionallyDropped : 1 = false;
+
+  const bool mRecordErrors : 1;
+
+  // Whether our final URI is same-origin with the document that's loading us.
+  // Only relevant for non-inline sheets.
+  bool mFinalURISameOrigin : 1 = false;
+
   // Whether this is a preload, and which kind of preload it is.
   //
   // TODO(emilio): This can become a bitfield once we build with a GCC version
@@ -241,18 +248,9 @@ class SheetLoadData final
   // The quirks mode of the loader at the time the load was triggered.
   const nsCompatibility mCompatMode;
 
-  // Whether SheetComplete was called.
-  bool mSheetCompleteCalled = false;
-
-  // Whether we intentionally are not calling SheetComplete because nobody is
-  // listening for the load.
-  bool mIntentionallyDropped = false;
-
   // The start timestamp for the load, or the timestamp where this load is
   // coalesced into an existing load.
   TimeStamp mLoadStart;
-
-  const bool mRecordErrors;
 
   RefPtr<SubResourceNetworkMetadataHolder> mNetworkMetadata;
 
@@ -268,7 +266,7 @@ class SheetLoadData final
     MOZ_ASSERT(mIsBeingParsed);
     mIsBeingParsed = false;
     if (!mPendingChildren) {
-      mLoader->SheetComplete(*this, NS_OK);
+      mLoader->SheetComplete(*this, NS_OK, Loader::TriggeringPendingLoad::No);
     }
   }
 

@@ -63,6 +63,7 @@
 #include "pc/rtp_receiver_proxy.h"
 #include "pc/rtp_sender_proxy.h"
 #include "pc/rtp_transceiver.h"
+#include "pc/scoped_operations_batcher.h"
 #include "pc/track_media_info_map.h"
 #include "pc/transport_stats.h"
 #include "rtc_base/checks.h"
@@ -98,8 +99,7 @@ std::string RTCCodecStatsIDFromTransportAndCodecParameters(
     const char direction,
     const std::string& transport_id,
     const RtpCodecParameters& codec_params) {
-  char buf[1024];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << 'C' << direction << transport_id << '_' << codec_params.payload_type;
   // TODO(https://crbug.com/webrtc/14420): If we stop supporting different FMTP
   // lines for the same PT and transport, which should be illegal SDP, then we
@@ -108,69 +108,62 @@ std::string RTCCodecStatsIDFromTransportAndCodecParameters(
   if (WriteFmtpParameters(codec_params.parameters, fmtp)) {
     sb << '_' << fmtp.Release();
   }
-  return sb.str();
+  return sb.Release();
 }
 
 std::string RTCIceCandidatePairStatsIDFromConnectionInfo(
     const ConnectionInfo& info) {
-  char buf[4096];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << "CP" << info.local_candidate.id() << "_" << info.remote_candidate.id();
-  return sb.str();
+  return sb.Release();
 }
 
 std::string RTCTransportStatsIDFromTransportChannel(
     const std::string& transport_name,
     int channel_component) {
-  char buf[1024];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << 'T' << transport_name << channel_component;
-  return sb.str();
+  return sb.Release();
 }
 
 std::string RTCInboundRtpStreamStatsIDFromSSRC(const std::string& transport_id,
                                                MediaType media_type,
                                                uint32_t ssrc) {
-  char buf[1024];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << 'I' << transport_id << (media_type == MediaType::AUDIO ? 'A' : 'V')
      << ssrc;
-  return sb.str();
+  return sb.Release();
 }
 
 std::string RTCOutboundRtpStreamStatsIDFromSSRC(const std::string& transport_id,
                                                 MediaType media_type,
                                                 uint32_t ssrc) {
-  char buf[1024];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << 'O' << transport_id << (media_type == MediaType::AUDIO ? 'A' : 'V')
      << ssrc;
-  return sb.str();
+  return sb.Release();
 }
 
 std::string RTCRemoteInboundRtpStreamStatsIdFromSourceSsrc(
     MediaType media_type,
     uint32_t source_ssrc) {
-  char buf[1024];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << "RI" << (media_type == MediaType::AUDIO ? 'A' : 'V') << source_ssrc;
-  return sb.str();
+  return sb.Release();
 }
 
 std::string RTCRemoteOutboundRTPStreamStatsIDFromSSRC(MediaType media_type,
                                                       uint32_t source_ssrc) {
-  char buf[1024];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << "RO" << (media_type == MediaType::AUDIO ? 'A' : 'V') << source_ssrc;
-  return sb.str();
+  return sb.Release();
 }
 
 std::string RTCMediaSourceStatsIDFromKindAndAttachment(MediaType media_type,
                                                        int attachment_id) {
-  char buf[1024];
-  SimpleStringBuilder sb(buf);
+  StringBuilder sb;
   sb << 'S' << (media_type == MediaType::AUDIO ? 'A' : 'V') << attachment_id;
-  return sb.str();
+  return sb.Release();
 }
 
 const char* DataStateToRTCDataChannelState(
@@ -309,6 +302,18 @@ absl::string_view NetworkTypeToStatsNetworkAdapterType(AdapterType type) {
       return "any";
     case ADAPTER_TYPE_VPN:
       /* should not be handled here. Vpn is modelled as a bool */
+      break;
+  }
+  RTC_DCHECK_NOTREACHED();
+  return {};
+}
+
+absl::string_view NetworkSliceToStatsNetworkSlice(NetworkSlice slice) {
+  switch (slice) {
+    case NetworkSlice::UNIFIED_COMMUNICATIONS:
+      return "unified-communications";
+    case NetworkSlice::NO_SLICE:
+      /* Should not be handled here. Report empty slice in stats instead. */
       break;
   }
   RTC_DCHECK_NOTREACHED();
@@ -840,8 +845,6 @@ CreateOutboundRTPStreamStatsFromVideoSenderInfo(
   outbound_video->total_encode_time =
       static_cast<double>(video_sender_info.total_encode_time_ms) /
       kNumMillisecsPerSec;
-  outbound_video->total_encoded_bytes_target =
-      video_sender_info.total_encoded_bytes_target;
   if (video_sender_info.send_frame_width > 0) {
     outbound_video->frame_width =
         static_cast<uint32_t>(video_sender_info.send_frame_width);
@@ -1082,6 +1085,10 @@ const std::string& ProduceIceCandidateStats(Timestamp timestamp,
     if (candidate.protocol() == "tcp") {
       candidate_stats->tcp_type = candidate.tcptype();
     }
+    if (candidate.network_slice() != NetworkSlice::NO_SLICE) {
+      candidate_stats->network_slice =
+          NetworkSliceToStatsNetworkSlice(candidate.network_slice());
+    }
 
     stats = candidate_stats.get();
     report->AddStats(std::move(candidate_stats));
@@ -1118,6 +1125,7 @@ scoped_refptr<RTCStatsReport> RTCStatsCollector::CreateReportFilteredBySelector(
     scoped_refptr<const RTCStatsReport> report,
     scoped_refptr<RtpSenderInternal> sender_selector,
     scoped_refptr<RtpReceiverInternal> receiver_selector) {
+  RTC_DCHECK_RUN_ON(signaling_thread_);
   std::vector<std::string> rtpstream_ids;
   if (filter_by_sender_selector) {
     // Filter mode: RTCStatsCollector::RequestInfo::kSenderSelector
@@ -1144,8 +1152,7 @@ scoped_refptr<RTCStatsReport> RTCStatsCollector::CreateReportFilteredBySelector(
     // Filter mode: RTCStatsCollector::RequestInfo::kReceiverSelector
     if (receiver_selector) {
       // Find the inbound-rtp of the receiver using ssrc lookup.
-      std::optional<uint32_t> ssrc;
-      worker_thread_->BlockingCall([&] { ssrc = receiver_selector->ssrc(); });
+      std::optional<uint32_t> ssrc = receiver_selector->ssrc_s();
       if (ssrc.has_value()) {
         for (const auto* inbound_rtp :
              report->GetStatsOfType<RTCInboundRtpStreamStats>()) {
@@ -1412,12 +1419,12 @@ void RTCStatsCollector::ClearCachedStatsReport() {
 }
 
 void RTCStatsCollector::CancelPendingRequestAndGetShutdownTasks(
-    std::vector<absl::AnyInvocable<void() &&>>& network_tasks,
-    std::vector<absl::AnyInvocable<void() &&>>& worker_tasks) {
+    ScopedOperationsBatcher& network_tasks,
+    ScopedOperationsBatcher& worker_tasks) {
   RTC_DCHECK_RUN_ON(signaling_thread_);
   signaling_safety_->SetNotAlive();
-  worker_tasks.push_back([flag = worker_safety_]() { flag->SetNotAlive(); });
-  network_tasks.push_back([flag = network_safety_]() { flag->SetNotAlive(); });
+  worker_tasks.Add([flag = worker_safety_]() { flag->SetNotAlive(); });
+  network_tasks.Add([flag = network_safety_]() { flag->SetNotAlive(); });
 }
 
 void RTCStatsCollector::ProducePartialResultsOnSignalingThread(
@@ -2318,8 +2325,8 @@ RTCStatsCollector::PrepareTransceiverStatsInfosAndCallStats_s_w() {
         VoiceMediaReceiveChannelInterface* voice_receive =
             receive_channel->AsVoiceReceiveChannel();
         RTC_CHECK(voice_receive);
-        refs.get_send_stats_voice = voice_send->GetStatsCallback();
-        refs.get_receive_stats_voice = voice_receive->GetStatsCallback(false);
+        refs.get_send_stats_voice = voice_send->GetStatsTask();
+        refs.get_receive_stats_voice = voice_receive->GetStatsTask(false);
         refs.get_send_parameters = voice_send->GetRtpSendParametersCallback();
       } else if (stats.media_type == MediaType::VIDEO) {
         VideoMediaSendChannelInterface* video_send =
@@ -2328,8 +2335,8 @@ RTCStatsCollector::PrepareTransceiverStatsInfosAndCallStats_s_w() {
         VideoMediaReceiveChannelInterface* video_receive =
             receive_channel->AsVideoReceiveChannel();
         RTC_CHECK(video_receive);
-        refs.get_send_stats_video = video_send->GetStatsCallback();
-        refs.get_receive_stats_video = video_receive->GetStatsCallback();
+        refs.get_send_stats_video = video_send->GetStatsTask();
+        refs.get_receive_stats_video = video_receive->GetStatsTask();
         refs.get_send_parameters = video_send->GetRtpSendParametersCallback();
       }
     }
@@ -2352,8 +2359,8 @@ RTCStatsCollector::PrepareTransceiverStatsInfosAndCallStats_s_w() {
         std::move(transceiver_stats_infos);
     worker_result.transceiver_references = std::move(transceiver_references);
 
-    // Create the TrackMediaInfoMap for each transceiver stats object
-    // and keep track of whether we have at least one audio receiver.
+    // Create the TrackMediaInfoMap for each transceiver stats object and keep
+    // track of whether audio is played out.
     bool has_audio_receiver = false;
     RTC_DCHECK_EQ(worker_result.results.transceiver_stats_infos.size(),
                   worker_result.transceiver_references.size());
@@ -2410,8 +2417,11 @@ RTCStatsCollector::PrepareTransceiverStatsInfosAndCallStats_s_w() {
           std::move(voice_media_info), std::move(video_media_info),
           std::move(stats.sender_infos), std::move(sender_parameters),
           std::move(stats.receiver_infos), std::move(receiver_parameters));
-      if (stats.media_type == MediaType::AUDIO) {
-        has_audio_receiver |= stats.has_receivers;
+      // There is no playout path until negotiated to receive audio.
+      if (stats.media_type == MediaType::AUDIO && stats.has_receivers &&
+          (stats.current_direction == RtpTransceiverDirection::kSendRecv ||
+           stats.current_direction == RtpTransceiverDirection::kRecvOnly)) {
+        has_audio_receiver = true;
       }
     }
 

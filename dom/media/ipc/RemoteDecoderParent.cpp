@@ -7,6 +7,10 @@
 #include "RemoteMediaManagerParent.h"
 #include "mozilla/EnumeratedRange.h"
 
+#ifdef MOZ_WMF_MEDIA_ENGINE
+#  include "MFMediaEngineParent.h"
+#endif
+
 namespace mozilla {
 
 namespace {
@@ -36,20 +40,10 @@ RemoteDecoderParent::RemoteDecoderParent(
       mManagerThread(aManagerThread) {
   MOZ_COUNT_CTOR(RemoteDecoderParent);
   MOZ_ASSERT(OnManagerThread());
-  // We hold a reference to ourselves to keep us alive until IPDL
-  // explicitly destroys us. There may still be refs held by
-  // tasks, but no new ones should be added after we're
-  // destroyed.
-  mIPDLSelfRef = this;
 }
 
 RemoteDecoderParent::~RemoteDecoderParent() {
   MOZ_COUNT_DTOR(RemoteDecoderParent);
-}
-
-void RemoteDecoderParent::Destroy() {
-  MOZ_ASSERT(OnManagerThread());
-  mIPDLSelfRef = nullptr;
 }
 
 mozilla::ipc::IPCResult RemoteDecoderParent::RecvInit(
@@ -60,8 +54,12 @@ mozilla::ipc::IPCResult RemoteDecoderParent::RecvInit(
     return IPC_OK();
   }
 
-  MOZ_DIAGNOSTIC_ASSERT(!mPendingInitResolver,
-                        "overlapping Init in RemoteDecoderParent");
+  if (mInitAttempted) {
+    aResolver(MediaResult(NS_ERROR_ALREADY_INITIALIZED, __func__));
+    return IPC_OK();
+  }
+  mInitAttempted = true;
+
   mPendingInitResolver.emplace(std::move(aResolver));
   RefPtr<RemoteDecoderParent> self = this;
   mInitRequest.DisconnectIfExists();
@@ -128,7 +126,7 @@ void RemoteDecoderParent::DecodeNextSample(
     DecodedOutputIPDL result;
     MediaResult rv = ProcessDecodedData(std::move(aOutput), result);
     if (NS_FAILED(rv)) {
-      resolver(std::move(rv));  // Out of Memory.
+      resolver(AdjustDecodeError(rv));  // Out of Memory.
     } else {
       resolver(std::move(result));
     }
@@ -155,7 +153,7 @@ void RemoteDecoderParent::DecodeNextSample(
                  if (mPendingDecodeResolver) {
                    auto resolver = std::move(*mPendingDecodeResolver);
                    mPendingDecodeResolver.reset();
-                   resolver(aValue.RejectValue());
+                   resolver(AdjustDecodeError(aValue.RejectValue()));
                  }
                  return;
                }
@@ -250,14 +248,14 @@ mozilla::ipc::IPCResult RemoteDecoderParent::RecvDrain(
               return;
             }
             if (aValue.IsReject()) {
-              resolver(aValue.RejectValue());
+              resolver(AdjustDecodeError(aValue.RejectValue()));
               return;
             }
             DecodedOutputIPDL output;
             MediaResult rv =
                 ProcessDecodedData(std::move(aValue.ResolveValue()), output);
             if (NS_FAILED(rv)) {
-              resolver(rv);
+              resolver(AdjustDecodeError(rv));
             } else {
               resolver(std::move(output));
             }
@@ -299,6 +297,8 @@ mozilla::ipc::IPCResult RemoteDecoderParent::RecvSetSeekThreshold(
 
 void RemoteDecoderParent::ActorDestroy(ActorDestroyReason aWhy) {
   MOZ_ASSERT(OnManagerThread());
+  // Ensure a decoder still being created is shut down when it is ready.
+  mShutdown = true;
   AbortPendingRequests();
   if (mDecoder) {
     mDecoder->Shutdown();
@@ -320,7 +320,16 @@ void RemoteDecoderParent::AbortPendingRequests() {
 }
 
 bool RemoteDecoderParent::OnManagerThread() {
-  return mParent->OnManagerThread();
+  return RemoteMediaManagerParent::OnManagerThread();
+}
+
+bool RemoteDecoderParent::IsMediaEngineIdAllowed() const {
+#ifdef MOZ_WMF_MEDIA_ENGINE
+  return !mMediaEngineId ||
+         MFMediaEngineParent::IsMediaEngineIdAllowed(*mMediaEngineId, mParent);
+#else
+  return true;
+#endif
 }
 
 }  // namespace mozilla

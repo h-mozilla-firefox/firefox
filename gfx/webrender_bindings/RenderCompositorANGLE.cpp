@@ -4,30 +4,29 @@
 
 #include "RenderCompositorANGLE.h"
 
+#include <d3d11.h>
+#include <dcomp.h>
+#include <dxgi1_2.h>
+
 #include "GLContext.h"
 #include "GLContextEGL.h"
 #include "GLContextProvider.h"
-#include "mozilla/gfx/DeviceManagerDx.h"
-#include "mozilla/gfx/gfxVars.h"
-#include "mozilla/gfx/Logging.h"
-#include "mozilla/gfx/StackArray.h"
-#include "mozilla/layers/FenceD3D11.h"
-#include "mozilla/layers/TextureD3D11.h"
-#include "mozilla/layers/HelpersD3D11.h"
-#include "mozilla/layers/SyncObject.h"
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/gfx/DeviceManagerDx.h"
+#include "mozilla/gfx/Logging.h"
+#include "mozilla/gfx/StackArray.h"
+#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/glean/GfxMetrics.h"
+#include "mozilla/layers/FenceD3D11.h"
+#include "mozilla/layers/HelpersD3D11.h"
+#include "mozilla/layers/SyncObject.h"
+#include "mozilla/layers/TextureD3D11.h"
 #include "mozilla/webrender/DCLayerTree.h"
 #include "mozilla/webrender/RenderThread.h"
 #include "mozilla/widget/CompositorWidget.h"
 #include "mozilla/widget/WinCompositorWidget.h"
-#include "mozilla/glean/GfxMetrics.h"
 #include "nsPrintfCString.h"
-#include "FxROutputHandler.h"
-
-#include <d3d11.h>
-#include <dcomp.h>
-#include <dxgi1_2.h>
 
 // Flag for PrintWindow() that is defined in Winuser.h. It is defined since
 // Windows 8.1. This allows PrintWindow to capture window content that is
@@ -53,8 +52,8 @@ UniquePtr<RenderCompositor> RenderCompositorANGLE::Create(
     return nullptr;
   }
 
-  UniquePtr<RenderCompositorANGLE> compositor =
-      MakeUnique<RenderCompositorANGLE>(aWidget, std::move(gl));
+  auto compositor =
+      std::make_unique<RenderCompositorANGLE>(aWidget, std::move(gl));
   if (!compositor->Initialize(aError)) {
     return nullptr;
   }
@@ -158,41 +157,32 @@ bool RenderCompositorANGLE::Initialize(nsACString& aError) {
   }
 
   // Create SwapChain when compositor is not used
-  if (!UseCompositor()) {
+  if (!UseLayerCompositor()) {
     if (!CreateSwapChain(aError)) {
       // SwapChain creation failed.
       return false;
     }
   }
 
-  mSyncObject = layers::SyncObjectHost::CreateSyncObjectHost(mDevice);
-  if (!mSyncObject->Init()) {
-    // Some errors occur. Clear the mSyncObject here.
-    // Then, there will be no texture synchronization.
-    aError.Assign("RcANGLE(create SyncObject failed)"_ns);
+  mSyncObject = RenderThread::Get()->SingletonGLSyncObject();
+  if (!mSyncObject) {
+    aError.Assign("RcANGLE(no SyncObject)"_ns);
     return false;
   }
 
-  InitializeUsePartialPresent();
+  InitializeUseWindowPartialPresent();
 
   return true;
 }
 
 HWND RenderCompositorANGLE::GetCompositorHwnd() {
-  HWND hwnd = 0;
-
   if (XRE_IsGPUProcess()) {
-    hwnd = mWidget->AsWindows()->GetCompositorHwnd();
-  } else if (
-      StaticPrefs::
-          gfx_webrender_enabled_no_gpu_process_with_angle_win_AtStartup()) {
-    MOZ_ASSERT(XRE_IsParentProcess());
-
-    // When GPU process does not exist, we do not need to use compositor window.
-    hwnd = mWidget->AsWindows()->GetHwnd();
+    return mWidget->AsWindows()->GetCompositorHwnd();
   }
 
-  return hwnd;
+  MOZ_RELEASE_ASSERT(XRE_IsParentProcess());
+  // When GPU process does not exist, we do not need to use compositor window.
+  return mWidget->AsWindows()->GetHwnd();
 }
 
 bool RenderCompositorANGLE::CreateSwapChainForHWND() {
@@ -297,7 +287,7 @@ bool RenderCompositorANGLE::CreateSwapChainForHWND() {
 }
 
 bool RenderCompositorANGLE::CreateSwapChain(nsACString& aError) {
-  MOZ_ASSERT(!UseCompositor());
+  MOZ_ASSERT(!UseLayerCompositor());
 
   mFirstPresent = true;
   CreateSwapChainForDCompIfPossible();
@@ -342,7 +332,7 @@ void RenderCompositorANGLE::CreateSwapChainForDCompIfPossible() {
   // When compositor is enabled, CompositionSurface is used for rendering.
   // It does not support triple buffering.
   const bool useTripleBuffering =
-      gfx::gfxVars::UseWebRenderTripleBufferingWin() && !UseCompositor();
+      gfx::gfxVars::UseWebRenderTripleBufferingWin() && !UseLayerCompositor();
   RefPtr<IDXGISwapChain1> swapChain1 =
       CreateSwapChainForDComp(useTripleBuffering);
   if (swapChain1) {
@@ -429,7 +419,7 @@ bool RenderCompositorANGLE::ShouldUseAlpha() const {
 bool RenderCompositorANGLE::BeginFrame() {
   mWidget->AsWindows()->UpdateCompositorWndSizeIfNecessary();
 
-  if (!UseCompositor()) {
+  if (!UseLayerCompositor()) {
     if (NS_WARN_IF(!mSwapChainUsingAlpha && ShouldUseAlpha())) {
       if (NS_WARN_IF(!RecreateNonNativeCompositorSwapChain())) {
         return false;
@@ -446,15 +436,6 @@ bool RenderCompositorANGLE::BeginFrame() {
     return false;
   }
 
-  if (RenderThread::Get()->SyncObjectNeeded() && mSyncObject) {
-    if (!mSyncObject->Synchronize(/* aFallible */ true)) {
-      // It's timeout or other error. Handle the device-reset here.
-      RenderThread::Get()->HandleDeviceReset(
-          gfx::DeviceResetDetectPlace::WR_SYNC_OBJRCT,
-          gfx::DeviceResetReason::UNKNOWN);
-      return false;
-    }
-  }
   return true;
 }
 
@@ -467,16 +448,8 @@ RenderedFrameId RenderCompositorANGLE::EndFrame(
     mFence->IncrementAndSignal();
   }
 
-  if (!UseCompositor()) {
+  if (!UseLayerCompositor()) {
     auto start = TimeStamp::Now();
-    if (auto* fxrHandler = mWidget->AsWindows()->GetFxrOutputHandler()) {
-      // There is a Firefox Reality handler for this swapchain. Update this
-      // window's contents to the VR window.
-      if (fxrHandler->TryInitialize(mSwapChain, mDevice)) {
-        fxrHandler->UpdateOutput(mCtx);
-      }
-    }
-
     const UINT interval =
         mFirstPresent ||
                 StaticPrefs::
@@ -486,7 +459,7 @@ RenderedFrameId RenderCompositorANGLE::EndFrame(
     const UINT flags = 0;
 
     const LayoutDeviceIntSize& bufferSize = mBufferSize.ref();
-    if (mUsePartialPresent && mSwapChain1) {
+    if (mUseWindowPartialPresent && mSwapChain1) {
       // Clear full render flag.
       mFullRender = false;
       // If there is no diry rect, we skip SwapChain present.
@@ -562,7 +535,7 @@ RenderedFrameId RenderCompositorANGLE::EndFrame(
   return frameId;
 }
 
-RefPtr<layers::Fence> RenderCompositorANGLE::GetAndResetReleaseFence() {
+RefPtr<layers::Fence> RenderCompositorANGLE::GetAndResetReadFence() {
   RefPtr<layers::Fence> fence;
   if (mFence) {
     fence = mFence->CloneFromHandle();
@@ -615,7 +588,7 @@ bool RenderCompositorANGLE::ResizeBufferIfNeeded() {
     return false;
   }
 
-  if (mUsePartialPresent) {
+  if (mUseWindowPartialPresent) {
     mFullRender = true;
   }
   return true;
@@ -712,7 +685,7 @@ bool RenderCompositorANGLE::MakeCurrent() {
 }
 
 LayoutDeviceIntSize RenderCompositorANGLE::GetBufferSize() {
-  if (!UseCompositor()) {
+  if (!UseLayerCompositor()) {
     MOZ_ASSERT(mBufferSize.isSome());
     if (mBufferSize.isNothing()) {
       return LayoutDeviceIntSize();
@@ -720,7 +693,7 @@ LayoutDeviceIntSize RenderCompositorANGLE::GetBufferSize() {
     return mBufferSize.ref();
   } else {
     auto size = mWidget->GetClientSize();
-    // This size is used for WR DEBUG_OVERLAY. Its DCTile does not like 0.
+    // This size is used for WR DEBUG_OVERLAY. Its surface does not like 0.
     size.width = std::max(size.width, 1);
     size.height = std::max(size.height, 1);
     return size;
@@ -817,16 +790,12 @@ gfx::DeviceResetReason RenderCompositorANGLE::IsContextLost(bool aForce) {
   return layers::DXGIErrorToDeviceResetReason(reason);
 }
 
-bool RenderCompositorANGLE::UseCompositor() const {
-  return mDCLayerTree && mDCLayerTree->UseCompositor();
-}
-
 bool RenderCompositorANGLE::UseLayerCompositor() const {
   return mDCLayerTree && mDCLayerTree->UseLayerCompositor();
 }
 
 bool RenderCompositorANGLE::SupportAsyncScreenshot() {
-  return !UseCompositor();
+  return !UseLayerCompositor();
 }
 
 bool RenderCompositorANGLE::ShouldUseNativeCompositor() { return false; }
@@ -835,75 +804,83 @@ bool RenderCompositorANGLE::ShouldUseLayerCompositor() const {
   return UseLayerCompositor();
 }
 
+// Without the layer compositor, WebRender's only swapchain is mSwapChain,
+// which is presented in EndFrame, so the base class implementations apply.
+
 void RenderCompositorANGLE::CompositorBeginFrame() {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::CompositorBeginFrame();
+    return;
+  }
   mDCLayerTree->CompositorBeginFrame();
 }
 
 void RenderCompositorANGLE::CompositorEndFrame() {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::CompositorEndFrame();
+    return;
+  }
   mDCLayerTree->CompositorEndFrame();
 }
-
-void RenderCompositorANGLE::Bind(wr::NativeTileId aId,
-                                 wr::DeviceIntPoint* aOffset, uint32_t* aFboId,
-                                 wr::DeviceIntRect aDirtyRect,
-                                 wr::DeviceIntRect aValidRect) {
-  mDCLayerTree->Bind(aId, aOffset, aFboId, aDirtyRect, aValidRect);
-}
-
-void RenderCompositorANGLE::Unbind() { mDCLayerTree->Unbind(); }
 
 void RenderCompositorANGLE::BindSwapChain(wr::NativeSurfaceId aId,
                                           const wr::DeviceIntRect* aDirtyRects,
                                           size_t aNumDirtyRects) {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::BindSwapChain(aId, aDirtyRects, aNumDirtyRects);
+    return;
+  }
   mDCLayerTree->BindSwapChain(aId, aDirtyRects, aNumDirtyRects);
 }
 void RenderCompositorANGLE::PresentSwapChain(
     wr::NativeSurfaceId aId, const wr::DeviceIntRect* aDirtyRects,
     size_t aNumDirtyRects) {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::PresentSwapChain(aId, aDirtyRects, aNumDirtyRects);
+    return;
+  }
   mDCLayerTree->PresentSwapChain(aId, aDirtyRects, aNumDirtyRects);
-}
-
-void RenderCompositorANGLE::CreateSurface(wr::NativeSurfaceId aId,
-                                          wr::DeviceIntPoint aVirtualOffset,
-                                          wr::DeviceIntSize aTileSize,
-                                          bool aIsOpaque) {
-  mDCLayerTree->CreateSurface(aId, aVirtualOffset, aTileSize, aIsOpaque);
 }
 
 void RenderCompositorANGLE::CreateSwapChainSurface(wr::NativeSurfaceId aId,
                                                    wr::DeviceIntSize aSize,
                                                    bool aIsOpaque,
                                                    bool aNeedsSyncDcompCommit) {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::CreateSwapChainSurface(aId, aSize, aIsOpaque,
+                                             aNeedsSyncDcompCommit);
+    return;
+  }
   mDCLayerTree->CreateSwapChainSurface(aId, aSize, aIsOpaque,
                                        aNeedsSyncDcompCommit);
 }
 
 void RenderCompositorANGLE::ResizeSwapChainSurface(wr::NativeSurfaceId aId,
                                                    wr::DeviceIntSize aSize) {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::ResizeSwapChainSurface(aId, aSize);
+    return;
+  }
   mDCLayerTree->ResizeSwapChainSurface(aId, aSize);
 }
 
 void RenderCompositorANGLE::CreateExternalSurface(wr::NativeSurfaceId aId,
                                                   bool aIsOpaque) {
+  MOZ_RELEASE_ASSERT(UseLayerCompositor());
   mDCLayerTree->CreateExternalSurface(aId, aIsOpaque);
 }
 
 void RenderCompositorANGLE::DestroySurface(NativeSurfaceId aId) {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::DestroySurface(aId);
+    return;
+  }
   mDCLayerTree->DestroySurface(aId);
-}
-
-void RenderCompositorANGLE::CreateTile(wr::NativeSurfaceId aId, int aX,
-                                       int aY) {
-  mDCLayerTree->CreateTile(aId, aX, aY);
-}
-
-void RenderCompositorANGLE::DestroyTile(wr::NativeSurfaceId aId, int aX,
-                                        int aY) {
-  mDCLayerTree->DestroyTile(aId, aX, aY);
 }
 
 void RenderCompositorANGLE::AttachExternalImage(
     wr::NativeSurfaceId aId, wr::ExternalImageId aExternalImage) {
+  MOZ_RELEASE_ASSERT(UseLayerCompositor());
   mDCLayerTree->AttachExternalImage(aId, aExternalImage);
 }
 
@@ -911,21 +888,13 @@ void RenderCompositorANGLE::AddSurface(
     wr::NativeSurfaceId aId, const wr::CompositorSurfaceTransform& aTransform,
     wr::DeviceIntRect aClipRect, wr::ImageRendering aImageRendering,
     wr::DeviceIntRect aRoundedClipRect, wr::ClipRadius aClipRadius) {
+  if (!UseLayerCompositor()) {
+    RenderCompositor::AddSurface(aId, aTransform, aClipRect, aImageRendering,
+                                 aRoundedClipRect, aClipRadius);
+    return;
+  }
   mDCLayerTree->AddSurface(aId, aTransform, aClipRect, aImageRendering,
                            aRoundedClipRect, aClipRadius);
-}
-
-void RenderCompositorANGLE::GetCompositorCapabilities(
-    CompositorCapabilities* aCaps) {
-  RenderCompositor::GetCompositorCapabilities(aCaps);
-
-  if (StaticPrefs::gfx_webrender_dcomp_use_virtual_surfaces_AtStartup()) {
-    aCaps->virtual_surface_size = VIRTUAL_SURFACE_SIZE;
-  } else {
-    aCaps->virtual_surface_size = 0;
-  }
-  // DComp video overlay does not support negative scaling. See Bug 1831820
-  aCaps->supports_external_compositor_surface_negative_scaling = false;
 }
 
 void RenderCompositorANGLE::GetWindowProperties(WindowProperties* aProperties) {
@@ -963,27 +932,23 @@ bool RenderCompositorANGLE::RecreateNonNativeCompositorSwapChain() {
   return ResizeBufferIfNeeded();
 }
 
-void RenderCompositorANGLE::InitializeUsePartialPresent() {
+void RenderCompositorANGLE::InitializeUseWindowPartialPresent() {
   // Even when mSwapChain1 is null, we could enable WR partial present, since
   // when mSwapChain1 is null, SwapChain is blit model swap chain with one
   // buffer.
-  mUsePartialPresent = !UseCompositor() &&
-                       !mWidget->AsWindows()->HasFxrOutputHandler() &&
-                       gfx::gfxVars::WebRenderMaxPartialPresentRects() > 0;
+  mUseWindowPartialPresent =
+      !UseLayerCompositor() &&
+      gfx::gfxVars::WebRenderMaxPartialPresentRects() > 0;
 }
 
-bool RenderCompositorANGLE::UsePartialPresent() { return mUsePartialPresent; }
-
-bool RenderCompositorANGLE::RequestFullRender() {
-  // XXX Remove when partial update is supported.
-  if (UseLayerCompositor() && mDCLayerTree->UseDCLayerDCompositionTexture()) {
-    return true;
-  }
-  return mFullRender;
+bool RenderCompositorANGLE::UseWindowPartialPresent() {
+  return mUseWindowPartialPresent;
 }
+
+bool RenderCompositorANGLE::RequestFullRender() { return mFullRender; }
 
 uint32_t RenderCompositorANGLE::GetMaxPartialPresentRects() {
-  if (!mUsePartialPresent) {
+  if (!UseLayerCompositor() && !mUseWindowPartialPresent) {
     return 0;
   }
   return gfx::gfxVars::WebRenderMaxPartialPresentRects();
@@ -994,7 +959,7 @@ bool RenderCompositorANGLE::MaybeReadback(
     const Range<uint8_t>& aReadbackBuffer, bool* aNeedsYFlip) {
   MOZ_ASSERT(aReadbackFormat == wr::ImageFormat::BGRA8);
 
-  if (!UseCompositor()) {
+  if (!UseLayerCompositor()) {
     return false;
   }
 

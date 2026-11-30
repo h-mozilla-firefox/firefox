@@ -9,14 +9,30 @@ EXPORTS.mozilla += [
 ]
 
 UNIFIED_SOURCES += [
-    "SandboxBroker.cpp",
     "SandboxBrokerCommon.cpp",
     "SandboxBrokerPolicyFactory.cpp",
+]
+
+SOURCE_HEADERS += ["SandboxBrokerUtils.h"]
+
+# Conflicts with ipc/chromium headers in a unified build.
+SOURCES += [
+    "SandboxBroker.cpp",
     "SandboxBrokerRealpath.cpp",
 ]
 
 LOCAL_INCLUDES += [
     "/security/sandbox/linux",  # SandboxLogging.h, SandboxInfo.h
+]
+
+LICENSES += ["freebsd-realpath"]
+LICENSES["freebsd-realpath"].title = "FreeBSD realpath License"
+LICENSES["freebsd-realpath"].text = "LICENSE-NOTICE.txt"
+LICENSES["freebsd-realpath"].spdx = "BSD-3-Clause"
+
+LICENSED_UNDER += ["freebsd-realpath"]
+LICENSED_UNDER["freebsd-realpath"].paths = [
+    "SandboxBrokerRealpath.cpp",
 ]
 
 # Need this for mozilla::ipc::FileDescriptor etc.
@@ -29,6 +45,8 @@ LOCAL_INCLUDES += [
     "/security/sandbox/chromium-shim",
     "/security/sandbox/chromium-shim/base/allocator/partition_allocator/src",
     "/security/sandbox/chromium/base/allocator/partition_allocator/src",
+    "/third_party/abseil-cpp",
+    "/tools/profiler",
 ]
 
 if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":

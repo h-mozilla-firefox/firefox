@@ -29,9 +29,9 @@ add_task(async function () {
     HTTPS_SEARCH_SJS + "?value=test2",
   ];
 
-  const wait = waitForNetworkEvents(monitor, 2);
+  const onNetworkEvents = waitForNetworkEvents(monitor, 2);
   await SpecialPowers.spawn(tab.linkedBrowser, [URLS], makeRequests);
-  await wait;
+  await onNetworkEvents;
 
   // Open the Search panel
   await store.dispatch(Actions.openSearch());
@@ -44,7 +44,7 @@ add_task(async function () {
   // Wait until there are two resources rendered in the results
   await waitForDOM(document, ".search-panel-content .treeRow.resourceRow", 2);
 
-  const searchMatchContents = document.querySelectorAll(
+  let searchMatchContents = document.querySelectorAll(
     ".search-panel-content .treeRow .treeIcon"
   );
 
@@ -157,6 +157,35 @@ add_task(async function () {
     [SEARCH_STRING]
   );
 
+  const onRequest = waitForNetworkEvents(monitor, 1);
+  await SpecialPowers.spawn(
+    tab.linkedBrowser,
+    [[HTTPS_CUSTOM_GET_URL]],
+    makeRequests
+  );
+  await onRequest;
+
+  // Focus the Search input
+  const searchInput = document.querySelector(
+    ".search-panel .devtools-searchinput"
+  );
+  searchInput.focus();
+  searchInput.select();
+  typeInNetmonitor("function get(", monitor);
+  EventUtils.synthesizeKey("KEY_Enter");
+
+  // Wait until there's a resource rendered in the results
+  searchMatchContents = await waitForDOM(
+    document,
+    ".search-panel-content .treeRow.resourceRow"
+  );
+
+  is(
+    searchMatchContents.length,
+    1,
+    "Got a result for a search query with an unclosed parenthesis"
+  );
+
   await teardown(monitor);
 });
 
@@ -184,13 +213,13 @@ add_task(async function () {
   ];
   const nonMatchingUrls = [HTTPS_SEARCH_SJS + "?value=somethingDifferent"];
 
-  const wait = waitForNetworkEvents(
+  const onNetworkEvents = waitForNetworkEvents(
     monitor,
     matchingUrls.length + nonMatchingUrls.length
   );
   await SpecialPowers.spawn(tab.linkedBrowser, [matchingUrls], makeRequests);
   await SpecialPowers.spawn(tab.linkedBrowser, [nonMatchingUrls], makeRequests);
-  await wait;
+  await onNetworkEvents;
 
   // Open the Search panel
   await store.dispatch(Actions.openSearch());
@@ -554,7 +583,7 @@ async function checkSaveAllAsHARWithContextMenu(
     "devtools/client/netmonitor/src/har/har-menu-utils"
   );
 
-  EventUtils.sendMouseEvent({ type: "mousedown" }, resourceMatch);
+  clickInView(resourceMatch);
   EventUtils.sendMouseEvent({ type: "contextmenu" }, resourceMatch);
 
   info("Trigger Copy All As HAR from the context menu");

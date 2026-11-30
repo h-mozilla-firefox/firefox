@@ -16,6 +16,26 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs",
 });
 
+const MERINO_SUGGESTION = {
+  title: "Amp Suggestion",
+  url: "https://example.com/amp",
+  provider: "adm",
+  is_sponsored: true,
+  score: 0.31,
+  icon: "https://example.com/amp-icon",
+  iab_category: "22 - Shopping",
+  block_id: 1,
+  full_keyword: "amp",
+  advertiser: "Amp",
+  impression_url: "https://example.com/amp-impression",
+  click_url: "https://example.com/amp-click",
+  custom_details: {
+    amp: {
+      suggestion_id: "amp-suggestion-id",
+    },
+  },
+};
+
 add_setup(async function init() {
   UrlbarPrefs.set("maxRichResults", 10);
 
@@ -449,9 +469,9 @@ add_task(async function dedupeAgainstURL_timestamps() {
         ],
         histories,
         context,
-        conditionalPayloadProperties: {
+        payloadRules: {
           url: {
-            custom: (index, result) => {
+            validate: (index, result) => {
               if (index != ampResultIndex) {
                 return false;
               }
@@ -463,7 +483,7 @@ add_task(async function dedupeAgainstURL_timestamps() {
             },
           },
           sponsoredClickUrl: {
-            custom: (index, result) => {
+            validate: (index, result) => {
               if (index != ampResultIndex) {
                 return false;
               }
@@ -723,9 +743,9 @@ add_task(async function dismissResult() {
           providers: [UrlbarProviderQuickSuggest.name],
           isPrivate: false,
         }),
-        conditionalPayloadProperties: {
+        payloadRules: {
           url: {
-            custom: (_index, result) => {
+            validate: (_index, result) => {
               QuickSuggestTestUtils.assertTimestampsReplaced(result, {
                 url: TIMESTAMP_SUGGESTION_URL,
               });
@@ -733,7 +753,7 @@ add_task(async function dismissResult() {
             },
           },
           sponsoredClickUrl: {
-            custom: (_index, result) => {
+            validate: (_index, result) => {
               QuickSuggestTestUtils.assertTimestampsReplaced(result, {
                 sponsoredClickUrl: TIMESTAMP_SUGGESTION_CLICK_URL,
               });
@@ -812,6 +832,7 @@ add_task(async function sponsoredPriority() {
           }),
           QuickSuggestTestUtils.ampResult({
             isBestMatch: true,
+            bestMatchType: UrlbarShared.BEST_MATCH_TYPE.SMALL,
             suggestedIndex: 1,
             isSuggestedIndexRelativeToGroup: false,
           }),
@@ -829,6 +850,229 @@ add_task(async function sponsoredPriority() {
       },
     ],
   });
+});
+
+// Tests `quicksuggest.ampTopPickScoreForLargeIcon` with valid values using
+// offline AMP. When a suggestion's score meets the threshold, it should be a
+// large best match.
+add_task(async function ampTopPickScoreForLargeIcon_enabled_offline() {
+  let key = input =>
+    createContext(input, {
+      providers: [UrlbarProviderQuickSuggest.name],
+      isPrivate: false,
+    });
+
+  for (let ampTopPickScoreForLargeIcon of ["1", "1.0"]) {
+    info(
+      "Testing with ampTopPickScoreForLargeIcon set to: " +
+        JSON.stringify(ampTopPickScoreForLargeIcon)
+    );
+    await doResultCheckTest({
+      env: {
+        prefs: [
+          ["suggest.quicksuggest.all", true],
+          ["suggest.quicksuggest.sponsored", true],
+          ["quicksuggest.ampTopPickCharThreshold", 5],
+          [
+            "quicksuggest.ampTopPickScoreForLargeIcon",
+            ampTopPickScoreForLargeIcon,
+          ],
+        ],
+        remoteSettingRecords: [
+          {
+            collection: QuickSuggestTestUtils.RS_COLLECTION.AMP,
+            type: QuickSuggestTestUtils.RS_TYPE.AMP,
+            attachment: [
+              QuickSuggestTestUtils.ampRemoteSettings({
+                score: 0.3,
+                keywords: ["0.3", "0.3 sugg", "0.3 suggestion"],
+                full_keywords: [["0.3 suggestion", 5]],
+              }),
+              QuickSuggestTestUtils.ampRemoteSettings({
+                score: 1.0,
+                keywords: ["1.0", "1.0 sugg", "1.0 suggestion"],
+                full_keywords: [["1.0 suggestion", 5]],
+              }),
+            ],
+          },
+        ],
+      },
+      tests: [
+        // * Suggestion with score below score threshold
+        // * Keyword length below ampTopPickCharThreshold
+        // => No top pick
+        {
+          context: key("0.3"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "0.3 suggestion",
+              isBestMatch: false,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.NONE,
+              suggestedIndex: -1,
+            }),
+          ],
+        },
+
+        // * Suggestion with score below score threshold
+        // * Keyword length meets ampTopPickCharThreshold
+        // => Top pick, small size
+        {
+          context: key("0.3 sugg"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "0.3 suggestion",
+              isBestMatch: true,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.SMALL,
+              suggestedIndex: 1,
+              isSuggestedIndexRelativeToGroup: false,
+            }),
+          ],
+        },
+
+        // * Suggestion with score that meets score threshold
+        // * Keyword length below ampTopPickCharThreshold
+        // => No top pick
+        {
+          context: key("1.0"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "1.0 suggestion",
+              isBestMatch: false,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.NONE,
+              suggestedIndex: -1,
+            }),
+          ],
+        },
+
+        // * Suggestion with score that meets score threshold
+        // * Keyword length meets ampTopPickCharThreshold
+        // => Top pick, large size
+        {
+          context: key("1.0 sugg"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "1.0 suggestion",
+              isBestMatch: true,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.LARGE,
+              suggestedIndex: 1,
+              isSuggestedIndexRelativeToGroup: false,
+            }),
+          ],
+        },
+      ],
+    });
+  }
+});
+
+// Tests `quicksuggest.ampTopPickScoreForLargeIcon` with empty and invalid
+// values using offline AMP. Suggestions should be a small best match.
+add_task(async function ampTopPickScoreForLargeIcon_disabled_offline() {
+  let key = input =>
+    createContext(input, {
+      providers: [UrlbarProviderQuickSuggest.name],
+      isPrivate: false,
+    });
+
+  for (let ampTopPickScoreForLargeIcon of ["", "not a number"]) {
+    info(
+      "Testing with ampTopPickScoreForLargeIcon set to: " +
+        JSON.stringify(ampTopPickScoreForLargeIcon)
+    );
+    await doResultCheckTest({
+      env: {
+        prefs: [
+          ["suggest.quicksuggest.all", true],
+          ["suggest.quicksuggest.sponsored", true],
+          ["quicksuggest.ampTopPickCharThreshold", 5],
+          [
+            "quicksuggest.ampTopPickScoreForLargeIcon",
+            ampTopPickScoreForLargeIcon,
+          ],
+        ],
+        remoteSettingRecords: [
+          {
+            collection: QuickSuggestTestUtils.RS_COLLECTION.AMP,
+            type: QuickSuggestTestUtils.RS_TYPE.AMP,
+            attachment: [
+              QuickSuggestTestUtils.ampRemoteSettings({
+                score: 0.3,
+                keywords: ["0.3", "0.3 sugg", "0.3 suggestion"],
+                full_keywords: [["0.3 suggestion", 5]],
+              }),
+              QuickSuggestTestUtils.ampRemoteSettings({
+                score: 1.0,
+                keywords: ["1.0", "1.0 sugg", "1.0 suggestion"],
+                full_keywords: [["1.0 suggestion", 5]],
+              }),
+            ],
+          },
+        ],
+      },
+      tests: [
+        // * Suggestion with the usual AMP score
+        // * Keyword length below ampTopPickCharThreshold
+        // => No top pick
+        {
+          context: key("0.3"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "0.3 suggestion",
+              isBestMatch: false,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.NONE,
+              suggestedIndex: -1,
+            }),
+          ],
+        },
+
+        // * Suggestion with the usual AMP score
+        // * Keyword length meets ampTopPickCharThreshold
+        // => Top pick, small size
+        {
+          context: key("0.3 sugg"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "0.3 suggestion",
+              isBestMatch: true,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.SMALL,
+              suggestedIndex: 1,
+              isSuggestedIndexRelativeToGroup: false,
+            }),
+          ],
+        },
+
+        // * Suggestion with a max score
+        // * Keyword length below ampTopPickCharThreshold
+        // => No top pick
+        {
+          context: key("1.0"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "1.0 suggestion",
+              isBestMatch: false,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.NONE,
+              suggestedIndex: -1,
+            }),
+          ],
+        },
+
+        // * Suggestion with a max score
+        // * Keyword length meets ampTopPickCharThreshold
+        // => Top pick, small size
+        {
+          context: key("1.0 sugg"),
+          expected: [
+            QuickSuggestTestUtils.ampResult({
+              fullKeyword: "1.0 suggestion",
+              isBestMatch: true,
+              bestMatchType: UrlbarShared.BEST_MATCH_TYPE.SMALL,
+              suggestedIndex: 1,
+              isSuggestedIndexRelativeToGroup: false,
+            }),
+          ],
+        },
+      ],
+    });
+  }
 });
 
 // The `Amp` Rust providers should be passed to the Rust component when querying
@@ -896,13 +1140,27 @@ add_task(async function keywordLengthThreshold() {
           type: QuickSuggestTestUtils.RS_TYPE.AMP,
           attachment: [
             QuickSuggestTestUtils.ampRemoteSettings({
-              keywords: ["x", "xx"],
+              keywords: ["", "x", "xx"],
             }),
           ],
         },
       ],
     },
     tests: [
+      {
+        context: createContext("", {
+          providers: [UrlbarProviderQuickSuggest.name],
+          isPrivate: false,
+        }),
+        expected: [],
+      },
+      {
+        context: createContext(" ", {
+          providers: [UrlbarProviderQuickSuggest.name],
+          isPrivate: false,
+        }),
+        expected: [],
+      },
       {
         context: createContext("x", {
           providers: [UrlbarProviderQuickSuggest.name],
@@ -957,6 +1215,7 @@ add_task(async function ampTopPickCharThreshold() {
   let toppick = QuickSuggestTestUtils.ampResult({
     fullKeyword: "amp full keyword",
     isBestMatch: true,
+    bestMatchType: UrlbarShared.BEST_MATCH_TYPE.SMALL,
     suggestedIndex: 1,
     isSuggestedIndexRelativeToGroup: false,
   });
@@ -1180,7 +1439,7 @@ async function doAmpMatchingStrategyTest({
     "queryWithMetrics"
   );
 
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
   await controller.startQuery(
     createContext("amp", {
       providers: [UrlbarProviderQuickSuggest.name],
@@ -1215,7 +1474,7 @@ async function doAmpMatchingStrategyTest({
   sandbox.restore();
 }
 
-add_task(async function online() {
+add_task(async function online_disabled() {
   let context = createContext("amp", {
     providers: [UrlbarProviderQuickSuggest.name],
     isPrivate: false,
@@ -1227,121 +1486,447 @@ add_task(async function online() {
         ["suggest.quicksuggest.all", true],
         ["suggest.quicksuggest.sponsored", true],
       ],
-      merinoSuggestions: [
-        {
-          title: "Amp Suggestion",
-          url: "https://example.com/amp",
-          provider: "adm",
-          is_sponsored: true,
-          score: 0.31,
-          icon: "https://example.com/amp-icon",
-          iab_category: "22 - Shopping",
-          block_id: 1,
-          full_keyword: "amp",
-          advertiser: "Amp",
-          impression_url: "https://example.com/amp-impression",
-          click_url: "https://example.com/amp-click",
-        },
-      ],
+      merinoSuggestions: [MERINO_SUGGESTION],
     },
     tests: [
+      // First, a sanity check to make sure this task *can* trigger Merino
+      // suggestions when they're enabled.
       {
+        context,
+        description: "Sanity check: online available and enabled",
         prefs: [
           ["quicksuggest.online.available", true],
           ["quicksuggest.online.enabled", true],
         ],
-        context,
         expected: [
           QuickSuggestTestUtils.ampResult({
             source: "merino",
             provider: "adm",
-            icon: "https://example.com/amp-icon",
+            icon: UrlbarTestUtils.makeMozRemoteImageUrl(
+              "https://example.com/amp-icon"
+            ),
             iabCategory: "22 - Shopping",
             requestId: "request_id",
             suggestedIndex: -1,
+            suggestionId: "amp-suggestion-id",
           }),
         ],
       },
+
       {
+        context,
+        description: "Online not available",
         prefs: [
           ["quicksuggest.online.available", false],
           ["quicksuggest.online.enabled", true],
         ],
-        context,
         expected: [],
       },
+
       {
+        context,
+        description: "Online not enabled",
         prefs: [
           ["quicksuggest.online.available", true],
           ["quicksuggest.online.enabled", false],
         ],
+        merinoSuggestions: [MERINO_SUGGESTION],
+        expected: [],
+      },
+
+      {
         context,
+        description: "Online not available or enabled",
+        prefs: [
+          ["quicksuggest.online.available", false],
+          ["quicksuggest.online.enabled", false],
+        ],
         expected: [],
       },
     ],
   });
 });
 
-// Tests an AMP suggestion with `is_top_pick: true`.
+add_task(async function online_enabled() {
+  let context = createContext("amp", {
+    providers: [UrlbarProviderQuickSuggest.name],
+    isPrivate: false,
+  });
+
+  let expected = {
+    source: "merino",
+    provider: "adm",
+    icon: UrlbarTestUtils.makeMozRemoteImageUrl("https://example.com/amp-icon"),
+    iabCategory: "22 - Shopping",
+    requestId: "request_id",
+    suggestedIndex: -1,
+  };
+
+  let noCustomDetails = structuredClone(MERINO_SUGGESTION);
+  delete noCustomDetails.custom_details;
+
+  let noCustomDetailsAmp = structuredClone(MERINO_SUGGESTION);
+  delete noCustomDetailsAmp.custom_details.amp;
+
+  let noSuggestionId = structuredClone(MERINO_SUGGESTION);
+  delete noSuggestionId.custom_details.amp.suggestion_id;
+
+  let noSuggestionIdResult = QuickSuggestTestUtils.ampResult(expected);
+  delete noSuggestionIdResult.payload.suggestionId;
+
+  await doResultCheckTest({
+    env: {
+      prefs: [
+        ["quicksuggest.online.available", true],
+        ["quicksuggest.online.enabled", true],
+        ["suggest.quicksuggest.all", true],
+        ["suggest.quicksuggest.sponsored", true],
+      ],
+    },
+    tests: [
+      {
+        context,
+        description: "Normal suggestion",
+        merinoSuggestions: [MERINO_SUGGESTION],
+        expected: [
+          QuickSuggestTestUtils.ampResult({
+            ...expected,
+            suggestionId: "amp-suggestion-id",
+          }),
+        ],
+      },
+
+      {
+        context,
+        description: "header_text and full_keyword",
+        merinoSuggestions: [
+          {
+            ...MERINO_SUGGESTION,
+            full_keyword: "amp full keyword",
+            custom_details: {
+              ...MERINO_SUGGESTION.custom_details,
+              amp: {
+                ...MERINO_SUGGESTION.custom_details.amp,
+                header_text: "Test header text",
+              },
+            },
+          },
+        ],
+        expected: [
+          QuickSuggestTestUtils.ampResult({
+            ...expected,
+            suggestionId: "amp-suggestion-id",
+            fullKeyword: "Test header text",
+          }),
+        ],
+      },
+
+      {
+        context,
+        description: "header_text instead of full_keyword",
+        merinoSuggestions: [
+          {
+            ...MERINO_SUGGESTION,
+            full_keyword: undefined,
+            custom_details: {
+              ...MERINO_SUGGESTION.custom_details,
+              amp: {
+                ...MERINO_SUGGESTION.custom_details.amp,
+                header_text: "Test header text",
+              },
+            },
+          },
+        ],
+        expected: [
+          QuickSuggestTestUtils.ampResult({
+            ...expected,
+            suggestionId: "amp-suggestion-id",
+            fullKeyword: "Test header text",
+          }),
+        ],
+      },
+
+      {
+        context,
+        description: "Undefined header_text and full_keyword",
+        merinoSuggestions: [
+          {
+            ...MERINO_SUGGESTION,
+            full_keyword: "amp full keyword",
+            custom_details: {
+              ...MERINO_SUGGESTION.custom_details,
+              amp: {
+                ...MERINO_SUGGESTION.custom_details.amp,
+                header_text: undefined,
+              },
+            },
+          },
+        ],
+        expected: [
+          QuickSuggestTestUtils.ampResult({
+            ...expected,
+            suggestionId: "amp-suggestion-id",
+            fullKeyword: "amp full keyword",
+          }),
+        ],
+      },
+
+      {
+        context,
+        description: "Empty-string header_text and full_keyword",
+        merinoSuggestions: [
+          {
+            ...MERINO_SUGGESTION,
+            full_keyword: "amp full keyword",
+            custom_details: {
+              ...MERINO_SUGGESTION.custom_details,
+              amp: {
+                ...MERINO_SUGGESTION.custom_details.amp,
+                header_text: "",
+              },
+            },
+          },
+        ],
+        expected: [
+          QuickSuggestTestUtils.ampResult({
+            ...expected,
+            suggestionId: "amp-suggestion-id",
+            fullKeyword: "",
+          }),
+        ],
+      },
+
+      {
+        context,
+        description: "Missing custom_details",
+        merinoSuggestions: [noCustomDetails],
+        expected: [noSuggestionIdResult],
+      },
+
+      {
+        context,
+        description: "Undefined custom_details",
+        merinoSuggestions: [
+          {
+            ...MERINO_SUGGESTION,
+            custom_details: undefined,
+          },
+        ],
+        expected: [noSuggestionIdResult],
+      },
+
+      {
+        context,
+        description: "Null custom_details",
+        merinoSuggestions: [
+          {
+            ...MERINO_SUGGESTION,
+            custom_details: null,
+          },
+        ],
+        expected: [noSuggestionIdResult],
+      },
+
+      {
+        context,
+        description: "Empty custom_details",
+        merinoSuggestions: [
+          {
+            ...MERINO_SUGGESTION,
+            custom_details: {},
+          },
+        ],
+        expected: [noSuggestionIdResult],
+      },
+
+      {
+        context,
+        description: "Missing custom_details.amp",
+        merinoSuggestions: [noCustomDetailsAmp],
+        expected: [noSuggestionIdResult],
+      },
+
+      {
+        context,
+        description: "Empty custom_details.amp",
+        merinoSuggestions: [
+          {
+            ...structuredClone(MERINO_SUGGESTION),
+            custom_details: {
+              amp: {},
+            },
+          },
+        ],
+        expected: [noSuggestionIdResult],
+      },
+    ],
+  });
+});
+
+// Tests a Merino AMP suggestion when the search string length is at least
+// `quickSuggestAmpTopPickCharThreshold`. The suggestion should be shown as a
+// top pick.
+add_task(async function online_quickSuggestAmpTopPickCharThreshold() {
+  await doOnlineTopPickTest({
+    searchString: "some long query",
+    suggestion: {},
+    expected: {
+      meetsTopPickThreshold: true,
+      isTopPick: true,
+    },
+  });
+});
+
+// Tests a Merino AMP suggestion with `is_top_pick: true`, which should
+// override `quickSuggestAmpTopPickCharThreshold` and cause the suggestion to be
+// shown as a top pick even when the search string is short.
 add_task(async function online_isTopPick_true() {
-  let context = createContext("amp", {
-    providers: [UrlbarProviderQuickSuggest.name],
-    isPrivate: false,
-  });
-
-  await doResultCheckTest({
-    env: {
-      prefs: [
-        ["quicksuggest.online.available", true],
-        ["quicksuggest.online.enabled", true],
-        ["suggest.quicksuggest.all", true],
-        ["suggest.quicksuggest.sponsored", true],
-      ],
-      merinoSuggestions: [
-        {
-          is_top_pick: true,
-          title: "Amp Suggestion",
-          url: "https://example.com/amp",
-          provider: "adm",
-          is_sponsored: true,
-          score: 0.31,
-          icon: "https://example.com/amp-icon",
-          iab_category: "22 - Shopping",
-          block_id: 1,
-          full_keyword: "amp",
-          advertiser: "Amp",
-          impression_url: "https://example.com/amp-impression",
-          click_url: "https://example.com/amp-click",
-        },
-      ],
+  await doOnlineTopPickTest({
+    searchString: "amp",
+    suggestion: {
+      is_top_pick: true,
     },
-    tests: [
-      {
-        context,
-        expected: [
-          QuickSuggestTestUtils.ampResult({
-            // The following properties should be set due to
-            // `suggestion.is_top_pick == true`:
-            isBestMatch: true,
-            suggestedIndex: 1,
-            isSuggestedIndexRelativeToGroup: false,
-
-            // Usual properties
-            source: "merino",
-            provider: "adm",
-            icon: "https://example.com/amp-icon",
-            iabCategory: "22 - Shopping",
-            requestId: "request_id",
-          }),
-        ],
-      },
-    ],
+    expected: {
+      meetsTopPickThreshold: false,
+      isTopPick: true,
+    },
   });
 });
 
-// Tests an AMP suggestion with `is_top_pick: false`.
+// Tests a Merino AMP suggestion with `is_top_pick: false`, which should
+// override `quickSuggestAmpTopPickCharThreshold` and cause the suggestion *not*
+// to be shown as a top pick even when the search string is long.
 add_task(async function online_isTopPick_false() {
-  let context = createContext("amp", {
+  await doOnlineTopPickTest({
+    searchString: "some long query",
+    suggestion: {
+      is_top_pick: false,
+    },
+    expected: {
+      meetsTopPickThreshold: true,
+      isTopPick: false,
+    },
+  });
+});
+
+// Tests a Merino AMP suggestion with `is_top_pick: undefined`, which should
+// *not* override `quickSuggestAmpTopPickCharThreshold`.
+add_task(async function online_isTopPick_undefined_short() {
+  await doOnlineTopPickTest({
+    searchString: "amp",
+    suggestion: {
+      is_top_pick: undefined,
+    },
+    expected: {
+      meetsTopPickThreshold: false,
+      isTopPick: false,
+    },
+  });
+});
+
+// Tests a Merino AMP suggestion with `is_top_pick: undefined`, which should
+// *not* override `quickSuggestAmpTopPickCharThreshold`.
+add_task(async function online_isTopPick_undefined_long() {
+  await doOnlineTopPickTest({
+    searchString: "some long query",
+    suggestion: {
+      is_top_pick: undefined,
+    },
+    expected: {
+      meetsTopPickThreshold: true,
+      isTopPick: true,
+    },
+  });
+});
+
+// Tests `quicksuggest.ampTopPickScoreForLargeIcon` with a valid value using
+// online AMP. When a suggestion's score meets the threshold, it should be a
+// large best match.
+add_task(async function online_ampTopPickScoreForLargeIcon_enabled() {
+  UrlbarPrefs.set("quicksuggest.ampTopPickScoreForLargeIcon", "1.0");
+
+  info("Matching suggestion with score below ampTopPickScoreForLargeIcon");
+  await doOnlineTopPickTest({
+    searchString: "amp",
+    suggestion: {
+      is_top_pick: true,
+      score: 0.3,
+    },
+    expected: {
+      meetsTopPickThreshold: false,
+      isTopPick: true,
+      bestMatchType: UrlbarShared.BEST_MATCH_TYPE.SMALL,
+    },
+  });
+
+  info("Matching suggestion with score that meets ampTopPickScoreForLargeIcon");
+  await doOnlineTopPickTest({
+    searchString: "amp",
+    suggestion: {
+      is_top_pick: true,
+      score: 1.0,
+    },
+    expected: {
+      meetsTopPickThreshold: false,
+      isTopPick: true,
+      bestMatchType: UrlbarShared.BEST_MATCH_TYPE.LARGE,
+    },
+  });
+
+  UrlbarPrefs.clear("quicksuggest.ampTopPickScoreForLargeIcon");
+});
+
+// Tests `quicksuggest.ampTopPickScoreForLargeIcon` with an empty string using
+// online AMP. Suggestions should be a small best match.
+add_task(async function online_ampTopPickScoreForLargeIcon_disabled() {
+  UrlbarPrefs.set("quicksuggest.ampTopPickScoreForLargeIcon", "");
+
+  await doOnlineTopPickTest({
+    searchString: "amp",
+    suggestion: {
+      is_top_pick: true,
+      score: 1.0,
+    },
+    expected: {
+      meetsTopPickThreshold: false,
+      isTopPick: true,
+      bestMatchType: UrlbarShared.BEST_MATCH_TYPE.SMALL,
+    },
+  });
+
+  UrlbarPrefs.clear("quicksuggest.ampTopPickScoreForLargeIcon");
+});
+
+async function doOnlineTopPickTest({ searchString, suggestion, expected }) {
+  // This test isn't testing what it should be if this fails.
+  if (expected.meetsTopPickThreshold) {
+    Assert.greaterOrEqual(
+      searchString.length,
+      UrlbarPrefs.get("quickSuggestAmpTopPickCharThreshold"),
+      "Sanity check: search string length should be >= quickSuggestAmpTopPickCharThreshold"
+    );
+  } else {
+    Assert.less(
+      searchString.length,
+      UrlbarPrefs.get("quickSuggestAmpTopPickCharThreshold"),
+      "Sanity check: search string length should be < quickSuggestAmpTopPickCharThreshold"
+    );
+  }
+
+  let expectedResult = expected.isTopPick
+    ? {
+        isBestMatch: true,
+        bestMatchType:
+          expected.bestMatchType ?? UrlbarShared.BEST_MATCH_TYPE.SMALL,
+        suggestedIndex: 1,
+        isSuggestedIndexRelativeToGroup: false,
+      }
+    : {
+        isBestMatch: false,
+        suggestedIndex: -1,
+      };
+
+  let context = createContext(searchString, {
     providers: [UrlbarProviderQuickSuggest.name],
     isPrivate: false,
   });
@@ -1356,19 +1941,8 @@ add_task(async function online_isTopPick_false() {
       ],
       merinoSuggestions: [
         {
-          is_top_pick: false,
-          title: "Amp Suggestion",
-          url: "https://example.com/amp",
-          provider: "adm",
-          is_sponsored: true,
-          score: 0.31,
-          icon: "https://example.com/amp-icon",
-          iab_category: "22 - Shopping",
-          block_id: 1,
-          full_keyword: "amp",
-          advertiser: "Amp",
-          impression_url: "https://example.com/amp-impression",
-          click_url: "https://example.com/amp-click",
+          ...MERINO_SUGGESTION,
+          ...suggestion,
         },
       ],
     },
@@ -1377,19 +1951,19 @@ add_task(async function online_isTopPick_false() {
         context,
         expected: [
           QuickSuggestTestUtils.ampResult({
-            // `isBestMatch` should be false
-            isBestMatch: false,
+            ...expectedResult,
 
             // Usual properties
             source: "merino",
             provider: "adm",
-            icon: "https://example.com/amp-icon",
+            icon: UrlbarTestUtils.makeMozRemoteImageUrl(
+              "https://example.com/amp-icon"
+            ),
             iabCategory: "22 - Shopping",
             requestId: "request_id",
-            suggestedIndex: -1,
           }),
         ],
       },
     ],
   });
-});
+}

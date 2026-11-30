@@ -8,33 +8,33 @@
 #include "gfxCrashReporterUtils.h"
 #include "gfxEnv.h"
 #include "gfxUtils.h"
-#include "mozilla/Preferences.h"
 #include "mozilla/Assertions.h"
-#include "mozilla/gfx/gfxVars.h"
-#include "mozilla/gfx/Logging.h"
-#include "mozilla/glean/DomCanvasMetrics.h"
-#include "mozilla/Tokenizer.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/StaticPrefs_webgl.h"
+#include "mozilla/Tokenizer.h"
+#include "mozilla/gfx/Logging.h"
+#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/glean/DomCanvasMetrics.h"
 #include "nsDirectoryServiceDefs.h"
 #include "nsDirectoryServiceUtils.h"
 #include "nsPrintfCString.h"
 #ifdef XP_WIN
+#  include <d3d11.h>
+
 #  include "mozilla/gfx/DeviceManagerDx.h"
 #  include "nsWindowsHelpers.h"
 #  include "prerror.h"
-
-#  include <d3d11.h>
 #endif
-#include "OGLShaderProgram.h"
-#include "prenv.h"
-#include "prsystem.h"
 #include "GLContext.h"
 #include "GLContextProvider.h"
 #include "GLLibraryLoader.h"
 #include "GLReadTexImageHelper.h"
+#include "OGLShaderProgram.h"
 #include "ScopedGLHelpers.h"
+#include "prenv.h"
+#include "prsystem.h"
 #ifdef MOZ_WIDGET_GTK
 #  include "mozilla/WidgetUtilsGtk.h"
 #  include "mozilla/widget/DMABufDevice.h"
@@ -51,14 +51,20 @@ namespace gl {
 
 StaticMutex GLLibraryEGL::sMutex;
 StaticRefPtr<GLLibraryEGL> GLLibraryEGL::sInstance;
+StaticRefPtr<GLLibraryEGL> GLLibraryEGL::sNativeInstance;
 
 // should match the order of EGLExtensions, and be null-terminated.
 static const char* sEGLLibraryExtensionNames[] = {
     "EGL_ANDROID_get_native_client_buffer",
     "EGL_ANGLE_device_creation",
     "EGL_ANGLE_device_creation_d3d11",
+    "EGL_ANGLE_display_power_preference",
     "EGL_ANGLE_platform_angle",
     "EGL_ANGLE_platform_angle_d3d",
+    "EGL_ANGLE_platform_angle_metal",
+    "EGL_ANGLE_platform_angle_opengl",
+    "EGL_ANGLE_platform_angle_display_key",
+    "EGL_ANGLE_platform_angle_device_id",
     "EGL_EXT_device_enumeration",
     "EGL_EXT_device_query",
     "EGL_EXT_platform_device",
@@ -84,7 +90,6 @@ static const char* sEGLExtensionNames[] = {
     "EGL_ANGLE_stream_producer_d3d_texture",
     "EGL_KHR_surfaceless_context",
     "EGL_KHR_create_context_no_error",
-    "EGL_MOZ_create_context_provoking_vertex_dont_care",
     "EGL_EXT_swap_buffers_with_damage",
     "EGL_KHR_swap_buffers_with_damage",
     "EGL_EXT_buffer_age",
@@ -94,6 +99,10 @@ static const char* sEGLExtensionNames[] = {
     "EGL_EXT_image_dma_buf_import_modifiers",
     "EGL_MESA_image_dma_buf_export",
     "EGL_KHR_no_config_context",
+    "EGL_ANGLE_iosurface_client_buffer",
+    "EGL_ANGLE_metal_commands_scheduled_sync",
+    "EGL_ANGLE_metal_shared_event_sync",
+    "EGL_ANGLE_wait_until_work_scheduled",
 };
 
 PRLibrary* LoadApitraceLibrary() {
@@ -343,6 +352,65 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplay(
   return ret;
 }
 
+std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayForMetalDevice(
+    uint64_t aMetalDeviceRegistryID) {
+  StaticMutexAutoLock lock(sMutex);
+  MOZ_ASSERT(IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_metal));
+  MOZ_ASSERT(
+      IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_device_id));
+
+  const EGLAttrib attrib_list[] = {
+      LOCAL_EGL_PLATFORM_ANGLE_TYPE_ANGLE,
+      LOCAL_EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
+      LOCAL_EGL_PLATFORM_ANGLE_DEVICE_ID_HIGH_ANGLE,
+      static_cast<EGLAttrib>(aMetalDeviceRegistryID >> 32),
+      LOCAL_EGL_PLATFORM_ANGLE_DEVICE_ID_LOW_ANGLE,
+      static_cast<EGLAttrib>(aMetalDeviceRegistryID & 0xFFFFFFFF),
+      LOCAL_EGL_NONE,
+  };
+  const EGLDisplay display = fGetPlatformDisplay(
+      LOCAL_EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, attrib_list);
+  if (!display) {
+    return nullptr;
+  }
+  return EglDisplay::Create(*this, display, false, lock);
+}  // namespace gl
+
+#ifdef MOZ_WIDGET_ANDROID
+std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayForWebRenderAndroidGLES(
+    nsACString* const out_failureId) {
+  StaticMutexAutoLock lock(sMutex);
+  // Get() may return system EGL after failing to initialize bundled ANGLE.
+  if (!IsANGLE() || !IsGlANGLE()) {
+    *out_failureId = "FEATURE_FAILURE_WR_ANGLE_GL_UNSUPPORTED"_ns;
+    return nullptr;
+  }
+  if (!IsExtensionSupported(
+          EGLLibExtension::ANGLE_platform_angle_display_key)) {
+    *out_failureId = "FEATURE_FAILURE_WR_ANGLE_DISPLAY_KEY_UNSUPPORTED"_ns;
+    return nullptr;
+  }
+
+  // WebGL uses the default key (0). Keep WebRender's display separate even
+  // when both use the same ANGLE backend and underlying GPU.
+  const EGLAttrib attribs[] = {LOCAL_EGL_PLATFORM_ANGLE_TYPE_ANGLE,
+                               LOCAL_EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE,
+                               LOCAL_EGL_PLATFORM_ANGLE_DISPLAY_KEY_ANGLE, 1,
+                               LOCAL_EGL_NONE};
+  const EGLDisplay display = fGetPlatformDisplay(LOCAL_EGL_PLATFORM_ANGLE_ANGLE,
+                                                 EGL_DEFAULT_DISPLAY, attribs);
+  if (!display) {
+    *out_failureId = "FEATURE_FAILURE_WR_ANGLE_GET_DISPLAY"_ns;
+    return nullptr;
+  }
+  auto egl = EglDisplay::Create(*this, display, false, lock);
+  if (!egl) {
+    *out_failureId = "FEATURE_FAILURE_WR_ANGLE_INIT_DISPLAY"_ns;
+  }
+  return egl;
+}
+#endif
+
 static bool IsAccelAngleSupported(nsACString* const out_failureId) {
   if (!gfx::gfxVars::AllowWebglAccelAngle()) {
     if (out_failureId->IsEmpty()) {
@@ -415,14 +483,10 @@ static std::shared_ptr<EglDisplay> GetAndInitDisplayForAccelANGLE(
     //       will live longer than the ANGLE display so we're fine.
   });
 
-  if (gfx::gfxConfig::IsForcedOnByUser(gfx::Feature::D3D11_HW_ANGLE)) {
-    return GetAndInitDisplay(egl, LOCAL_EGL_D3D11_ONLY_DISPLAY_ANGLE,
-                             aProofOfLock);
-  }
-
   std::shared_ptr<EglDisplay> ret;
-  if (d3d11ANGLE.IsEnabled()) {
-    ret = GetAndInitDisplay(egl, LOCAL_EGL_D3D11_ELSE_D3D9_DISPLAY_ANGLE,
+  if (d3d11ANGLE.IsEnabled() ||
+      gfx::gfxConfig::IsForcedOnByUser(gfx::Feature::D3D11_HW_ANGLE)) {
+    ret = GetAndInitDisplay(egl, LOCAL_EGL_D3D11_ONLY_DISPLAY_ANGLE,
                             aProofOfLock);
   }
 
@@ -439,12 +503,18 @@ static std::shared_ptr<EglDisplay> GetAndInitDisplayForAccelANGLE(
 
 // -
 
-#if defined(XP_UNIX)
+#if defined(XP_DARWIN)
+#  define EGL_LIB "libEGL.dylib"
+#  define GLES2_LIB "libGLESv2.dylib"
+#elif defined(XP_UNIX)
+#  define EGL_LIB "libEGL.so"
+#  define EGL_LIB2 "libEGL.so.1"
 #  define GLES2_LIB "libGLESv2.so"
 #  define GLES2_LIB2 "libGLESv2.so.2"
 #  define GL_LIB "libGL.so"
 #  define GL_LIB2 "libGL.so.1"
 #elif defined(XP_WIN)
+#  define EGL_LIB "libEGL.dll"
 #  define GLES2_LIB "libGLESv2.dll"
 #else
 #  error "Platform not recognized"
@@ -452,7 +522,17 @@ static std::shared_ptr<EglDisplay> GetAndInitDisplayForAccelANGLE(
 
 Maybe<SymbolLoader> GLLibraryEGL::GetSymbolLoader() const {
   auto ret = SymbolLoader(mSymbols.fGetProcAddress);
-  ret.mLib = mGLLibrary;
+  // For ANGLE, use ANGLE's eglGetProcAddress as the only source for GL entry
+  // points, avoiding raw library symbol lookups. In particular, dlsym on macOS
+  // may resolve missing symbols from another GL implementation, such as the
+  // system libGL.dylib, resulting in crashes.
+  //
+  // For non-ANGLE, we must prefer to use the library lookup. Some older EGL
+  // implementations do not reliably return core GL entry points from
+  // eglGetProcAddress. See bug 1420745.
+  if (!IsANGLE()) {
+    ret.mLib = mGLLibrary;
+  }
   return Some(ret);
 }
 
@@ -460,25 +540,108 @@ Maybe<SymbolLoader> GLLibraryEGL::GetSymbolLoader() const {
 
 /* static */
 RefPtr<GLLibraryEGL> GLLibraryEGL::Get(nsACString* const out_failureId) {
+  return GetImpl(LibraryType::Default, out_failureId);
+}
+
+#ifdef MOZ_WIDGET_ANDROID
+/* static */
+RefPtr<GLLibraryEGL> GLLibraryEGL::GetNative(nsACString* const out_failureId) {
+  return GetImpl(LibraryType::Native, out_failureId);
+}
+
+/* static */
+bool GLLibraryEGL::IsANGLEAvailable() {
+  nsCString failureId;
+  const auto lib = Get(&failureId);
+  return lib && lib->IsANGLE();
+}
+#endif
+
+/* static */
+RefPtr<GLLibraryEGL> GLLibraryEGL::GetImpl(LibraryType type,
+                                           nsACString* const out_failureId) {
   StaticMutexAutoLock lock(sMutex);
-  if (!sInstance) {
-    sInstance = new GLLibraryEGL;
-    if (NS_WARN_IF(!sInstance->Init(out_failureId))) {
-      sInstance = nullptr;
+
+  const auto ensureInitialized =
+      [&](StaticRefPtr<GLLibraryEGL>& instance,
+          LibraryType libraryType) -> RefPtr<GLLibraryEGL> {
+    if (!instance) {
+      RefPtr<GLLibraryEGL> lib = new GLLibraryEGL;
+      if (NS_WARN_IF(!lib->Init(libraryType, out_failureId))) {
+        return nullptr;
+      }
+      instance = lib;
     }
+    return instance.get();
+  };
+
+  // Keep the selected default implementation until Shutdown().
+  if (type == LibraryType::Default && sInstance) {
+    return sInstance;
   }
+
+#ifdef MOZ_WIDGET_ANDROID
+  if (type == LibraryType::Native || !gfx::gfxVars::UseWebRenderANGLE()) {
+    auto lib = ensureInitialized(sNativeInstance, LibraryType::Native);
+    if (type == LibraryType::Default) {
+      sInstance = lib;
+    }
+    return lib;
+  }
+  // Preserve the backend decision through initialization, even if gfxVars
+  // changes before the library is loaded or its extensions are queried.
+  type = LibraryType::ANGLE;
+#endif
+
+  if (ensureInitialized(sInstance, type)) {
+    return sInstance;
+  }
+
+#ifdef MOZ_WIDGET_ANDROID
+  gfxCriticalNote << "Failed to initialize bundled ANGLE; using native EGL: "
+                  << nsCString(*out_failureId).get();
+
+  out_failureId->Truncate();
+  sInstance = ensureInitialized(sNativeInstance, LibraryType::Native);
+#endif
+
   return sInstance;
 }
 
 /* static */ void GLLibraryEGL::Shutdown() {
   StaticMutexAutoLock lock(sMutex);
   sInstance = nullptr;
+  sNativeInstance = nullptr;
 }
 
-bool GLLibraryEGL::Init(nsACString* const out_failureId) {
+bool GLLibraryEGL::Init(LibraryType type, nsACString* const out_failureId) {
   MOZ_RELEASE_ASSERT(!mSymbols.fTerminate);
 
   mozilla::ScopedGfxFeatureReporter reporter("EGL");
+
+#ifndef MOZ_WIDGET_ANDROID
+  // The explicit native entry point is currently implemented only for Android.
+  if (type == LibraryType::Native) {
+    *out_failureId = "FEATURE_FAILURE_NATIVE_EGL_UNSUPPORTED"_ns;
+    MOZ_ASSERT_UNREACHABLE("unexpected to be called");
+    return false;
+  }
+#else
+  MOZ_ASSERT(type != LibraryType::Default);
+  const bool useANGLE = type == LibraryType::ANGLE;
+  if (useANGLE) {
+    // Load the default ANGLE implementation as a matching EGL/GLES pair.
+    mGLLibrary = PR_LoadLibrary("libGLESv2_angle.so");
+    if (mGLLibrary) {
+      mEGLLibrary = PR_LoadLibrary("libEGL_angle.so");
+    }
+    if (!mEGLLibrary || !mGLLibrary) {
+      *out_failureId = "FEATURE_FAILURE_ANGLE_EGL_LOAD"_ns;
+      gfxCriticalNote << "Failed to load ANGLE";
+      return false;
+    }
+  }
+#endif
 
 #ifdef XP_WIN
   if (!mEGLLibrary) {
@@ -512,11 +675,12 @@ bool GLLibraryEGL::Init(nsACString* const out_failureId) {
 #  endif
 
   if (!mEGLLibrary) {
-    mEGLLibrary = PR_LoadLibrary("libEGL.so");
+    mEGLLibrary = PR_LoadLibrary(EGL_LIB);
   }
-#  if defined(XP_UNIX)
+
+#  ifdef EGL_LIB2
   if (!mEGLLibrary) {
-    mEGLLibrary = PR_LoadLibrary("libEGL.so.1");
+    mEGLLibrary = PR_LoadLibrary(EGL_LIB2);
   }
 #  endif
 
@@ -621,7 +785,7 @@ bool GLLibraryEGL::Init(nsACString* const out_failureId) {
 
   // -
 
-  InitLibExtensions();
+  InitLibExtensions(type);
 
   const SymbolLoader pfnLoader(mSymbols.fGetProcAddress);
 
@@ -635,18 +799,33 @@ bool GLLibraryEGL::Init(nsACString* const out_failureId) {
 
   // Check the ANGLE support the system has
   mIsANGLE = IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle);
+  mIsD3DANGLE = IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_d3d);
+  mIsMetalANGLE =
+      IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_metal);
+  mIsGlANGLE =
+      IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_opengl);
+
+#ifdef MOZ_WIDGET_ANDROID
+  if (useANGLE && !mIsANGLE) {
+    *out_failureId = "FEATURE_FAILURE_EGL_NOT_ANGLE"_ns;
+    return false;
+  }
+#endif
 
   // Client exts are ready. (But not display exts!)
 
   if (mIsANGLE) {
-    MOZ_ASSERT(IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_d3d));
     const SymLoadStruct angleSymbols[] = {SYMBOL(GetPlatformDisplay),
                                           END_OF_SYMBOLS};
     if (!fnLoadSymbols(angleSymbols)) {
       gfxCriticalError() << "Failed to load ANGLE symbols!";
       return false;
     }
+
+#ifdef XP_WIN
     MOZ_ASSERT(IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_d3d));
+#endif
+
     const SymLoadStruct createDeviceSymbols[] = {
         SYMBOL(CreateDeviceANGLE), SYMBOL(ReleaseDeviceANGLE), END_OF_SYMBOLS};
     if (!fnLoadSymbols(createDeviceSymbols)) {
@@ -676,9 +855,15 @@ bool GLLibraryEGL::Init(nsACString* const out_failureId) {
     (void)fnLoadSymbols(symbols);
   }
   {
+    // EGL_KHR_fence_sync
     const SymLoadStruct symbols[] = {
         SYMBOL(CreateSyncKHR), SYMBOL(DestroySyncKHR),
         SYMBOL(ClientWaitSyncKHR), SYMBOL(GetSyncAttribKHR), END_OF_SYMBOLS};
+    (void)fnLoadSymbols(symbols);
+  }
+  {
+    // Core EGL 1.5 version
+    const SymLoadStruct symbols[]{SYMBOL(CreateSync), END_OF_SYMBOLS};
     (void)fnLoadSymbols(symbols);
   }
   {
@@ -762,6 +947,16 @@ bool GLLibraryEGL::Init(nsACString* const out_failureId) {
   }
   {
     const SymLoadStruct symbols[] = {SYMBOL(QueryDmaBufModifiersEXT),
+                                     END_OF_SYMBOLS};
+    (void)fnLoadSymbols(symbols);
+  }
+  {
+    const SymLoadStruct symbols[] = {SYMBOL(CopyMetalSharedEventANGLE),
+                                     END_OF_SYMBOLS};
+    (void)fnLoadSymbols(symbols);
+  }
+  {
+    const SymLoadStruct symbols[] = {SYMBOL(WaitUntilWorkScheduledANGLE),
                                      END_OF_SYMBOLS};
     (void)fnLoadSymbols(symbols);
   }
@@ -883,28 +1078,32 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::DefaultDisplay(
   auto ret = mDefaultDisplay.lock();
   if (ret) return ret;
 
-  ret = CreateDisplayLocked(false, false, out_failureId, lock);
+  ret = CreateDisplayLocked({}, out_failureId, lock);
   mDefaultDisplay = ret;
   return ret;
 }
 
 std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplay(
-    const bool forceAccel, const bool forceSoftware,
-    nsACString* const out_failureId) {
+    const EGLCreateDisplayFlags& aFlags, nsACString* const out_failureId) {
   StaticMutexAutoLock lock(sMutex);
-  return CreateDisplayLocked(forceAccel, forceSoftware, out_failureId, lock);
+  return CreateDisplayLocked(aFlags, out_failureId, lock);
 }
 
 std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayLocked(
-    const bool forceAccel, const bool forceSoftware,
-    nsACString* const out_failureId, const StaticMutexAutoLock& aProofOfLock) {
+    const EGLCreateDisplayFlags& aFlags, nsACString* const out_failureId,
+    const StaticMutexAutoLock& aProofOfLock) {
   std::shared_ptr<EglDisplay> ret;
+
+  MOZ_ASSERT(!(aFlags.mForceAccel && aFlags.mForceSoftware),
+             "Cannot force accelerated and software display");
 
   if (IsExtensionSupported(EGLLibExtension::ANGLE_platform_angle_d3d)) {
     nsCString accelAngleFailureId;
     bool accelAngleSupport = IsAccelAngleSupported(&accelAngleFailureId);
-    bool shouldTryAccel = (forceAccel || accelAngleSupport) && !forceSoftware;
-    bool shouldTryWARP = !forceAccel;  // Only if ANGLE not supported or fails
+    bool shouldTryAccel =
+        (aFlags.mForceAccel || accelAngleSupport) && !aFlags.mForceSoftware;
+    bool shouldTryWARP =
+        !aFlags.mForceAccel;  // Only if ANGLE not supported or fails
 
     // If WARP preferred, will override ANGLE support
     if (StaticPrefs::webgl_angle_force_warp()) {
@@ -947,19 +1146,19 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayLocked(
   } else {
     void* nativeDisplay = EGL_DEFAULT_DISPLAY;
 #ifdef MOZ_WIDGET_GTK
-    if (!ret && (!gfx::gfxVars::WebglUseHardware() || forceSoftware)) {
+    if (!ret && (!gfx::gfxVars::WebglUseHardware() || aFlags.mForceSoftware)) {
       // Initialize a swrast egl device such as llvmpipe
       ret = GetAndInitSoftwareDisplay(*this, aProofOfLock);
     }
     // Initialize the display the normal way
-    if (!ret && !gdk_display_get_default() && !forceSoftware) {
+    if (!ret && !gdk_display_get_default() && !aFlags.mForceSoftware) {
       ret = GetAndInitDeviceDisplay(*this, aProofOfLock);
       if (!ret) {
         ret = GetAndInitSurfacelessDisplay(*this, aProofOfLock);
       }
     }
 #  ifdef MOZ_WAYLAND
-    else if (!ret && widget::GdkIsWaylandDisplay() && !forceSoftware) {
+    else if (!ret && widget::GdkIsWaylandDisplay() && !aFlags.mForceSoftware) {
       // Wayland does not support EGL_DEFAULT_DISPLAY
       nativeDisplay = widget::WaylandDisplayGetWLDisplay();
       if (!nativeDisplay) {
@@ -968,8 +1167,32 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayLocked(
       }
     }
 #  endif
+#elif defined(XP_MACOSX)
+    MOZ_ASSERT(!aFlags.mForceSoftware,
+               "Software rendering not supported by EGL on macOS");
 #endif
-    if (!ret && !forceSoftware) {
+
+    // Initialize a display selecting a power preference, if supported.
+    if (!ret && !aFlags.mForceSoftware &&
+        IsExtensionSupported(EGLLibExtension::ANGLE_display_power_preference)) {
+      // The docs state "if this extension is advertised and this display
+      // creation attribute is not specified, the default value is
+      // EGL_LOW_POWER_ANGLE."
+      // In testing, however, it was found that EGL_LOW_POWER_ANGLE had to be
+      // specifically requested in order to obtain a low power display.
+      const EGLAttrib attrib_list[] = {LOCAL_EGL_POWER_PREFERENCE_ANGLE,
+                                       aFlags.mPreferHighPower
+                                           ? LOCAL_EGL_HIGH_POWER_ANGLE
+                                           : LOCAL_EGL_LOW_POWER_ANGLE,
+                                       LOCAL_EGL_NONE};
+      const EGLDisplay display = fGetPlatformDisplay(
+          LOCAL_EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, attrib_list);
+      if (display) {
+        ret = EglDisplay::Create(*this, display, false, aProofOfLock);
+      }
+    }
+
+    if (!ret && !aFlags.mForceSoftware) {
       ret = GetAndInitDisplay(*this, nativeDisplay, aProofOfLock);
     }
   }
@@ -985,18 +1208,21 @@ std::shared_ptr<EglDisplay> GLLibraryEGL::CreateDisplayLocked(
   return ret;
 }
 
-void GLLibraryEGL::InitLibExtensions() {
+void GLLibraryEGL::InitLibExtensions(LibraryType type) {
   const bool shouldDumpExts = GLContext::ShouldDumpExts();
 
   const char* rawExtString = nullptr;
 
-#ifndef ANDROID
-  // Bug 1209612: Crashes on a number of android drivers.
-  // Ideally we would only blocklist this there, but for now we don't need the
-  // client extension list on ANDROID (we mostly need it on ANGLE), and we'd
-  // rather not crash.
-  rawExtString = fQueryString(nullptr, LOCAL_EGL_EXTENSIONS);
+#ifdef MOZ_WIDGET_ANDROID
+  // Bug 1209612: Querying client extensions can crash Android system drivers.
+  // Query only when Init() loaded bundled ANGLE. This decision must use the
+  // selected library type rather than the current gfxVars value, which may
+  // have changed since GetImpl(). Native fallback also skips this query.
+  if (type != LibraryType::ANGLE) {
+    return;
+  }
 #endif
+  rawExtString = fQueryString(nullptr, LOCAL_EGL_EXTENSIONS);
 
   if (!rawExtString) {
     if (shouldDumpExts) {

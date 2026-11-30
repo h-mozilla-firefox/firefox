@@ -2,10 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include <algorithm>
+#include "CacheEntry.h"
+
 #include <math.h>
 
-#include "CacheEntry.h"
+#include <algorithm>
+#include <numbers>
 
 #include "CacheFileUtils.h"
 #include "CacheIndex.h"
@@ -13,7 +15,9 @@
 #include "CacheObserver.h"
 #include "CacheStorageService.h"
 #include "mozilla/IntegerPrintfMacros.h"
+#include "mozilla/StaticPrefs_network.h"
 #include "mozilla/Telemetry.h"
+#include "mozilla/net/NoVarySearchUtils.h"
 #include "mozilla/psm/TransportSecurityInfo.h"
 #include "nsComponentManagerUtils.h"
 #include "nsIAsyncOutputStream.h"
@@ -24,6 +28,7 @@
 #include "nsISeekableStream.h"
 #include "nsIURI.h"
 #include "nsNetCID.h"
+#include "nsNetUtil.h"
 #include "nsProxyRelease.h"
 #include "nsServiceManagerUtils.h"
 #include "nsString.h"
@@ -206,7 +211,7 @@ uint64_t CacheEntry::GetNextId() {
   return ++id;
 }
 
-CacheEntry::CacheEntry(const nsACString& aStorageID, const nsACString& aURI,
+CacheEntry::CacheEntry(const nsACString& aStorageID, nsIURI* aURI,
                        const nsACString& aEnhanceID, bool aUseDisk,
                        bool aSkipSizeCheck, bool aPin)
     : mURI(aURI),
@@ -263,6 +268,20 @@ nsresult CacheEntry::HashingKeyWithStorage(nsACString& aResult) const {
 
 nsresult CacheEntry::HashingKey(nsACString& aResult) const {
   return HashingKey(""_ns, mEnhanceID, mURI, aResult);
+}
+
+void CacheEntry::NoteNoVarySearchEntry(nsIURI* aURI) {
+  nsAutoCString basePath;
+  if (NS_FAILED(ExtractNoVarySearchBasePath(aURI, basePath))) {
+    return;
+  }
+  nsAutoCString entryKey;
+  if (NS_FAILED(HashingKey(entryKey))) {
+    return;
+  }
+  if (auto* svc = CacheStorageService::Self()) {
+    svc->NoteNoVarySearchEntry(mStorageID, basePath, entryKey);
+  }
 }
 
 // static
@@ -498,36 +517,67 @@ NS_IMETHODIMP CacheEntry::OnFileReady(nsresult aResult, bool aIsNew) {
   // Until this moment there is no consumer that could manipulate
   // the entry state.
 
-  mozilla::MutexAutoLock lock(mLock);
+  // Collect No-Vary-Search metadata before releasing mLock.
+  // NoteNoVarySearchEntry must be called outside mLock since it acquires sLock
+  // (lock ordering: sLock > mLock).
+  nsAutoCString nvsVal;
 
-  MOZ_ASSERT(mState == LOADING);
+  {
+    mozilla::MutexAutoLock lock(mLock);
 
-  mState = (aIsNew || NS_FAILED(aResult)) ? EMPTY : READY;
+    MOZ_ASSERT(mState == LOADING);
 
-  mFileStatus = aResult;
+    mState = (aIsNew || NS_FAILED(aResult)) ? EMPTY : READY;
 
-  mPinned = mFile->IsPinned();
+    mFileStatus = aResult;
 
-  mPinningKnown = true;
-  LOG(("  pinning=%d", (bool)mPinned));
+    mPinned = mFile->IsPinned();
 
-  if (mState == READY) {
-    mHasData = true;
+    mPinningKnown = true;
+    LOG(("  pinning=%d", (bool)mPinned));
 
-    uint32_t frecency;
-    mFile->GetFrecency(&frecency);
-    // mFrecency is held in a double to increase computance precision.
-    // It is ok to persist frecency only as a uint32 with some math involved.
-    mFrecency = INT2FRECENCY(frecency);
+    if (mState == READY) {
+      mHasData = true;
+
+      uint32_t frecency;
+      mFile->GetFrecency(&frecency);
+      // mFrecency is held in a double to increase computance precision.
+      // It is ok to persist frecency only as a uint32 with some math involved.
+      mFrecency = INT2FRECENCY(frecency);
+
+      // Check for No-Vary-Search metadata on existing entries loaded from disk.
+      char* rawNvs = nullptr;
+      if (StaticPrefs::network_cache_no_vary_search() && !aIsNew &&
+          NS_SUCCEEDED(mFile->GetElement("no-vary-search", &rawNvs)) &&
+          rawNvs) {
+        nvsVal.Adopt(rawNvs);
+      }
+    }
+
+    InvokeCallbacks();
+  }  // mLock released
+
+  // Populate mNoVarySearchIndex now that mLock is released.
+  if (!nvsVal.IsEmpty()) {
+    nsAutoCString basePath, entryKey;
+    if (NS_SUCCEEDED(ExtractNoVarySearchBasePath(mURI, basePath)) &&
+        NS_SUCCEEDED(HashingKey(""_ns, mEnhanceID, mURI, entryKey))) {
+      if (auto* svc = CacheStorageService::Self()) {
+        svc->NoteNoVarySearchEntry(mStorageID, basePath, entryKey);
+      }
+    }
   }
-
-  InvokeCallbacks();
 
   return NS_OK;
 }
 
 NS_IMETHODIMP CacheEntry::OnFileDoomed(nsresult aResult) {
-  if (mDoomCallback) {
+  bool doomCallback = false;
+  {
+    mozilla::MutexAutoLock lock(mLock);
+    doomCallback = bool(mDoomCallback);
+  }
+  if (doomCallback) {
     RefPtr<DoomCallbackRunnable> event =
         new DoomCallbackRunnable(this, aResult);
     NS_DispatchToMainThread(event);
@@ -590,8 +640,7 @@ already_AddRefed<CacheEntryHandle> CacheEntry::ReopenTruncated(
   // reference counter and doesn't revert entry state back when write
   // fails and also doesn't update the entry frecency.  Not updating
   // frecency causes entries to not be purged from our memory pools.
-  RefPtr<CacheEntryHandle> writeHandle = newEntry->NewWriteHandle();
-  return writeHandle.forget();
+  return newEntry->NewWriteHandle();
 }
 
 void CacheEntry::TransferCallbacks(CacheEntry& aFromEntry) {
@@ -655,15 +704,36 @@ bool CacheEntry::InvokeCallbacks(bool aReadOnly) MOZ_REQUIRES(mLock) {
     }
 
     if (mCallbacks[i].mReadAlways && mState == REVALIDATING) {
-      LOG(("Loading revalidating cache entry for %s", mURI.get()));
+      LOG(("Loading revalidating cache entry for %s",
+           mURI->GetSpecOrDefault().get()));
     }
     if (!mIsDoomed && (mState == WRITING || (!mCallbacks[i].mReadAlways &&
                                              mState == REVALIDATING))) {
-      if (!mBypassWriterLock) {
+      uint32_t timeout = StaticPrefs::network_cache_entry_wait_timeout_ms();
+      TimeDuration elapsed = mRevalidatingSince.IsNull()
+                                 ? TimeDuration()
+                                 : TimeStamp::NowLoRes() - mRevalidatingSince;
+      if (mState == REVALIDATING && timeout && !mRevalidatingSince.IsNull() &&
+          elapsed >= TimeDuration::FromMilliseconds(timeout)) {
+        // The revalidating writer has been gone long enough that it is never
+        // coming back to call OnHandleClosed/SetValid (e.g. it was cancelled
+        // or crashed without releasing its handle). Self-heal so callbacks
+        // queued behind it (and future ones) don't each have to wait out
+        // their own backstop timer to notice the same thing.
+        LOG(
+            ("  revalidation wedged for %.0fms (timeout %ums), reverting to "
+             "state READY",
+             elapsed.ToMilliseconds(), timeout));
+        mState = READY;
+        mRevalidatingSince = TimeStamp();
+      } else if (!mBypassWriterLock) {
         LOG(("  entry is being written/revalidated"));
         return false;
+      } else {
+        LOG(
+            ("  entry is being written/revalidated but bypassing writer "
+             "lock"));
       }
-      LOG(("  entry is being written/revalidated but bypassing writer lock"));
     }
 
     bool recreate;
@@ -735,7 +805,8 @@ bool CacheEntry::InvokeCallback(Callback& aCallback) MOZ_REQUIRES(mLock) {
     MOZ_ASSERT(mState > LOADING);
 
     if (aCallback.mReadAlways && mState == REVALIDATING) {
-      LOG(("Loading revalidating cache entry for %s", mURI.get()));
+      LOG(("Loading revalidating cache entry for %s",
+           mURI->GetSpecOrDefault().get()));
     }
     if (mState == WRITING ||
         (!aCallback.mReadAlways && mState == REVALIDATING)) {
@@ -813,6 +884,7 @@ bool CacheEntry::InvokeCallback(Callback& aCallback) MOZ_REQUIRES(mLock) {
           case ENTRY_NEEDS_REVALIDATION:
             LOG(("  will be holding callbacks until entry is revalidated"));
             mState = REVALIDATING;
+            mRevalidatingSince = TimeStamp::NowLoRes();
             break;
 
           case ENTRY_NOT_WANTED:
@@ -837,13 +909,25 @@ bool CacheEntry::InvokeCallback(Callback& aCallback) MOZ_REQUIRES(mLock) {
       }
 
       if (bypass) {
-        LOG(("  bypassing, entry data still being written"));
-        return false;
+        if (!mBypassWriterLock) {
+          LOG(("  bypassing, entry data still being written"));
+          return false;
+        }
+        // The writer lock is being bypassed because the writer has been
+        // suspended or stalled for too long (see SetBypassWriterLock, armed by
+        // nsHttpChannel's suspend timer).  The entry's data may never be
+        // finished, so instead of parking this consumer forever waiting for a
+        // write that will not complete, hand it the entry as "not wanted" so it
+        // falls back to the network rather than deadlocking.
+        LOG(
+            ("  writer lock bypassed while data still in progress; delivering "
+             "as not-wanted so the consumer goes to the network"));
+        aCallback.mNotWanted = true;
+      } else {
+        // Entry is complete now, do the check+avail call again
+        aCallback.mRecheckAfterWrite = false;
+        return InvokeCallback(aCallback);
       }
-
-      // Entry is complete now, do the check+avail call again
-      aCallback.mRecheckAfterWrite = false;
-      return InvokeCallback(aCallback);
     }
 
     mozilla::MutexAutoUnlock unlock(mLock);
@@ -955,16 +1039,21 @@ void CacheEntry::OnFetched(Callback const& aCallback) {
   }
 }
 
-CacheEntryHandle* CacheEntry::NewHandle() { return new CacheEntryHandle(this); }
+already_AddRefed<CacheEntryHandle> CacheEntry::NewHandle() {
+  return MakeAndAddRef<CacheEntryHandle>(this);
+}
 
-CacheEntryHandle* CacheEntry::NewWriteHandle() {
+already_AddRefed<CacheEntryHandle> CacheEntry::NewWriteHandle() {
   mozilla::MutexAutoLock lock(mLock);
 
   // Ignore the OPEN_SECRETLY flag on purpose here, which should actually be
   // used only along with OPEN_READONLY, but there is no need to enforce that.
   BackgroundOp(Ops::FRECENCYUPDATE);
 
-  return (mWriter = NewHandle());
+  RefPtr<CacheEntryHandle> handle = NewHandle();
+  // mWriter is a weak reference; the returned handle holds the strong ref.
+  mWriter = handle;
+  return handle.forget();
 }
 
 void CacheEntry::OnHandleClosed(CacheEntryHandle const* aHandle) {
@@ -1020,6 +1109,7 @@ void CacheEntry::OnHandleClosed(CacheEntryHandle const* aHandle) {
   } else if (mState == REVALIDATING) {
     LOG(("  reverting to state READY - reval failed"));
     mState = READY;
+    mRevalidatingSince = TimeStamp();
   }
 
   if (mState == READY && !mHasData) {
@@ -1095,8 +1185,7 @@ nsresult CacheEntry::GetPersistent(bool* aPersistToDisk) {
 }
 
 nsresult CacheEntry::GetKey(nsACString& aKey) {
-  aKey.Assign(mURI);
-  return NS_OK;
+  return mURI->GetAsciiSpec(aKey);
 }
 
 nsresult CacheEntry::GetCacheEntryId(uint64_t* aCacheEntryId) {
@@ -1552,6 +1641,7 @@ nsresult CacheEntry::SetValid() {
 
     mState = READY;
     mHasData = true;
+    mRevalidatingSince = TimeStamp();
 
     // Reset bypass flag when transitioning to READY state
     if (mBypassWriterLock) {
@@ -1797,10 +1887,13 @@ void CacheEntry::DoomAlreadyRemoved() {
   // Remove from DictionaryCache immediately, to ensure the removal is
   // synchronous
   LOG(("DoomAlreadyRemoved [entry=%p removed]", this));
+  nsAutoCString uriSpec;
+  mURI->GetAsciiSpec(uriSpec);
+  nsCOMPtr<nsILoadContextInfo> lci = CacheFileUtils::ParseKey(mStorageID);
   if (mEnhanceID.EqualsLiteral("dict:")) {
-    DictionaryCache::RemoveOriginFor(mURI);
+    DictionaryCache::RemoveOriginFor(uriSpec, lci);
   } else {
-    DictionaryCache::RemoveDictionaryOMT(mURI);
+    DictionaryCache::RemoveDictionaryOMT(uriSpec, lci);
   }
 
   // Pretend pinning is know.  This entry is now doomed for good, so don't
@@ -1849,8 +1942,12 @@ void CacheEntry::DoomFile() {
     }
   }
 
-  // Always posts to the main thread.
-  OnFileDoomed(rv);
+  // mLock is already held; dispatch directly instead of calling
+  // OnFileDoomed() which would deadlock re-acquiring it.
+  if (mDoomCallback) {
+    RefPtr<DoomCallbackRunnable> event = new DoomCallbackRunnable(this, rv);
+    NS_DispatchToMainThread(event);
+  }
 }
 
 void CacheEntry::RemoveForcedValidity() {
@@ -1899,8 +1996,8 @@ void CacheEntry::BackgroundOp(uint32_t aOperations, bool aForceAsync)
       // Half-life is dynamic, in seconds.
       static double half_life = CacheObserver::HalfLifeSeconds();
       // Must convert from seconds to milliseconds since PR_Now() gives usecs.
-      static double const decay =
-          (M_LN2 / half_life) / static_cast<double>(PR_USEC_PER_SEC);
+      static double const decay = (std::numbers::ln2 / half_life) /
+                                  static_cast<double>(PR_USEC_PER_SEC);
 
       double now_decay = static_cast<double>(PR_Now()) * decay;
 
@@ -2002,7 +2099,8 @@ size_t CacheEntry::SizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) {
     n += mFile->SizeOfIncludingThis(mallocSizeOf);
   }
 
-  n += mURI.SizeOfExcludingThisIfUnshared(mallocSizeOf);
+  // mURI is an nsIURI shared with whoever opened the entry; it has no
+  // malloc-size accounting on the interface, so it is not reported here.
   n += mEnhanceID.SizeOfExcludingThisIfUnshared(mallocSizeOf);
   n += mStorageID.SizeOfExcludingThisIfUnshared(mallocSizeOf);
 

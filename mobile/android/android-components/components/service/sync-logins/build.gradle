@@ -3,11 +3,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 plugins {
+    id 'com.android.library'
     alias(libs.plugins.dependency.analysis)
 }
-
-apply plugin: 'com.android.library'
-apply plugin: 'kotlin-android'
 
 android {
     namespace = 'mozilla.components.browser.storage.sync.logins'
@@ -27,6 +25,7 @@ dependencies {
     api ComponentsDependencies.mozilla_appservices_sync15
     implementation libs.androidx.work.runtime
 
+    implementation ComponentsDependencies.mozilla_appservices_db_crypto
     implementation project(':components:concept-storage')
     implementation project(':components:support-utils')
 

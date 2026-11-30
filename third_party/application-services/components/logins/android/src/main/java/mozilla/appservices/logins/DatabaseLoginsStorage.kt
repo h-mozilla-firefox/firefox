@@ -13,6 +13,8 @@ package mozilla.appservices.logins
  * on version updates.
  */
 
+import mozilla.appservices.db_crypto.KeyManager
+import mozilla.appservices.db_crypto.createManagedEncdec
 import mozilla.telemetry.glean.private.CounterMetricType
 import mozilla.telemetry.glean.private.LabeledMetricType
 import org.mozilla.appservices.logins.GleanMetrics.LoginsStore as LoginsStoreMetrics
@@ -93,6 +95,16 @@ class DatabaseLoginsStorage(dbPath: String, keyManager: KeyManager) : AutoClosea
     @Throws(LoginsApiException::class)
     fun add(entry: LoginEntry): Login {
         return store.add(entry)
+    }
+
+    /**
+     * Adds multiple logins.
+     *
+     * @return a list of inserted logins.
+     */
+    @Throws(LoginsApiException::class)
+    fun addMany(entries: List<LoginEntry>): List<BulkResultEntry> {
+        return store.addMany(entries)
     }
 
     @Throws(LoginsApiException::class)

@@ -342,7 +342,9 @@ SimulcastEncoderAdapter::SimulcastEncoderAdapter(
 
 SimulcastEncoderAdapter::~SimulcastEncoderAdapter() {
   RTC_DCHECK_RUN_ON(&encoder_queue_checker_);
-  RTC_DCHECK(!Initialized());
+  if (Initialized()) {
+    Release();
+  }
   DestroyStoredEncoders();
 }
 
@@ -435,6 +437,10 @@ int SimulcastEncoderAdapter::InitEncode(
   // The use of the nonstandard x-google-per-layer-pli fmtp parameter also
   // forces the use of SEA with separate encoders to support per-layer
   // handling of PLIs.
+  // We do not force separate encoders when WebRTC-Video-PerSsrcKeyframes is
+  // enabled, because using a single encoder that supports simulcast is more
+  // efficient (less CPU overhead) than running multiple encoders, and the
+  // single encoder might natively support per-layer keyframe generation.
   bool separate_encoders_needed =
       is_mixed_codec ||
       !encoder_context->encoder().GetEncoderInfo().supports_simulcast ||
@@ -465,11 +471,11 @@ int SimulcastEncoderAdapter::InitEncode(
         encoded_complete_callback_);
     if (total_streams_count_ == 1) {
       RTC_LOG(LS_ERROR) << "[SEA] InitEncode: failed with error code: "
-                        << WebRtcVideoCodecErrorToString(ret);
-      return ret;
+                        << WebRtcVideoCodecErrorToString(result);
+      return result;
     }
     RTC_LOG(LS_WARNING) << "[SEA] InitEncode: failed with error code: "
-                        << WebRtcVideoCodecErrorToString(ret)
+                        << WebRtcVideoCodecErrorToString(result)
                         << ". Falling back to multi-encoder mode.";
   }
 
@@ -506,7 +512,7 @@ int SimulcastEncoderAdapter::InitEncode(
       encoder_context.reset();
       Release();
       RTC_LOG(LS_ERROR) << "[SEA] InitEncode: failed with error code: "
-                        << WebRtcVideoCodecErrorToString(ret);
+                        << WebRtcVideoCodecErrorToString(result);
       return result;
     }
 
@@ -657,7 +663,7 @@ int SimulcastEncoderAdapter::Encode(
             });
       } else {
         size_t stream_idx = static_cast<size_t>(layer.stream_idx());
-        if (frame_types->size() >= stream_idx &&
+        if (frame_types->size() > stream_idx &&
             (*frame_types)[stream_idx] == VideoFrameType::kVideoFrameKey) {
           stream_frame_types[0] = VideoFrameType::kVideoFrameKey;
           keyframe_requested = true;
@@ -967,8 +973,8 @@ SimulcastEncoderAdapter::FetchOrCreateEncoderContext(
     }
 
     encoder_context = std::make_unique<SimulcastEncoderAdapter::EncoderContext>(
-        std::move(encoder), prefer_temporal_support, primary_info,
-        fallback_info, std::move(video_format));
+        std::move(encoder), prefer_temporal_support, std::move(primary_info),
+        std::move(fallback_info), std::move(video_format));
   }
 
   encoder_context->encoder().RegisterEncodeCompleteCallback(
@@ -1004,15 +1010,19 @@ VideoCodec SimulcastEncoderAdapter::MakeStreamCodec(
   std::optional<ScalabilityMode> scalability_mode =
       stream_params.GetScalabilityMode();
   // To support the full set of scalability modes in the event that this is the
-  // only active encoding, prefer VideoCodec::GetScalabilityMode() if all other
-  // encodings are inactive.
-  bool only_active_stream = true;
-  for (int i = 0; i < codec.numberOfSimulcastStreams; ++i) {
-    if (i != stream_idx && codec.simulcastStream[i].active) {
-      only_active_stream = false;
-      break;
+  // only active encoding, prefer VideoCodec::GetScalabilityMode() - but only if
+  // it's the first simulcast layer in the list that is the only active one.
+  bool only_active_stream = false;
+  if (stream_idx == 0 && codec.simulcastStream[0].active) {
+    only_active_stream = true;
+    for (int i = 1; i < codec.numberOfSimulcastStreams; ++i) {
+      if (codec.simulcastStream[i].active) {
+        only_active_stream = false;
+        break;
+      }
     }
   }
+
   if (codec.GetScalabilityMode().has_value() && only_active_stream) {
     scalability_mode = codec.GetScalabilityMode();
   }
@@ -1143,6 +1153,12 @@ VideoEncoder::EncoderInfo SimulcastEncoderAdapter::GetEncoderInfo() const {
     encoder_info.requested_resolution_alignment =
         std::lcm(primary_info.requested_resolution_alignment,
                  fallback_info.requested_resolution_alignment);
+    // Query the encoder object itself, not `primary_info`: with a fallback
+    // factory it is a software fallback wrapper, which reports its fallback
+    // encoder's limit. This keeps the value identical to what the per-layer
+    // encoders report after InitEncode.
+    encoder_info.max_pixels_per_frame =
+        encoder_context->encoder().GetEncoderInfo().max_pixels_per_frame;
 
     encoder_info.apply_alignment_to_all_simulcast_layers =
         primary_info.apply_alignment_to_all_simulcast_layers ||
@@ -1218,6 +1234,15 @@ VideoEncoder::EncoderInfo SimulcastEncoderAdapter::GetEncoderInfo() const {
     encoder_info.requested_resolution_alignment =
         std::lcm(encoder_info.requested_resolution_alignment,
                  encoder_impl_info.requested_resolution_alignment);
+    // Smallest limit across sub-encoders. Conservative: a limit reported by
+    // a low-resolution layer's encoder is applied to the full-size source.
+    if (encoder_impl_info.max_pixels_per_frame.has_value() &&
+        (!encoder_info.max_pixels_per_frame.has_value() ||
+         *encoder_impl_info.max_pixels_per_frame <
+             *encoder_info.max_pixels_per_frame)) {
+      encoder_info.max_pixels_per_frame =
+          encoder_impl_info.max_pixels_per_frame;
+    }
     // request alignment on all layers if any of the encoders may need it, or
     // if any non-top layer encoder requests a non-trivial alignment.
     if (encoder_impl_info.apply_alignment_to_all_simulcast_layers ||

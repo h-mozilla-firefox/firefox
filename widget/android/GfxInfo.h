@@ -6,11 +6,10 @@
 #ifndef _mozilla_widget_GfxInfo_h_
 #define _mozilla_widget_GfxInfo_h_
 
-#include "GfxInfoBase.h"
 #include "GfxDriverInfo.h"
-
-#include "nsString.h"
+#include "GfxInfoBase.h"
 #include "mozilla/UniquePtr.h"
+#include "nsString.h"
 
 namespace mozilla {
 
@@ -27,8 +26,6 @@ class GfxInfo : public GfxInfoBase {
   // rest is brought forward from GfxInfoBase.
   NS_IMETHOD GetDWriteEnabled(bool* aDWriteEnabled) override;
   NS_IMETHOD GetDWriteVersion(nsAString& aDwriteVersion) override;
-  NS_IMETHOD GetEmbeddedInFirefoxReality(
-      bool* aEmbeddedInFirefoxReality) override;
   NS_IMETHOD GetHasBattery(bool* aHasBattery) override;
   NS_IMETHOD GetCleartypeParameters(nsAString& aCleartypeParams) override;
   NS_IMETHOD GetWindowProtocol(nsAString& aWindowProtocol) override;

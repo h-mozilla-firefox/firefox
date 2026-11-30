@@ -7,8 +7,11 @@
 
 #include <cfloat>
 #include <cmath>
-#include "mozilla/Vector.h"
+#include <numbers>
+
 #include "Types.h"
+#include "mozilla/Assertions.h"
+#include "mozilla/Vector.h"
 
 namespace skia {
 
@@ -44,7 +47,7 @@ class SkLanczosFilter final : public SkBitmapFilter {
     if (x > -FLT_EPSILON && x < FLT_EPSILON) {
       return 1.0f;  // Special case the discontinuity at the origin.
     }
-    float xpi = x * float(M_PI);
+    float xpi = x * std::numbers::pi_v<float>;
     return (sinf(xpi) / xpi) *                   // sinc(x)
            sinf(xpi / fWidth) / (xpi / fWidth);  // sinc(x/fWidth)
   }
@@ -66,7 +69,7 @@ class SkConvolutionFilter1D {
   enum { kShiftBits = 14 };
 
   SkConvolutionFilter1D();
-  ~SkConvolutionFilter1D();
+  ~SkConvolutionFilter1D() = default;
 
   // Convert between floating point and our ConvolutionFixed point
   // representation.
@@ -107,13 +110,21 @@ class SkConvolutionFilter1D {
   inline const ConvolutionFixed* FilterForValue(int valueOffset,
                                                 int* filterOffset,
                                                 int* filterLength) const {
-    const FilterInstance& filter = fFilters[valueOffset];
+    // Unchecked indexing: valueOffset is always in [0, numValues()), and
+    // numValues() == fFilters.length(); fDataLocation is set by AddFilter to a
+    // valid index into fFilterValues. begin()[] skips the mozilla::Vector
+    // bounds check (there is no unchecked operator[]); the asserts keep both
+    // invariants guarded in debug builds at no release cost.
+    MOZ_ASSERT(valueOffset >= 0 && size_t(valueOffset) < fFilters.length());
+    const FilterInstance& filter = fFilters.begin()[valueOffset];
     *filterOffset = filter.fOffset;
     *filterLength = filter.fTrimmedLength;
     if (filter.fTrimmedLength == 0) {
       return nullptr;
     }
-    return &fFilterValues[filter.fDataLocation];
+    MOZ_ASSERT(filter.fDataLocation >= 0 &&
+               size_t(filter.fDataLocation) < fFilterValues.length());
+    return &fFilterValues.begin()[filter.fDataLocation];
   }
 
   bool ComputeFilterValues(const SkBitmapFilter& aBitmapFilter,

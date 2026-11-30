@@ -29,8 +29,7 @@ using namespace mozilla::image;
 
 nsContainerFrame* NS_NewSVGOuterSVGFrame(mozilla::PresShell* aPresShell,
                                          mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGOuterSVGFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGOuterSVGFrame(aStyle, aPresShell->GetPresContext());
 }
 
 namespace mozilla {
@@ -44,20 +43,6 @@ SVGOuterSVGFrame::SVGOuterSVGFrame(ComputedStyle* aStyle,
   RemoveStateBits(NS_FRAME_SVG_LAYOUT);
   AddStateBits(NS_FRAME_REFLOW_ROOT | NS_FRAME_FONT_INFLATION_CONTAINER |
                NS_FRAME_FONT_INFLATION_FLOW_ROOT);
-}
-
-// The CSS Containment spec says that size-contained replaced elements must be
-// treated as having an intrinsic width and height of 0.  That's applicable to
-// outer SVG frames, unless they're the outermost element (in which case
-// they're not really "replaced", and there's no outer context to contain sizes
-// from leaking into). Hence, we check for a parent element before we bother
-// testing for 'contain:size'.
-static inline ContainSizeAxes ContainSizeAxesIfApplicable(
-    const SVGOuterSVGFrame* aFrame) {
-  if (!aFrame->GetContent()->GetParent()) {
-    return ContainSizeAxes(false, false);
-  }
-  return aFrame->GetContainSizeAxes();
 }
 
 // This should match ImageDocument::GetZoomLevel.
@@ -144,47 +129,41 @@ NS_QUERYFRAME_TAIL_INHERITING(SVGDisplayContainerFrame)
 //----------------------------------------------------------------------
 // nsIFrame methods
 
-nscoord SVGOuterSVGFrame::IntrinsicISize(const IntrinsicSizeInput& aInput,
-                                         IntrinsicISizeType aType) {
-  if (aType == IntrinsicISizeType::MinISize) {
-    return GetIntrinsicSize().ISize(GetWritingMode()).valueOr(0);
+nscoord SVGOuterSVGFrame::IntrinsicISize(const IntrinsicSizeInput&,
+                                         IntrinsicISizeType) {
+  const auto wm = GetWritingMode();
+  const auto intrinsic = GetIntrinsicSize();
+  if (auto isize = intrinsic.ISize(wm)) {
+    return *isize;
   }
-
-  nscoord result;
-  SVGSVGElement* svg = static_cast<SVGSVGElement*>(GetContent());
-  WritingMode wm = GetWritingMode();
+  if (auto bsize = intrinsic.BSize(wm)) {
+    if (auto ratio = GetIntrinsicRatio()) {
+      return ratio.ComputeRatioDependentSize(LogicalAxis::Inline, wm, *bsize,
+                                             LogicalSize(wm));
+    }
+  }
+  auto* svg = static_cast<SVGSVGElement*>(GetContent());
   const SVGAnimatedLength& isize =
       wm.IsVertical() ? svg->mLengthAttributes[SVGSVGElement::ATTR_HEIGHT]
                       : svg->mLengthAttributes[SVGSVGElement::ATTR_WIDTH];
-
-  if (Maybe<nscoord> containISize =
-          ContainSizeAxesIfApplicable(this).ContainIntrinsicISize(*this)) {
-    result = *containISize;
-  } else if (isize.IsPercentage()) {
+  if (isize.IsPercentage()) {
     // If we are here, our inline size attribute is a percentage either
     // explicitly (via an attribute value) or implicitly (by being unset, which
     // is treated as 100%). The following if-condition, deciding to return
     // either the fallback intrinsic size or zero, is made to match blink and
     // webkit's behavior for webcompat.
+    // FIXME(emilio): Why is this right? Shouldn't we be looking at the CSS
+    // property?
     if (isize.IsExplicitlySet() ||
         StylePosition()
             ->ISize(wm, AnchorPosResolutionParams::From(this))
             ->HasPercent() ||
         !GetAspectRatio()) {
-      result = wm.IsVertical() ? kFallbackIntrinsicSize.height
-                               : kFallbackIntrinsicSize.width;
-    } else {
-      result = nscoord(0);
-    }
-  } else {
-    result =
-        nsPresContext::CSSPixelsToAppUnits(isize.GetAnimValueWithZoom(svg));
-    if (result < 0) {
-      result = nscoord(0);
+      return wm.IsVertical() ? kFallbackIntrinsicSize.height
+                             : kFallbackIntrinsicSize.width;
     }
   }
-
-  return result;
+  return 0;
 }
 
 /* virtual */
@@ -192,7 +171,7 @@ IntrinsicSize SVGOuterSVGFrame::GetIntrinsicSize() {
   // XXXjwatt Note that here we want to return the CSS width/height if they're
   // specified and we're embedded inside an nsIObjectLoadingContent.
 
-  const auto containAxes = ContainSizeAxesIfApplicable(this);
+  const auto containAxes = ContainSizeAxesIfApplicable();
   if (containAxes.IsBoth()) {
     // Intrinsic size of 'contain:size' replaced elements is determined by
     // contain-intrinsic-size, defaulting to 0x0.
@@ -223,40 +202,10 @@ IntrinsicSize SVGOuterSVGFrame::GetIntrinsicSize() {
 }
 
 AspectRatio SVGOuterSVGFrame::GetIntrinsicRatio() const {
-  if (ContainSizeAxesIfApplicable(this).IsAny()) {
-    return AspectRatio();
+  if (AspectRatio ratio =
+          static_cast<SVGSVGElement*>(GetContent())->GetIntrinsicRatio()) {
+    return ratio;
   }
-
-  // We only have an intrinsic size/ratio if our width and height attributes
-  // are both specified and set to non-percentage values, or we have a viewBox
-  // rect: https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
-
-  auto* content = static_cast<SVGSVGElement*>(GetContent());
-  const SVGAnimatedLength& width =
-      content->mLengthAttributes[SVGSVGElement::ATTR_WIDTH];
-  const SVGAnimatedLength& height =
-      content->mLengthAttributes[SVGSVGElement::ATTR_HEIGHT];
-  if (!width.IsPercentage() && !height.IsPercentage()) {
-    // Use width/height ratio only if
-    // 1. it's not a degenerate ratio, and
-    // 2. width and height are non-negative numbers.
-    // Otherwise, we use the viewbox rect.
-    // https://github.com/w3c/csswg-drafts/issues/6286
-    // Note width/height may have different units and therefore be
-    // affected by zoom in different ways.
-    const float w = width.GetAnimValueWithZoom(content);
-    const float h = height.GetAnimValueWithZoom(content);
-    if (w > 0.0f && h > 0.0f) {
-      return AspectRatio::FromSize(w, h);
-    }
-  }
-
-  if (const auto& viewBox = content->GetViewBoxInternal(); viewBox.HasRect()) {
-    float zoom = Style()->EffectiveZoom().ToFloat();
-    const auto& anim = viewBox.GetAnimValue() * zoom;
-    return AspectRatio::FromSize(anim.width, anim.height);
-  }
-
   return SVGDisplayContainerFrame::GetIntrinsicRatio();
 }
 
@@ -732,8 +681,8 @@ void SVGOuterSVGFrame::Destroy(DestroyContext& aContext) {
 
 nsContainerFrame* NS_NewSVGOuterSVGAnonChildFrame(
     mozilla::PresShell* aPresShell, mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGOuterSVGAnonChildFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGOuterSVGAnonChildFrame(aStyle,
+                                                aPresShell->GetPresContext());
 }
 
 namespace mozilla {
@@ -758,7 +707,7 @@ void SVGOuterSVGAnonChildFrame::BuildDisplayList(
   // inside the nsDisplayTransform for our viewbox transform. The
   // nsDisplaySVGWrapper's reference frame is this frame, because this frame
   // always returns true from IsSVGTransformed.
-  nsDisplayList newList(aBuilder);
+  nsDisplayList newList;
   nsDisplayListSet set(&newList, &newList, &newList, &newList, &newList,
                        &newList);
   BuildDisplayListForNonBlockChildren(aBuilder, set);

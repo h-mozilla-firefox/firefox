@@ -88,6 +88,7 @@ nrappkit copyright:
 #include <string.h>
 #include <sys/types.h>
 
+#include "mozilla/IceServerParser.h"
 #include "mozilla/ProfilerBandwidthCounter.h"
 #include "mozilla/SyncRunnable.h"
 #include "mozilla/net/DNS.h"
@@ -243,7 +244,7 @@ static nsIThread* GetIOThreadAndAddUse_s() {
 #if defined(MOZILLA_INTERNAL_API)
   // We need to safely release this on shutdown to avoid leaks
   if (!sThread) {
-    sThread = new SingletonThreadHolder("mtransport"_ns);
+    sThread = MakeRefPtr<SingletonThreadHolder>("mtransport"_ns);
     NS_DispatchToMainThread(mozilla::WrapRunnableNM(&ClearSingletonOnShutdown));
   }
   // Mark that we're using the shared thread and need it to stick around
@@ -524,7 +525,8 @@ abort:
  * convert nr_transport_addr to IP address string and port number
  */
 int nr_transport_addr_get_addrstring_and_port(const nr_transport_addr* addr,
-                                              nsACString* host, int32_t* port) {
+                                              nsACString* host,
+                                              uint16_t* port) {
   int r, _status;
   char addr_string[256];
 
@@ -692,14 +694,13 @@ static int ShouldDrop(size_t len) {
 #endif
 
 // Bug 1013007
-#if !EARLY_BETA_OR_EARLIER
-    return R_WOULDBLOCK;
-#else
+#ifdef NIGHTLY_BUILD
     MOZ_ASSERT(false,
                "Short term global rate limit for STUN requests exceeded. Go "
                "bug bcampen@mozilla.com if you weren't intentionally "
                "spamming ICE candidates, or don't know what that means.");
 #endif
+    return R_WOULDBLOCK;
   }
 
   if (sustained.getTokens(UINT32_MAX) < len) {
@@ -709,14 +710,13 @@ static int ShouldDrop(size_t len) {
     nr_socket_long_term_violation_time = TimeStamp::Now();
 #endif
 // Bug 1013007
-#if !EARLY_BETA_OR_EARLIER
-    return R_WOULDBLOCK;
-#else
+#ifdef NIGHTLY_BUILD
     MOZ_ASSERT(false,
                "Long term global rate limit for STUN requests exceeded. Go "
                "bug bcampen@mozilla.com if you weren't intentionally "
                "spamming ICE candidates, or don't know what that means.");
 #endif
+    return R_WOULDBLOCK;
   }
 
   // Take len tokens from both buckets.
@@ -740,6 +740,16 @@ int NrSocket::sendto(const void* msg, size_t len, int flags,
 
   if (nr_is_stun_request_message((UCHAR*)msg, len) && ShouldDrop(len)) {
     ABORT(R_WOULDBLOCK);
+  }
+
+  // Block outgoing packets to ports that are not allowed for webrtc. This runs
+  // in the parent process, never the content process, which uses
+  // NrUdpSocketIpc/NrTcpSocket (gated in NrUdpSocketIpc::sendto and enforced by
+  // STUNUDPSocketFilter in the parent process).
+  if (IsForbiddenAddress(to)) {
+    // Drop the packet, but report success so the caller does not retry.
+    _status = 0;
+    goto abort;
   }
 
   // TODO: Convert flags?
@@ -806,6 +816,12 @@ int NrSocket::connect(const nr_transport_addr* addr) {
   if ((r = nr_transport_addr_to_praddr(addr, &naddr))) ABORT(r);
 
   if (!fd_) ABORT(R_EOD);
+
+  // Block connections to ports that are not allowed for webrtc. See the note
+  // in NrSocket::sendto; this runs only in the socket/parent process.
+  if (IsForbiddenAddress(addr)) {
+    ABORT(R_WOULDBLOCK);
+  }
 
   // Note: this just means we tried to connect, not that we
   // are actually live.
@@ -1093,9 +1109,9 @@ NS_IMETHODIMP NrUdpSocketIpc::CallListenerReceivedData(
     }
   }
 
-  auto buf = MakeUnique<MediaPacket>();
+  auto buf = std::make_unique<MediaPacket>();
   buf->Copy(data.Elements(), data.Length());
-  RefPtr<nr_udp_message> msg(new nr_udp_message(addr, std::move(buf)));
+  RefPtr msg = MakeRefPtr<nr_udp_message>(addr, std::move(buf));
 
   RUN_ON_THREAD(sts_thread_,
                 mozilla::WrapRunnable(RefPtr<NrUdpSocketIpc>(this),
@@ -1201,7 +1217,7 @@ int NrUdpSocketIpc::create(nr_transport_addr* addr) {
 
   int r, _status;
   nsresult rv;
-  int32_t port;
+  uint16_t port;
   nsCString host;
 
   ReentrantMonitorAutoEnter mon(monitor_);
@@ -1230,8 +1246,7 @@ int NrUdpSocketIpc::create(nr_transport_addr* addr) {
   MOZ_ASSERT(io_thread_);
   RUN_ON_THREAD(io_thread_,
                 mozilla::WrapRunnable(RefPtr<NrUdpSocketIpc>(this),
-                                      &NrUdpSocketIpc::create_i, host,
-                                      static_cast<uint16_t>(port)),
+                                      &NrUdpSocketIpc::create_i, host, port),
                 NS_DISPATCH_NORMAL);
 
   // Wait until socket creation complete.
@@ -1264,6 +1279,15 @@ int NrUdpSocketIpc::sendto(const void* msg, size_t len, int flags,
     return R_INTERNAL;
   }
 
+  // Block outgoing packets to ports that are not allowed for webrtc, the same
+  // way NrSocket::sendto does for sockets we own. This is the content process,
+  // so it is not a trust boundary; STUNUDPSocketFilter enforces the same
+  // restriction in the parent process. Drop the packet, but report success so
+  // the caller does not retry.
+  if (IsForbiddenAddress(to)) {
+    return 0;
+  }
+
   int r;
   net::NetAddr addr;
   if ((r = nr_transport_addr_to_netaddr(to, &addr))) {
@@ -1274,7 +1298,7 @@ int NrUdpSocketIpc::sendto(const void* msg, size_t len, int flags,
     return R_WOULDBLOCK;
   }
 
-  UniquePtr<MediaPacket> buf(new MediaPacket);
+  auto buf = std::make_unique<MediaPacket>();
   buf->Copy(static_cast<const uint8_t*>(msg), len);
 
   RUN_ON_THREAD(
@@ -1358,7 +1382,7 @@ int NrUdpSocketIpc::getaddr(nr_transport_addr* addrp) {
 
 int NrUdpSocketIpc::connect(const nr_transport_addr* addr) {
   int r, _status;
-  int32_t port;
+  uint16_t port;
   nsCString host;
 
   ReentrantMonitorAutoEnter mon(monitor_);
@@ -1371,8 +1395,7 @@ int NrUdpSocketIpc::connect(const nr_transport_addr* addr) {
 
   RUN_ON_THREAD(io_thread_,
                 mozilla::WrapRunnable(RefPtr<NrUdpSocketIpc>(this),
-                                      &NrUdpSocketIpc::connect_i, host,
-                                      static_cast<uint16_t>(port)),
+                                      &NrUdpSocketIpc::connect_i, host, port),
                 NS_DISPATCH_NORMAL);
 
   // Wait until connect() completes.
@@ -1416,7 +1439,7 @@ void NrUdpSocketIpc::create_i(const nsACString& host, const uint16_t port) {
   ASSERT_ON_THREAD(io_thread_);
 
   uint32_t minBuffSize = 0;
-  RefPtr<dom::UDPSocketChild> socketChild = new dom::UDPSocketChild();
+  RefPtr socketChild = MakeRefPtr<dom::UDPSocketChild>();
 
   ReentrantMonitorAutoEnter mon(monitor_);
   if (!socket_child_) {
@@ -1427,7 +1450,7 @@ void NrUdpSocketIpc::create_i(const nsACString& host, const uint16_t port) {
     socketChild = nullptr;
   }
 
-  RefPtr<NrUdpSocketIpcProxy> proxy(new NrUdpSocketIpcProxy);
+  RefPtr proxy = MakeRefPtr<NrUdpSocketIpcProxy>();
   nsresult rv = proxy->Init(this);
   if (NS_FAILED(rv)) {
     err_ = true;
@@ -1453,7 +1476,7 @@ void NrUdpSocketIpc::connect_i(const nsACString& host, const uint16_t port) {
   nsresult rv;
   ReentrantMonitorAutoEnter mon(monitor_);
 
-  RefPtr<NrUdpSocketIpcProxy> proxy(new NrUdpSocketIpcProxy);
+  RefPtr proxy = MakeRefPtr<NrUdpSocketIpcProxy>();
   rv = proxy->Init(this);
   if (NS_FAILED(rv)) {
     err_ = true;
@@ -1574,12 +1597,6 @@ int NrSocketBase::CreateSocket(
   if (XRE_IsParentProcess()) {
     // TODO: Make NrTcpSocket work on the parent process
     *sock = new NrSocket();
-  } else if (XRE_IsSocketProcess()) {
-    if (addr->protocol == IPPROTO_TCP) {
-      *sock = new NrTcpSocket(config);
-    } else {
-      *sock = new NrSocket();
-    }
   } else {
     if (addr->protocol == IPPROTO_TCP) {
       *sock = new NrTcpSocket(config);
@@ -1600,8 +1617,9 @@ abort:
 }
 
 // static
-bool NrSocketBase::IsForbiddenAddress(nr_transport_addr* addr) {
-  int r, port;
+bool NrSocketBase::IsForbiddenAddress(const nr_transport_addr* addr) {
+  uint16_t port;
+  int r;
 
   r = nr_transport_addr_get_port(addr, &port);
   if (r) {
@@ -1609,15 +1627,20 @@ bool NrSocketBase::IsForbiddenAddress(nr_transport_addr* addr) {
   }
 
   // allow auto assigned ports
-  if (port != 0) {
-    // Don't need to check an override scheme
-    nsresult rv = NS_CheckPortSafety(port, nullptr);
-    if (NS_FAILED(rv)) {
-      return true;
+  if (port == 0) {
+    return false;
+  }
+
+  // First check the known good ports for webrtc.
+  for (const auto good : IceServerParser::kGoodWebrtcPortList) {
+    if (port == good) {
+      return false;
     }
   }
 
-  return false;
+  // Otherwise fall back to Necko's generic outgoing port block list. Don't
+  // need to check an override scheme.
+  return NS_FAILED(NS_CheckPortSafety(port, nullptr));
 }
 
 static int nr_socket_local_destroy(void** objp) {

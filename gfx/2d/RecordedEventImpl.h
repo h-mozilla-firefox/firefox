@@ -5,20 +5,21 @@
 #ifndef MOZILLA_GFX_RECORDEDEVENTIMPL_H_
 #define MOZILLA_GFX_RECORDEDEVENTIMPL_H_
 
-#include "RecordedEvent.h"
-
-#include "PathRecording.h"
-#include "RecordingTypes.h"
-#include "Tools.h"
 #include "Filters.h"
 #include "Logging.h"
-#include "ScaledFontBase.h"
+#include "PathRecording.h"
+#include "RecordedEvent.h"
+#include "RecordingTypes.h"
 #include "SFNTData.h"
-
+#include "ScaledFontBase.h"
+#include "Tools.h"
+#include "gfxOTSUtils.h"
+#include "mozilla/UniquePtrExtensions.h"
 #include "mozilla/dom/CanvasRenderingContextHelper.h"
+#include "mozilla/ipc/SerializeToBytesUtil.h"
 #include "mozilla/layers/BuildConstants.h"
 #include "mozilla/layers/LayersSurfaces.h"
-#include "mozilla/ipc/SerializeToBytesUtil.h"
+#include "nsXULAppAPI.h"
 
 namespace mozilla {
 namespace gfx {
@@ -144,11 +145,11 @@ class RecordedCreateSimilarDrawTarget
 class RecordedCreateClippedDrawTarget
     : public RecordedEventDerived<RecordedCreateClippedDrawTarget> {
  public:
-  RecordedCreateClippedDrawTarget(ReferencePtr aRefPtr, const Rect& aBounds,
+  RecordedCreateClippedDrawTarget(ReferencePtr aRefPtr, const IntRect& aRect,
                                   SurfaceFormat aFormat)
       : RecordedEventDerived(CREATECLIPPEDDRAWTARGET),
         mRefPtr(aRefPtr),
-        mBounds(aBounds),
+        mRect(aRect),
         mFormat(aFormat) {}
 
   bool PlayEvent(Translator* aTranslator) const override;
@@ -161,7 +162,8 @@ class RecordedCreateClippedDrawTarget
   std::string GetName() const override { return "CreateClippedDrawTarget"; }
 
   ReferencePtr mRefPtr;
-  Rect mBounds;
+  // In device space of the recording.
+  IntRect mRect;
   SurfaceFormat mFormat;
 
  private:
@@ -319,7 +321,7 @@ class RecordedStrokeLine : public RecordedEventDerived<RecordedStrokeLine>,
 class RecordedStrokeCircle : public RecordedEventDerived<RecordedStrokeCircle>,
                              public RecordedStrokeOptionsMixin {
  public:
-  RecordedStrokeCircle(Circle aCircle, const Pattern& aPattern,
+  RecordedStrokeCircle(Path::Circle aCircle, const Pattern& aPattern,
                        const StrokeOptions& aStrokeOptions,
                        const DrawOptions& aOptions)
       : RecordedEventDerived(STROKECIRCLE),
@@ -344,7 +346,7 @@ class RecordedStrokeCircle : public RecordedEventDerived<RecordedStrokeCircle>,
   template <class S>
   MOZ_IMPLICIT RecordedStrokeCircle(S& aStream);
 
-  Circle mCircle;
+  Path::Circle mCircle;
   PatternStorage mPattern;
   StrokeOptions mStrokeOptions;
   DrawOptions mOptions;
@@ -382,7 +384,7 @@ class RecordedFill : public RecordedEventDerived<RecordedFill> {
 
 class RecordedFillCircle : public RecordedEventDerived<RecordedFillCircle> {
  public:
-  RecordedFillCircle(Circle aCircle, const Pattern& aPattern,
+  RecordedFillCircle(Path::Circle aCircle, const Pattern& aPattern,
                      const DrawOptions& aOptions)
       : RecordedEventDerived(FILLCIRCLE),
         mCircle(aCircle),
@@ -405,7 +407,7 @@ class RecordedFillCircle : public RecordedEventDerived<RecordedFillCircle> {
   template <class S>
   MOZ_IMPLICIT RecordedFillCircle(S& aStream);
 
-  Circle mCircle;
+  Path::Circle mCircle;
   PatternStorage mPattern;
   DrawOptions mOptions;
 };
@@ -415,13 +417,18 @@ class RecordedDrawGlyphs : public RecordedEventDerived<Derived> {
  public:
   RecordedDrawGlyphs(RecordedEvent::EventType aType, ReferencePtr aScaledFont,
                      const Pattern& aPattern, const DrawOptions& aOptions,
-                     const Glyph* aGlyphs, uint32_t aNumGlyphs)
+                     const GlyphBuffer& aBuffer)
       : RecordedEventDerived<Derived>(aType),
         mScaledFont(aScaledFont),
         mPattern(),
         mOptions(aOptions) {
     this->StorePattern(mPattern, aPattern);
-    mGlyphs.Assign(aGlyphs, aNumGlyphs);
+    mGlyphs.Assign(aBuffer.mGlyphs, aBuffer.mNumGlyphs);
+    // Only copied if both are present; see gfx::GlyphBuffer.
+    if (aBuffer.mText && aBuffer.mClusters && aBuffer.mNumGlyphs) {
+      mText.Assign(aBuffer.mText, aBuffer.mTextLength);
+      mClusters.Assign(aBuffer.mClusters, aBuffer.mNumGlyphs);
+    }
   }
 
   bool PlayEvent(Translator* aTranslator) const override;
@@ -444,15 +451,18 @@ class RecordedDrawGlyphs : public RecordedEventDerived<Derived> {
   PatternStorage mPattern;
   DrawOptions mOptions;
   RecordedEventArray<Glyph, uint32_t> mGlyphs;
+  // The source text and clusters for mGlyphs; see gfx::GlyphBuffer. Either both
+  // are empty, or mClusters has one entry per glyph in mGlyphs.
+  RecordedEventArray<char, uint32_t> mText;
+  RecordedEventArray<uint32_t, uint32_t> mClusters;
 };
 
 class RecordedFillGlyphs : public RecordedDrawGlyphs<RecordedFillGlyphs> {
  public:
   RecordedFillGlyphs(ReferencePtr aScaledFont, const Pattern& aPattern,
-                     const DrawOptions& aOptions, const Glyph* aGlyphs,
-                     uint32_t aNumGlyphs)
-      : RecordedDrawGlyphs(FILLGLYPHS, aScaledFont, aPattern, aOptions, aGlyphs,
-                           aNumGlyphs) {}
+                     const DrawOptions& aOptions, const GlyphBuffer& aBuffer)
+      : RecordedDrawGlyphs(FILLGLYPHS, aScaledFont, aPattern, aOptions,
+                           aBuffer) {}
 
   std::string GetName() const override { return "FillGlyphs"; }
 
@@ -475,10 +485,9 @@ class RecordedStrokeGlyphs : public RecordedDrawGlyphs<RecordedStrokeGlyphs>,
  public:
   RecordedStrokeGlyphs(ReferencePtr aScaledFont, const Pattern& aPattern,
                        const StrokeOptions& aStrokeOptions,
-                       const DrawOptions& aOptions, const Glyph* aGlyphs,
-                       uint32_t aNumGlyphs)
+                       const DrawOptions& aOptions, const GlyphBuffer& aBuffer)
       : RecordedDrawGlyphs(STROKEGLYPHS, aScaledFont, aPattern, aOptions,
-                           aGlyphs, aNumGlyphs),
+                           aBuffer),
         mStrokeOptions(aStrokeOptions) {}
 
   std::string GetName() const override { return "StrokeGlyphs"; }
@@ -707,7 +716,7 @@ class RecordedRemoveAllClips
 class RecordedPushLayer : public RecordedEventDerived<RecordedPushLayer> {
  public:
   RecordedPushLayer(bool aOpaque, Float aOpacity, SourceSurface* aMask,
-                    const Matrix& aMaskTransform, const IntRect& aBounds,
+                    const Matrix& aMaskTransform, const Rect& aBounds,
                     bool aCopyBackground)
       : RecordedEventDerived(PUSHLAYER),
         mOpaque(aOpaque),
@@ -735,7 +744,7 @@ class RecordedPushLayer : public RecordedEventDerived<RecordedPushLayer> {
   Float mOpacity = 1.0f;
   ReferencePtr mMask;
   Matrix mMaskTransform;
-  IntRect mBounds;
+  Rect mBounds;
   bool mCopyBackground = false;
 };
 
@@ -743,9 +752,8 @@ class RecordedPushLayerWithBlend
     : public RecordedEventDerived<RecordedPushLayerWithBlend> {
  public:
   RecordedPushLayerWithBlend(bool aOpaque, Float aOpacity, SourceSurface* aMask,
-                             const Matrix& aMaskTransform,
-                             const IntRect& aBounds, bool aCopyBackground,
-                             CompositionOp aCompositionOp)
+                             const Matrix& aMaskTransform, const Rect& aBounds,
+                             bool aCopyBackground, CompositionOp aCompositionOp)
       : RecordedEventDerived(PUSHLAYERWITHBLEND),
         mOpaque(aOpaque),
         mOpacity(aOpacity),
@@ -774,7 +782,7 @@ class RecordedPushLayerWithBlend
   Float mOpacity = 1.0f;
   ReferencePtr mMask;
   Matrix mMaskTransform;
-  IntRect mBounds;
+  Rect mBounds;
   bool mCopyBackground = false;
   CompositionOp mCompositionOp = CompositionOp::OP_OVER;
 };
@@ -1622,7 +1630,7 @@ class RecordedScaledFontCreation
     : public RecordedEventDerived<RecordedScaledFontCreation> {
  public:
   static void FontInstanceDataProc(const uint8_t* aData, uint32_t aSize,
-                                   const FontVariation* aVariations,
+                                   const wr::FontVariation* aVariations,
                                    uint32_t aNumVariations, void* aBaton) {
     auto recordedScaledFontCreation =
         static_cast<RecordedScaledFontCreation*>(aBaton);
@@ -1648,7 +1656,7 @@ class RecordedScaledFontCreation
   std::string GetName() const override { return "ScaledFont Creation"; }
 
   void SetFontInstanceData(const uint8_t* aData, uint32_t aSize,
-                           const FontVariation* aVariations,
+                           const wr::FontVariation* aVariations,
                            uint32_t aNumVariations);
 
  private:
@@ -1658,7 +1666,7 @@ class RecordedScaledFontCreation
   ReferencePtr mUnscaledFont;
   Float mGlyphSize;
   RecordedEventArray<uint8_t> mInstanceData;
-  RecordedEventArray<FontVariation> mVariations;
+  RecordedEventArray<wr::FontVariation> mVariations;
 
   template <class S>
   MOZ_IMPLICIT RecordedScaledFontCreation(S& aStream);
@@ -1879,9 +1887,9 @@ class RecordedDestination : public RecordedEventDerived<RecordedDestination> {
 
 class RecordedAccessibleId : public RecordedEventDerived<RecordedAccessibleId> {
  public:
-  RecordedAccessibleId(uint64_t aBrowsingContextId, uint64_t aAccId)
+  RecordedAccessibleId(uint64_t aInnerWindowId, uint64_t aAccId)
       : RecordedEventDerived(ACCESSIBLEID),
-        mBrowsingContextId(aBrowsingContextId),
+        mInnerWindowId(aInnerWindowId),
         mAccId(aAccId) {}
 
   bool PlayEvent(Translator* aTranslator) const override;
@@ -1894,7 +1902,7 @@ class RecordedAccessibleId : public RecordedEventDerived<RecordedAccessibleId> {
  private:
   friend class RecordedEvent;
 
-  uint64_t mBrowsingContextId = 0;
+  uint64_t mInnerWindowId = 0;
   uint64_t mAccId = 0;
 
   template <class S>
@@ -2085,7 +2093,7 @@ void RecordedStrokeOptionsMixin::RecordStrokeOptions(
 template <class S>
 void RecordedStrokeOptionsMixin::ReadStrokeOptions(
     S& aStream, StrokeOptions& aStrokeOptions) {
-  uint64_t dashLength64 = 0;
+  uint64_t dashLength64;
   JoinStyle joinStyle;
   CapStyle capStyle;
 
@@ -2112,9 +2120,8 @@ void RecordedStrokeOptionsMixin::ReadStrokeOptions(
     aStream.SetIsBad();
     return;
   }
-  aStream.read((char*)mDashPatternStorage.get(), sizeof(Float) * dashLength);
-  if (!aStream.good()) {
-    aStream.SetIsBad();
+  if (!aStream.read((char*)mDashPatternStorage.get(),
+                    sizeof(Float) * dashLength)) {
     return;
   }
   aStrokeOptions.mDashLength = dashLength;
@@ -2122,7 +2129,7 @@ void RecordedStrokeOptionsMixin::ReadStrokeOptions(
 }
 
 template <class S>
-static void ReadDrawOptions(S& aStream, DrawOptions& aDrawOptions) {
+void ReadDrawOptions(S& aStream, DrawOptions& aDrawOptions) {
   ReadElement(aStream, aDrawOptions);
   if (aDrawOptions.mAntialiasMode < AntialiasMode::NONE ||
       aDrawOptions.mAntialiasMode > AntialiasMode::DEFAULT) {
@@ -2137,8 +2144,8 @@ static void ReadDrawOptions(S& aStream, DrawOptions& aDrawOptions) {
 }
 
 template <class S>
-static void ReadDrawSurfaceOptions(S& aStream,
-                                   DrawSurfaceOptions& aDrawSurfaceOptions) {
+void ReadDrawSurfaceOptions(S& aStream,
+                            DrawSurfaceOptions& aDrawSurfaceOptions) {
   ReadElement(aStream, aDrawSurfaceOptions);
   if (aDrawSurfaceOptions.mSamplingFilter < SamplingFilter::GOOD ||
       aDrawSurfaceOptions.mSamplingFilter >= SamplingFilter::SENTINEL) {
@@ -2264,8 +2271,11 @@ RecordedDrawTargetCreation::RecordedDrawTargetCreation(S& aStream)
 
     DataSourceSurface::ScopedMap map(dataSurf, DataSourceSurface::READ);
     for (int y = 0; y < mRect.height; y++) {
-      aStream.read((char*)map.GetData() + y * map.GetStride(),
-                   BytesPerPixel(mFormat) * mRect.width);
+      if (!aStream.read((char*)map.GetData() + y * map.GetStride(),
+                        BytesPerPixel(mFormat) * mRect.width)) {
+        mHasExistingData = false;
+        return;
+      }
     }
     mExistingData = dataSurf;
   }
@@ -2431,6 +2441,15 @@ inline bool RecordedCreateDrawTargetForFilter::PlayEvent(
   return true;
 }
 
+// Layer bounds are recorded in user space, see DrawTargetRecording::PushLayer.
+static inline IntRect UserToDeviceLayerBounds(DrawTarget* aDT,
+                                              const Rect& aBounds) {
+  if (aBounds.IsEmpty()) {
+    return IntRect();
+  }
+  return RoundedOut(aDT->GetTransform().TransformBounds(aBounds));
+}
+
 inline bool RecordedCreateClippedDrawTarget::PlayEvent(
     Translator* aTranslator) const {
   DrawTarget* dt = aTranslator->GetCurrentDrawTarget();
@@ -2438,7 +2457,25 @@ inline bool RecordedCreateClippedDrawTarget::PlayEvent(
     return false;
   }
 
-  RefPtr<DrawTarget> newDT = dt->CreateClippedDrawTarget(mBounds, mFormat);
+  IntRect rect = mRect;
+  // Ensure the clip rect doesn't exceed our own DT. This can happen on blobs
+  // with massive scale transforms or so.
+  {
+    if (dt == aTranslator->GetReferenceDrawTarget()) {
+      Matrix toRecording = aTranslator->GetReferenceDrawTargetTransform();
+      if (toRecording.Invert()) {
+        rect = rect.Intersect(
+            RoundedOut(toRecording.TransformBounds(Rect(dt->GetRect()))));
+      }
+    } else {
+      rect = rect.Intersect(dt->GetRect());
+    }
+    if (rect.IsEmpty()) {
+      rect.SizeTo(1, 1);
+    }
+  }
+
+  RefPtr<DrawTarget> newDT = dt->CreateClippedDrawTargetForRect(rect, mFormat);
 
   // If we couldn't create a DrawTarget this will probably cause us to crash
   // with nullptr later in the playback, so return false to abort.
@@ -2453,7 +2490,7 @@ inline bool RecordedCreateClippedDrawTarget::PlayEvent(
 template <class S>
 void RecordedCreateClippedDrawTarget::Record(S& aStream) const {
   WriteElement(aStream, mRefPtr);
-  WriteElement(aStream, mBounds);
+  WriteElement(aStream, mRect);
   WriteElement(aStream, mFormat);
 }
 
@@ -2461,7 +2498,7 @@ template <class S>
 RecordedCreateClippedDrawTarget::RecordedCreateClippedDrawTarget(S& aStream)
     : RecordedEventDerived(CREATECLIPPEDDRAWTARGET) {
   ReadElement(aStream, mRefPtr);
-  ReadElement(aStream, mBounds);
+  ReadElement(aStream, mRect);
   ReadElementConstrained(aStream, mFormat, SurfaceFormat::B8G8R8A8,
                          SurfaceFormat::UNKNOWN);
 }
@@ -2803,6 +2840,11 @@ inline bool RecordedDrawGlyphs<T>::PlayEvent(Translator* aTranslator) const {
   GlyphBuffer buffer;
   buffer.mGlyphs = mGlyphs.data();
   buffer.mNumGlyphs = mGlyphs.size();
+  if (!mText.empty()) {
+    buffer.mText = mText.data();
+    buffer.mTextLength = mText.size();
+    buffer.mClusters = mClusters.data();
+  }
   DrawGlyphs(dt, scaledFont, buffer, *GenericPattern(mPattern, aTranslator));
   return true;
 }
@@ -2815,16 +2857,44 @@ RecordedDrawGlyphs<T>::RecordedDrawGlyphs(RecordedEvent::EventType aType,
   ReadElement(aStream, mScaledFont);
   ReadDrawOptions(aStream, mOptions);
   this->ReadPatternData(aStream, mPattern);
-  uint32_t numGlyphs = 0;
+  uint32_t numGlyphs;
   ReadElement(aStream, numGlyphs);
-  if (!aStream.good() || numGlyphs <= 0) {
+  if (!aStream.good()) {
     return;
   }
 
-  if (!mGlyphs.Read(aStream, numGlyphs)) {
+  if (numGlyphs > 0 && !mGlyphs.Read(aStream, numGlyphs)) {
     gfxCriticalNote << "RecordedDrawGlyphs failed to allocate glyphs of size "
                     << numGlyphs;
     aStream.SetIsBad();
+    return;
+  }
+
+  uint32_t textLength;
+  ReadElement(aStream, textLength);
+  if (!aStream.good() || textLength == 0) {
+    return;
+  }
+  if (numGlyphs == 0) {
+    aStream.SetIsBad();
+    return;
+  }
+  if (!mText.Read(aStream, textLength) || !mClusters.Read(aStream, numGlyphs)) {
+    gfxCriticalNote
+        << "RecordedDrawGlyphs failed to allocate glyph source text of size "
+        << textLength;
+    aStream.SetIsBad();
+    return;
+  }
+  // The recording may come from a less privileged process, so validate the
+  // clusters (see gfx::GlyphBuffer) before they are used to index mText.
+  const uint32_t* clusters = mClusters.data();
+  for (uint32_t i = 0; i < numGlyphs; ++i) {
+    if (clusters[i] >= textLength || (i > 0 && clusters[i] < clusters[i - 1])) {
+      gfxCriticalNote << "RecordedDrawGlyphs has invalid glyph clusters";
+      aStream.SetIsBad();
+      return;
+    }
   }
 }
 
@@ -2836,6 +2906,11 @@ void RecordedDrawGlyphs<T>::Record(S& aStream) const {
   this->RecordPatternData(aStream, mPattern);
   WriteElement(aStream, mGlyphs.size());
   mGlyphs.Write(aStream);
+  WriteElement(aStream, mText.size());
+  if (mText.size()) {
+    mText.Write(aStream);
+    mClusters.Write(aStream);
+  }
 }
 
 template <class T>
@@ -3088,8 +3163,8 @@ inline bool RecordedPushLayer::PlayEvent(Translator* aTranslator) const {
 
   SourceSurface* mask =
       mMask ? aTranslator->LookupSourceSurface(mMask) : nullptr;
-  dt->PushLayer(mOpaque, mOpacity, mask, mMaskTransform, mBounds,
-                mCopyBackground);
+  dt->PushLayer(mOpaque, mOpacity, mask, mMaskTransform,
+                UserToDeviceLayerBounds(dt, mBounds), mCopyBackground);
   return true;
 }
 
@@ -3129,8 +3204,9 @@ inline bool RecordedPushLayerWithBlend::PlayEvent(
 
   SourceSurface* mask =
       mMask ? aTranslator->LookupSourceSurface(mMask) : nullptr;
-  dt->PushLayerWithBlend(mOpaque, mOpacity, mask, mMaskTransform, mBounds,
-                         mCopyBackground, mCompositionOp);
+  dt->PushLayerWithBlend(mOpaque, mOpacity, mask, mMaskTransform,
+                         UserToDeviceLayerBounds(dt, mBounds), mCopyBackground,
+                         mCompositionOp);
   return true;
 }
 
@@ -3297,7 +3373,7 @@ inline bool RecordedDrawSurfaceDescriptor::PlayEvent(
   }
 
   RefPtr<SourceSurface> surface =
-      aTranslator->LookupSourceSurfaceFromSurfaceDescriptor(mDesc);
+      aTranslator->LookupSourceSurfaceFromSurfaceDescriptor(dt, mDesc);
   if (!surface) {
     return false;
   }
@@ -3332,36 +3408,38 @@ struct ElementStreamFormat<S, layers::SurfaceDescriptor> {
     }
   }
 
-  static void Read(S& s, T& t) {
-    uint32_t size = 0;
-    s.read(reinterpret_cast<char*>(&size), sizeof(size));
+  [[nodiscard]] static bool Read(S& s, T& t) {
+    uint32_t size;
+    if (!s.read(reinterpret_cast<char*>(&size), sizeof(size))) {
+      return false;
+    }
 
-    if (!s.good() || size == 0 || size > 1024 * 16) {
+    if (size == 0 || size > 1024 * 16) {
       s.SetIsBad();
-      return;
+      return false;
     }
 
     // TODO: We should revise/extend the API to avoid copying here.
     nsTArray<char> buffer;
     buffer.SetLength(size);
-    s.read(buffer.Elements(), size);
-
-    if (!s.good()) {
-      return;
+    if (!s.read(buffer.Elements(), size)) {
+      return false;
     }
 
     auto result = mozilla::ipc::DeserializeFromBytesUtil<T>(buffer);
     if (!result) {
       s.SetIsBad();
-      return;
+      return false;
     }
 
     t = std::move(*result);
 
     if (!dom::ValidSurfaceDescriptorForRemoteCanvas2d(t)) {
       s.SetIsBad();
-      return;
+      return false;
     }
+
+    return true;
   }
 };
 
@@ -3574,7 +3652,7 @@ RecordedPathCreation::RecordedPathCreation(S& aStream)
   ReadElement(aStream, mRefPtr);
   ReadElementConstrained(aStream, mFillRule, FillRule::FILL_WINDING,
                          FillRule::FILL_EVEN_ODD);
-  mPathOps = MakeUnique<PathOps>(aStream);
+  mPathOps = std::make_unique<PathOps>(aStream);
 }
 
 inline void RecordedPathCreation::OutputSimpleEventInfo(
@@ -3638,10 +3716,11 @@ void RecordedSourceSurfaceCreation::Record(S& aStream) const {
     gfxWarning()
         << "RecordedSourceSurfaceCreation::Record failed to map surface";
     WriteElement(aStream, IntSize(1, 1));
-    int bpp = BytesPerPixel(format);
-    WriteElement(aStream, bpp <= 4 ? format : SurfaceFormat::B8G8R8A8);
+    SurfaceFormat fallbackFormat =
+        BytesPerPixel(format) <= 4 ? format : SurfaceFormat::B8G8R8A8;
+    WriteElement(aStream, fallbackFormat);
     static const char zeroData[4] = {0, 0, 0, 0};
-    aStream.write(zeroData, BytesPerPixel(format));
+    aStream.write(zeroData, BytesPerPixel(fallbackFormat));
   }
 }
 
@@ -3666,28 +3745,41 @@ RecordedSourceSurfaceCreation::RecordedSourceSurfaceCreation(S& aStream)
   }
 
   mDataSurface = Factory::CreateDataSourceSurface(size, format);
+  const char* failedAction = nullptr;
   if (mDataSurface) {
     DataSourceSurface::ScopedMap map(mDataSurface, DataSourceSurface::WRITE);
     if (!map.IsMapped()) {
       mDataSurface = nullptr;
+      failedAction = "map";
     } else {
       char* data = (char*)map.GetData();
       size_t stride = map.GetStride();
       size_t dataFormatWidth = BytesPerPixel(format) * size.width;
       if (stride == dataFormatWidth) {
-        aStream.read(data, stride * size.height);
+        if (!aStream.read(data, stride * size.height)) {
+          failedAction = "read";
+          mDataSurface = nullptr;
+        }
+
       } else {
         for (int y = 0; y < size.height; y++) {
-          aStream.read(data, dataFormatWidth);
+          if (!aStream.read(data, dataFormatWidth)) {
+            failedAction = "read";
+            mDataSurface = nullptr;
+            break;
+          }
           data += stride;
         }
       }
     }
+  } else {
+    failedAction = "allocate";
   }
-  if (!mDataSurface) {
-    gfxCriticalNote
-        << "RecordedSourceSurfaceCreation failed to allocate data of size "
-        << size.width << " x " << size.height;
+  if (failedAction) {
+    MOZ_ASSERT(!mDataSurface);
+    gfxCriticalNote << "RecordedSourceSurfaceCreation failed to "
+                    << failedAction << " data of size " << size.width << " x "
+                    << size.height;
     aStream.SetIsBad();
   }
 }
@@ -3950,7 +4042,9 @@ RecordedGradientStopsCreation::RecordedGradientStopsCreation(S& aStream)
         << mNumStops;
     aStream.SetIsBad();
   } else {
-    aStream.read((char*)mStops, mNumStops * sizeof(GradientStop));
+    (void)aStream.read((char*)mStops, mNumStops * sizeof(GradientStop));
+    // GradientStop is a non-scalar type, it's default initialized, it's safe
+    // to ignore the deserialization here.
   }
 }
 
@@ -4135,8 +4229,33 @@ inline bool RecordedFontData::PlayEvent(Translator* aTranslator) const {
     return false;
   }
 
+  const uint8_t* data = mData.data();
+  uint32_t length = mData.size();
+
+  UniqueFreePtr<uint8_t> sanitized;
+  if (XRE_IsParentProcess() || XRE_IsGPUProcess()) {
+    size_t lengthHint =
+        gfxOTSContext::GuessSanitizedFontSize(data, length, false);
+    if (!lengthHint) {
+      gfxCriticalNote << "Could not determine type of recorded font of size "
+                      << length;
+      return false;
+    }
+
+    gfxOTSExpandingMemoryStream<gfxOTSMozAlloc> output(lengthHint);
+    gfxOTSContext otsContext(/* aDropShapingTables = */ true);
+    if (!otsContext.Process(&output, data, length)) {
+      gfxCriticalNote << "Failed sanitizing recorded font of size " << length;
+      return false;
+    }
+
+    length = output.Tell();
+    sanitized.reset(static_cast<uint8_t*>(output.forget()));
+    data = sanitized.get();
+  }
+
   RefPtr<NativeFontResource> fontResource = Factory::CreateNativeFontResource(
-      mData.data(), mData.size(), mType, aTranslator->GetFontContext());
+      data, length, mType, aTranslator->GetFontContext());
   if (!fontResource) {
     return false;
   }
@@ -4187,7 +4306,7 @@ RecordedFontData::RecordedFontData(S& aStream)
     : RecordedEventDerived(FONTDATA), mType(FontType::UNKNOWN) {
   ReadElementConstrained(aStream, mType, FontType::DWRITE, FontType::UNKNOWN);
   ReadElement(aStream, mFontDetails.fontDataKey);
-  uint32_t dataSize = 0;
+  uint32_t dataSize;
   ReadElement(aStream, dataSize);
   if (!dataSize || !aStream.good()) {
     return;
@@ -4207,9 +4326,8 @@ inline bool RecordedFontDescriptor::PlayEvent(Translator* aTranslator) const {
   RefPtr<UnscaledFont> font = Factory::CreateUnscaledFontFromFontDescriptor(
       mType, mData.data(), mData.size(), mIndex);
   if (!font) {
-    gfxDevCrash(LogReason::InvalidFont)
-        << "Failed creating UnscaledFont of type " << int(mType)
-        << " from font descriptor";
+    gfxCriticalNote << "Failed creating UnscaledFont of type " << int(mType)
+                    << " from font descriptor";
     return false;
   }
 
@@ -4246,7 +4364,7 @@ RecordedFontDescriptor::RecordedFontDescriptor(S& aStream)
   ReadElement(aStream, mRefPtr);
   ReadElement(aStream, mIndex);
 
-  size_t size = 0;
+  size_t size;
   ReadElement(aStream, size);
   if (!aStream.good()) {
     return;
@@ -4302,7 +4420,7 @@ RecordedUnscaledFontCreation::RecordedUnscaledFontCreation(S& aStream)
   ReadElement(aStream, mFontDataKey);
   ReadElement(aStream, mIndex);
 
-  size_t size = 0;
+  size_t size;
   ReadElement(aStream, size);
   if (!aStream.good()) {
     return;
@@ -4370,7 +4488,7 @@ inline void RecordedScaledFontCreation::OutputSimpleEventInfo(
 }
 
 inline void RecordedScaledFontCreation::SetFontInstanceData(
-    const uint8_t* aData, uint32_t aSize, const FontVariation* aVariations,
+    const uint8_t* aData, uint32_t aSize, const wr::FontVariation* aVariations,
     uint32_t aNumVariations) {
   if (aSize) {
     mInstanceData.Assign(aData, aSize);
@@ -4387,7 +4505,7 @@ RecordedScaledFontCreation::RecordedScaledFontCreation(S& aStream)
   ReadElement(aStream, mUnscaledFont);
   ReadElement(aStream, mGlyphSize);
 
-  size_t size = 0;
+  size_t size;
   ReadElement(aStream, size);
   if (!aStream.good()) {
     return;
@@ -4397,7 +4515,7 @@ RecordedScaledFontCreation::RecordedScaledFontCreation(S& aStream)
     return;
   }
 
-  size_t numVariations = 0;
+  size_t numVariations;
   ReadElement(aStream, numVariations);
   if (!aStream.good()) {
     return;
@@ -4527,7 +4645,7 @@ RecordedFilterNodeSetAttribute::RecordedFilterNodeSetAttribute(S& aStream)
   ReadElement(aStream, mIndex);
   ReadElementConstrained(aStream, mArgType, ArgType::ARGTYPE_UINT32,
                          ArgType::ARGTYPE_FLOAT_ARRAY);
-  size_t size = 0;
+  size_t size;
   ReadElement(aStream, size);
   if (!aStream.good()) {
     return;
@@ -4611,14 +4729,14 @@ void RecordedLink::Record(S& aStream) const {
 template <class S>
 RecordedLink::RecordedLink(S& aStream) : RecordedEventDerived(LINK) {
   ReadElement(aStream, mRect);
-  size_t localDestLen = 0;
+  size_t localDestLen;
   ReadElement(aStream, localDestLen);
   if (!aStream.good() ||
       (localDestLen && !mLocalDest.Read(aStream, localDestLen))) {
     aStream.SetIsBad();
     return;
   }
-  size_t uriLen = 0;
+  size_t uriLen;
   ReadElement(aStream, uriLen);
   if (!aStream.good() || (uriLen && !mURI.Read(aStream, uriLen))) {
     aStream.SetIsBad();
@@ -4656,7 +4774,7 @@ template <class S>
 RecordedDestination::RecordedDestination(S& aStream)
     : RecordedEventDerived(DESTINATION) {
   ReadElement(aStream, mPoint);
-  size_t len = 0;
+  size_t len;
   ReadElement(aStream, len);
   if (!aStream.good() || (len && !mDestination.Read(aStream, len))) {
     aStream.SetIsBad();
@@ -4675,27 +4793,26 @@ inline bool RecordedAccessibleId::PlayEvent(Translator* aTranslator) const {
   if (!dt) {
     return false;
   }
-  dt->AccessibleId(mBrowsingContextId, mAccId);
+  dt->AccessibleId(mInnerWindowId, mAccId);
   return true;
 }
 
 template <class S>
 void RecordedAccessibleId::Record(S& aStream) const {
-  WriteElement(aStream, mBrowsingContextId);
+  WriteElement(aStream, mInnerWindowId);
   WriteElement(aStream, mAccId);
 }
 
 template <class S>
 RecordedAccessibleId::RecordedAccessibleId(S& aStream)
     : RecordedEventDerived(ACCESSIBLEID) {
-  ReadElement(aStream, mBrowsingContextId);
+  ReadElement(aStream, mInnerWindowId);
   ReadElement(aStream, mAccId);
 }
 
 inline void RecordedAccessibleId::OutputSimpleEventInfo(
     std::stringstream& aStringStream) const {
-  aStringStream << "AccessibleId [" << mBrowsingContextId << ", " << mAccId
-                << "]";
+  aStringStream << "AccessibleId [" << mInnerWindowId << ", " << mAccId << "]";
 }
 
 #define FOR_EACH_EVENT(f)                                          \

@@ -3,18 +3,18 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 // HttpLog.h should generally be included first
-#include "HttpLog.h"
+#include "NullHttpTransaction.h"
 
-#include "mozilla/net/NeckoChannelParams.h"  // For HttpActivityArgs.
+#include "HttpLog.h"
 #include "mozilla/Components.h"
+#include "mozilla/net/HttpActivityArgs.h"
 #include "nsAHttpConnection.h"
 #include "nsHttp.h"
-#include "NullHttpTransaction.h"
 #include "nsHttpHandler.h"
 #include "nsHttpRequestHead.h"
 #include "nsIHttpActivityObserver.h"
-#include "nsQueryObject.h"
 #include "nsNetUtil.h"
+#include "nsQueryObject.h"
 
 namespace mozilla {
 namespace net {
@@ -119,9 +119,9 @@ void NullHttpTransaction::OnTransportStatus(nsITransport* transport,
 
   if (mActivityDistributor) {
     (void)mActivityDistributor->ObserveActivityWithArgs(
-        HttpActivity(mConnectionInfo->GetOrigin(),
-                     mConnectionInfo->OriginPort(),
-                     mConnectionInfo->EndToEndSSL()),
+        HttpActivityArgs(HttpActivity(mConnectionInfo->GetOrigin(),
+                                      mConnectionInfo->OriginPort(),
+                                      mConnectionInfo->EndToEndSSL())),
         NS_HTTP_ACTIVITY_TYPE_SOCKET_TRANSPORT, static_cast<uint32_t>(status),
         PR_Now(), progress, ""_ns);
   }
@@ -150,7 +150,7 @@ nsresult NullHttpTransaction::WriteSegments(nsAHttpSegmentWriter* writer,
 
 uint32_t NullHttpTransaction::Http1xTransactionCount() { return 0; }
 
-nsHttpRequestHead* NullHttpTransaction::RequestHead() {
+const nsHttpRequestHead* NullHttpTransaction::RequestHead() {
   // We suport a requesthead at all so that a CONNECT tunnel transaction
   // can obtain a Host header from it, but we lazy-popualate that header.
 
@@ -169,9 +169,9 @@ nsHttpRequestHead* NullHttpTransaction::RequestHead() {
         nsCString reqHeaderBuf;
         mRequestHead->Flatten(reqHeaderBuf, false);
         (void)mActivityDistributor->ObserveActivityWithArgs(
-            HttpActivity(mConnectionInfo->GetOrigin(),
-                         mConnectionInfo->OriginPort(),
-                         mConnectionInfo->EndToEndSSL()),
+            HttpActivityArgs(HttpActivity(mConnectionInfo->GetOrigin(),
+                                          mConnectionInfo->OriginPort(),
+                                          mConnectionInfo->EndToEndSSL())),
             NS_HTTP_ACTIVITY_TYPE_HTTP_TRANSACTION,
             NS_HTTP_ACTIVITY_SUBTYPE_REQUEST_HEADER, PR_Now(), 0, reqHeaderBuf);
       }
@@ -200,9 +200,9 @@ void NullHttpTransaction::Close(nsresult reason) {
   if (mActivityDistributor) {
     // Report that this transaction is closing.
     (void)mActivityDistributor->ObserveActivityWithArgs(
-        HttpActivity(mConnectionInfo->GetOrigin(),
-                     mConnectionInfo->OriginPort(),
-                     mConnectionInfo->EndToEndSSL()),
+        HttpActivityArgs(HttpActivity(mConnectionInfo->GetOrigin(),
+                                      mConnectionInfo->OriginPort(),
+                                      mConnectionInfo->EndToEndSSL())),
         NS_HTTP_ACTIVITY_TYPE_HTTP_TRANSACTION,
         NS_HTTP_ACTIVITY_SUBTYPE_TRANSACTION_CLOSE, PR_Now(), 0, ""_ns);
   }

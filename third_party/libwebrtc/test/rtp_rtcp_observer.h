@@ -21,13 +21,14 @@
 #include "api/environment/environment.h"
 #include "api/media_types.h"
 #include "api/rtp_parameters.h"
-#include "api/task_queue/task_queue_base.h"
+#include "api/test/time_controller.h"
 #include "api/units/time_delta.h"
 #include "call/call.h"
 #include "call/simulated_packet_receiver.h"
 #include "modules/rtp_rtcp/source/rtp_util.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/event.h"
+#include "rtc_base/thread.h"
 #include "test/direct_transport.h"
 #include "test/gtest.h"
 #include "test/test_flags.h"
@@ -52,6 +53,18 @@ class RtpRtcpObserver {
       return true;
     }
     return observation_complete_.Wait(timeout_);
+  }
+
+  virtual bool Wait(TimeController* time_controller) {
+    if (time_controller == nullptr) {
+      return Wait();
+    }
+    TimeDelta max_duration = absl::GetFlag(FLAGS_webrtc_quick_perf_test)
+                                 ? TimeDelta::Millis(500)
+                                 : timeout_;
+    return time_controller->Wait(
+        [this]() { return observation_complete_.Wait(TimeDelta::Zero()); },
+        max_duration);
   }
 
   virtual Action OnSendRtp(std::span<const uint8_t> packet) {
@@ -85,7 +98,7 @@ class PacketTransport : public test::DirectTransport {
   enum TransportType { kReceiver, kSender };
 
   PacketTransport(const Environment& env,
-                  TaskQueueBase* task_queue,
+                  Thread* network_thread,
                   Call* send_call,
                   RtpRtcpObserver* observer,
                   TransportType transport_type,
@@ -94,7 +107,7 @@ class PacketTransport : public test::DirectTransport {
                   std::span<const RtpExtension> audio_extensions,
                   std::span<const RtpExtension> video_extensions)
       : test::DirectTransport(env,
-                              task_queue,
+                              network_thread,
                               std::move(nw_pipe),
                               send_call,
                               payload_type_map,

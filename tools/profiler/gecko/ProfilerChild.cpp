@@ -89,21 +89,41 @@ void ProfilerChild::ProcessChunkManagerUpdate(
 }
 
 /* static */ void ProfilerChild::ProcessPendingUpdate() {
-  auto lockedUpdate = sPendingChunkManagerUpdate.Lock();
-  if (!lockedUpdate->mProfilerChild || lockedUpdate->mUpdate.IsNotUpdate()) {
-    return;
+  // sPendingChunkManagerUpdate must not be held while dispatching or while
+  // processing the update: Dispatch() takes the target thread's event queue
+  // mutex, and ProcessChunkManagerUpdate() can resolve an await-next-update
+  // request, which sends an IPC reply and takes the IPC channel lock. Both of
+  // those locks can be held while a profiler marker is recorded (which takes
+  // the profiler buffer lock), and that buffer lock is held when the chunk
+  // manager update callback takes sPendingChunkManagerUpdate. Holding it across
+  // either operation would close that cycle and deadlock.
+  nsCOMPtr<nsIThread> thread;
+  {
+    auto lockedUpdate = sPendingChunkManagerUpdate.Lock();
+    if (!lockedUpdate->mProfilerChild || lockedUpdate->mUpdate.IsNotUpdate()) {
+      return;
+    }
+    thread = lockedUpdate->mProfilerChild->mThread;
   }
-  lockedUpdate->mProfilerChild->mThread->Dispatch(NS_NewRunnableFunction(
+  RefPtr<Runnable> runnable = NS_NewRunnableFunction(
       "ProfilerChild::ProcessPendingUpdate", []() mutable {
-        auto lockedUpdate = sPendingChunkManagerUpdate.Lock();
-        if (!lockedUpdate->mProfilerChild ||
-            lockedUpdate->mUpdate.IsNotUpdate()) {
-          return;
+        RefPtr<ProfilerChild> profilerChild;
+        ProfileBufferControlledChunkManager::Update update;
+        {
+          auto lockedUpdate = sPendingChunkManagerUpdate.Lock();
+          if (!lockedUpdate->mProfilerChild ||
+              lockedUpdate->mUpdate.IsNotUpdate()) {
+            return;
+          }
+          profilerChild = lockedUpdate->mProfilerChild;
+          update = std::move(lockedUpdate->mUpdate);
+          lockedUpdate->mUpdate.Clear();
         }
-        lockedUpdate->mProfilerChild->ProcessChunkManagerUpdate(
-            std::move(lockedUpdate->mUpdate));
-        lockedUpdate->mUpdate.Clear();
-      }));
+        profilerChild->ProcessChunkManagerUpdate(std::move(update));
+      });
+  // The ProfilerChild thread may have been shut down since the lock was
+  // released. Dispatch fallibly so the runnable is released instead of leaked.
+  thread->Dispatch(runnable.forget(), NS_DISPATCH_FALLIBLE);
 }
 
 /* static */ bool ProfilerChild::IsLockedOnCurrentThread() {
@@ -244,9 +264,7 @@ mozilla::ipc::IPCResult ProfilerChild::RecvWaitOnePeriodicSampling(
                 "nsProfiler::WaitOnePeriodicSampling result on main thread",
                 [resolve = std::move(resolve), aSamplingState]() {
                   (*resolve)(aSamplingState ==
-                                 SamplingState::SamplingCompleted ||
-                             aSamplingState ==
-                                 SamplingState::NoStackSamplingCompleted);
+                             SamplingState::SamplingCompleted);
                 }));
           })) {
     // Callback was not added (e.g., profiler is not running) and will never be
@@ -331,8 +349,8 @@ void ProfilerChild::GatherProfileThreadFunction(
       parameters->progress, "Gather-profile thread started", "Profile sent");
   using namespace mozilla::literals::ProportionValue_literals;  // For `1_pc`.
 
-  auto writer =
-      MakeUnique<SpliceableChunkedJSONWriter>(parameters->failureLatchSource);
+  auto writer = std::make_unique<SpliceableChunkedJSONWriter>(
+      parameters->failureLatchSource);
   auto rv =
       profiler_get_profile_json(*writer,
                                 /* aSinceTime */ 0,
@@ -497,8 +515,15 @@ void ProfilerChild::JoinGatherProfileThread() {
   mGatherProfileThread = nullptr;
 }
 
-void ProfilerChild::ActorDestroy(ActorDestroyReason aActorDestroyReason) {
+void ProfilerChild::ActorDestroy(ActorDestroyReason /*aActorDestroyReason*/) {
   mDestroyed = true;
+  if (mAwaitNextChunkManagerUpdateResolver) {
+    // The reply can't be sent anymore (IPC rejects the parent's request);
+    // consuming the resolver just avoids the dropped-resolver warning.
+    std::move(mAwaitNextChunkManagerUpdateResolver)(
+        ProfilerParent::MakeFinalUpdate());
+    mAwaitNextChunkManagerUpdateResolver = nullptr;
+  }
   // Join the profile gathering thread in case it's not exited yet to prevent
   // any leaks during shutdown.
   JoinGatherProfileThread();
@@ -507,6 +532,11 @@ void ProfilerChild::ActorDestroy(ActorDestroyReason aActorDestroyReason) {
 void ProfilerChild::Destroy() {
   ClearPendingUpdate();
   if (!mDestroyed) {
+    // Resolve the parent's pending update request while the channel is open;
+    // Close() would drop the reply. Not ResetChunkManager(), which would
+    // dereference mChunkManager during shutdown.
+    ProcessChunkManagerUpdate(
+        ProfileBufferControlledChunkManager::Update(nullptr));
     Close();
   }
 }

@@ -65,6 +65,7 @@ void nsDOMNavigationTiming::Clear() {
   }
 
   mDocShellHasBeenActiveSinceNavigationStart = false;
+  mForegroundAtLoadEventStart = Nothing();
 }
 
 void nsDOMNavigationTiming::Anonymize(nsIURI* aFinalURI) {
@@ -144,6 +145,7 @@ void nsDOMNavigationTiming::NotifyLoadEventStart() {
     return;
   }
   mLoadEventStart = TimeStamp::Now();
+  mForegroundAtLoadEventStart = Some(DocShellIsActive());
 
   PROFILER_MARKER("Load", NETWORK,
                   MarkerOptions(MarkerTiming::IntervalStart(),
@@ -358,7 +360,9 @@ void nsDOMNavigationTiming::TTITimeout(nsITimer* aTimer) {
     TimeDuration elapsed = mTTFI - mNavigationStart;
     MOZ_ASSERT(elapsed.ToMilliseconds() > 0);
     TimeDuration elapsedLongTask =
-        lastLongTaskEnded.IsNull() ? 0 : lastLongTaskEnded - mNavigationStart;
+        lastLongTaskEnded.IsNull()
+            ? TimeDuration()
+            : TimeDuration(lastLongTaskEnded - mNavigationStart);
     nsPrintfCString marker(
         "TTFI after %dms (LongTask was at %dms) for URL %s",
         int(elapsed.ToMilliseconds()), int(elapsedLongTask.ToMilliseconds()),
@@ -563,6 +567,14 @@ mozilla::TimeStamp nsDOMNavigationTiming::GetUnloadEventEndTimeStamp() const {
   return mozilla::TimeStamp();
 }
 
+bool nsDOMNavigationTiming::DocShellIsActive() const {
+  if (!mDocShell) {
+    return false;
+  }
+  auto* bc = mDocShell->GetBrowsingContext();
+  return bc && bc->IsActive();
+}
+
 bool nsDOMNavigationTiming::IsTopLevelContentDocumentInContentProcess() const {
   if (!mDocShell) {
     return false;
@@ -597,7 +609,10 @@ nsDOMNavigationTiming::nsDOMNavigationTiming(nsDocShell* aDocShell,
       mDOMComplete(aOther->mDOMComplete),
       mTTFI(aOther->mTTFI),
       mDocShellHasBeenActiveSinceNavigationStart(
-          aOther->mDocShellHasBeenActiveSinceNavigationStart) {}
+          aOther->mDocShellHasBeenActiveSinceNavigationStart),
+      mWasActivatedFromNavigationalPrefetch(
+          aOther->mWasActivatedFromNavigationalPrefetch),
+      mForegroundAtLoadEventStart(aOther->mForegroundAtLoadEventStart) {}
 
 /* static */
 void IPC::ParamTraits<nsDOMNavigationTiming*>::Write(
@@ -629,6 +644,8 @@ void IPC::ParamTraits<nsDOMNavigationTiming*>::Write(
   WriteParam(aWriter, aParam->mDOMComplete);
   WriteParam(aWriter, aParam->mTTFI);
   WriteParam(aWriter, aParam->mDocShellHasBeenActiveSinceNavigationStart);
+  WriteParam(aWriter, aParam->mWasActivatedFromNavigationalPrefetch);
+  WriteParam(aWriter, aParam->mForegroundAtLoadEventStart);
 }
 
 /* static */
@@ -665,7 +682,9 @@ bool IPC::ParamTraits<nsDOMNavigationTiming*>::Read(
       !ReadParam(aReader, &timing->mDOMComplete) ||
       !ReadParam(aReader, &timing->mTTFI) ||
       !ReadParam(aReader,
-                 &timing->mDocShellHasBeenActiveSinceNavigationStart)) {
+                 &timing->mDocShellHasBeenActiveSinceNavigationStart) ||
+      !ReadParam(aReader, &timing->mWasActivatedFromNavigationalPrefetch) ||
+      !ReadParam(aReader, &timing->mForegroundAtLoadEventStart)) {
     return false;
   }
   timing->mNavigationType = nsDOMNavigationTiming::Type(type);

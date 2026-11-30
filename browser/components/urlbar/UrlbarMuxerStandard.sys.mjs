@@ -10,26 +10,19 @@ import {
   UrlbarMuxer,
   UrlbarUtils,
 } from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   QuickSuggest: "moz-src:///browser/components/urlbar/QuickSuggest.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
   UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
-  UrlbarProviderOpenTabs:
-    "moz-src:///browser/components/urlbar/UrlbarProviderOpenTabs.sys.mjs",
   UrlbarProviderQuickSuggest:
     "moz-src:///browser/components/urlbar/UrlbarProviderQuickSuggest.sys.mjs",
   UrlbarSearchUtils:
     "moz-src:///browser/components/urlbar/UrlbarSearchUtils.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
+  logger: () => lazy.UrlbarShared.getLogger({ prefix: "MuxerUnifiedComplete" }),
 });
-
-ChromeUtils.defineLazyGetter(lazy, "logger", () =>
-  UrlbarUtils.getLogger({ prefix: "MuxerUnifiedComplete" })
-);
-
-const MS_PER_DAY = 1000 * 60 * 60 * 24;
 
 const SEMANTIC_HISTORY_PROVIDER_NAME = "UrlbarProviderSemanticHistorySearch";
 
@@ -40,13 +33,14 @@ const SEMANTIC_HISTORY_PROVIDER_NAME = "UrlbarProviderSemanticHistorySearch";
  * @returns {string} map key
  */
 function makeMapKeyForTabResult(result) {
+  let userContextId =
+    result.type == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH
+      ? result.payload.userContext?.id
+      : undefined;
   return UrlbarUtils.tupleString(
     result.payload.url,
-    result.type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH &&
-      lazy.UrlbarProviderOpenTabs.isNonPrivateUserContextId(
-        result.payload.userContextId
-      )
-      ? result.payload.userContextId
+    lazy.UrlbarShared.isNonPrivateUserContextId(userContextId)
+      ? userContextId
       : undefined
   );
 }
@@ -59,7 +53,7 @@ function makeMapKeyForTabResult(result) {
  * @returns {string} The stripped URL.
  */
 function stripUrlForDedupe(url) {
-  return UrlbarUtils.stripPrefixAndTrim(url, {
+  return lazy.UrlbarShared.stripPrefixAndTrim(url, {
     stripHttp: true,
     stripHttps: true,
     stripWww: true,
@@ -131,10 +125,13 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
       // suggestions.  Also includes the heuristic query string if the heuristic
       // is a search result.  All strings in the set are lowercased.
       suggestions: new Set(),
+      // non-heuristic search query added by UrlbarProviderHeuristicFallback.
+      heuristicFallbackSearchQuery: null,
       canAddTabToSearch: true,
       hasUnitConversionResult: false,
       maxHeuristicResultSpan: 0,
       maxTabToSearchResultSpan: 0,
+      hasTemporalSuggestions: false,
       // When you add state, update _copyState() as necessary.
     };
 
@@ -148,7 +145,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // This maps groups to { sortingField, start, length } objects.
     let indicesToSort = new Map();
     for (let i = 0; i < unsortedResults.length; ++i) {
-      let group = UrlbarUtils.getResultGroup(unsortedResults[i]);
+      let group = lazy.UrlbarShared.getResultGroup(unsortedResults[i]);
       let groupObj = this.#getGroupAsObject(rootGroup, group);
       let sortingField = groupObj?.orderBy;
       if (sortingField) {
@@ -180,9 +177,9 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
       ) {
         continue;
       }
-      if (result.type == UrlbarUtils.RESULT_TYPE.URL) {
+      if (result.type == lazy.UrlbarShared.RESULT_TYPE.URL) {
         state.nonSemanticDupeKeys.add(stripUrlForDedupe(result.payload.url));
-      } else if (result.type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH) {
+      } else if (result.type == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH) {
         state.nonSemanticDupeKeys.add(result.payload.url);
       }
     }
@@ -190,7 +187,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // Do the first pass over all results to build some state.
     for (let result of unsortedResults) {
       // Add each result to the appropriate `resultsByGroup` map.
-      let group = UrlbarUtils.getResultGroup(result);
+      let group = lazy.UrlbarShared.getResultGroup(result);
       let resultsByGroup =
         result.hasSuggestedIndex && result.isSuggestedIndexRelativeToGroup
           ? state.suggestedIndexResultsByGroup
@@ -206,9 +203,22 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
       this._updateStatePreAdd(result, state);
     }
 
-    // Now that the first pass is done, adjust the available result span. More
-    // than one tab-to-search result may be present but only one will be shown;
-    // add the max TTS span to the total span of global suggestedIndex results.
+    // Now that the first pass is done, set the context's actual max results and
+    // adjust the muxer state's available result span.
+    context.maxResultsActual = context.maxResults;
+    if (
+      state.hasTemporalSuggestions &&
+      !lazy.UrlbarPrefs.hasUserValue("maxRichResults")
+    ) {
+      context.maxResultsActual = lazy.UrlbarPrefs.get(
+        "temporal.zeroPrefixMaxRichResults"
+      );
+    }
+    state.availableResultSpan = context.maxResultsActual;
+
+    // More than one tab-to-search result may be present but only one will be
+    // shown; add the max TTS span to the total span of global suggestedIndex
+    // results.
     state.globalSuggestedIndexResultSpan += state.maxTabToSearchResultSpan;
 
     // Leave room for global suggestedIndex results at the end of the sort, by
@@ -237,6 +247,14 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
       }
     }
 
+    let showSearchSuggestionsFirst =
+      context.showSearchSuggestionsFirst && !state.hasTemporalSuggestions;
+    rootGroup = lazy.UrlbarPrefs.getResultGroups({
+      context,
+      showSearchSuggestionsFirst,
+      showTemporalSuggestions: state.hasTemporalSuggestions,
+    });
+
     // Fill the root group.
     let [sortedResults] = this._fillGroup(
       rootGroup,
@@ -246,7 +264,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
     // Add global suggestedIndex results.
     let globalSuggestedIndexResults = state.resultsByGroup.get(
-      UrlbarUtils.RESULT_GROUP.SUGGESTED_INDEX
+      lazy.UrlbarShared.RESULT_GROUP.SUGGESTED_INDEX
     );
     if (globalSuggestedIndexResults) {
       this._addSuggestedIndexResults(
@@ -267,7 +285,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
    * Search for group in rootGroup and return it.
    *
    * @param {object} rootGroup Root group definition.
-   * @param {Values<typeof UrlbarUtils.RESULT_GROUP>} group The group to search for.
+   * @param {Values<typeof lazy.UrlbarShared.RESULT_GROUP>} group The group to search for.
    * @returns {object|null} Group object from the root group. The
    *   SUGGESTED_INDEX group is not included in the rootGroup, so this
    *   will return null for it.
@@ -378,7 +396,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
           if (this._canAddResult(result, state)) {
             suggestedIndexResults ??= [];
             suggestedIndexResults.push(result);
-            const spanSize = UrlbarUtils.getSpanForResult(result);
+            const spanSize = lazy.UrlbarShared.getSpanForResult(result);
             span += spanSize;
             if (spanSize) {
               resultCount++;
@@ -692,7 +710,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
    * Adds results to a group using the results from its `RESULT_GROUP` in
    * `state.resultsByGroup`.
    *
-   * @param {Values<typeof UrlbarUtils.RESULT_GROUP>} groupConst
+   * @param {Values<typeof lazy.UrlbarShared.RESULT_GROUP>} groupConst
    *   The group's `RESULT_GROUP`.
    * @param {object} limits
    *   An object defining the group's limits as described in `_fillGroup`.
@@ -721,7 +739,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // count here in that case. Other values of maxHistoricalSearchSuggestions
     // are ignored and we use the flex defined on the form history group.
     if (
-      groupConst == UrlbarUtils.RESULT_GROUP.FORM_HISTORY &&
+      groupConst == lazy.UrlbarShared.RESULT_GROUP.FORM_HISTORY &&
       !lazy.UrlbarPrefs.get("maxHistoricalSearchSuggestions")
     ) {
       // Create a new `limits` object so we don't modify the caller's.
@@ -778,12 +796,12 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     ) {
       return false;
     }
-    if (result.type == UrlbarUtils.RESULT_TYPE.URL) {
+    if (result.type == lazy.UrlbarShared.RESULT_TYPE.URL) {
       return state.nonSemanticDupeKeys.has(
         stripUrlForDedupe(result.payload.url)
       );
     }
-    if (result.type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH) {
+    if (result.type == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH) {
       return state.nonSemanticDupeKeys.has(result.payload.url);
     }
     return false;
@@ -804,6 +822,10 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
   // error or increase the complexity threshold.
   // eslint-disable-next-line complexity
   _canAddResult(result, state) {
+    if (state.context.excludeSponsoredResults && result.payload.isSponsored) {
+      return false;
+    }
+
     // Typically the first visible Suggest result is always added.
     if (result.providerName == lazy.UrlbarProviderQuickSuggest.name) {
       if (result.isHiddenExposure) {
@@ -817,6 +839,13 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
         // utility suggestions rather than typical suggestions.
         // We assume that there will be at most one.
         return true;
+      }
+      if (result.payload.suggestionObject?.suggestionType == "temporal") {
+        // Temporal search suggestions are shown as several rows in the zero
+        // prefix view, but they shouldn't dupe recent searches or other
+        // suggestions.
+        let suggestion = result.payload.lowerCaseSuggestion;
+        return !state.suggestions.has(suggestion);
       }
 
       if (state.quickSuggestResult && state.quickSuggestResult != result) {
@@ -838,8 +867,8 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
           trimSlash: true,
         };
         result.payload.dupedHeuristic =
-          UrlbarUtils.stripPrefixAndTrim(heuristicUrl, opts)[0] ==
-          UrlbarUtils.stripPrefixAndTrim(result.payload.url, opts)[0];
+          lazy.UrlbarShared.stripPrefixAndTrim(heuristicUrl, opts)[0] ==
+          lazy.UrlbarShared.stripPrefixAndTrim(result.payload.url, opts)[0];
         return !result.payload.dupedHeuristic;
       }
 
@@ -868,10 +897,10 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     //    2b. If the heuristic is a non-www origin, discard the www origin.
     if (
       !result.heuristic &&
-      result.type == UrlbarUtils.RESULT_TYPE.URL &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.URL &&
       result.payload.url
     ) {
-      let [strippedUrl, prefix] = UrlbarUtils.stripPrefixAndTrim(
+      let [strippedUrl, prefix] = lazy.UrlbarShared.stripPrefixAndTrim(
         result.payload.url,
         {
           stripHttp: true,
@@ -915,10 +944,13 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
     // UrlbarProviderHeuristicFallback may add non-heuristic results in some cases,
     // but those should be retained only if the heuristic result comes from it.
+    // The heuristic may not be known yet during the first pass, so don't
+    // discard in that case.
     if (
       !result.heuristic &&
       result.providerName == "UrlbarProviderHeuristicFallback" &&
-      state.context.heuristicResult?.providerName !=
+      state.context.heuristicResult &&
+      state.context.heuristicResult.providerName !=
         "UrlbarProviderHeuristicFallback"
     ) {
       return false;
@@ -934,7 +966,9 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
       // tab-to-search result, the tab-to-search provider determined that the
       // typed string is similar to an engine domain. We can let the
       // tab-to-search result through.
-      if (state.context.heuristicResult?.type == UrlbarUtils.RESULT_TYPE.URL) {
+      if (
+        state.context.heuristicResult?.type == lazy.UrlbarShared.RESULT_TYPE.URL
+      ) {
         // Discard the result if the heuristic result is not autofill and we are
         // not making an exception for a fuzzy match.
         if (
@@ -947,7 +981,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
         let autofillHostname = new URL(
           state.context.heuristicResult.payload.url
         ).hostname;
-        let [autofillDomain] = UrlbarUtils.stripPrefixAndTrim(
+        let [autofillDomain] = lazy.UrlbarShared.stripPrefixAndTrim(
           autofillHostname,
           {
             stripWww: true,
@@ -962,7 +996,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
         // `searchUrlDomainWithoutSuffix` is the engine's domain with the public
         // suffix already stripped, for example "www.mozilla.".
-        let [engineDomain] = UrlbarUtils.stripPrefixAndTrim(
+        let [engineDomain] = lazy.UrlbarShared.stripPrefixAndTrim(
           result.payload.searchUrlDomainWithoutSuffix,
           {
             stripWww: true,
@@ -977,7 +1011,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
     // Discard "Search in a Private Window" if appropriate.
     if (
-      result.type == UrlbarUtils.RESULT_TYPE.SEARCH &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.SEARCH &&
       result.payload.inPrivateWindow &&
       !state.canShowPrivateSearch
     ) {
@@ -989,7 +1023,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // they do not visually disapear as the suggestion is completed and
     // becomes the same url as the heuristic result.
     if (
-      result.type == UrlbarUtils.RESULT_TYPE.SEARCH &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.SEARCH &&
       result.payload.lowerCaseSuggestion &&
       !result.isRichSuggestion
     ) {
@@ -1001,7 +1035,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
     // Discard tail suggestions if appropriate.
     if (
-      result.type == UrlbarUtils.RESULT_TYPE.SEARCH &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.SEARCH &&
       result.payload.tail &&
       !result.isRichSuggestion &&
       !state.canShowTailSuggestions
@@ -1011,19 +1045,19 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
     // Discard remote tab results that dupes another remote tab or a
     // switch-to-tab result.
-    if (result.type == UrlbarUtils.RESULT_TYPE.REMOTE_TAB) {
+    if (result.type == lazy.UrlbarShared.RESULT_TYPE.REMOTE_TAB) {
       if (state.addedRemoteTabUrls.has(result.payload.url)) {
         return false;
       }
       let maybeDupeType = state.urlToTabResultType.get(result.payload.url);
-      if (maybeDupeType == UrlbarUtils.RESULT_TYPE.TAB_SWITCH) {
+      if (maybeDupeType == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH) {
         return false;
       }
     }
 
     // Discard switch-to-tab results that dupes another switch-to-tab result.
     if (
-      result.type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH &&
       state.addedSwitchTabUrls.has(makeMapKeyForTabResult(result))
     ) {
       return false;
@@ -1032,7 +1066,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // Discard history results that dupe either remote or switch-to-tab results.
     if (
       !result.heuristic &&
-      result.type == UrlbarUtils.RESULT_TYPE.URL &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.URL &&
       result.payload.url &&
       state.urlToTabResultType.has(result.payload.url)
     ) {
@@ -1042,8 +1076,8 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // Discard SERPs from browser history that dupe either the heuristic or
     // previously added suggestions.
     if (
-      result.source == UrlbarUtils.RESULT_SOURCE.HISTORY &&
-      result.type == UrlbarUtils.RESULT_TYPE.URL &&
+      result.source == lazy.UrlbarShared.RESULT_SOURCE.HISTORY &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.URL &&
       // If there's no suggestions, we're not going to have anything to match
       // against, so avoid processing the url.
       state.suggestions.size
@@ -1074,8 +1108,14 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     }
 
     // When in an engine search mode, discard URL results whose hostnames don't
-    // include the root domain of the search mode engine.
-    if (state.context.searchMode?.engineName && result.payload.url) {
+    // include the root domain of the search mode engine. A heuristic URL is
+    // kept when navigation is enabled in search mode.
+    if (
+      state.context.searchMode?.engineName &&
+      result.payload.url &&
+      state.context.restrictInSearchMode() &&
+      !(result.heuristic && state.context.navigationInSearchModeEnabled)
+    ) {
       let engine = lazy.SearchService.getEngineByName(
         state.context.searchMode.engineName
       );
@@ -1097,7 +1137,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     if (
       state.quickSuggestResult &&
       !result.heuristic &&
-      result.type == UrlbarUtils.RESULT_TYPE.URL &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.URL &&
       lazy.QuickSuggest.isUrlEquivalentToResultUrl(
         result.payload.url,
         state.quickSuggestResult
@@ -1110,8 +1150,8 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // presence of a partner's URL search param to detect these. The param is
     // defined in the pref below, which is also used for the newtab page.
     if (
-      result.source == UrlbarUtils.RESULT_SOURCE.HISTORY &&
-      result.type == UrlbarUtils.RESULT_TYPE.URL
+      result.source == lazy.UrlbarShared.RESULT_SOURCE.HISTORY &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.URL
     ) {
       let param = Services.prefs.getCharPref(
         "browser.newtabpage.activity-stream.hideTopSitesWithSearchParam"
@@ -1142,7 +1182,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // format that starts with "= ". If our UnitConversion can provide the
     // result, we discard the suggestion of Google in order to deduplicate.
     if (
-      result.type == UrlbarUtils.RESULT_TYPE.SEARCH &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.SEARCH &&
       result.payload.engine == "Google" &&
       result.payload.suggestion?.startsWith("= ") &&
       state.hasUnitConversionResult
@@ -1164,20 +1204,15 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // Dedupe history results with different ref.
     if (
       lazy.UrlbarPrefs.get("deduplication.enabled") &&
-      result.source == UrlbarUtils.RESULT_SOURCE.HISTORY &&
-      result.type == UrlbarUtils.RESULT_TYPE.URL &&
-      !result.heuristic &&
-      result.payload.lastVisit
+      result.source == lazy.UrlbarShared.RESULT_SOURCE.HISTORY &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.URL &&
+      !result.heuristic
     ) {
       let { base, ref } = UrlbarUtils.extractRefFromUrl(result.payload.url);
       let baseAndTitle = `${base} ${result.payload.title}`;
       let topRef = state.baseAndTitleToTopRef.get(baseAndTitle);
 
-      let msSinceLastVisit = Date.now() - result.payload.lastVisit;
-      let daysSinceLastVisit = msSinceLastVisit / MS_PER_DAY;
-      let thresholdDays = lazy.UrlbarPrefs.get("deduplication.thresholdDays");
-
-      if (daysSinceLastVisit >= thresholdDays && ref != topRef) {
+      if (topRef !== undefined && ref != topRef) {
         return false;
       }
     }
@@ -1209,8 +1244,26 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     if (result.heuristic && this._canAddResult(result, state)) {
       state.maxHeuristicResultSpan = Math.max(
         state.maxHeuristicResultSpan,
-        UrlbarUtils.getSpanForResult(result)
+        lazy.UrlbarShared.getSpanForResult(result)
       );
+    }
+
+    if (result.group == lazy.UrlbarShared.RESULT_GROUP.TEMPORAL_SUGGESTION) {
+      state.hasTemporalSuggestions = true;
+    }
+
+    // The search result UrlbarProviderHeuristicFallback adds alongside a visit
+    // heuristic may be inserted after suggestions are added, so note its query
+    // now to dedupe suggestions against it once the heuristic is known.
+    if (
+      result.providerName == "UrlbarProviderHeuristicFallback" &&
+      !result.heuristic &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.SEARCH &&
+      result.payload.query
+    ) {
+      state.heuristicFallbackSearchQuery = result.payload.query
+        .trim()
+        .toLocaleLowerCase();
     }
 
     // Keep track of the total span of global suggestedIndex results so we can
@@ -1222,7 +1275,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
       !result.isSuggestedIndexRelativeToGroup &&
       this._canAddResult(result, state)
     ) {
-      let span = UrlbarUtils.getSpanForResult(result);
+      let span = lazy.UrlbarShared.getSpanForResult(result);
       if (result.providerName == "UrlbarProviderTabToSearch") {
         state.maxTabToSearchResultSpan = Math.max(
           state.maxTabToSearchResultSpan,
@@ -1242,12 +1295,12 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // Save some state we'll use later to dedupe URL results.
     if (
       !isSemanticDupe &&
-      (result.type == UrlbarUtils.RESULT_TYPE.URL ||
-        result.type == UrlbarUtils.RESULT_TYPE.KEYWORD) &&
+      (result.type == lazy.UrlbarShared.RESULT_TYPE.URL ||
+        result.type == lazy.UrlbarShared.RESULT_TYPE.KEYWORD) &&
       result.payload.url &&
       (!result.heuristic || !lazy.UrlbarPrefs.get("experimental.hideHeuristic"))
     ) {
-      let [strippedUrl, prefix] = UrlbarUtils.stripPrefixAndTrim(
+      let [strippedUrl, prefix] = lazy.UrlbarShared.stripPrefixAndTrim(
         result.payload.url,
         {
           stripHttp: true,
@@ -1284,8 +1337,8 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // here to find the top ref, we will only dedupe URL results with history source.
     if (
       !isSemanticDupe &&
-      (result.type == UrlbarUtils.RESULT_TYPE.URL ||
-        result.type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH)
+      (result.type == lazy.UrlbarShared.RESULT_TYPE.URL ||
+        result.type == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH)
     ) {
       let { base, ref } = UrlbarUtils.extractRefFromUrl(result.payload.url);
 
@@ -1305,8 +1358,8 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // Save some state we'll use later to dedupe results from open/remote tabs.
     if (
       result.payload.url &&
-      (result.type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH ||
-        (result.type == UrlbarUtils.RESULT_TYPE.REMOTE_TAB &&
+      (result.type == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH ||
+        (result.type == lazy.UrlbarShared.RESULT_TYPE.REMOTE_TAB &&
           !state.urlToTabResultType.has(makeMapKeyForTabResult(result))))
     ) {
       // url => result type
@@ -1319,8 +1372,8 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     if (
       state.canShowTailSuggestions &&
       !result.heuristic &&
-      result.type != UrlbarUtils.RESULT_TYPE.AI_CHAT &&
-      (result.type != UrlbarUtils.RESULT_TYPE.SEARCH ||
+      result.type != lazy.UrlbarShared.RESULT_TYPE.AI_CHAT &&
+      (result.type != lazy.UrlbarShared.RESULT_TYPE.SEARCH ||
         (!result.payload.inPrivateWindow && !result.payload.tail))
     ) {
       state.canShowTailSuggestions = false;
@@ -1328,7 +1381,9 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
     if (
       result.providerName == lazy.UrlbarProviderQuickSuggest.name &&
-      result.payload.suggestionObject?.suggestionType != "important_dates"
+      !["important_dates", "temporal"].includes(
+        result.payload.suggestionObject?.suggestionType
+      )
     ) {
       state.quickSuggestResult ??= result;
     }
@@ -1363,7 +1418,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     if (result.heuristic) {
       state.context.heuristicResult = result;
       if (
-        result.type == UrlbarUtils.RESULT_TYPE.SEARCH &&
+        result.type == lazy.UrlbarShared.RESULT_TYPE.SEARCH &&
         result.payload.query &&
         !lazy.UrlbarPrefs.get("experimental.hideHeuristic")
       ) {
@@ -1371,6 +1426,11 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
         if (query) {
           state.suggestions.add(query);
         }
+      } else if (
+        result.providerName == "UrlbarProviderHeuristicFallback" &&
+        state.heuristicFallbackSearchQuery
+      ) {
+        state.suggestions.add(state.heuristicFallbackSearchQuery);
       }
     }
 
@@ -1380,7 +1440,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     if (
       !lazy.SearchService.separatePrivateDefaultUrlbarResultEnabled ||
       (state.canShowPrivateSearch &&
-        (result.type != UrlbarUtils.RESULT_TYPE.SEARCH ||
+        (result.type != lazy.UrlbarShared.RESULT_TYPE.SEARCH ||
           result.payload.providesSearchMode ||
           (result.heuristic && result.payload.keyword)))
     ) {
@@ -1389,7 +1449,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
 
     // Update suggestions.
     if (
-      result.type == UrlbarUtils.RESULT_TYPE.SEARCH &&
+      result.type == lazy.UrlbarShared.RESULT_TYPE.SEARCH &&
       result.payload.lowerCaseSuggestion
     ) {
       let suggestion = result.payload.lowerCaseSuggestion.trim();
@@ -1407,12 +1467,12 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
     // Sync will send us duplicate remote tabs if multiple copies of a tab are
     // open on a synced client. Keep track of which remote tabs we've added to
     // dedupe these.
-    if (result.type == UrlbarUtils.RESULT_TYPE.REMOTE_TAB) {
+    if (result.type == lazy.UrlbarShared.RESULT_TYPE.REMOTE_TAB) {
       state.addedRemoteTabUrls.add(result.payload.url);
     }
 
     // Keep track of which switch tabs we've added to dedupe switch tabs.
-    if (result.type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH) {
+    if (result.type == lazy.UrlbarShared.RESULT_TYPE.TAB_SWITCH) {
       state.addedSwitchTabUrls.add(makeMapKeyForTabResult(result));
     }
   }
@@ -1570,7 +1630,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
    *   otherwise.
    */
   #updateUsedLimits(result, limits, usedLimits, state) {
-    let span = UrlbarUtils.getSpanForResult(result);
+    let span = lazy.UrlbarShared.getSpanForResult(result);
     let newUsedSpan = usedLimits.availableSpan + span;
     if (limits.availableSpan < newUsedSpan) {
       // Adding the result would exceed the available span.
@@ -1591,7 +1651,7 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
   /**
    * Checks exposure eligibility and visibility for the given result.
    * If the result passes the exposure check, we set `result.exposureTelemetry`
-   * to the appropriate `UrlbarUtils.EXPOSURE_TELEMETRY` value.
+   * to the appropriate `UrlbarShared.EXPOSURE_TELEMETRY` value.
    *
    * @param {UrlbarResult} result
    *   The result.
@@ -1599,11 +1659,12 @@ class MuxerUnifiedComplete extends UrlbarMuxer {
   #setExposureTelemetryProperty(result) {
     const exposureResults = lazy.UrlbarPrefs.get("exposureResults");
     if (exposureResults.size) {
-      const telemetryType = UrlbarUtils.searchEngagementTelemetryType(result);
+      const telemetryType =
+        lazy.UrlbarShared.searchEngagementTelemetryType(result);
       if (exposureResults.has(telemetryType)) {
         result.exposureTelemetry = lazy.UrlbarPrefs.get("showExposureResults")
-          ? UrlbarUtils.EXPOSURE_TELEMETRY.SHOWN
-          : UrlbarUtils.EXPOSURE_TELEMETRY.HIDDEN;
+          ? lazy.UrlbarShared.EXPOSURE_TELEMETRY.SHOWN
+          : lazy.UrlbarShared.EXPOSURE_TELEMETRY.HIDDEN;
       }
     }
   }

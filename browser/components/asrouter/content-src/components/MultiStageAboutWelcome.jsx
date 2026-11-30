@@ -6,12 +6,15 @@ import React, { useState, useEffect, useRef } from "react";
 import { Localized } from "./MSLocalized";
 import { MultiStageUtils } from "../lib/multistage-utils.mjs";
 import { MultiStageProtonScreen } from "./MultiStageProtonScreen";
+import { getTileImpressionContext } from "./ContentTiles";
 import { useLanguageSwitcher } from "./LanguageSwitcher";
 import { SubmenuButton } from "./SubmenuButton";
 import { BASE_PARAMS, addUtmParams } from "../lib/addUtmParams.mjs";
 
 // Amount of milliseconds for all transitions to complete (including delays).
 const TRANSITION_OUT_TIME = 1000;
+// Keep in sync with --card-stack-duration in _multistage.scss.
+export const CARD_STACK_TRANSITION_OUT_TIME = 400;
 const LANGUAGE_MISMATCH_SCREEN_ID = "AW_LANGUAGE_MISMATCH";
 
 export const MultiStageAboutWelcome = props => {
@@ -56,8 +59,10 @@ export const MultiStageAboutWelcome = props => {
       // Use existing screen for the filtered screen to carry over any modification
       // e.g. if AW_LANGUAGE_MISMATCH exists, use it from existing screens
       setScreens(
-        filteredScreens.map(
-          filtered => screens.find(s => s.id === filtered.id) ?? filtered
+        filteredScreens.map(filtered =>
+          filtered.id === LANGUAGE_MISMATCH_SCREEN_ID
+            ? (screens.find(s => s.id === filtered.id) ?? filtered)
+            : filtered
         )
       );
       // Mark the initial filter pass complete and allow the first paint.
@@ -97,7 +102,19 @@ export const MultiStageAboutWelcome = props => {
             screen_index: order,
             screen_id: screen.id,
             screen_initials: screenInitials,
+            ...getTileImpressionContext(screen.content?.tiles),
           });
+
+          // Impression actions should be fired before recording the
+          // impression, so the check that ensures that actions run only once
+          // has an accurate count of how many impressions have actually occured
+          if (screen.content?.impression_action) {
+            MultiStageUtils.handleImpressionAction(
+              screen.content.impression_action,
+              messageId,
+              screen.id
+            );
+          }
 
           window.AWAddScreenImpression?.(screen);
         }
@@ -128,16 +145,31 @@ export const MultiStageAboutWelcome = props => {
   const [transition, setTransition] = useState(props.transitions ? "in" : "");
   useEffect(() => {
     if (transition === "in") {
+      // Don't clobber an "out" transition started in the meantime.
       requestAnimationFrame(() =>
-        requestAnimationFrame(() => setTransition(""))
+        requestAnimationFrame(() =>
+          setTransition(prev => (prev === "in" ? "" : prev))
+        )
       );
     }
   }, [transition]);
+
+  const isCardStack = defaultScreens?.[0]?.content?.position === "card-stack";
+  const transitionOutTime = isCardStack
+    ? CARD_STACK_TRANSITION_OUT_TIME
+    : TRANSITION_OUT_TIME;
 
   // Transition to next screen, opening about:home on last screen button CTA
   const handleTransition = goBack => {
     // Only handle transitioning out from a screen once.
     if (transition === "out") {
+      return;
+    }
+
+    // The card stack plays a single exit animation on teardown, so finishing
+    // from its last screen would otherwise wait for that twice.
+    if (isCardStack && !goBack && index >= screens.length - 1) {
+      window.AWFinish();
       return;
     }
 
@@ -157,7 +189,7 @@ export const MultiStageAboutWelcome = props => {
           window.AWFinish();
         }
       },
-      props.transitions ? TRANSITION_OUT_TIME : 0
+      props.transitions ? transitionOutTime : 0
     );
   };
 
@@ -181,7 +213,7 @@ export const MultiStageAboutWelcome = props => {
             setTransition(props.transitions ? "in" : "");
             setScreenIndex(Math.min(state, screens.length - 1));
           },
-          props.transitions ? TRANSITION_OUT_TIME : 0
+          props.transitions ? transitionOutTime : 0
         );
       };
 
@@ -196,7 +228,9 @@ export const MultiStageAboutWelcome = props => {
       window.addEventListener("popstate", handler);
       return () => window.removeEventListener("popstate", handler);
     }
-    return false;
+    // React calls a non-undefined return value on unmount, so `false` here
+    // throws when the message is torn down.
+    return undefined;
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [multiSelects, setMultiSelects] = useState({});
@@ -220,6 +254,11 @@ export const MultiStageAboutWelcome = props => {
   // structured like this: { screenId: { textareaId: { value, isValid } } }
   const [textInputs, setTextInputs] = useState({});
 
+  // Track whether each screen has had at least one successful pin, keyed by
+  // screen id. This is a boolean (there is no "unpin"), used to gate a
+  // primary button with `disabled: "hasPinnedSite"`.
+  const [pinnedSites, setPinnedSites] = useState({});
+
   // Whether animated backgrounds/illustrations are paused for this session.
   // Defaults to paused when the user has prefers-reduced-motion: reduce set,
   // so we never autoplay motion for those users. The toggle stays consistent
@@ -241,6 +280,23 @@ export const MultiStageAboutWelcome = props => {
       setInitialTheme(theme);
       setActiveTheme(theme);
     })();
+  }, []);
+
+  const [activeThemeId, setActiveThemeId] = useState(null);
+  useEffect(() => {
+    let mounted = true;
+    const refreshActiveThemeId = async () => {
+      let themeId = await window.AWGetActiveThemeId?.();
+      if (mounted) {
+        setActiveThemeId(themeId);
+      }
+    };
+    refreshActiveThemeId();
+    window.addEventListener("LightweightTheme:Set", refreshActiveThemeId);
+    return () => {
+      mounted = false;
+      window.removeEventListener("LightweightTheme:Set", refreshActiveThemeId);
+    };
   }, []);
 
   const { negotiatedLanguage, langPackInstallPhase, languageFilteredScreens } =
@@ -335,6 +391,13 @@ export const MultiStageAboutWelcome = props => {
             });
           };
 
+          const setPinnedSite = () => {
+            setPinnedSites(prevState => ({
+              ...prevState,
+              [currentScreen.id]: true,
+            }));
+          };
+
           const setTextInput = (value, inputId) => {
             setTextInputs(prevState => {
               const currentScreenInputs = prevState[currentScreen.id] || {};
@@ -362,11 +425,13 @@ export const MultiStageAboutWelcome = props => {
               content={currentScreen.content}
               navigate={handleTransition}
               autoAdvance={currentScreen.auto_advance}
+              autoDismiss={currentScreen.auto_dismiss}
               advanceOnExperimentLoad={currentScreen.advance_on_experiment_load}
               messageId={`${props.message_id}_${order}_${currentScreen.id}`}
               UTMTerm={props.utm_term}
               flowParams={flowParams}
               activeTheme={activeTheme}
+              activeThemeId={activeThemeId}
               initialTheme={initialTheme}
               setActiveTheme={setActiveTheme}
               setInitialTheme={setInitialTheme}
@@ -380,6 +445,8 @@ export const MultiStageAboutWelcome = props => {
               setActiveSingleSelectSelection={setActiveSingleSelectSelection}
               textInputs={textInputs[currentScreen.id]}
               setTextInput={setTextInput}
+              pinnedSites={pinnedSites[currentScreen.id]}
+              setPinnedSite={setPinnedSite}
               contentToggleChecked={contentToggleChecked}
               setContentToggleChecked={setContentToggleChecked}
               negotiatedLanguage={negotiatedLanguage}
@@ -425,7 +492,9 @@ const renderSingleSecondaryCTAButton = ({
     : `secondary`;
   const isPrimary = button?.style === "primary";
   const isTextLink =
-    !["split", "callout"].includes(content.position) &&
+    !["split", "callout", "center-large", "card-stack"].includes(
+      content.position
+    ) &&
     content.tiles?.type !== "addons-picker" &&
     !isPrimary;
   const isSplitButton = content.submenu_button?.attached_to === targetElement;
@@ -758,7 +827,10 @@ export class WelcomeScreen extends React.PureComponent {
       event.name,
       context
     );
-    if (value === "dismiss_button" && !event.name) {
+    if (
+      (value === "dismiss_button" && !event.name) ||
+      action.sendDismissTelemetry
+    ) {
       MultiStageUtils.sendDismissTelemetry(props.messageId, source);
     }
 
@@ -879,7 +951,7 @@ export class WelcomeScreen extends React.PureComponent {
 
       const multiSelectId = `tile-${tileIndex}`;
 
-      const activeSelections = props.activeMultiSelect[multiSelectId] || [];
+      const activeSelections = props.activeMultiSelect?.[multiSelectId] || [];
 
       for (const checkbox of tile.data) {
         let checkboxAction;
@@ -909,7 +981,7 @@ export class WelcomeScreen extends React.PureComponent {
     // Prepend the collected multi-select actions to the CTA's actions array
     action.data.actions.unshift(...multiSelectActions);
 
-    for (const value of Object.values(props.activeMultiSelect)) {
+    for (const value of Object.values(props.activeMultiSelect || {})) {
       // Send telemetry with selected checkbox ids
       MultiStageUtils.sendActionTelemetry(
         props.messageId,
@@ -994,6 +1066,7 @@ export class WelcomeScreen extends React.PureComponent {
         order={this.props.order}
         previousOrder={this.props.previousOrder}
         activeTheme={this.props.activeTheme}
+        activeThemeId={this.props.activeThemeId}
         installedAddons={this.props.installedAddons}
         screenMultiSelects={this.props.screenMultiSelects}
         setScreenMultiSelects={this.props.setScreenMultiSelects}
@@ -1005,6 +1078,8 @@ export class WelcomeScreen extends React.PureComponent {
         }
         textInputs={this.props.textInputs}
         setTextInput={this.props.setTextInput}
+        pinnedSites={this.props.pinnedSites}
+        setPinnedSite={this.props.setPinnedSite}
         contentToggleChecked={this.props.contentToggleChecked}
         setContentToggleChecked={this.props.setContentToggleChecked}
         totalNumberOfScreens={this.props.totalNumberOfScreens}
@@ -1018,6 +1093,7 @@ export class WelcomeScreen extends React.PureComponent {
         isSingleScreen={this.props.isSingleScreen}
         startsWithCorner={this.props.startsWithCorner}
         autoAdvance={this.props.autoAdvance}
+        autoDismiss={this.props.autoDismiss}
         advanceOnExperimentLoad={this.props.advanceOnExperimentLoad}
         navigate={this.props.navigate}
         forceHideStepsIndicator={this.props.forceHideStepsIndicator}

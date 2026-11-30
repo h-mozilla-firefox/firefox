@@ -1314,3 +1314,17 @@ PK11_UnwrapPrivKeyByKeyType;
 ;+    local:
 ;+       *;
 ;+};
+;+NSS_3.126 { 	# NSS 3.126 release
+;+    global:
+PK11_CreatePrivateKeyFromTemplate;
+PK11_IsAEAD;
+;+    local:
+;+       *;
+;+};
+;+NSS_3.131 { 	# NSS 3.131 release
+;+    global:
+CERT_GetDERCertTrust;
+_PK11_DERPrivateKeyToPrivateKeyInfo;
+;+    local:
+;+       *;
+;+};

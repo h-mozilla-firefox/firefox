@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include "mozilla/Maybe.h"
 #include "mozilla/SMILCompositorTable.h"
 #include "mozilla/SMILMilestone.h"
 #include "mozilla/SMILTimeContainer.h"
@@ -126,13 +127,16 @@ class SMILAnimationController final : public SMILTimeContainer {
   static void SampleTimedElement(mozilla::dom::SVGAnimationElement* aElement,
                                  TimeContainerHashtable* aActiveContainers);
 
-  static void AddAnimationToCompositorTable(
+  // Returns true if aElement contributed an entry to aCompositorTable, in which
+  // case the caller must keep aElement alive until it has finished with the
+  // table (see bug 1347168): compositors store raw SMILAnimationFunction
+  // pointers that are owned by their animation elements.
+  static bool AddAnimationToCompositorTable(
       mozilla::dom::SVGAnimationElement* aElement,
-      SMILCompositorTable* aCompositorTable);
+      const SMILTargetIdentifier& aKey, SMILCompositorTable* aCompositorTable);
 
-  static bool GetTargetIdentifierForAnimation(
-      mozilla::dom::SVGAnimationElement* aAnimElem,
-      SMILTargetIdentifier& aResult);
+  static Maybe<SMILTargetIdentifier> GetTargetIdentifierForAnimation(
+      mozilla::dom::SVGAnimationElement* aAnimElem);
 
   // Methods for adding/removing time containers
   nsresult AddChild(SMILTimeContainer& aChild) override;

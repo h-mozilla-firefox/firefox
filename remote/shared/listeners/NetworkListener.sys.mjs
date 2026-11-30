@@ -71,8 +71,9 @@ export class NetworkListener {
     }
 
     this.#devtoolsNetworkObserver = new lazy.NetworkObserver({
+      collectSecurityInfo: false,
       decodeResponseBodies: false,
-      responseBodyLimit: 0,
+      bodyLimit: 0,
       ignoreChannelFunction: this.#ignoreChannelFunction,
       onNetworkEvent: this.#onNetworkEvent,
     });

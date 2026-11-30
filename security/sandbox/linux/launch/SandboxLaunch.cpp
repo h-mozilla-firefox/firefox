@@ -20,38 +20,38 @@
 #include "SandboxChrootProto.h"
 #include "SandboxInfo.h"
 #include "SandboxLogging.h"
-#include "base/eintr_wrapper.h"
+#include "base/posix/eintr_wrapper.h"
 #include "base/strings/safe_sprintf.h"
 #include "mozilla/Array.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/Components.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/SandboxReporter.h"
 #include "mozilla/SandboxSettings.h"
-#include "mozilla/Components.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/StaticPrefs_security.h"
 #include "mozilla/ipc/UtilityProcessSandboxing.h"
+#include "mozilla/pthread_atfork.h"
 #include "nsCOMPtr.h"
 #include "nsDebug.h"
 #include "nsIGfxInfo.h"
 #include "nsString.h"
 #include "nsThreadUtils.h"
 #include "prenv.h"
-#include "sandbox/linux/system_headers/linux_syscalls.h"
 #include "sandbox/linux/services/syscall_wrappers.h"
-
-#include "mozilla/pthread_atfork.h"
+#include "sandbox/linux/system_headers/linux_syscalls.h"
 
 #ifdef MOZ_X11
 #  ifndef MOZ_WIDGET_GTK
 #    error "Unknown toolkit"
 #  endif
-#  include "mozilla/WidgetUtilsGtk.h"
 #  include <gdk/gdk.h>
 #  include <gdk/gdkx.h>
+
 #  include "X11UndefineNone.h"
 #  include "gfxPlatform.h"
+#  include "mozilla/WidgetUtilsGtk.h"
 #endif
 
 #if defined(__GLIBC__) && !defined(__UCLIBC__)
@@ -270,10 +270,6 @@ static int GetEffectiveSandboxLevel(GeckoProcessType aType,
       return 0;
     case GeckoProcessType_RDD:
       return PR_GetEnv("MOZ_DISABLE_RDD_SANDBOX") == nullptr ? 1 : 0;
-    case GeckoProcessType_Socket:
-      // GetEffectiveSocketProcessSandboxLevel is main-thread-only due to prefs.
-      MOZ_ASSERT(NS_IsMainThread());
-      return GetEffectiveSocketProcessSandboxLevel();
     case GeckoProcessType_Utility:
       return IsUtilitySandboxEnabled(aKind);
     default:
@@ -335,12 +331,6 @@ bool SandboxLaunch::Configure(GeckoProcessType aType, SandboxingKind aKind,
   // Warning: don't combine multiple case labels, even if the code is
   // currently the same, to avoid mistakes when changes are made.
   switch (aType) {
-    case GeckoProcessType_Socket:
-      if (level >= 1) {
-        canChroot = true;
-        flags |= CLONE_NEWIPC;
-      }
-      break;
     case GeckoProcessType_GMPlugin:
       if (level >= 1) {
         canChroot = true;

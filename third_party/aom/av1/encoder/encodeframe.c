@@ -17,6 +17,7 @@
 
 #include "config/aom_config.h"
 #include "config/aom_dsp_rtcd.h"
+#include "config/aom_scale_rtcd.h"
 #include "config/av1_rtcd.h"
 
 #include "aom_dsp/aom_dsp_common.h"
@@ -301,7 +302,6 @@ static inline void setup_delta_q(AV1_COMP *const cpi, ThreadData *td,
   AV1_COMMON *const cm = &cpi->common;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
   const DeltaQInfo *const delta_q_info = &cm->delta_q_info;
-  assert(delta_q_info->delta_q_present_flag);
 
   const BLOCK_SIZE sb_size = cm->seq_params->sb_size;
   av1_setup_src_planes(x, cpi->source, mi_row, mi_col, num_planes, sb_size);
@@ -322,6 +322,10 @@ static inline void setup_delta_q(AV1_COMP *const cpi, ThreadData *td,
              cpi->ext_ratectrl.funcs.get_encodeframe_decision != NULL &&
              cpi->ext_ratectrl.sb_params_list != NULL) {
     if (cpi->ext_ratectrl.use_delta_q) {
+      // Only used for per-coding-block RD mult calculation later.
+      current_qindex = av1_get_q_for_deltaq_objective(cpi, td, NULL, sb_size,
+                                                      mi_row, mi_col);
+
       const int q_index = cpi->ext_ratectrl.sb_params_list[sb_index].q_index;
       if (q_index != AOM_DEFAULT_Q) {
         current_qindex = q_index;
@@ -364,17 +368,22 @@ static inline void setup_delta_q(AV1_COMP *const cpi, ThreadData *td,
   }
   current_qindex = adjusted_qindex;
 
-  x->delta_qindex = current_qindex - cm->quant_params.base_qindex;
-  x->rdmult_delta_qindex = x->delta_qindex;
+  x->delta_qindex = cm->delta_q_info.delta_q_present_flag
+                        ? current_qindex - cm->quant_params.base_qindex
+                        : 0;
+  x->rdmult_delta_qindex = current_qindex - cm->quant_params.base_qindex;
 
   av1_set_offsets(cpi, tile_info, x, mi_row, mi_col, sb_size);
-  xd->mi[0]->current_qindex = current_qindex;
+  xd->mi[0]->current_qindex = cm->delta_q_info.delta_q_present_flag
+                                  ? current_qindex
+                                  : cm->quant_params.base_qindex;
   av1_init_plane_quantizers(cpi, x, xd->mi[0]->segment_id, 0);
 
   // keep track of any non-zero delta-q used
   td->deltaq_used |= (x->delta_qindex != 0);
 
-  if (cpi->oxcf.tool_cfg.enable_deltalf_mode) {
+  if (cpi->oxcf.tool_cfg.enable_deltalf_mode &&
+      cm->delta_q_info.delta_q_present_flag) {
     const int delta_lf_res = delta_q_info->delta_lf_res;
     const int lfmask = ~(delta_lf_res - 1);
     const int delta_lf_from_base =
@@ -691,7 +700,7 @@ static inline void init_encode_rd_sb(AV1_COMP *cpi, ThreadData *td,
     x->sb_energy_level = 0;
     x->part_search_info.cnn_output_valid = 0;
     if (gather_tpl_data) {
-      if (cm->delta_q_info.delta_q_present_flag) {
+      if (cpi->cb_delta_rdmult_enabled) {
         const int num_planes = av1_num_planes(cm);
         const BLOCK_SIZE sb_size = cm->seq_params->sb_size;
         setup_delta_q(cpi, td, x, tile_info, mi_row, mi_col, num_planes);
@@ -1196,6 +1205,107 @@ static inline void grade_source_content_sb(AV1_COMP *cpi, MACROBLOCK *const x,
     av1_source_content_sb(cpi, x, tile_data, mi_row, mi_col);
 }
 
+static uint8_t get_sb_segment_id(const AV1_COMP *cpi, int mi_row, int mi_col) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const struct segmentation *const seg = &cm->seg;
+  const uint8_t *const map =
+      seg->update_map ? cpi->enc_seg.map : cm->last_frame_seg_map;
+  if (!map) return 0;
+  return get_segment_id(&cm->mi_params, map, cm->seq_params->sb_size, mi_row,
+                        mi_col);
+}
+
+// Returns true when skip segment superblocks of this frame may be copied from
+// their reference before they are coded.
+static bool can_copy_skip_sbs(const AV1_COMP *cpi) {
+  const AV1_COMMON *const cm = &cpi->common;
+  if (!cm->seg.enabled || frame_is_intra_only(cm) ||
+      !cpi->sf.rt_sf.use_nonrd_pick_mode)
+    return false;
+
+  // Segmentation without a skip segment, like cyclic refresh, has nothing to
+  // copy, so this saves the segment lookups of the whole frame.
+  for (int i = 0; i < MAX_SEGMENTS; ++i) {
+    if (segfeature_active(&cm->seg, i, SEG_LVL_SKIP)) return true;
+  }
+  return false;
+}
+
+// Returns the reference that a superblock in this segment predicts from with
+// a plain copy, or NONE_FRAME when it needs the normal prediction build.
+static MV_REFERENCE_FRAME get_skip_sb_copy_ref(const AV1_COMMON *cm,
+                                               uint8_t segment_id) {
+  const struct segmentation *const seg = &cm->seg;
+  if (!segfeature_active(seg, segment_id, SEG_LVL_SKIP)) return NONE_FRAME;
+
+  // Same reference as av1_nonrd_pick_inter_mode_sb_seg_skip().
+  const MV_REFERENCE_FRAME ref =
+      segfeature_active(seg, segment_id, SEG_LVL_REF_FRAME)
+          ? (MV_REFERENCE_FRAME)get_segdata(seg, segment_id, SEG_LVL_REF_FRAME)
+          : LAST_FRAME;
+  if (ref <= INTRA_FRAME || cm->global_motion[ref].wmtype != IDENTITY)
+    return NONE_FRAME;
+
+  const YV12_BUFFER_CONFIG *const ref_buf = get_ref_frame_yv12_buf(cm, ref);
+  if (!ref_buf || (ref_buf->flags & YV12_FLAG_HIGHBITDEPTH) ||
+      av1_is_scaled(get_ref_scale_factors_const(cm, ref)))
+    return NONE_FRAME;
+  return ref;
+}
+
+// Copies the reference into the superblocks from mi_col_start to mi_col_end
+// of one superblock row, inside the frame area.
+static void copy_sb_span(const AV1_COMMON *cm, MV_REFERENCE_FRAME ref,
+                         int mi_row, int mi_col_start, int mi_col_end) {
+  const YV12_BUFFER_CONFIG *const src = get_ref_frame_yv12_buf(cm, ref);
+  YV12_BUFFER_CONFIG *const dst = &cm->cur_frame->buf;
+  const int x0 = mi_col_start * MI_SIZE;
+  const int x1 = AOMMIN(mi_col_end, cm->mi_params.mi_cols) * MI_SIZE;
+  const int y0 = mi_row * MI_SIZE;
+  const int y1 =
+      AOMMIN(mi_row + cm->seq_params->mib_size, cm->mi_params.mi_rows) *
+      MI_SIZE;
+  aom_yv12_partial_coloc_copy_y(src, dst, x0, x1, y0, y1);
+  if (av1_num_planes(cm) == 1) return;
+
+  const int ss_x = cm->seq_params->subsampling_x;
+  const int ss_y = cm->seq_params->subsampling_y;
+  aom_yv12_partial_coloc_copy_u(src, dst, x0 >> ss_x, x1 >> ss_x, y0 >> ss_y,
+                                y1 >> ss_y);
+  aom_yv12_partial_coloc_copy_v(src, dst, x0 >> ss_x, x1 >> ss_x, y0 >> ss_y,
+                                y1 >> ss_y);
+}
+
+// Fills the skip segment superblocks of a row from their reference before the
+// row is coded. Wide row copies are much faster than copying every 64x64 block
+// plane by plane, so encode_superblock() then skips their prediction.
+static void copy_skip_sbs_of_row(const AV1_COMP *cpi, const TileInfo *tile_info,
+                                 int mi_row) {
+  if (!can_copy_skip_sbs(cpi)) return;
+
+  const AV1_COMMON *const cm = &cpi->common;
+  const int mib_size = cm->seq_params->mib_size;
+  int span_start = -1;
+  MV_REFERENCE_FRAME span_ref = NONE_FRAME;
+
+  for (int mi_col = tile_info->mi_col_start;; mi_col += mib_size) {
+    const int in_tile = mi_col < tile_info->mi_col_end;
+    const MV_REFERENCE_FRAME ref =
+        in_tile
+            ? get_skip_sb_copy_ref(cm, get_sb_segment_id(cpi, mi_row, mi_col))
+            : NONE_FRAME;
+    if (span_start >= 0 && ref != span_ref) {
+      copy_sb_span(cm, span_ref, mi_row, span_start, mi_col);
+      span_start = -1;
+    }
+    if (span_start < 0 && ref != NONE_FRAME) {
+      span_start = mi_col;
+      span_ref = ref;
+    }
+    if (!in_tile) break;
+  }
+}
+
 /*!\brief Encode a superblock row by breaking it into superblocks
  *
  * \ingroup partition_search
@@ -1231,7 +1341,7 @@ static inline void encode_sb_row(AV1_COMP *cpi, ThreadData *td,
 
   // Reset delta for quantizer and loof filters at the beginning of every tile
   if (mi_row == tile_info->mi_row_start || row_mt_enabled) {
-    if (cm->delta_q_info.delta_q_present_flag)
+    if (cpi->cb_delta_rdmult_enabled)
       xd->current_base_qindex = cm->quant_params.base_qindex;
     if (cm->delta_q_info.delta_lf_present_flag) {
       av1_reset_loop_filter_delta(xd, av1_num_planes(cm));
@@ -1239,6 +1349,7 @@ static inline void encode_sb_row(AV1_COMP *cpi, ThreadData *td,
   }
 
   reset_thresh_freq_fact(x);
+  copy_skip_sbs_of_row(cpi, tile_info, mi_row);
 
   // Code each SB in the row
   for (int mi_col = tile_info->mi_col_start, sb_col_in_tile = 0;
@@ -1310,13 +1421,12 @@ static inline void encode_sb_row(AV1_COMP *cpi, ThreadData *td,
     // Get segment id and skip flag
     const struct segmentation *const seg = &cm->seg;
     int seg_skip = 0;
+    x->sb_copied_ref = NONE_FRAME;
     if (seg->enabled) {
-      const uint8_t *const map =
-          seg->update_map ? cpi->enc_seg.map : cm->last_frame_seg_map;
-      const uint8_t segment_id =
-          map ? get_segment_id(&cm->mi_params, map, sb_size, mi_row, mi_col)
-              : 0;
+      const uint8_t segment_id = get_sb_segment_id(cpi, mi_row, mi_col);
       seg_skip = segfeature_active(seg, segment_id, SEG_LVL_SKIP);
+      if (seg_skip && !frame_is_intra_only(cm) && use_nonrd_mode)
+        x->sb_copied_ref = get_skip_sb_copy_ref(cm, segment_id);
     }
 
     produce_gradients_for_sb(cpi, x, sb_size, mi_row, mi_col);
@@ -1799,7 +1909,7 @@ static inline void setup_prune_ref_frame_mask(AV1_COMP *cpi) {
     // Disable all compound references
     cpi->prune_ref_frame_mask = (1 << MODE_CTX_REF_FRAMES) - (1 << REF_FRAMES);
   } else if (!cpi->sf.rt_sf.use_nonrd_pick_mode &&
-             cpi->sf.inter_sf.selective_ref_frame >= 2) {
+             cpi->sf.inter_sf.selective_ref_frame >= 1) {
     AV1_COMMON *const cm = &cpi->common;
     const int cur_frame_display_order_hint =
         cm->current_frame.display_order_hint;
@@ -1870,6 +1980,33 @@ static int allow_deltaq_mode(AV1_COMP *cpi) {
   (void)cpi;
   return 1;
 #endif  // !CONFIG_REALTIME_ONLY
+}
+
+static inline int disable_deltaq_for_intl_arfs(const AV1_COMP *cpi) {
+  if (cpi->oxcf.mode == GOOD && is_stat_consumption_stage_twopass(cpi) &&
+      cpi->oxcf.q_cfg.deltaq_mode == DELTA_Q_OBJECTIVE &&
+      cpi->oxcf.algo_cfg.enable_tpl_model && cpi->oxcf.q_cfg.aq_mode == NO_AQ &&
+      !cpi->common.seg.enabled && !cpi->roi.enabled && !cpi->oxcf.sb_qp_sweep &&
+      !cpi->use_ducky_encode) {
+    return 1;
+  }
+  return 0;
+}
+
+static inline int enable_delta_rdmult(const AV1_COMP *cpi) {
+  if (!disable_deltaq_for_intl_arfs(cpi))
+    return cpi->common.delta_q_info.delta_q_present_flag;
+
+  const GF_GROUP *gf_group = &cpi->ppi->gf_group;
+  return gf_group->update_type[cpi->gf_frame_index] != LF_UPDATE;
+}
+
+static inline int enable_delta_q(const AV1_COMP *cpi) {
+  const GF_GROUP *gf_group = &cpi->ppi->gf_group;
+  if (!disable_deltaq_for_intl_arfs(cpi))
+    return gf_group->update_type[cpi->gf_frame_index] != LF_UPDATE;
+
+  return cpi->common.current_frame.pyramid_level <= 1;
 }
 
 #define FORCE_ZMV_SKIP_128X128_BLK_DIFF 10000
@@ -1954,11 +2091,11 @@ static int aom_get_variance_boost_delta_q_res(int qindex) {
 
 #if !CONFIG_REALTIME_ONLY
 static float get_thresh_based_on_q(int qindex, int speed) {
-  const float min_threshold_arr[2] = { 0.06f, 0.09f };
-  const float max_threshold_arr[2] = { 0.10f, 0.13f };
-
-  const float min_thresh = min_threshold_arr[speed >= 3];
-  const float max_thresh = max_threshold_arr[speed >= 3];
+  const float min_threshold_arr[3] = { 0.084f, 0.087f, 0.126f };
+  const float max_threshold_arr[3] = { 0.140f, 0.150f, 0.182f };
+  const int idx = (speed >= 3) ? 2 : (speed - 1);
+  const float min_thresh = min_threshold_arr[idx];
+  const float max_thresh = max_threshold_arr[idx];
   const float thresh = min_thresh + (max_thresh - min_thresh) *
                                         ((float)MAXQ - (float)qindex) /
                                         (float)(MAXQ - MINQ);
@@ -1998,12 +2135,12 @@ static int get_spatial_mvpred_err(AV1_COMMON *cm, TplParams *const tpl_data,
 
   int mv_err = INT32_MAX;
   const int step = 1 << block_mis_log2;
-  const int mv_pred_pos_in_mis[6][2] = {
-    { -step, 0 },     { 0, -step },     { -step, step },
-    { -step, -step }, { -2 * step, 0 }, { 0, -2 * step },
+  const int mv_pred_pos_in_mis[8][2] = {
+    { -step, 0 },     { 0, -step },     { -step, step },  { -step, -step },
+    { -2 * step, 0 }, { 0, -2 * step }, { -3 * step, 0 }, { 0, -3 * step },
   };
 
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 8; i++) {
     int row_offset = mv_pred_pos_in_mis[i][0];
     int col_offset = mv_pred_pos_in_mis[i][1];
     if (!is_inside_frame_border(mi_row, mi_col, row_offset, col_offset,
@@ -2197,7 +2334,7 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
 
   int hash_table_created = 0;
   if (!is_stat_generation_stage(cpi) && av1_use_hash_me(cpi) &&
-      !cpi->sf.rt_sf.use_nonrd_pick_mode) {
+      (!cpi->sf.rt_sf.use_nonrd_pick_mode || cpi->sf.rt_sf.rt_use_intrabc)) {
     // TODO(any): move this outside of the recoding loop to avoid recalculating
     // the hash table.
     // add to hash table
@@ -2303,10 +2440,8 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
     // is used for ineligible frames. That effectively will turn off row_mt
     // usage. Note objective delta_q and tpl eligible frames are only altref
     // frames currently.
-    const GF_GROUP *gf_group = &cpi->ppi->gf_group;
     if (cm->delta_q_info.delta_q_present_flag) {
-      if (deltaq_mode == DELTA_Q_OBJECTIVE &&
-          gf_group->update_type[cpi->gf_frame_index] == LF_UPDATE)
+      if (deltaq_mode == DELTA_Q_OBJECTIVE && !enable_delta_q(cpi))
         cm->delta_q_info.delta_q_present_flag = 0;
 
       if (deltaq_mode == DELTA_Q_OBJECTIVE &&
@@ -2333,6 +2468,7 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
     cpi->cyclic_refresh->actual_num_seg2_blocks = 0;
   }
   cpi->rc.cnt_zeromv = 0;
+  cpi->cb_delta_rdmult_enabled = enable_delta_rdmult(cpi);
 
   av1_frame_init_quantizer(cpi);
   init_encode_frame_mb_context(cpi);
@@ -2350,6 +2486,7 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
     memcpy(cm->lf.ref_deltas, cm->prev_frame->ref_deltas, REF_FRAMES);
     memcpy(cm->lf.mode_deltas, cm->prev_frame->mode_deltas, MAX_MODE_LF_DELTAS);
   }
+  cm->lf.mode_ref_delta_enabled = oxcf->algo_cfg.mode_ref_delta_enabled;
   memcpy(cm->cur_frame->ref_deltas, cm->lf.ref_deltas, REF_FRAMES);
   memcpy(cm->cur_frame->mode_deltas, cm->lf.mode_deltas, MAX_MODE_LF_DELTAS);
 
@@ -2411,13 +2548,15 @@ static inline void encode_frame_internal(AV1_COMP *cpi) {
   mt_info->pack_bs_mt_enabled = AOMMIN(mt_info->num_mod_workers[MOD_PACK_BS],
                                        cm->tiles.cols * cm->tiles.rows) > 1;
 
-  if (oxcf->row_mt && (mt_info->num_workers > 1)) {
+  if (oxcf->row_mt && (mt_info->num_mod_workers[MOD_ENC] > 1)) {
     mt_info->row_mt_enabled = 1;
     enc_row_mt->sync_read_ptr = av1_row_mt_sync_read;
     enc_row_mt->sync_write_ptr = av1_row_mt_sync_write;
     av1_encode_tiles_row_mt(cpi);
   } else {
-    if (AOMMIN(mt_info->num_workers, cm->tiles.cols * cm->tiles.rows) > 1) {
+    const int num_workers = AOMMIN(mt_info->num_mod_workers[MOD_ENC],
+                                   cm->tiles.cols * cm->tiles.rows);
+    if (num_workers > 1) {
       av1_encode_tiles_mt(cpi);
     } else {
       // Preallocate the pc_tree for realtime coding to reduce the cost of

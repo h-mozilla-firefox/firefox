@@ -3,12 +3,6 @@
 
 "use strict";
 
-add_setup(async function () {
-  await SpecialPowers.pushPrefEnv({
-    set: [["test.wait300msAfterTabSwitch", true]],
-  });
-});
-
 add_task(async function test_events_prevented() {
   await BrowserTestUtils.withNewTab(
     {
@@ -74,7 +68,7 @@ add_task(async function test_events_prevented() {
 
       let wheelEventPromise = helper.waitForContentEventOnce("wheel");
       await SpecialPowers.spawn(browser, [], () => {
-        content.dispatchEvent(new content.WheelEvent("wheel"));
+        content.dispatchEvent(new content.WheelEvent("wheel", { deltaY: 1 }));
       });
       await wheelEventPromise;
 

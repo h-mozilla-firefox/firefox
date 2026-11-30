@@ -31,6 +31,9 @@ function getGleanCount(metricsName, engineId = "default-engine") {
   return metrics[engineId]?.testGetValue()?.count || 0;
 }
 
+const TELEMETRY_TEST_STUB_URL =
+  "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/ml_telemetry_stub.worker.mjs";
+
 /**
  * Check that we record the engine creation and the inference run
  */
@@ -123,6 +126,7 @@ add_task(async function test_default_telemetry() {
     Assert.equal(extra.engine_id, "default-engine");
     Assert.equal(extra.model_id, "Mozilla/test");
     Assert.equal(extra.backend, "test-backend");
+    Assert.equal(extra.host_process, "inference");
   }
 
   Assert.equal(res.output.dtype, "q8", "The config was enriched by RS");
@@ -255,67 +259,6 @@ add_task(async function test_model_download_telemetry_success() {
   // Allow any url
   Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
 
-  // Mocking function used in the workers or child doesn't work.
-  // So we are stubbing the code run by the worker.
-  const workerCode = `
-  // Inject the original worker code
-
-  ${await getMLEngineWorkerCode()}
-
-  // Stub
-  ChromeUtils.defineESModuleGetters(
-  lazy,
-  {
-    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
-
-  },
-  { global: "current" }
-);
-
-  // Change the getBackend to a mocked version that doesn't actually do inference
-  // but does initiate model downloads
-
-  lazy.getBackend = async function (
-    mlEngineWorker,
-    _,
-    {
-      modelHubUrlTemplate,
-      modelHubRootUrl,
-      modelId,
-      modelRevision,
-      modelFile,
-      engineId,
-    } = {}
-  ) {
-    const url = lazy.createFileUrl({
-      model: modelId,
-      revision: modelRevision,
-      file: modelFile,
-      urlTemplate: modelHubUrlTemplate,
-      rootUrl: modelHubRootUrl,
-    });
-
-    const result = await mlEngineWorker.getModelFile({url}).catch(() => {});
-
-    // Download Another file using engineId as revision
-    const url2 = lazy.createFileUrl({
-      model: modelId,
-      revision: engineId,
-      file: modelFile,
-      urlTemplate: modelHubUrlTemplate,
-      rootUrl: modelHubRootUrl,
-    });
-    const result2 = await mlEngineWorker.getModelFile({url: url2}).catch(() => {});
-
-    return {
-      run: () => {},
-    };
-  };
-`;
-
-  const blob = new Blob([workerCode], { type: "application/javascript" });
-  const blobURL = URL.createObjectURL(blob);
-
   let wasmBufferStub = sinon
     .stub(MLEngineParent, "getWasmArrayBuffer")
     .returns(new ArrayBuffer(16));
@@ -323,7 +266,7 @@ add_task(async function test_model_download_telemetry_success() {
   let promiseStub = sinon
     .stub(MLEngineParent, "getWorkerConfig")
     .callsFake(function () {
-      return { url: blobURL, options: { type: "module" } };
+      return { url: TELEMETRY_TEST_STUB_URL, options: { type: "module" } };
     });
 
   await IndexedDBCache.init({ reset: true });
@@ -331,9 +274,9 @@ add_task(async function test_model_download_telemetry_success() {
 
   await createEngine({
     engineId: "main",
-    taskName: "real-wllama-text-generation",
+    taskName: "real-llama-text-generation",
     featureId: "link-preview",
-    backend: "wllama",
+    backend: "llama.cpp",
     modelId: "acme/bert",
     modelHubUrlTemplate: "{model}/resolve/{revision}",
     modelRevision: "v0.1",
@@ -361,6 +304,17 @@ add_task(async function test_model_download_telemetry_success() {
       "end_download_success",
     ]
   );
+
+  let endDownload = observed.at(-1);
+  let fileDurationSum = observed
+    .filter(obj => obj.extra.step === "end_file_download_success")
+    .reduce((sum, obj) => sum + Number(obj.extra.duration), 0);
+  Assert.greaterOrEqual(
+    Number(endDownload.extra.duration),
+    fileDurationSum,
+    "end_download_success reports the total model download time, which spans at least the individual file downloads"
+  );
+
   await EngineProcess.destroyMLEngine();
   await IndexedDBCache.init({ reset: true });
 
@@ -377,67 +331,6 @@ add_task(async function test_model_download_telemetry_fail() {
   // Allow any url
   Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
 
-  // Mocking function used in the workers or child doesn't work.
-  // So we are stubbing the code run by the worker.
-  const workerCode = `
-  // Inject the original worker code
-
-  ${await getMLEngineWorkerCode()}
-
-  // Stub
-  ChromeUtils.defineESModuleGetters(
-  lazy,
-  {
-    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
-
-  },
-  { global: "current" }
-);
-
-  // Change the getBackend to a mocked version that doesn't actually do inference
-  // but does initiate model downloads
-
-  lazy.getBackend = async function (
-    mlEngineWorker,
-    _,
-    {
-      modelHubUrlTemplate,
-      modelHubRootUrl,
-      modelId,
-      modelRevision,
-      modelFile,
-      engineId,
-    } = {}
-  ) {
-    const url = lazy.createFileUrl({
-      model: modelId,
-      revision: modelRevision,
-      file: modelFile,
-      urlTemplate: modelHubUrlTemplate,
-      rootUrl: modelHubRootUrl,
-    });
-
-    const result = await mlEngineWorker.getModelFile({url}).catch(() => {});
-
-    // Download Another file using engineId as revision
-    const url2 = lazy.createFileUrl({
-      model: modelId,
-      revision: engineId,
-      file: modelFile,
-      urlTemplate: modelHubUrlTemplate,
-      rootUrl: modelHubRootUrl,
-    });
-    const result2 = await mlEngineWorker.getModelFile({url: url2}).catch(() => {});
-
-    return {
-      run: () => {},
-    };
-  };
-`;
-
-  const blob = new Blob([workerCode], { type: "application/javascript" });
-  const blobURL = URL.createObjectURL(blob);
-
   let wasmBufferStub = sinon
     .stub(MLEngineParent, "getWasmArrayBuffer")
     .returns(new ArrayBuffer(16));
@@ -445,16 +338,16 @@ add_task(async function test_model_download_telemetry_fail() {
   let promiseStub = sinon
     .stub(MLEngineParent, "getWorkerConfig")
     .callsFake(function () {
-      return { url: blobURL, options: { type: "module" } };
+      return { url: TELEMETRY_TEST_STUB_URL, options: { type: "module" } };
     });
 
   await IndexedDBCache.init({ reset: true });
   await EngineProcess.destroyMLEngine();
   await createEngine({
     engineId: "main",
-    taskName: "real-wllama-text-generation",
+    taskName: "real-llama-text-generation",
     featureId: "link-preview",
-    backend: "wllama",
+    backend: "llama.cpp",
     modelId: "acme-not-found/bert",
     modelHubUrlTemplate: "{model}/resolve/{revision}",
     modelRevision: "v0.1",
@@ -499,67 +392,6 @@ add_task(async function test_model_download_telemetry_mixed() {
   // Allow any url
   Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
 
-  // Mocking function used in the workers or child doesn't work.
-  // So we are stubbing the code run by the worker.
-  const workerCode = `
-  // Inject the original worker code
-
-  ${await getMLEngineWorkerCode()}
-
-  // Stub
-  ChromeUtils.defineESModuleGetters(
-  lazy,
-  {
-    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
-
-  },
-  { global: "current" }
-);
-
-  // Change the getBackend to a mocked version that doesn't actually do inference
-  // but does initiate model downloads
-
-  lazy.getBackend = async function (
-    mlEngineWorker,
-    _,
-    {
-      modelHubUrlTemplate,
-      modelHubRootUrl,
-      modelId,
-      modelRevision,
-      modelFile,
-      engineId,
-    } = {}
-  ) {
-    const url = lazy.createFileUrl({
-      model: modelId,
-      revision: modelRevision,
-      file: modelFile,
-      urlTemplate: modelHubUrlTemplate,
-      rootUrl: modelHubRootUrl,
-    });
-
-    const result = await mlEngineWorker.getModelFile({url}).catch(() => {});
-
-    // Download Another file using engineId as revision
-    const url2 = lazy.createFileUrl({
-      model: modelId,
-      revision: engineId,
-      file: modelFile,
-      urlTemplate: modelHubUrlTemplate,
-      rootUrl: modelHubRootUrl,
-    });
-    const result2 = await mlEngineWorker.getModelFile({url: url2}).catch(() => {});
-
-    return {
-      run: () => {},
-    };
-  };
-`;
-
-  const blob = new Blob([workerCode], { type: "application/javascript" });
-  const blobURL = URL.createObjectURL(blob);
-
   let wasmBufferStub = sinon
     .stub(MLEngineParent, "getWasmArrayBuffer")
     .returns(new ArrayBuffer(16));
@@ -567,14 +399,14 @@ add_task(async function test_model_download_telemetry_mixed() {
   let promiseStub = sinon
     .stub(MLEngineParent, "getWorkerConfig")
     .callsFake(function () {
-      return { url: blobURL, options: { type: "module" } };
+      return { url: TELEMETRY_TEST_STUB_URL, options: { type: "module" } };
     });
 
   await createEngine({
     engineId: "main",
-    taskName: "real-wllama-text-generation",
+    taskName: "real-llama-text-generation",
     featureId: "link-preview",
-    backend: "wllama",
+    backend: "llama.cpp",
     modelId: "acme/bert",
     modelHubUrlTemplate: "{model}/resolve/{revision}",
     modelRevision: "v0.4",
@@ -607,6 +439,61 @@ add_task(async function test_model_download_telemetry_mixed() {
 
   wasmBufferStub.restore();
   promiseStub.restore();
+});
+
+/**
+ * Check that downloads started through the model hub service, which native
+ * callers use, are attributed to the task that asked for them.
+ */
+add_task(async function test_model_hub_service_download_attribution() {
+  Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      [
+        "browser.ml.modelHubRootUrl",
+        "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/data",
+      ],
+      ["browser.ml.modelHubUrlTemplate", "{model}/resolve/{revision}"],
+    ],
+  });
+  await IndexedDBCache.init({ reset: true });
+
+  let initialModelDownloadsCount =
+    Glean.firefoxAiRuntime.modelDownload.testGetValue()?.length || 0;
+
+  let hub = Cc["@mozilla.org/ml-modelhub;1"].getService(Ci.nsIMLModelHub);
+  await new Promise((resolve, reject) => {
+    hub.downloadModel(
+      "main",
+      "speech-recognition",
+      "acme/bert",
+      "v0.1",
+      ["onnx/config.json"],
+      "progress-token",
+      null,
+      {
+        QueryInterface: ChromeUtils.generateQI([
+          "nsIMLModelDownloadCompletionCallback",
+        ]),
+        onSuccess: resolve,
+        onError: reject,
+      }
+    );
+  });
+
+  let observed = Glean.firefoxAiRuntime.modelDownload
+    .testGetValue()
+    .slice(initialModelDownloadsCount);
+
+  Assert.greater(observed.length, 0, "The download was measured");
+  Assert.deepEqual(
+    Array.from(new Set(observed.map(obj => obj.extra.featureId))),
+    ["speech-recognition"],
+    "Every step of the download is attributed to the task that asked for it"
+  );
+
+  await IndexedDBCache.init({ reset: true });
+  await SpecialPowers.popPrefEnv();
 });
 
 function getLastEvent(gleanMetric) {
@@ -785,7 +672,19 @@ add_task(async function test_run_with_generator_telemetry() {
     checkNumber("memory_bytes");
     checkNumber("system_memory_mb");
     checkNumber("character_count");
+    checkNumber("time_to_first_chunk");
     Assert.ok(!extra.token_count, "Token count is not implemented yet.");
+
+    Assert.notEqual(
+      extra.average_chunk_time,
+      null,
+      "average_chunk_time is recorded when more than one chunk streams"
+    );
+    Assert.greaterOrEqual(
+      Number(extra.average_chunk_time),
+      0,
+      "average_chunk_time should be a non-negative number"
+    );
 
     Assert.equal(extra.feature_id, "about-inference");
     Assert.equal(extra.backend, "openai");

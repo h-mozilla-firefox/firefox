@@ -3,9 +3,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "SlicedInputStream.h"
-#include "mozilla/ipc/InputStreamUtils.h"
+
 #include "mozilla/CheckedInt.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/ipc/InputStreamUtils.h"
 #include "nsISeekableStream.h"
 #include "nsStreamUtils.h"
 
@@ -278,11 +279,16 @@ SlicedInputStream::IsNonBlocking(bool* aNonBlocking) {
 
 NS_IMETHODIMP
 SlicedInputStream::GetCloneable(bool* aCloneable) {
+  *aCloneable = false;
+
   NS_ENSURE_STATE(mInputStream);
   NS_ENSURE_STATE(mWeakCloneableInputStream);
 
-  *aCloneable = true;
-  return NS_OK;
+  // Clone() can only do what the wrapped stream can, so don't promise more:
+  // implementing nsICloneableInputStream doesn't mean a stream is currently
+  // cloneable (see nsMultiplexInputStream, which refuses once it has been read
+  // from).
+  return mWeakCloneableInputStream->GetCloneable(aCloneable);
 }
 
 NS_IMETHODIMP

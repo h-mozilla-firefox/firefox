@@ -66,8 +66,8 @@ nsOSHelperAppService::~nsOSHelperAppService() = default;
  */
 // static
 nsresult nsOSHelperAppService::UnescapeCommand(const nsAString& aEscapedCommand,
-                                               const nsAString& aMajorType,
-                                               const nsAString& aMinorType,
+                                               const nsAString& /*aMajorType*/,
+                                               const nsAString& /*aMinorType*/,
                                                nsACString& aUnEscapedCommand) {
   LOG("-- UnescapeCommand");
   LOG("Command to escape: '%s'\n",
@@ -1250,7 +1250,7 @@ already_AddRefed<nsMIMEInfoBase> nsOSHelperAppService::GetFromExtension(
   }
 
   nsAutoCString mimeType(asciiMajorType + "/"_ns + asciiMinorType);
-  RefPtr<nsMIMEInfoUnix> mimeInfo = new nsMIMEInfoUnix(mimeType);
+  RefPtr mimeInfo = MakeRefPtr<nsMIMEInfoUnix>(mimeType);
 
   mimeInfo->AppendExtension(aFileExt);
   rv = LookUpHandlerAndDescription(majorType, minorType, handler,
@@ -1377,7 +1377,7 @@ already_AddRefed<nsMIMEInfoBase> nsOSHelperAppService::GetFromType(
     return nullptr;
   }
 
-  RefPtr<nsMIMEInfoUnix> mimeInfo = new nsMIMEInfoUnix(aMIMEType);
+  RefPtr mimeInfo = MakeRefPtr<nsMIMEInfoUnix>(aMIMEType);
 
   mimeInfo->SetFileExtensions(NS_ConvertUTF16toUTF8(extensions));
   if (!mime_types_description.IsEmpty()) {

@@ -27,6 +27,7 @@
 #include "api/environment/environment.h"
 #include "api/frame_transformer_interface.h"
 #include "api/function_view.h"
+#include "api/rtp_header_extension_id.h"
 #include "api/scoped_refptr.h"
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
@@ -78,9 +79,10 @@ class ChannelSendInterface {
       FunctionView<void(std::unique_ptr<AudioEncoder>*)> modifier) = 0;
   virtual void CallEncoder(FunctionView<void(AudioEncoder*)> modifier) = 0;
 
-  // Use 0 to indicate that the extension should not be registered.
   virtual void SetRTCP_CNAME(absl::string_view c_name) = 0;
-  virtual void SetSendAudioLevelIndicationStatus(bool enable, int id) = 0;
+  // Use RtpHeaderExtensionId::NotSet() to indicate that the extension should be
+  // disabled.
+  virtual void SetSendAudioLevelIndicationStatus(RtpHeaderExtensionId id) = 0;
   virtual void RegisterSenderCongestionControlObjects(
       RtpTransportControllerSendInterface* transport) = 0;
   virtual void ResetSenderCongestionControlObjects() = 0;
@@ -122,6 +124,9 @@ class ChannelSendInterface {
   virtual void RegisterPacketOverhead(int packet_byte_overhead) = 0;
 };
 
+// `rtp_state` is the initial state of the RTP stream, e.g. when a stream with
+// the same SSRC is recreated. `mid`, if not empty, is sent in the MID RTP
+// header extension once that is registered.
 std::unique_ptr<ChannelSendInterface> CreateChannelSend(
     const Environment& env,
     Transport* rtp_transport,
@@ -131,6 +136,8 @@ std::unique_ptr<ChannelSendInterface> CreateChannelSend(
     bool extmap_allow_mixed,
     int rtcp_report_interval_ms,
     uint32_t ssrc,
+    const std::optional<RtpState>& rtp_state,
+    absl::string_view mid,
     scoped_refptr<FrameTransformerInterface> frame_transformer,
     RtpTransportControllerSendInterface* transport_controller);
 

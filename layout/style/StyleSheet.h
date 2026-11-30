@@ -11,9 +11,7 @@
 #include "mozilla/RefPtr.h"
 #include "mozilla/ServoBindingTypes.h"
 #include "mozilla/ServoTypes.h"
-#include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StyleSheetInfo.h"
-#include "mozilla/css/SheetParsingMode.h"
 #include "mozilla/dom/CSSStyleSheetBinding.h"
 #include "mozilla/dom/SRIMetadata.h"
 #include "nsICSSLoaderObserver.h"
@@ -112,8 +110,7 @@ class StyleSheet final : public nsICSSLoaderObserver, public nsWrapperCache {
   using State = StyleSheetState;
 
  public:
-  StyleSheet(css::SheetParsingMode aParsingMode, CORSMode aCORSMode,
-             const dom::SRIMetadata& aIntegrity);
+  StyleSheet(StyleOrigin, CORSMode, const dom::SRIMetadata& aIntegrity);
 
   static already_AddRefed<StyleSheet> Constructor(const dom::GlobalObject&,
                                                   const dom::CSSStyleSheetInit&,
@@ -181,7 +178,6 @@ class StyleSheet final : public nsICSSLoaderObserver, public nsWrapperCache {
 
   void SetOwningNode(nsINode* aOwningNode) { mOwningNode = aOwningNode; }
 
-  css::SheetParsingMode ParsingMode() const { return mParsingMode; }
   dom::CSSStyleSheetParsingMode ParsingModeDOM();
 
   /**
@@ -328,8 +324,12 @@ class StyleSheet final : public nsICSSLoaderObserver, public nsWrapperCache {
   // WebIDL StyleSheet API
   void GetType(nsAString& aType);
   void GetHref(nsAString& aHref, ErrorResult& aRv);
-  // GetOwnerNode is defined above.
-  StyleSheet* GetParentStyleSheet() const { return GetParentSheet(); }
+  already_AddRefed<nsINode> GetOwnerNodeForBindings() const {
+    return do_AddRef(GetOwnerNode());
+  }
+  already_AddRefed<StyleSheet> GetParentStyleSheet() const {
+    return do_AddRef(GetParentSheet());
+  }
   void GetTitle(nsAString& aTitle);
   dom::MediaList* Media();
   bool Disabled() const { return bool(mState & State::Disabled); }
@@ -343,7 +343,7 @@ class StyleSheet final : public nsICSSLoaderObserver, public nsWrapperCache {
   // Can't be inline because we can't include ImportRule here.  And can't be
   // called GetOwnerRule because that would be ambiguous with the ImportRule
   // version.
-  css::Rule* GetDOMOwnerRule() const;
+  already_AddRefed<css::Rule> GetDOMOwnerRule() const;
   dom::CSSRuleList* GetCssRules(nsIPrincipal& aSubjectPrincipal, ErrorResult&);
   uint32_t InsertRule(const nsACString& aRule, uint32_t aIndex,
                       nsIPrincipal& aSubjectPrincipal, ErrorResult& aRv);
@@ -384,16 +384,13 @@ class StyleSheet final : public nsICSSLoaderObserver, public nsWrapperCache {
   // subtree. It can be cheaper than walking the whole list of stylesheets.
   bool IsDirectlyAssociatedTo(dom::DocumentOrShadowRoot&) const;
 
-  // True if any of this sheet's ancestors were created through the
-  // Constructable StyleSheets API
-  bool SelfOrAncestorIsConstructed() const {
-    return OutermostSheet().IsConstructed();
-  }
-
   // Ture if the sheet's constructor document matches the given document
   bool ConstructorDocumentMatches(const dom::Document& aDocument) const {
     return mConstructorDocument == &aDocument;
   }
+
+  // Whether the given doc or shadow root adopts this sheet.
+  bool IsAdoptedBy(const dom::DocumentOrShadowRoot&) const;
 
   // Add a document or shadow root to the list of adopters.
   // Adopters will be notified when styles are changed.
@@ -406,7 +403,7 @@ class StyleSheet final : public nsICSSLoaderObserver, public nsWrapperCache {
   // Remove a document or shadow root from the list of adopters.
   void RemoveAdopter(dom::DocumentOrShadowRoot& aAdopter) {
     // Cannot assert IsConstructed() because this can run after unlink.
-    mAdopters.RemoveElement(&aAdopter);
+    mAdopters.UnorderedRemoveElement(&aAdopter);
   }
 
   const nsTArray<dom::DocumentOrShadowRoot*>& SelfOrAncestorAdopters() const {
@@ -587,34 +584,20 @@ class StyleSheet final : public nsICSSLoaderObserver, public nsWrapperCache {
   RefPtr<URLExtraData> mURLData;
   RefPtr<nsIURI> mOriginalSheetURI;
 
-  // mParsingMode controls access to nonstandard style constructs that
-  // are not safe for use on the public Web but necessary in UA sheets
-  // and/or useful in user sheets.
-  //
-  // FIXME(emilio): Given we store the parsed contents in the Inner, this should
-  // probably also move there.
-  css::SheetParsingMode mParsingMode;
-
   State mState;
-
   Atomic<uint32_t, ReleaseAcquire> mAsyncParseBlockers{0};
+  // Index within mInner->mSheets.
+  uint32_t mInnerSheetIndex = 0;
 
   // Core information we get from parsed sheets, which are shared amongst
-  // StyleSheet clones.
-  //
-  // Always nonnull until LastRelease().
+  // StyleSheet clones. Always nonnull until LastRelease().
   StyleSheetInfo* mInner;
 
   nsTArray<ServoStyleSet*> mStyleSets;
-
   RefPtr<ServoCSSRuleList> mRuleList;
-
   MozPromiseHolder<StyleSheetParsePromise> mParsePromise;
-
   nsTArray<dom::DocumentOrShadowRoot*> mAdopters;
 
-  // Make StyleSheetInfo and subclasses into friends so they can use
-  // ChildSheetListBuilder.
   friend struct StyleSheetInfo;
 };
 

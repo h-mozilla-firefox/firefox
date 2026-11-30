@@ -67,7 +67,7 @@ static Maybe<TimerToStampMutex::AutoLock> GetTimerIdToStartsLock() {
     return Nothing();
   }
   if (!*lock) {
-    *lock = MakeUnique<nsTHashMap<MetricTimerTupleHashKey, TimeStamp>>();
+    *lock = std::make_unique<nsTHashMap<MetricTimerTupleHashKey, TimeStamp>>();
     RefPtr<nsIRunnable> cleanupFn = NS_NewRunnableFunction(__func__, [&] {
       if (AppShutdown::IsInOrBeyond(ShutdownPhase::XPCOMWillShutdown)) {
         auto lock = sTimerIdToStarts.Lock();
@@ -121,7 +121,7 @@ class MetricLabelTimerTupleHashKey : public PLDHashEntryHdr {
   KeyType GetKey() const { return mValue; }
   bool KeyEquals(KeyTypePointer aKey) const {
     return aKey->mMetricId == mValue.mMetricId &&
-           aKey->mTimerId == mValue.mTimerId;
+           aKey->mLabel == mValue.mLabel && aKey->mTimerId == mValue.mTimerId;
   }
 
   static KeyTypePointer KeyToPointer(KeyType aKey) { return &aKey; }
@@ -146,7 +146,8 @@ static Maybe<LabelTimerToStampMutex::AutoLock> GetLabelTimerIdToStartsLock() {
     return Nothing();
   }
   if (!*lock) {
-    *lock = MakeUnique<nsTHashMap<MetricLabelTimerTupleHashKey, TimeStamp>>();
+    *lock =
+        std::make_unique<nsTHashMap<MetricLabelTimerTupleHashKey, TimeStamp>>();
     RefPtr<nsIRunnable> cleanupFn = NS_NewRunnableFunction(__func__, [&] {
       if (AppShutdown::IsInOrBeyond(ShutdownPhase::XPCOMWillShutdown)) {
         auto lock = sLabelTimerIdToStarts.Lock();

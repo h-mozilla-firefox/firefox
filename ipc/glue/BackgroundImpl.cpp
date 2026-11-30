@@ -24,6 +24,7 @@
 #include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/File.h"
+#include "mozilla/dom/ProcessIsolation.h"
 #include "mozilla/dom/WorkerPrivate.h"
 #include "mozilla/dom/WorkerRef.h"
 #include "mozilla/ipc/BackgroundStarterChild.h"
@@ -354,8 +355,8 @@ class ChildImpl final : public BackgroundChildImpl {
       MOZ_ALWAYS_SUCCEEDS(NS_CreateBackgroundTaskQueue(
           "PBackgroundStarter Queue", getter_AddRefs(taskQueue)));
 
-      RefPtr<BackgroundStarterChild> starter =
-          new BackgroundStarterChild(otherProcInfo, taskQueue);
+      RefPtr starter =
+          MakeRefPtr<BackgroundStarterChild>(otherProcInfo, taskQueue);
 
       taskQueue->Dispatch(NS_NewRunnableFunction(
           "PBackgroundStarterChild Init",
@@ -420,7 +421,7 @@ class ChildImpl final : public BackgroundChildImpl {
                                         PR_GetThreadPrivate(mThreadLocalIndex));
 
       if (!threadLocalInfo) {
-        auto newInfo = MakeUnique<ThreadLocalInfo>();
+        auto newInfo = std::make_unique<ThreadLocalInfo>();
 
         if (NS_IsMainThread()) {
           mMainThreadInfo = newInfo.get();
@@ -460,7 +461,7 @@ class ChildImpl final : public BackgroundChildImpl {
         return nullptr;
       }
 
-      RefPtr<ChildImpl> strongActor = new ChildImpl();
+      RefPtr strongActor = MakeRefPtr<ChildImpl>();
       if (!child.Bind(strongActor)) {
         CRASH_IN_CHILD_PROCESS("Failed to bind ChildImpl!");
         return nullptr;
@@ -663,8 +664,46 @@ ThreadsafeContentParentHandle* BackgroundParent::GetContentParentHandle(
 }
 
 // static
+LoadedOriginSet* BackgroundParent::GetLoadedOrigins(
+    PBackgroundParent* aBackgroundActor) {
+  ThreadsafeContentParentHandle* handle =
+      GetContentParentHandle(aBackgroundActor);
+  return handle ? handle->LoadedOrigins() : nullptr;
+}
+
+// static
 uint64_t BackgroundParent::GetChildID(PBackgroundParent* aBackgroundActor) {
   return ParentImpl::GetChildID(aBackgroundActor);
+}
+
+// static
+mozilla::dom::RemoteType BackgroundParent::GetRemoteType(
+    PBackgroundParent* aBackgroundActor) {
+  ThreadsafeContentParentHandle* handle =
+      GetContentParentHandle(aBackgroundActor);
+  return handle ? handle->GetRemoteType()
+                : mozilla::dom::RemoteType::NotRemote();
+}
+
+// static
+bool BackgroundParent::ValidatePrincipal(
+    PBackgroundParent* aBackgroundActor, nsIPrincipal* aPrincipal,
+    const EnumSet<ValidatePrincipalOptions>& aOptions) {
+  RefPtr<ThreadsafeContentParentHandle> handle =
+      GetContentParentHandle(aBackgroundActor);
+  return !handle || handle->ValidatePrincipal(aPrincipal, aOptions);
+}
+
+// static
+bool BackgroundParent::ValidatePrincipalInfo(
+    PBackgroundParent* aBackgroundActor, const PrincipalInfo& aPrincipal,
+    const EnumSet<ValidatePrincipalOptions>& aOptions) {
+  auto result = PrincipalInfoToPrincipal(aPrincipal);
+  if (NS_WARN_IF(result.isErr())) {
+    return false;
+  }
+
+  return ValidatePrincipal(aBackgroundActor, result.inspect(), aOptions);
 }
 
 // static
@@ -704,6 +743,27 @@ void BackgroundChild::CloseForCurrentThread() {
 // static
 void BackgroundChild::InitContentStarter(ContentChild* aContent) {
   ChildImpl::InitContentStarter(aContent);
+}
+
+// static
+bool BackgroundChild::ValidatePrincipal(
+    nsIPrincipal* aPrincipal,
+    const EnumSet<ValidatePrincipalOptions>& aOptions) {
+  RefPtr<LoadedOriginSet> loadedOrigins = CurrentLoadedOriginSet();
+  return !loadedOrigins ||
+         loadedOrigins->ValidatePrincipal(aPrincipal, aOptions);
+}
+
+// static
+bool BackgroundChild::ValidatePrincipalInfo(
+    const PrincipalInfo& aPrincipalInfo,
+    const EnumSet<ValidatePrincipalOptions>& aOptions) {
+  auto result = PrincipalInfoToPrincipal(aPrincipalInfo);
+  if (NS_WARN_IF(result.isErr())) {
+    return false;
+  }
+
+  return ValidatePrincipal(result.inspect(), aOptions);
 }
 
 // -----------------------------------------------------------------------------
@@ -824,7 +884,7 @@ bool ParentImpl::AllocStarter(ContentParent* aContent,
 
   sLiveActorCount++;
 
-  RefPtr<BackgroundStarterParent> actor = new BackgroundStarterParent(
+  RefPtr actor = MakeRefPtr<BackgroundStarterParent>(
       aContent ? aContent->ThreadsafeHandle() : nullptr, aCrossProcess);
 
   if (NS_FAILED(sBackgroundThread->Dispatch(NS_NewRunnableFunction(
@@ -952,7 +1012,7 @@ void ParentImpl::ShutdownBackgroundThread() {
 }
 
 // static
-void ParentImpl::ShutdownTimerCallback(nsITimer* aTimer, void* aClosure) {
+void ParentImpl::ShutdownTimerCallback(nsITimer* /*aTimer*/, void* aClosure) {
   AssertIsInMainProcess();
   AssertIsOnMainThread();
   MOZ_ASSERT(sShutdownHasStarted);
@@ -1038,8 +1098,9 @@ void ParentImpl::ActorDestroy(ActorDestroyReason aWhy) {
 NS_IMPL_ISUPPORTS(ParentImpl::ShutdownObserver, nsIObserver)
 
 NS_IMETHODIMP
-ParentImpl::ShutdownObserver::Observe(nsISupports* aSubject, const char* aTopic,
-                                      const char16_t* aData) {
+ParentImpl::ShutdownObserver::Observe(nsISupports* /*aSubject*/,
+                                      const char* aTopic,
+                                      const char16_t* /*aData*/) {
   AssertIsInMainProcess();
   AssertIsOnMainThread();
   MOZ_ASSERT(!sShutdownHasStarted);
@@ -1106,7 +1167,7 @@ IPCResult BackgroundStarterParent::RecvInitBackground(
   return IPC_OK();
 }
 
-void BackgroundStarterParent::ActorDestroy(ActorDestroyReason aReason) {
+void BackgroundStarterParent::ActorDestroy(ActorDestroyReason /*aReason*/) {
   AssertIsOnBackgroundThread();
 
   if (mLiveActorArray) {
@@ -1186,6 +1247,10 @@ PBackgroundChild* ChildImpl::GetForCurrentThread() {
 
 /* static */
 PBackgroundChild* ChildImpl::GetOrCreateForCurrentThread() {
+  MOZ_ASSERT(!ParentImpl::IsOnBackgroundThread(),
+             "Creating a PBackgroundChild on the PBackground thread makes a "
+             "same-thread connection that "
+             "ParentImpl::ShutdownBackgroundThread waits on forever");
   return sParentAndContentProcessThreadInfo.GetOrCreateForCurrentThread();
 }
 
@@ -1216,7 +1281,7 @@ BackgroundChildImpl::ThreadLocal* ChildImpl::GetThreadLocalForCurrentThread() {
 
   if (!threadLocalInfo->mConsumerThreadLocal) {
     threadLocalInfo->mConsumerThreadLocal =
-        MakeUnique<BackgroundChildImpl::ThreadLocal>();
+        std::make_unique<BackgroundChildImpl::ThreadLocal>();
   }
 
   return threadLocalInfo->mConsumerThreadLocal.get();
@@ -1257,8 +1322,9 @@ void ChildImpl::ActorDestroy(ActorDestroyReason aWhy) {
 NS_IMPL_ISUPPORTS(ChildImpl::ShutdownObserver, nsIObserver)
 
 NS_IMETHODIMP
-ChildImpl::ShutdownObserver::Observe(nsISupports* aSubject, const char* aTopic,
-                                     const char16_t* aData) {
+ChildImpl::ShutdownObserver::Observe(nsISupports* /*aSubject*/,
+                                     const char* aTopic,
+                                     const char16_t* /*aData*/) {
   AssertIsOnMainThread();
   MOZ_ASSERT(!strcmp(aTopic, NS_XPCOM_SHUTDOWN_THREADS_OBSERVER_ID));
 

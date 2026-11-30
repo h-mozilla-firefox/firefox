@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <ctime>
+#include <limits>
 
 #include "BorderConsts.h"
 #include "ImageContainer.h"
@@ -26,6 +27,7 @@
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/SVGImageContext.h"
 #include "mozilla/ScrollContainerFrame.h"
+#include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/css/ImageLoader.h"
 #include "mozilla/dom/DocumentInlines.h"
@@ -94,7 +96,7 @@ struct InlineBackgroundData {
    * This is used when painting backgrounds.
    */
   nsRect GetContinuousRect(nsIFrame* aFrame) {
-    MOZ_ASSERT(static_cast<nsInlineFrame*>(do_QueryFrame(aFrame)));
+    MOZ_ASSERT(aFrame->IsInlineFrameOrSubclass());
 
     SetFrame(aFrame);
 
@@ -486,7 +488,8 @@ static bool GetRadii(nsIFrame* aForFrame, const nsStyleBorder& aBorder,
     haveRoundedCorners = aForFrame->GetBorderRadii(sz, sz, Sides(), aRadii);
   } else {
     haveRoundedCorners = nsIFrame::ComputeBorderRadii(
-        aBorder.mBorderRadius, frameSize, sz, Sides(), aRadii);
+        aBorder.mBorderRadius, aBorder.mCornerShape, frameSize, sz, Sides(),
+        aRadii);
   }
 
   return haveRoundedCorners;
@@ -538,7 +541,7 @@ static nsRect JoinBoxesForBlockAxisSlice(nsIFrame* aFrame,
 enum InlineBoxOrder { eForBorder, eForBackground };
 static nsRect JoinBoxesForSlice(nsIFrame* aFrame, const nsRect& aBorderArea,
                                 InlineBoxOrder aOrder) {
-  if (static_cast<nsInlineFrame*>(do_QueryFrame(aFrame))) {
+  if (aFrame->IsInlineFrameOrSubclass()) {
     return (aOrder == eForBorder
                 ? gInlineBGData->GetBorderContinuousRect(aFrame, aBorderArea)
                 : gInlineBGData->GetContinuousRect(aFrame)) +
@@ -595,6 +598,7 @@ void nsCSSRendering::ComputePixelRadii(const nsRectCornerRadii& aRadii,
     (*oBorderRadii)[corner] =
         LayoutDeviceSize::FromAppUnits(aRadii[corner], aAppUnitsPerPixel)
             .ToUnknownSize();
+    oBorderRadii->mShapeK[corner] = aRadii.mShapeK[corner];
   }
 }
 
@@ -795,7 +799,8 @@ static nsCSSBorderRenderer ConstructBorderRenderer(
 
   return nsCSSBorderRenderer(
       aPresContext, aDrawTarget, dirtyRect, joinedBorderAreaPx, borderStyles,
-      borderWidths, bgRadii, borderColors, !aForFrame->BackfaceIsHidden(),
+      borderWidths, bgRadii, /* aInset = */ Margin(), borderColors,
+      !aForFrame->BackfaceIsHidden(),
       *aNeedsClip ? Some(NSRectToRect(aBorderArea, oneDevPixel)) : Nothing());
 }
 
@@ -981,6 +986,8 @@ nsCSSRendering::CreateBorderRendererForNonThemedOutline(
       Float(width) / oneDevPixel, Float(width) / oneDevPixel,
       Float(width) / oneDevPixel, Float(width) / oneDevPixel);
 
+  Margin outlineInset;
+
   // convert the radii
   nsRectCornerRadii twipsRadii;
 
@@ -996,6 +1003,11 @@ nsCSSRendering::CreateBorderRendererForNonThemedOutline(
                         outlineWidths.right + devPxOffset.Width(),
                         outlineWidths.bottom + devPxOffset.Height(),
                         outlineWidths.left + devPxOffset.Width());
+
+    // Pass down the computed inset for the correct rendering of
+    // corner-shape contoured superellipses.
+    outlineInset = -widths;
+
     nsCSSBorderRenderer::ComputeOuterRadii(innerRadii, widths, &outlineRadii);
   }
 
@@ -1011,9 +1023,10 @@ nsCSSRendering::CreateBorderRendererForNonThemedOutline(
 
   Rect dirtyRect = NSRectToRect(aDirtyRect, oneDevPixel);
 
-  return Some(nsCSSBorderRenderer(
-      aPresContext, aDrawTarget, dirtyRect, oRect, outlineStyles, outlineWidths,
-      outlineRadii, outlineColors, !aForFrame->BackfaceIsHidden(), Nothing()));
+  return Some(nsCSSBorderRenderer(aPresContext, aDrawTarget, dirtyRect, oRect,
+                                  outlineStyles, outlineWidths, outlineRadii,
+                                  outlineInset, outlineColors,
+                                  !aForFrame->BackfaceIsHidden(), Nothing()));
 }
 
 void nsCSSRendering::PaintNonThemedOutline(nsPresContext* aPresContext,
@@ -1061,8 +1074,9 @@ nsCSSBorderRenderer nsCSSRendering::GetBorderRendererForFocus(
   // to a ComputedStyle and can use the same logic that PaintBorder
   // and PaintOutline do.)
   return nsCSSBorderRenderer(pc, aDrawTarget, focusRect, focusRect, focusStyles,
-                             focusWidths, focusRadii, focusColors,
-                             !aForFrame->BackfaceIsHidden(), Nothing());
+                             focusWidths, focusRadii, /* aInset = */ Margin(),
+                             focusColors, !aForFrame->BackfaceIsHidden(),
+                             Nothing());
 }
 
 // Thebes Border Rendering Code End
@@ -1579,7 +1593,7 @@ void nsCSSRendering::PaintBoxShadowOuter(nsPresContext* aPresContext,
 
       RectCornerRadii clipRectRadii;
       if (hasBorderRadius) {
-        Float spreadDistance = Float(shadowSpread / oneDevPixel);
+        Float spreadDistance = Float(shadowSpread) / oneDevPixel;
         Margin borderSizes(spreadDistance, spreadDistance, spreadDistance,
                            spreadDistance);
         nsCSSBorderRenderer::ComputeOuterRadii(borderRadii, borderSizes,
@@ -1843,51 +1857,28 @@ bool nsCSSRendering::CanBuildWebRenderDisplayItemsForStyleImageLayer(
     WebRenderLayerManager* aManager, nsPresContext& aPresCtx, nsIFrame* aFrame,
     const nsStyleBackground* aBackgroundStyle, int32_t aLayer,
     uint32_t aPaintFlags) {
-  if (!aBackgroundStyle) {
-    return false;
-  }
-
-  MOZ_ASSERT(aFrame && aLayer >= 0 &&
+  MOZ_ASSERT(aBackgroundStyle);
+  MOZ_ASSERT(aFrame);
+  MOZ_ASSERT(aLayer >= 0 &&
              (uint32_t)aLayer < aBackgroundStyle->mImage.mLayers.Length());
 
-  // We cannot draw native themed backgrounds
-  StyleAppearance appearance = aFrame->StyleDisplay()->EffectiveAppearance();
-  if (appearance != StyleAppearance::None) {
-    nsITheme* theme = aPresCtx.Theme();
-    if (theme->ThemeSupportsWidget(&aPresCtx, aFrame, appearance)) {
-      return false;
-    }
-  }
-
-  // We only support painting gradients and image for a single style image
-  // layer, and we don't support crop-rects.
   const auto& styleImage =
       aBackgroundStyle->mImage.mLayers[aLayer].mImage.FinalImage();
-  if (styleImage.IsImageRequestType()) {
-    imgRequestProxy* requestProxy = styleImage.GetImageRequest();
-    if (!requestProxy) {
-      return false;
-    }
-
-    uint32_t imageFlags = imgIContainer::FLAG_NONE;
-    if (aPaintFlags & nsCSSRendering::PAINTBG_SYNC_DECODE_IMAGES) {
-      imageFlags |= imgIContainer::FLAG_SYNC_DECODE;
-    }
-
-    nsCOMPtr<imgIContainer> srcImage;
-    requestProxy->GetImage(getter_AddRefs(srcImage));
-    if (!srcImage ||
-        !srcImage->IsImageContainerAvailable(aManager, imageFlags)) {
-      return false;
-    }
-
-    return true;
+  switch (styleImage.tag) {
+    case StyleImage::Tag::ImageSet:
+    case StyleImage::Tag::LightDark:
+      MOZ_FALLTHROUGH_ASSERT("Should've been resolved");
+    case StyleImage::Tag::Url:
+    case StyleImage::Tag::Gradient:
+    case StyleImage::Tag::MozSymbolicIcon:
+    case StyleImage::Tag::Image:
+    case StyleImage::Tag::None:
+    case StyleImage::Tag::CrossFade:
+      return true;
+    case StyleImage::Tag::Element:
+      // Try to not add to this branch.
+      break;
   }
-
-  if (styleImage.IsGradient()) {
-    return true;
-  }
-
   return false;
 }
 
@@ -1983,66 +1974,69 @@ static bool IsSVGStyleGeometryBox(StyleGeometryBox aBox) {
           aBox == StyleGeometryBox::ViewBox);
 }
 
-static bool IsHTMLStyleGeometryBox(StyleGeometryBox aBox) {
-  return (aBox == StyleGeometryBox::ContentBox ||
-          aBox == StyleGeometryBox::PaddingBox ||
-          aBox == StyleGeometryBox::BorderBox ||
-          aBox == StyleGeometryBox::MarginBox);
-}
-
-static StyleGeometryBox ComputeBoxValueForOrigin(nsIFrame* aForFrame,
-                                                 StyleGeometryBox aBox) {
+static StyleGeometryBox ComputeBoxValueForOrigin(
+    nsIFrame* aForFrame, StyleBackgroundOrigin aOrigin) {
   // The mapping for mask-origin is from
   // https://drafts.fxtf.org/css-masking/#the-mask-origin
-  if (!aForFrame->HasAnyStateBits(NS_FRAME_SVG_LAYOUT)) {
-    // For elements with associated CSS layout box, the values fill-box,
-    // stroke-box and view-box compute to the initial value of mask-origin.
-    if (IsSVGStyleGeometryBox(aBox)) {
-      return StyleGeometryBox::BorderBox;
-    }
-  } else {
+  const bool svgLayout = aForFrame->HasAnyStateBits(NS_FRAME_SVG_LAYOUT);
+  switch (aOrigin) {
     // For SVG elements without associated CSS layout box, the values
     // content-box, padding-box, border-box compute to fill-box.
-    if (IsHTMLStyleGeometryBox(aBox)) {
-      return StyleGeometryBox::FillBox;
-    }
+    case StyleBackgroundOrigin::ContentBox:
+      return svgLayout ? StyleGeometryBox::FillBox
+                       : StyleGeometryBox::ContentBox;
+    case StyleBackgroundOrigin::PaddingBox:
+      return svgLayout ? StyleGeometryBox::FillBox
+                       : StyleGeometryBox::PaddingBox;
+    case StyleBackgroundOrigin::BorderBox:
+      return svgLayout ? StyleGeometryBox::FillBox
+                       : StyleGeometryBox::BorderBox;
+    // For elements with associated CSS layout box, the values fill-box,
+    // stroke-box and view-box compute to the initial value of mask-origin.
+    case StyleBackgroundOrigin::FillBox:
+      return svgLayout ? StyleGeometryBox::FillBox
+                       : StyleGeometryBox::BorderBox;
+    case StyleBackgroundOrigin::StrokeBox:
+      return svgLayout ? StyleGeometryBox::StrokeBox
+                       : StyleGeometryBox::BorderBox;
+    case StyleBackgroundOrigin::ViewBox:
+      return svgLayout ? StyleGeometryBox::ViewBox
+                       : StyleGeometryBox::BorderBox;
   }
-
-  return aBox;
+  MOZ_ASSERT_UNREACHABLE("Unknown background-origin value");
+  return StyleGeometryBox::BorderBox;
 }
 
+// Resolves a background-clip/mask-clip value into the geometry box it paints
+// against. The mapping for mask-clip is from
+// https://drafts.fxtf.org/css-masking/#the-mask-clip
 static StyleGeometryBox ComputeBoxValueForClip(const nsIFrame* aForFrame,
-                                               StyleGeometryBox aBox) {
-  // The mapping for mask-clip is from
-  // https://drafts.fxtf.org/css-masking/#the-mask-clip
-  if (aForFrame->HasAnyStateBits(NS_FRAME_SVG_LAYOUT)) {
-    // For SVG elements without associated CSS layout box, the used values for
-    // content-box and padding-box compute to fill-box and for border-box and
-    // margin-box compute to stroke-box.
-    switch (aBox) {
-      case StyleGeometryBox::ContentBox:
-      case StyleGeometryBox::PaddingBox:
-        return StyleGeometryBox::FillBox;
-      case StyleGeometryBox::BorderBox:
-      case StyleGeometryBox::MarginBox:
-        return StyleGeometryBox::StrokeBox;
-      default:
-        return aBox;
-    }
+                                               StyleBackgroundClip aClip) {
+  // For SVG elements without an associated CSS layout box, content-box and
+  // padding-box compute to fill-box and border-box computes to stroke-box.
+  // For elements with an associated CSS layout box, fill-box computes to
+  // content-box and stroke-box and view-box compute to border-box.
+  const bool svg = aForFrame->HasAnyStateBits(NS_FRAME_SVG_LAYOUT);
+  switch (aClip) {
+    case StyleBackgroundClip::ContentBox:
+    case StyleBackgroundClip::FillBox:
+      return svg ? StyleGeometryBox::FillBox : StyleGeometryBox::ContentBox;
+    case StyleBackgroundClip::PaddingBox:
+      return svg ? StyleGeometryBox::FillBox : StyleGeometryBox::PaddingBox;
+    case StyleBackgroundClip::BorderBox:
+    case StyleBackgroundClip::StrokeBox:
+      return svg ? StyleGeometryBox::StrokeBox : StyleGeometryBox::BorderBox;
+    case StyleBackgroundClip::ViewBox:
+      return svg ? StyleGeometryBox::ViewBox : StyleGeometryBox::BorderBox;
+    case StyleBackgroundClip::NoClip:
+      return StyleGeometryBox::NoClip;
+    case StyleBackgroundClip::Text:
+      return StyleGeometryBox::Text;
+    case StyleBackgroundClip::BorderArea:
+      return StyleGeometryBox::BorderArea;
   }
-
-  // For elements with associated CSS layout box, the used values for fill-box
-  // compute to content-box and for stroke-box and view-box compute to
-  // border-box.
-  switch (aBox) {
-    case StyleGeometryBox::FillBox:
-      return StyleGeometryBox::ContentBox;
-    case StyleGeometryBox::StrokeBox:
-    case StyleGeometryBox::ViewBox:
-      return StyleGeometryBox::BorderBox;
-    default:
-      return aBox;
-  }
+  MOZ_ASSERT_UNREACHABLE("Unknown background-clip/mask-clip value");
+  return StyleGeometryBox::BorderBox;
 }
 
 bool nsCSSRendering::ImageLayerClipState::IsValid() const {
@@ -2177,8 +2171,12 @@ void nsCSSRendering::GetImageLayerClip(
   MOZ_ASSERT(layerClip != StyleGeometryBox::MarginBox,
              "StyleGeometryBox::MarginBox rendering is not supported yet.\n");
 
+  // 'border-area' uses the border box (like 'border-box') for the outer clip;
+  // the padding box is then clipped out by the background display item itself
+  // (see PushBorderAreaClipOut / ClipBackgroundToBorderArea).
   if (layerClip != StyleGeometryBox::BorderBox &&
-      layerClip != StyleGeometryBox::Text) {
+      layerClip != StyleGeometryBox::Text &&
+      layerClip != StyleGeometryBox::BorderArea) {
     nsMargin border = aForFrame->GetUsedBorder();
     if (layerClip == StyleGeometryBox::MozAlmostPadding) {
       // Reduce |border| by 1px (device pixels) on all sides, if
@@ -2564,7 +2562,7 @@ ImgDrawResult nsCSSRendering::PaintStyleImageLayerWithSC(
       aParams.frame, aParams.borderArea, skipSides, &aBorder);
 
   ImgDrawResult result = ImgDrawResult::SUCCESS;
-  StyleGeometryBox currentBackgroundClip = StyleGeometryBox::BorderBox;
+  StyleBackgroundClip currentBackgroundClip = StyleBackgroundClip::BorderBox;
   const bool drawAllLayers = (aParams.layer < 0);
   uint32_t count = drawAllLayers
                        ? layers.mImageCount  // iterate all image layers.
@@ -2770,14 +2768,6 @@ nsRect nsCSSRendering::ComputeImageLayerPositioningArea(
     positionArea = nsRect(nsPoint(0, 0), aBorderArea.Size());
   }
 
-  // See the comment of StyleGeometryBox::MarginBox.
-  // Hitting this assertion means we decide to turn on margin-box support for
-  // positioned mask from CSS parser and style system. In this case, you
-  // should *inflate* positionArea by the margin returning from
-  // geometryFrame->GetUsedMargin() in the code chunk bellow.
-  MOZ_ASSERT(aLayer.mOrigin != StyleGeometryBox::MarginBox,
-             "StyleGeometryBox::MarginBox rendering is not supported yet.\n");
-
   // {background|mask} images are tiled over the '{background|mask}-clip' area
   // but the origin of the tiling is based on the '{background|mask}-origin'
   // area.
@@ -2935,6 +2925,32 @@ static nsSize ComputeDrawnSizeForBackground(
   return imageSize;
 }
 
+auto nsCSSRendering::ComputeBackgroundImageInfo(
+    const CSSSizeOrRatio& aIntrinsicSize, const nsSize& aPositionAreaSize,
+    const nsStyleImageLayers::Layer& aLayer) -> BackgroundImageInfo {
+  BackgroundImageInfo result;
+
+  // Scale the image as specified for background-size and background-repeat.
+  // Also as required for proper background positioning when background-position
+  // is defined with percentages.
+  result.mSize = ComputeDrawnSizeForBackground(
+      aIntrinsicSize, aPositionAreaSize, aLayer.mSize, aLayer.mRepeat.mXRepeat,
+      aLayer.mRepeat.mYRepeat);
+
+  if (result.mSize.IsEmpty()) {
+    return result;
+  }
+
+  // Compute the anchor point, relative to the positioning area's top left
+  // (which is where the top-left of aForFrame's border-box will be rendered).
+  // Also compute the position of the background now that the background's size
+  // is determined.
+  nsImageRenderer::ComputeObjectAnchorPoint(aLayer.mPosition, aPositionAreaSize,
+                                            result.mSize, &result.mTopLeft,
+                                            &result.mAnchor);
+  return result;
+}
+
 /* ComputeSpacedRepeatSize
  * aImageDimension: the image width/height
  * aAvailableSpace: the background positioning area width/height
@@ -3048,7 +3064,11 @@ nsBackgroundLayerState nsCSSRendering::PrepareImageLayer(
   }
 
   nsBackgroundLayerState state(aForFrame, &aLayer.mImage, irFlags);
-  if (!state.mImageRenderer.PrepareImage()) {
+  if (!state.mImageRenderer.PrepareImage(Some(nsImageRenderer::PositionParams{
+          aLayer,
+          aBorderArea,
+          aBGClipRect,
+      }))) {
     // There's no image or it's not ready to be painted.
     if (aOutIsTransformedFixed &&
         StyleImageLayerAttachment::Fixed == aLayer.mAttachment) {
@@ -3076,7 +3096,7 @@ nsBackgroundLayerState nsCSSRendering::PrepareImageLayer(
   bool transformedFixed = false;
   // Compute background origin area relative to aBorderArea now as we may need
   // it to compute the effective image size for a CSS gradient.
-  nsRect positionArea = ComputeImageLayerPositioningArea(
+  const auto positionArea = ComputeImageLayerPositioningArea(
       aPresContext, aForFrame, aBorderArea, aLayer, &attachedToFrame,
       &transformedFixed);
   if (aOutIsTransformedFixed) {
@@ -3092,41 +3112,27 @@ nsBackgroundLayerState nsCSSRendering::PrepareImageLayer(
     bgClipRect = positionArea + aBorderArea.TopLeft();
   }
 
-  StyleImageLayerRepeat repeatX = aLayer.mRepeat.mXRepeat;
-  StyleImageLayerRepeat repeatY = aLayer.mRepeat.mYRepeat;
+  auto repeatX = aLayer.mRepeat.mXRepeat;
+  auto repeatY = aLayer.mRepeat.mYRepeat;
 
-  // Scale the image as specified for background-size and background-repeat.
-  // Also as required for proper background positioning when background-position
-  // is defined with percentages.
-  CSSSizeOrRatio intrinsicSize = state.mImageRenderer.ComputeIntrinsicSize();
-  nsSize bgPositionSize = positionArea.Size();
-  nsSize imageSize = ComputeDrawnSizeForBackground(
-      intrinsicSize, bgPositionSize, aLayer.mSize, repeatX, repeatY);
-
-  if (imageSize.width <= 0 || imageSize.height <= 0) {
+  const auto intrinsicSize = state.mImageRenderer.ComputeIntrinsicSize();
+  const auto bgPositionSize = positionArea.Size();
+  auto imageInfo =
+      ComputeBackgroundImageInfo(intrinsicSize, bgPositionSize, aLayer);
+  if (imageInfo.IsEmpty()) {
     return state;
   }
 
-  state.mImageRenderer.SetPreferredSize(intrinsicSize, imageSize);
+  state.mAnchor = imageInfo.mAnchor;
+  state.mImageRenderer.SetPreferredSize(intrinsicSize, imageInfo.mSize);
 
-  // Compute the anchor point.
-  //
-  // relative to aBorderArea.TopLeft() (which is where the top-left
-  // of aForFrame's border-box will be rendered)
-  nsPoint imageTopLeft;
-
-  // Compute the position of the background now that the background's size is
-  // determined.
-  nsImageRenderer::ComputeObjectAnchorPoint(aLayer.mPosition, bgPositionSize,
-                                            imageSize, &imageTopLeft,
-                                            &state.mAnchor);
-  state.mRepeatSize = imageSize;
+  state.mRepeatSize = imageInfo.mSize;
   if (repeatX == StyleImageLayerRepeat::Space) {
     bool isRepeat;
     state.mRepeatSize.width = ComputeSpacedRepeatSize(
-        imageSize.width, bgPositionSize.width, isRepeat);
+        imageInfo.mSize.width, bgPositionSize.width, isRepeat);
     if (isRepeat) {
-      imageTopLeft.x = 0;
+      imageInfo.mTopLeft.x = 0;
       state.mAnchor.x = 0;
     } else {
       repeatX = StyleImageLayerRepeat::NoRepeat;
@@ -3136,18 +3142,19 @@ nsBackgroundLayerState nsCSSRendering::PrepareImageLayer(
   if (repeatY == StyleImageLayerRepeat::Space) {
     bool isRepeat;
     state.mRepeatSize.height = ComputeSpacedRepeatSize(
-        imageSize.height, bgPositionSize.height, isRepeat);
+        imageInfo.mSize.height, bgPositionSize.height, isRepeat);
     if (isRepeat) {
-      imageTopLeft.y = 0;
+      imageInfo.mTopLeft.y = 0;
       state.mAnchor.y = 0;
     } else {
       repeatY = StyleImageLayerRepeat::NoRepeat;
     }
   }
 
-  imageTopLeft += positionArea.TopLeft();
+  imageInfo.mTopLeft += positionArea.TopLeft();
   state.mAnchor += positionArea.TopLeft();
-  state.mDestArea = nsRect(imageTopLeft + aBorderArea.TopLeft(), imageSize);
+  state.mDestArea =
+      nsRect(imageInfo.mTopLeft + aBorderArea.TopLeft(), imageInfo.mSize);
   state.mFillArea = state.mDestArea;
 
   ExtendMode repeatMode = ExtendMode::CLAMP;
@@ -3904,8 +3911,7 @@ static sk_sp<const SkTextBlob> CreateTextBlob(
       // if it's detailed, potentially add multiple into run.glyphs
       uint32_t count = aCompressedGlyph[currIndex].GetGlyphCount();
       if (count > 0) {
-        gfxTextRun::DetailedGlyph* detailGlyph =
-            aTextRun->GetDetailedGlyphs(currIndex);
+        const auto* detailGlyph = aTextRun->GetDetailedGlyphs(currIndex, count);
         for (uint32_t d = isRTL ? count - 1 : 0; count; count--, d += step) {
           MOZ_ASSERT(i < len, "glyph count error!");
           AddDetailedGlyph(run, detailGlyph[d], i, aAppUnitsPerDevPixel,
@@ -3938,22 +3944,39 @@ static sk_sp<const SkTextBlob> CreateTextBlob(
 static void GetTextIntercepts(const sk_sp<const SkTextBlob>& aBlob,
                               const SkScalar aBounds[],
                               nsTArray<SkScalar>& aIntercepts) {
+  uint32_t numGlyphs = 0;
+  SkTextBlob::Iter::Run run;
+  for (SkTextBlob::Iter iter(*aBlob); iter.next(&run);) {
+    numGlyphs += run.fGlyphCount;
+    if (numGlyphs >= std::numeric_limits<uint32_t>::max() / 2) {
+      // Bail out if there are potentially too many intercepts; skia returns a
+      // maximum of two per glyph.
+      return;
+    }
+  }
+  if (!numGlyphs) {
+    return;
+  }
+
+  const auto oldLength = aIntercepts.Length();
+  auto* newElements = aIntercepts.AppendElements(numGlyphs * 2, fallible);
+  if (!newElements) {
+    return;
+  }
+
   // It's possible that we'll encounter a Windows exception deep inside
   // Skia's DirectWrite code while trying to get the intercepts. To avoid
   // crashing in this case, catch any such exception here and discard the
   // newly-added (and incompletely filled in) elements.
-  int count = 0;
   MOZ_SEH_TRY {
-    // https://skia.org/user/api/SkTextBlob_Reference#Text_Blob_Text_Intercepts
-    count = aBlob->getIntercepts(aBounds, nullptr);
-    if (count < 2) {
-      return;
-    }
-    aBlob->getIntercepts(aBounds, aIntercepts.AppendElements(count));
+    int count = aBlob->getIntercepts(aBounds, newElements);
+    MOZ_DIAGNOSTIC_ASSERT(uint32_t(count) <= numGlyphs * 2,
+                          "skia returned > 2 intercepts per glyph?");
+    aIntercepts.TruncateLength(oldLength + count);
   }
   MOZ_SEH_EXCEPT(EXCEPTION_EXECUTE_HANDLER) {
     gfxCriticalNote << "Exception occurred getting text intercepts";
-    aIntercepts.TruncateLength(aIntercepts.Length() - count);
+    aIntercepts.TruncateLength(oldLength);
   }
 }
 
@@ -4044,7 +4067,20 @@ void nsCSSRendering::PaintDecorationLine(
   NS_ASSERTION(aParams.style != StyleTextDecorationStyle::None,
                "aStyle is none");
 
-  Rect rect = ToRect(GetTextDecorationRectInternal(aParams.pt, aParams));
+  mozilla::layout::TextDrawTarget* textDrawer = nullptr;
+  if (aDrawTarget.GetBackendType() == BackendType::WEBRENDER_TEXT) {
+    textDrawer = static_cast<mozilla::layout::TextDrawTarget*>(&aDrawTarget);
+  }
+
+  // Under layout.disable-pixel-alignment, the WebRender text path device-snaps
+  // the decoration at frame time, so leave the geometry unsnapped here. Without
+  // that path (software / non-WebRender-text drawing such as drawSnapshot)
+  // there is no later snap, so pre-snap the geometry as usual (bug 2004666).
+  const bool snapToPixels =
+      !StaticPrefs::layout_disable_pixel_alignment() || !textDrawer;
+
+  Rect rect =
+      ToRect(GetTextDecorationRectInternal(aParams.pt, aParams, snapToPixels));
   if (rect.IsEmpty() || !rect.Intersects(aParams.dirtyRect)) {
     return;
   }
@@ -4455,7 +4491,9 @@ Rect nsCSSRendering::DecorationLineToPath(
 
   Rect path;  // To benefit from RVO, we return this from all return points
 
-  Rect rect = ToRect(GetTextDecorationRectInternal(aParams.pt, aParams));
+  Rect rect =
+      ToRect(GetTextDecorationRectInternal(aParams.pt, aParams,
+                                           /* aSnapToDevicePixels */ true));
   if (rect.IsEmpty() || !rect.Intersects(aParams.dirtyRect)) {
     return path;
   }
@@ -4493,7 +4531,8 @@ nsRect nsCSSRendering::GetTextDecorationRect(
   NS_ASSERTION(aParams.style != StyleTextDecorationStyle::None,
                "aStyle is none");
 
-  gfxRect rect = GetTextDecorationRectInternal(Point(0, 0), aParams);
+  gfxRect rect = GetTextDecorationRectInternal(Point(0, 0), aParams,
+                                               /* aSnapToDevicePixels */ true);
   // The rect values are already rounded to nearest device pixels.
   nsRect r;
   r.x = aPresContext->GfxUnitsToAppUnits(rect.X());
@@ -4504,7 +4543,8 @@ nsRect nsCSSRendering::GetTextDecorationRect(
 }
 
 gfxRect nsCSSRendering::GetTextDecorationRectInternal(
-    const Point& aPt, const DecorationRectParams& aParams) {
+    const Point& aPt, const DecorationRectParams& aParams,
+    bool aSnapToDevicePixels) {
   NS_ASSERTION(aParams.style <= StyleTextDecorationStyle::Wavy,
                "Invalid aStyle value");
 
@@ -4521,8 +4561,20 @@ gfxRect nsCSSRendering::GetTextDecorationRectInternal(
   // they will actually become top and bottom of the rendered line.
   // Similarly, aLineSize.width and .height are actually length and thickness
   // of the line, which runs horizontally or vertically according to aVertical.
-  const gfxFloat left = floor(iCoord + 0.5),
-                 right = floor(iCoord + aParams.lineSize.width + 0.5);
+  // With pixel alignment disabled, don't pre-snap the decoration's inline
+  // position when it will be device-snapped downstream by WebRender's
+  // frame-time pass (`aSnapToDevicePixels == false`): leaving it fractional
+  // lets that pass snap it against the live (post-sticky/scroll-normalization)
+  // transform. Pre-snapping here bakes in an integer local position that maps
+  // to a different world position as the spatial tree flips between paints, so
+  // the frame-time snap rounds it inconsistently and the line jitters
+  // (bug 2004666). When there is no such pass (software / non-WebRender-text
+  // drawing, e.g. drawSnapshot), the caller asks us to pre-snap as before.
+  const bool snapToPixels = aSnapToDevicePixels;
+  const gfxFloat left = snapToPixels ? floor(iCoord + 0.5) : iCoord,
+                 right = snapToPixels
+                             ? floor(iCoord + aParams.lineSize.width + 0.5)
+                             : iCoord + aParams.lineSize.width;
 
   // We compute |r| as if for a horizontal text run, and then swap vertical
   // and horizontal coordinates at the end if vertical was requested.
@@ -4590,7 +4642,8 @@ gfxRect nsCSSRendering::GetTextDecorationRectInternal(
     }
   }
 
-  gfxFloat baseline = floor(bCoord + aParams.ascent + 0.5);
+  gfxFloat baseline = snapToPixels ? floor(bCoord + aParams.ascent + 0.5)
+                                   : bCoord + aParams.ascent;
 
   // Calculate adjusted offset based on writing-mode/orientation and thickness
   // of decoration line. The input value aParams.offset is the nominal position

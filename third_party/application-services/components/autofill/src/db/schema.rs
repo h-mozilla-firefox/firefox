@@ -47,6 +47,7 @@ pub const CREDIT_CARD_COMMON_COLS: &str = "
     cc_name,
     cc_number_enc,
     cc_number_last_4,
+    cc_cvv_enc,
     cc_exp_month,
     cc_exp_year,
     cc_type,
@@ -60,9 +61,42 @@ pub const CREDIT_CARD_COMMON_VALS: &str = "
     :cc_name,
     :cc_number_enc,
     :cc_number_last_4,
+    :cc_cvv_enc,
     :cc_exp_month,
     :cc_exp_year,
     :cc_type,
+    :time_created,
+    :time_last_used,
+    :time_last_modified,
+    :times_used";
+
+pub const PASSPORT_COMMON_COLS: &str = "
+    guid,
+    name,
+    country,
+    passport_number,
+    issue_date_month,
+    issue_date_day,
+    issue_date_year,
+    expiry_date_month,
+    expiry_date_day,
+    expiry_date_year,
+    time_created,
+    time_last_used,
+    time_last_modified,
+    times_used";
+
+pub const PASSPORT_COMMON_VALS: &str = "
+    :guid,
+    :name,
+    :country,
+    :passport_number,
+    :issue_date_month,
+    :issue_date_day,
+    :issue_date_year,
+    :expiry_date_month,
+    :expiry_date_day,
+    :expiry_date_year,
     :time_created,
     :time_last_used,
     :time_last_modified,
@@ -76,16 +110,15 @@ pub struct AutofillConnectionInitializer;
 
 impl ConnectionInitializer for AutofillConnectionInitializer {
     const NAME: &'static str = "autofill db";
-    const END_VERSION: u32 = 4;
+    const END_VERSION: u32 = 6;
 
     fn prepare(&self, conn: &Connection, _db_empty: bool) -> Result<()> {
         define_functions(conn)?;
 
+        // Set up default SQLite pragmas to truncate the -wal file.
+        sql_support::setup_sqlite_defaults(conn)?;
+
         let initial_pragmas = "
-            -- use in-memory storage
-            PRAGMA temp_store = 2;
-            -- use write-ahead logging
-            PRAGMA journal_mode = WAL;
             -- autofill does not use foreign keys at present but this is probably a good pragma to set
             PRAGMA foreign_keys = ON;
         ";
@@ -107,6 +140,8 @@ impl ConnectionInitializer for AutofillConnectionInitializer {
             1 => upgrade_from_v1(db),
             2 => upgrade_from_v2(db),
             3 => upgrade_from_v3(db),
+            4 => upgrade_from_v4(db),
+            5 => upgrade_from_v5(db),
             _ => Err(Error::IncompatibleVersion(version)),
         }
     }
@@ -238,6 +273,25 @@ fn upgrade_from_v3(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn upgrade_from_v4(db: &Connection) -> Result<()> {
+    // v4 -> v5 only adds new tables (the passports_* tables), so we can just
+    // re-run the shared schema, which uses `CREATE TABLE IF NOT EXISTS`. This
+    // is the approach used by most other components and avoids duplicating the
+    // table definitions in a separate migration file.
+    db.execute_batch(CREATE_SHARED_SCHEMA_SQL)?;
+    Ok(())
+}
+
+fn upgrade_from_v5(db: &Connection) -> Result<()> {
+    // v5 -> v6 adds the encrypted CVV column. Existing rows keep an empty
+    // value, meaning no CVV is stored.
+    db.execute_batch(
+        "ALTER TABLE credit_cards_data ADD COLUMN cc_cvv_enc TEXT NOT NULL DEFAULT ''
+            CHECK(length(cc_cvv_enc) > 20 OR cc_cvv_enc == '');",
+    )?;
+    Ok(())
+}
+
 pub fn create_empty_sync_temp_tables(db: &Connection) -> Result<()> {
     debug!("Initializing sync temp tables");
     db.execute_batch(CREATE_SYNC_TEMP_TABLES_SQL)?;
@@ -250,6 +304,7 @@ mod tests {
     use crate::db::addresses::get_address;
     use crate::db::credit_cards::get_credit_card;
     use crate::db::test::new_mem_db;
+    use crate::db::AutofillDb;
     use sql_support::open_database::test_utils::MigratedDatabaseFile;
     use sync_guid::Guid;
     use types::Timestamp;
@@ -258,6 +313,33 @@ mod tests {
     const CREATE_V1_DB: &str = include_str!("../../sql/tests/create_v1_db.sql");
     const CREATE_V2_DB: &str = include_str!("../../sql/tests/create_v2_db.sql");
     const CREATE_V3_DB: &str = include_str!("../../sql/tests/create_v3_db.sql");
+    const CREATE_V4_DB: &str = include_str!("../../sql/tests/create_v4_db.sql");
+
+    #[test]
+    fn test_wal_size_is_bounded() {
+        // A memory database has no -wal file, so open a real one.
+        let db_file = MigratedDatabaseFile::new(AutofillConnectionInitializer, "");
+        let db = AutofillDb::new(&db_file.path, crate::db::test::test_encdec())
+            .expect("should open the database");
+
+        let journal_mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+
+        let autocheckpoint: i64 = db
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .unwrap();
+        assert!(autocheckpoint > 0, "auto-checkpointing is disabled");
+
+        let journal_size_limit: i64 = db
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            journal_size_limit > 0,
+            "journal_size_limit is {journal_size_limit}, so the -wal file is never truncated"
+        );
+    }
 
     #[test]
     fn test_create_schema_twice() {
@@ -283,6 +365,8 @@ mod tests {
         assert_eq!(cc.guid, "A");
         assert_eq!(cc.cc_name, "Jane Doe");
         assert_eq!(cc.cc_number_enc, "012345678901234567890");
+        // The v6 upgrade adds the CVV column; pre-existing rows have none.
+        assert_eq!(cc.cc_cvv_enc, "");
         assert_eq!(cc.cc_number_last_4, "1234");
         assert_eq!(cc.cc_exp_month, 1);
         assert_eq!(cc.cc_exp_year, 2020);
@@ -407,5 +491,21 @@ mod tests {
         address = get_address(&db, &Guid::new("B")).unwrap();
         assert_eq!(address.guid, "B");
         assert_eq!(address.address_level1, "ON");
+    }
+
+    #[test]
+    fn test_upgrade_version_4() {
+        let db_file = MigratedDatabaseFile::new(AutofillConnectionInitializer, CREATE_V4_DB);
+        let db = db_file.open();
+
+        // passports_data must not exist yet at v4.
+        db.execute_batch("SELECT guid FROM passports_data")
+            .expect_err("passports_data should not exist at v4");
+
+        db_file.upgrade_to(5);
+
+        // After upgrading to v5 the table exists.
+        db.execute_batch("SELECT guid FROM passports_data")
+            .expect("passports_data should exist at v5");
     }
 }

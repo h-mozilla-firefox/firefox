@@ -4,6 +4,8 @@
 
 #include "XMLHttpRequestWorker.h"
 
+#include <memory>
+
 #include "GeckoProfiler.h"
 #include "XMLHttpRequestMainThread.h"
 #include "XMLHttpRequestUpload.h"
@@ -456,7 +458,7 @@ class EventRunnable final : public MainThreadProxyRunnable {
         mReadyState(0),
         mUploadEvent(aUploadEvent),
         mProgressEvent(false),
-        mLengthComputable(0),
+        mLengthComputable(false),
         mStatusResult(NS_OK),
         mErrorDetail(NS_OK),
         mScopeObj(RootingCx(), aScopeObj) {}
@@ -678,8 +680,13 @@ class OpenRunnable final : public WorkerThreadProxySyncRunnable {
 
     MainThreadRunInternal(aRv);
 
-    // Restore the previous activated WorkerRef for send.
-    mProxy->mWorkerRef = std::move(oldWorker);
+    // Restore the previous activated WorkerRef for send, unless Init() failed
+    // or an event listener tore down the proxy.
+    if (mProxy->mXHR) {
+      mProxy->mWorkerRef = std::move(oldWorker);
+    } else {
+      mProxy->mWorkerRef = nullptr;
+    }
   }
 
   void MainThreadRunInternal(ErrorResult& aRv);
@@ -765,6 +772,8 @@ bool Proxy::Init(WorkerPrivate* aWorkerPrivate) {
 
   mXHR->SetParameters(mMozAnon, mMozSystem);
   mXHR->SetClientInfoAndController(mClientInfo, mController);
+  mXHR->SetAssociatedBrowsingContextID(
+      aWorkerPrivate->AssociatedBrowsingContextID());
 
   ErrorResult rv;
   mXHRUpload = mXHR->GetUpload(rv);
@@ -792,8 +801,9 @@ void Proxy::Teardown() {
     // floor.
     AddRemoveEventListeners(false, false);
 
+    RefPtr<XMLHttpRequestMainThread> xhr = mXHR;
     ErrorResult rv;
-    mXHR->Abort(rv);
+    xhr->Abort(rv);
     if (NS_WARN_IF(rv.Failed())) {
       rv.SuppressException();
     }
@@ -1087,8 +1097,7 @@ bool EventRunnable::WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) {
     }
   }
 
-  UniquePtr<XMLHttpRequestWorker::StateData> state(
-      new XMLHttpRequestWorker::StateData());
+  auto state = std::make_unique<XMLHttpRequestWorker::StateData>();
 
   state->mStatusResult = mStatusResult;
   state->mStatus = mStatus;
@@ -1196,7 +1205,13 @@ void AbortRunnable::RunOnMainThread(ErrorResult& aRv) {
   // execution completes.
   mProxy->mWorkerRef = mWorkerRef;
 
-  mProxy->mXHR->Abort(aRv);
+  RefPtr<XMLHttpRequestMainThread> xhr = mProxy->mXHR;
+  xhr->Abort(aRv);
+
+  // An event listener may have spun the event loop and torn down the proxy.
+  if (!mProxy->mXHR) {
+    return;
+  }
 
   // Restore the activated WorkerRef to mProxy for the previous Send().
   mProxy->mWorkerRef = std::move(oldWorker);
@@ -1211,33 +1226,36 @@ void OpenRunnable::MainThreadRunInternal(ErrorResult& aRv) {
     return;
   }
 
+  // Open() fires events; keep the XHR alive if a listener tears down the proxy.
+  RefPtr<XMLHttpRequestMainThread> xhr = mProxy->mXHR;
+
   if (mBackgroundRequest) {
-    mProxy->mXHR->SetMozBackgroundRequestExternal(mBackgroundRequest, aRv);
+    xhr->SetMozBackgroundRequestExternal(mBackgroundRequest, aRv);
     if (aRv.Failed()) {
       return;
     }
   }
 
   if (mOriginStack) {
-    mProxy->mXHR->SetOriginStack(std::move(mOriginStack));
+    xhr->SetOriginStack(std::move(mOriginStack));
   }
 
   if (mWithCredentials) {
-    mProxy->mXHR->SetWithCredentials(mWithCredentials, aRv);
+    xhr->SetWithCredentials(mWithCredentials, aRv);
     if (NS_WARN_IF(aRv.Failed())) {
       return;
     }
   }
 
   if (mTimeout) {
-    mProxy->mXHR->SetTimeout(mTimeout, aRv);
+    xhr->SetTimeout(mTimeout, aRv);
     if (NS_WARN_IF(aRv.Failed())) {
       return;
     }
   }
 
   if (!mMimeTypeOverride.IsVoid()) {
-    mProxy->mXHR->OverrideMimeType(mMimeTypeOverride, aRv);
+    xhr->OverrideMimeType(mMimeTypeOverride, aRv);
     if (NS_WARN_IF(aRv.Failed())) {
       return;
     }
@@ -1246,9 +1264,9 @@ void OpenRunnable::MainThreadRunInternal(ErrorResult& aRv) {
   MOZ_ASSERT(!mProxy->mInOpen);
   mProxy->mInOpen = true;
 
-  mProxy->mXHR->Open(
-      mMethod, mURL, true, mUser.WasPassed() ? mUser.Value() : VoidCString(),
-      mPassword.WasPassed() ? mPassword.Value() : VoidCString(), aRv);
+  xhr->Open(mMethod, mURL, true,
+            mUser.WasPassed() ? mUser.Value() : VoidCString(),
+            mPassword.WasPassed() ? mPassword.Value() : VoidCString(), aRv);
 
   MOZ_ASSERT(mProxy->mInOpen);
   mProxy->mInOpen = false;
@@ -1257,16 +1275,24 @@ void OpenRunnable::MainThreadRunInternal(ErrorResult& aRv) {
     return;
   }
 
-  if (mSource) {
-    mProxy->mXHR->SetSource(std::move(mSource));
+  if (!mProxy->mXHR) {
+    aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    return;
   }
 
-  mProxy->mXHR->SetResponseType(mResponseType, aRv);
+  if (mSource) {
+    xhr->SetSource(std::move(mSource));
+  }
+
+  xhr->SetResponseType(mResponseType, aRv);
 }
 
 void SendRunnable::RunOnMainThread(ErrorResult& aRv) {
+  // Send() fires events; keep the XHR alive if a listener tears down the proxy.
+  RefPtr<XMLHttpRequestMainThread> xhr = mProxy->mXHR;
+
   // Before we change any state let's check if we can send.
-  if (!mProxy->mXHR->CanSend(aRv)) {
+  if (!xhr->CanSend(aRv)) {
     return;
   }
 
@@ -1307,7 +1333,6 @@ void SendRunnable::RunOnMainThread(ErrorResult& aRv) {
   mProxy->mWorkerRef = mWorkerRef;
 
   MOZ_ASSERT(!mProxy->mSyncLoopTarget);
-  mProxy->mSyncLoopTarget.swap(mSyncXHRSyncLoopTarget);
 
   if (mHasUploadListeners) {
     // Send() can be called more than once before failure,
@@ -1320,23 +1345,30 @@ void SendRunnable::RunOnMainThread(ErrorResult& aRv) {
 
   mProxy->mInnerChannelId++;
 
-  mProxy->mXHR->Send(payload, aRv);
+  xhr->Send(payload, aRv);
 
-  if (!aRv.Failed()) {
-    mProxy->mOutstandingSendCount++;
-
-    if (!mHasUploadListeners) {
-      // Send() can be called more than once before failure,
-      // so don't attach the upload listeners more than once.
-      if (!mProxy->mUploadEventListenersAttached &&
-          !mProxy->AddRemoveEventListeners(true, true)) {
-        MOZ_ASSERT(false, "This should never fail!");
-      }
-    }
-  } else {
+  if (aRv.Failed() || !mProxy->mXHR) {
     // In case of failure we just break the sync loop
     mProxy->mSyncLoopTarget = nullptr;
     mSyncXHRSyncLoopTarget = nullptr;
+    if (!aRv.Failed()) {
+      aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
+    }
+    return;
+  }
+
+  // Events fired during Send() go to mSyncEventResponseTarget, so only hand
+  // the sync loop to the proxy once we know it survived.
+  mProxy->mSyncLoopTarget.swap(mSyncXHRSyncLoopTarget);
+  mProxy->mOutstandingSendCount++;
+
+  if (!mHasUploadListeners) {
+    // Send() can be called more than once before failure,
+    // so don't attach the upload listeners more than once.
+    if (!mProxy->mUploadEventListenersAttached &&
+        !mProxy->AddRemoveEventListeners(true, true)) {
+      MOZ_ASSERT(false, "This should never fail!");
+    }
   }
 }
 
@@ -1368,6 +1400,8 @@ XMLHttpRequestWorker::~XMLHttpRequestWorker() {
 
   mozilla::DropJSObjects(this);
 }
+
+XMLHttpRequestWorker::ResponseData::ResponseData() : mResponseResult(NS_OK) {}
 
 NS_IMPL_ADDREF_INHERITED(XMLHttpRequestWorker, XMLHttpRequestEventTarget)
 NS_IMPL_RELEASE_INHERITED(XMLHttpRequestWorker, XMLHttpRequestEventTarget)
@@ -2096,6 +2130,15 @@ void XMLHttpRequestWorker::Abort(ErrorResult& aRv) {
   WorkerPrivate* workerPrivate = GetCurrentThreadWorkerPrivate();
   RefPtr<AbortRunnable> runnable = new AbortRunnable(workerPrivate, mProxy);
   runnable->Dispatch(workerPrivate, Canceling, aRv);
+  if (aRv.Failed()) {
+    return;
+  }
+
+  // Dispatch() spun the event loop, so we may have been canceled and released.
+  if (!mProxy) {
+    MOZ_LOG(gXMLHttpRequestLog, LogLevel::Debug, ("Abort(no proxy)"));
+    return;
+  }
 
   // Spec step 2
   if ((mStateData->mReadyState == XMLHttpRequest_Binding::OPENED &&
@@ -2140,7 +2183,7 @@ void XMLHttpRequestWorker::GetResponseHeader(const nsACString& aHeader,
   if (aRv.Failed()) {
     return;
   }
-  aResponseHeader = responseHeader;
+  aResponseHeader = std::move(responseHeader);
 }
 
 void XMLHttpRequestWorker::GetAllResponseHeaders(nsACString& aResponseHeaders,
@@ -2167,7 +2210,7 @@ void XMLHttpRequestWorker::GetAllResponseHeaders(nsACString& aResponseHeaders,
     return;
   }
 
-  aResponseHeaders = responseHeaders;
+  aResponseHeaders = std::move(responseHeaders);
 }
 
 void XMLHttpRequestWorker::OverrideMimeType(const nsAString& aMimeType,

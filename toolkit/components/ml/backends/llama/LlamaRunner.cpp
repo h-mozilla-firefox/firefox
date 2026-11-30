@@ -16,6 +16,8 @@
 #include "nsXPCOM.h"
 #include "prsystem.h"
 #include "mozilla/Casting.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/UniquePtrExtensions.h"
 #include <cstddef>
 #include "mozilla/dom/Promise.h"
 
@@ -37,6 +39,7 @@
 #include "nsThreadManager.h"
 #include "mozilla/ThreadEventQueue.h"
 #include "mozilla/dom/Promise-inl.h"
+#include "mozilla/Encoding.h"
 #include "nsQueryObject.h"
 #include "private/pprio.h"
 
@@ -67,7 +70,7 @@ NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(LlamaStreamSource)
 NS_INTERFACE_MAP_END_INHERITING(UnderlyingSourceAlgorithmsWrapper)
 
 NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE_WEAK_PTR(LlamaRunner, mStreamSource,
-                                               mGlobal)
+                                               mGlobal, mInitPromise)
 NS_IMPL_CYCLE_COLLECTING_ADDREF(LlamaRunner)
 NS_IMPL_CYCLE_COLLECTING_RELEASE(LlamaRunner)
 NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(LlamaRunner)
@@ -92,10 +95,42 @@ LlamaGenerateTask::~LlamaGenerateTask() {
   LOGD_RUNNER("Entered {}", __PRETTY_FUNCTION__);
 }
 
+namespace {
+
+// Decode `aBytes` through the streaming UTF-8 `aDecoder`, appending the valid
+// UTF-8 output to `aOut`. An incomplete trailing sequence is retained inside
+// the decoder until a later call completes it; bytes that can never be valid
+// are replaced with U+FFFD.
+[[nodiscard]] bool AppendDecodedUtf8(Decoder& aDecoder,
+                                     const nsACString& aBytes,
+                                     nsACString& aOut) {
+  Span<const uint8_t> src(
+      reinterpret_cast<const uint8_t*>(aBytes.BeginReading()), aBytes.Length());
+  CheckedInt<size_t> capacity = aDecoder.MaxUTF8BufferLength(src.Length());
+  size_t base = aOut.Length();
+  if (!capacity.isValid() ||
+      !aOut.SetLength(base + capacity.value(), fallible)) {
+    return false;
+  }
+  Span<uint8_t> dst(reinterpret_cast<uint8_t*>(aOut.BeginWriting()) + base,
+                    capacity.value());
+  aOut.SetLength(base + std::get<2>(aDecoder.DecodeToUTF8(src, dst, false)));
+  return true;
+}
+
+}  // namespace
+
 nsresult LlamaGenerateTask::Run() {
   LOGD_RUNNER("Entered {}", __PRETTY_FUNCTION__);
   mState = TaskState::Running;
   mozilla::dom::LlamaChatResponse response;
+
+  // llama.cpp byte-fallback tokens are single bytes, so a multi-byte codepoint
+  // is emitted across several tokens. Feeding the pieces through one streaming
+  // UTF-8 decoder holds an incomplete trailing sequence back until a later
+  // token completes it (a sequence that never completes stays buffered and is
+  // dropped).
+  UniquePtr<Decoder> decoder = UTF_8_ENCODING->NewDecoderWithoutBOMHandling();
 
   // Used by the backend to check cancellation status during generation.
   auto cancelCallback = [&state = mState]() -> bool {
@@ -104,8 +139,9 @@ nsresult LlamaGenerateTask::Run() {
 
   // Called by the backend each time new tokens are generated.
   auto tokenCallback =
-      [&response, bufSize = mChatOptions.mMinOutputBufferSize, self = this](
-          const mozilla::dom::LlamaChatResponse& chunk) -> ResultStatus {
+      [&response, &decoder, bufSize = mChatOptions.mMinOutputBufferSize,
+       self =
+           this](const mozilla::dom::LlamaChatResponse& chunk) -> ResultStatus {
     LOGV_RUNNER("Entered {}", __PRETTY_FUNCTION__);
     // Flush if phase has changed
     if ((response.mPhase != chunk.mPhase) && !response.mTokens.IsEmpty()) {
@@ -123,7 +159,12 @@ nsresult LlamaGenerateTask::Run() {
       }
     }
 
-    response.mPiece.Append(chunk.mPiece);
+    if (!AppendDecodedUtf8(*decoder, chunk.mPiece, response.mPiece)) {
+      auto msg = nsFmtCString("{}: Unable to append message to the response",
+                              __PRETTY_FUNCTION__);
+      LOGE_RUNNER("{}", msg);
+      return mozilla::Err(Error{std::move(msg)});
+    }
     auto out =
         response.mTokens.AppendElements(chunk.mTokens, mozilla::fallible);
     if (!out) {
@@ -164,28 +205,44 @@ nsresult LlamaGenerateTask::Run() {
     LOGE_RUNNER("{} Error during generation {}", __PRETTY_FUNCTION__,
                 result.inspectErr().mMessage);
 
-    mErrorMessage = result.inspectErr().mMessage;
-    mState = TaskState::CompletedFailure;
-
+    FailTask(result.inspectErr().mMessage);
     return NS_ERROR_FAILURE;
+  }
+
+  // Any remaining must be flushed here with the guaranteed `PushMessage` before
+  // we signal end of stream.
+  if (!response.mPiece.IsEmpty() || !response.mTokens.IsEmpty()) {
+    if (MOZ_UNLIKELY(!PushMessage(mozilla::Some(response)))) {
+      auto msg = nsFmtCString(
+          "{}: Fatal error: Unable to flush the final chunk as the queue is "
+          "full",
+          __PRETTY_FUNCTION__);
+      LOGE_RUNNER("{}", msg);
+      FailTask(std::move(msg));
+      return NS_ERROR_FAILURE;
+    }
   }
 
   // Notify completion (nullopt signals end of stream)
   LOGV_RUNNER("{}: Indicating completed status", __PRETTY_FUNCTION__);
 
+  // LlamaRunner guards against concurrent calls by checking mState on its
+  // current task is not Running. PushMessage(Nothing()) notifies completion to
+  // consumers of LlamaRunner. mState needs to be updated before the push to
+  // avoid a window where mState is still Running but the consumer has already
+  // been notified
+  mState = TaskState::CompletedSuccess;
   if (MOZ_UNLIKELY(!PushMessage(mozilla::Nothing()))) {
     auto msg = nsFmtCString(
         "{}: Fatal error: Unable to indicate "
         "completion status as the queue is full",
         __PRETTY_FUNCTION__);
     LOGE_RUNNER("{}", msg);
-
-    mErrorMessage = std::move(msg);
-    mState = TaskState::CompletedFailure;
+    FailTask(std::move(msg));
+    return NS_ERROR_FAILURE;
   }
 
   LOGV_RUNNER("{} LlamaGenerateTask Completed.", __PRETTY_FUNCTION__);
-  mState = TaskState::CompletedSuccess;
   return NS_OK;
 }
 
@@ -202,11 +259,22 @@ nsresult LlamaGenerateTask::Cancel() {
   return NS_OK;
 }
 
+void LlamaGenerateTask::FailTask(nsCString aMessage) {
+  MutexAutoLock lock(mMutex);
+  mErrorMessage = std::move(aMessage);
+  mState = TaskState::CompletedFailure;
+  if (mHasPendingConsumer) {
+    mHasPendingConsumer = false;
+    mPromiseHolders[mCurrentPromiseHolderIdx].Reject(mErrorMessage, __func__);
+  }
+}
+
 bool LlamaGenerateTask::PushMessage(
     mozilla::Maybe<LlamaChatResponse> aMessage) {
   LOGV_RUNNER("Entered {}", __PRETTY_FUNCTION__);
 
-  if (MaybePushMessage(aMessage)) {
+  MutexAutoLock lock(mMutex);
+  if (MaybePushMessageLocked(aMessage, lock)) {
     return true;
   }
 
@@ -219,6 +287,13 @@ bool LlamaGenerateTask::PushMessage(
 
 bool LlamaGenerateTask::MaybePushMessage(
     mozilla::Maybe<LlamaChatResponse> aMessage) {
+  MutexAutoLock lock(mMutex);
+  return MaybePushMessageLocked(std::move(aMessage), lock);
+}
+
+bool LlamaGenerateTask::MaybePushMessageLocked(
+    mozilla::Maybe<LlamaChatResponse> aMessage,
+    const MutexAutoLock& aProofOfLock) {
   LOGV_RUNNER("Entered {}", __PRETTY_FUNCTION__);
 
   // One producer (thread this function is running from), one consumer thread.
@@ -280,6 +355,7 @@ bool LlamaGenerateTask::MaybePushMessage(
 
 RefPtr<LlamaGenerateTaskPromise> LlamaGenerateTask::GetMessage() {
   LOGV_RUNNER("Entered {}", __PRETTY_FUNCTION__);
+  MutexAutoLock lock(mMutex);
   if (mState == TaskState::CompletedFailure) {
     LOGE_RUNNER("{}: {}", __PRETTY_FUNCTION__, mErrorMessage);
     return LlamaGenerateTaskPromise::CreateAndReject(mErrorMessage, __func__);
@@ -405,9 +481,32 @@ already_AddRefed<Promise> LlamaStreamSource::CancelCallbackImpl(
     JSContext* aCx, const Optional<JS::Handle<JS::Value>>& aReason,
     ErrorResult& aRv) {
   LOGD_RUNNER("Entered {}", __PRETTY_FUNCTION__);
+
+  // Cancelling only sets a flag the task checks between tokens, so it holds
+  // the backend for a while yet. The generation thread finishes that task
+  // before anything else, so a runnable queued behind it reports when the
+  // backend -- which is not thread-safe, and is shared with the next
+  // generation -- is free.
+  RefPtr<Promise> drained;
+  nsIGlobalObject* global = GetRelevantGlobal();
+  if (global && mGenerateThread && mOriginalEventTarget) {
+    drained = Promise::Create(global, aRv);
+    if (aRv.Failed()) {
+      return nullptr;
+    }
+    InvokeAsync(
+        mGenerateThread, __func__,
+        []() { return GenericPromise::CreateAndResolve(true, __func__); })
+        ->Then(mOriginalEventTarget, __func__,
+               [drained](const GenericPromise::ResolveOrRejectValue&) {
+                 drained->MaybeResolveWithUndefined();
+               });
+  }
+
   ShutdownWorkerThread();
+
   LOGD_RUNNER("Exited {}", __PRETTY_FUNCTION__);
-  return nullptr;
+  return drained.forget();
 }
 
 already_AddRefed<Promise> LlamaStreamSource::PullCallbackImpl(
@@ -514,6 +613,13 @@ already_AddRefed<Promise> LlamaStreamSource::PullCallbackImpl(
           [](JSContext* aCx, JS::Handle<JS::Value> aValue, ErrorResult& aRv,
              RefPtr<Promise> aPromise, RefPtr<ReadableStream> aStream)
               MOZ_CAN_RUN_SCRIPT -> already_AddRefed<Promise> {
+                // A cancellation closes the stream with this pull outstanding.
+                if (aStream->State() != ReadableStream::ReaderState::Readable) {
+                  LOGD_RUNNER("{}: The stream is no longer readable",
+                              __PRETTY_FUNCTION__);
+                  return nullptr;
+                }
+
                 if (aValue.isUndefined()) {
                   LOGD_RUNNER(
                       "{}: LlamaStreamSource completed. Closing the stream",
@@ -626,8 +732,7 @@ bool LlamaRunner::InInferenceProcess(JSContext*, JSObject*) {
   if (!ContentChild::GetSingleton()) {
     return false;
   }
-  return ContentChild::GetSingleton()->GetRemoteType().Equals(
-      INFERENCE_REMOTE_TYPE);
+  return ContentChild::GetSingleton()->GetRemoteType().IsInference();
 }
 
 class MetadataCallback final : public nsIFileMetadataCallback {
@@ -672,24 +777,38 @@ void LlamaRunner::OnMetadataReceived() {
 
   MOZ_ASSERT(fileDesc);
 
+  // fileDesc stays owned by mStream, which closes it when this LlamaRunner is
+  // destroyed. _open_osfhandle()/fdopen() below take ownership of the handle
+  // they are given and fclose() closes it, so hand them a duplicate to avoid
+  // closing mStream's handle twice (on Windows the reused handle value is then
+  // closed again by an unrelated owner, crashing the process).
+  mozilla::UniqueFileHandle dupHandle = mozilla::DuplicateFileHandle(
+      mozilla::ipc::FileDescriptor::PlatformHandleType(
+          PR_FileDesc2NativeHandle(fileDesc)));
+  if (!dupHandle) {
+    LOGE_RUNNER("DuplicateFileHandle failed");
+    return;
+  }
+
 #ifdef XP_WIN
-  // Convert our file descriptor to FILE*
-  void* handle = mozilla::ipc::FileDescriptor::PlatformHandleType(
-      PR_FileDesc2NativeHandle(fileDesc));
-  int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDONLY);
+  // _open_osfhandle() takes ownership of the duplicated handle.
+  // FileHandleHelper implicitly converts to intptr_t on Windows.
+  int fd = _open_osfhandle(dupHandle.release(), _O_RDONLY);
   if (fd == -1) {
     LOGE_RUNNER("Convertion to integer fd failed");
     return;
   }
   FILE* fp = fdopen(fd, "rb");
+#else
+  // fdopen() takes ownership of the duplicated fd.
+  FILE* fp = fdopen(dupHandle.release(), "r");
+#endif
   if (!fp) {
     LOGE_RUNNER("Conversion to FILE* failed");
     return;
   }
-#else
-  PROsfd fd = PR_FileDesc2NativeHandle(fileDesc);
-  FILE* fp = fdopen(fd, "r");
-#endif
+
+  auto closeFp = mozilla::MakeScopeExit([fp] { fclose(fp); });
 
   auto result = mBackend->Reinitialize(LlamaModelOptions(mModelOptions), fp);
 

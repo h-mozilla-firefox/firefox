@@ -22,6 +22,11 @@ from . import version_codes
 
 _TEST_ROOT = None
 
+# Caches the user's response to the clear-app-data confirmation prompt so they
+# are asked at most once per process. None until the user has been prompted,
+# then True (confirmed) or False (declined).
+_CLEAR_APP_DATA_CONFIRMED = None
+
 
 class ADBProcess:
     """ADBProcess encapsulates the data related to executing the adb process."""
@@ -1537,6 +1542,43 @@ class ADBDevice(ADBCommand):
         return self._run_as_package is not None and path.startswith(self.package_dir)
 
     @property
+    def _host_gcov_prefix(self):
+        return os.getenv("GCOV_PREFIX")
+
+    @property
+    def _target_gcov_prefix_strip(self):
+        return os.getenv("GCOV_PREFIX_STRIP")
+
+    @property
+    def _host_jscov_prefix(self):
+        return os.getenv("JS_CODE_COVERAGE_OUTPUT_DIR")
+
+    @property
+    def _target_gcov_prefix(self):
+        if self._host_gcov_prefix is None or self._test_root is None:
+            return None
+        return posixpath.join(self._test_root, os.path.basename(self._host_gcov_prefix))
+
+    @property
+    def _target_jscov_prefix(self):
+        if self._host_jscov_prefix is None or self._test_root is None:
+            return None
+        return posixpath.join(
+            self._test_root, os.path.basename(self._host_jscov_prefix)
+        )
+
+    @property
+    def target_ccov_env(self):
+        env = {}
+        if self._target_gcov_prefix is not None:
+            env["GCOV_PREFIX"] = self._target_gcov_prefix
+        if self._target_gcov_prefix_strip is not None:
+            env["GCOV_PREFIX_STRIP"] = self._target_gcov_prefix_strip
+        if self._target_jscov_prefix is not None:
+            env["JS_CODE_COVERAGE_OUTPUT_DIR"] = self._target_jscov_prefix
+        return env
+
+    @property
     def test_root(self):
         """
         The test_root property returns the directory on the device where
@@ -2036,6 +2078,10 @@ class ADBDevice(ADBCommand):
             cmd = f"run-as {self._run_as_package} {cmd}"
         else:
             pass
+
+        if env is None:
+            env = {}
+        env.update(self.target_ccov_env)
 
         # prepend cwd and env to command if necessary
         if cwd:
@@ -4299,6 +4345,10 @@ class ADBDevice(ADBCommand):
         """
         extras = {}
 
+        if moz_env is None:
+            moz_env = {}
+        moz_env.update(self.target_ccov_env)
+
         if moz_env:
             # moz_env is expected to be a dictionary of environment variables:
             # Fennec itself will set them when launched
@@ -4363,6 +4413,10 @@ class ADBDevice(ADBCommand):
                  :exc:`ADBError`
         """
         extras = {}
+
+        if moz_env is None:
+            moz_env = {}
+        moz_env.update(self.target_ccov_env)
 
         if moz_env:
             # moz_env is expected to be a dictionary of environment variables:
@@ -4431,6 +4485,10 @@ class ADBDevice(ADBCommand):
         """
         extras = {}
 
+        if moz_env is None:
+            moz_env = {}
+        moz_env.update(self.target_ccov_env)
+
         if moz_env:
             # moz_env is expected to be a dictionary of environment variables:
             # geckoview_example itself will set them when launched
@@ -4496,6 +4554,45 @@ class ADBDevice(ADBCommand):
                 # (this is not 100% guaranteed to work since it is inherently
                 # racey, but it's the best we can do)
                 time.sleep(1)
+
+    def confirm_clear_app_data(self, app_name):
+        """Confirm with the user that the app's data may be cleared.
+
+        On non-rooted devices the app's data (i.e. profile) must be wiped with
+        `pm clear` since the shell can't remove app-owned files. This prompts
+        the user to confirm that destruction once and caches the response in a
+        module-level global so subsequent callers in the same process reuse it
+        instead of prompting again. The prompt is skipped (returning True) when
+        the device is rooted or when running in CI (MOZ_AUTOMATION is set). The
+        MOZ_ADB_PM_CLEAR_CHECK environment variable, when defined, overrides the
+        prompt: "1" allows clearing the app data and "0" forbids it.
+
+        :param str app_name: The name of the app whose data will be cleared.
+        :return: True if clearing the app data is confirmed, False otherwise.
+        """
+        global _CLEAR_APP_DATA_CONFIRMED  # noqa
+
+        if self.is_rooted or "MOZ_AUTOMATION" in os.environ:
+            return True
+
+        env_check = os.environ.get("MOZ_ADB_PM_CLEAR_CHECK")
+        if env_check is not None:
+            return env_check.strip() == "1"
+
+        if _CLEAR_APP_DATA_CONFIRMED is not None:
+            return _CLEAR_APP_DATA_CONFIRMED
+
+        self._logger.info(
+            f"WARNING: Device is not rooted, and the app data (i.e. profile) for "
+            f"{app_name} will be cleared."
+        )
+        self._logger.info(
+            "Confirm that you understand the full app data for the app will be "
+            "removed. The entire profile of the app will be deleted (Yes/No): "
+        )
+        answer = input().strip().lower()
+        _CLEAR_APP_DATA_CONFIRMED = answer in ("yes", "y")
+        return _CLEAR_APP_DATA_CONFIRMED
 
     def uninstall_app(self, app_name, reboot=False, timeout=None):
         """Uninstalls an app on the device.

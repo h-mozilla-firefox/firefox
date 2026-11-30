@@ -19,15 +19,13 @@ RefPtr<WebGLTransformFeedback> WebGL2Context::CreateTransformFeedback() {
   GLuint tf = 0;
   gl->fGenTransformFeedbacks(1, &tf);
 
-  return new WebGLTransformFeedback(this, tf);
+  return MakeRefPtr<WebGLTransformFeedback>(this, tf);
 }
 
 void WebGL2Context::BindTransformFeedback(WebGLTransformFeedback* tf) {
   FuncScope funcScope(*this, "bindTransformFeedback");
   if (IsContextLost()) return;
   funcScope.mBindFailureGuard = true;
-
-  if (tf && !ValidateObject("tf", *tf)) return;
 
   if (mBoundTransformFeedback->mIsActive &&
       !mBoundTransformFeedback->mIsPaused) {
@@ -84,8 +82,6 @@ void WebGL2Context::TransformFeedbackVaryings(
     GLenum bufferMode) const {
   const FuncScope funcScope(*this, "transformFeedbackVaryings");
   if (IsContextLost()) return;
-
-  if (!ValidateObject("program", program)) return;
 
   program.TransformFeedbackVaryings(varyings, bufferMode);
 }

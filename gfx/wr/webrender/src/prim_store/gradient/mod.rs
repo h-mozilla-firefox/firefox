@@ -2,9 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use api::{ColorF, ColorU, GradientStop};
-use api::units::{LayoutRect, LayoutSize, LayoutVector2D};
-use std::hash;
+use api::{ColorF, GradientStop};
+use crate::pattern::gradient::MAX_GRADIENT_STOPS;
 
 mod linear;
 mod radial;
@@ -14,39 +13,18 @@ pub use linear::*;
 pub use radial::*;
 pub use conic::*;
 
-/// A hashable gradient stop that can be used in primitive keys.
-#[cfg_attr(feature = "capture", derive(Serialize))]
-#[cfg_attr(feature = "replay", derive(Deserialize))]
-#[derive(Debug, Copy, Clone, MallocSizeOf, PartialEq)]
-pub struct GradientStopKey {
-    pub offset: f32,
-    pub color: ColorU,
-}
-
-impl GradientStopKey {
-    pub fn empty() -> Self {
-        GradientStopKey {
-            offset: 0.0,
-            color: ColorU::new(0, 0, 0, 0),
-        }
-    }
-}
-
-impl Into<GradientStopKey> for GradientStop {
-    fn into(self) -> GradientStopKey {
-        GradientStopKey {
-            offset: self.offset,
-            color: self.color.into(),
-        }
-    }
-}
+// `GradientStopKey` now lives in `webrender_api` so builder-side interning keys
+// can reference it. Re-exported here to keep existing references working.
+pub use api::key_types::GradientStopKey;
 
 // Convert `stop_keys` into a vector of `GradientStop`s, which is a more
 // convenient representation for the current gradient builder. Compute the
-// minimum stop alpha along the way.
+// minimum stop alpha along the way. Gradients with more than
+// `MAX_GRADIENT_STOPS` stops are evenly subsampled (keeping the first and last
+// stops) so that their GPU data fits in a single GPU buffer row.
 fn stops_and_min_alpha(stop_keys: &[GradientStopKey]) -> (Vec<GradientStop>, f32) {
     let mut min_alpha: f32 = 1.0;
-    let stops = stop_keys.iter().map(|stop_key| {
+    let to_stop = |stop_key: &GradientStopKey| {
         let color: ColorF = stop_key.color.into();
         min_alpha = min_alpha.min(color.a);
 
@@ -54,65 +32,40 @@ fn stops_and_min_alpha(stop_keys: &[GradientStopKey]) -> (Vec<GradientStop>, f32
             offset: stop_key.offset,
             color,
         }
-    }).collect();
+    };
+
+    let count = stop_keys.len();
+    let stops = if count <= MAX_GRADIENT_STOPS {
+        stop_keys.iter().map(to_stop).collect()
+    } else {
+        let last = MAX_GRADIENT_STOPS - 1;
+        (0..MAX_GRADIENT_STOPS)
+            .map(|i| &stop_keys[(i * (count - 1) + last / 2) / last])
+            .map(to_stop)
+            .collect()
+    };
 
     (stops, min_alpha)
 }
 
-impl Eq for GradientStopKey {}
+#[test]
+fn stops_are_subsampled_to_fit() {
+    use api::ColorU;
 
-impl hash::Hash for GradientStopKey {
-    fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        self.offset.to_bits().hash(state);
-        self.color.hash(state);
-    }
-}
+    let keys: Vec<GradientStopKey> = (0..2000).map(|i| GradientStopKey {
+        offset: i as f32 / 1999.0,
+        color: ColorU::new(0, 0, 0, if i == 1 { 0 } else { 255 }),
+    }).collect();
 
-// If the gradient is not tiled we know that any content outside of the clip will not
-// be shown. Applying the clip early reduces how much of the gradient we
-// render and cache. We do this optimization separately on each axis.
-// Returns the offset between the new and old primitive rect origin, to apply to the
-// gradient parameters that are relative to the primitive origin.
-pub fn apply_gradient_local_clip(
-    prim_rect: &mut LayoutRect,
-    stretch_size: &LayoutSize,
-    tile_spacing: &LayoutSize,
-    clip_rect: &LayoutRect,
-) -> LayoutVector2D {
-    let w = prim_rect.max.x.min(clip_rect.max.x) - prim_rect.min.x;
-    let h = prim_rect.max.y.min(clip_rect.max.y) - prim_rect.min.y;
-    let is_tiled_x = w > stretch_size.width + tile_spacing.width;
-    let is_tiled_y = h > stretch_size.height + tile_spacing.height;
+    let (stops, min_alpha) = stops_and_min_alpha(&keys);
+    assert_eq!(stops.len(), MAX_GRADIENT_STOPS);
+    assert_eq!(stops.first().unwrap().offset, 0.0);
+    assert_eq!(stops.last().unwrap().offset, 1.0);
+    assert!(stops.windows(2).all(|w| w[0].offset < w[1].offset));
+    assert_eq!(min_alpha, 1.0);
 
-    let mut offset = LayoutVector2D::new(0.0, 0.0);
-
-    if !is_tiled_x {
-        let diff = (clip_rect.min.x - prim_rect.min.x).min(prim_rect.width());
-        if diff > 0.0 {
-            prim_rect.min.x += diff;
-            offset.x = -diff;
-        }
-
-        let diff = prim_rect.max.x - clip_rect.max.x;
-        if diff > 0.0 {
-            prim_rect.max.x -= diff;
-        }
-    }
-
-    if !is_tiled_y {
-        let diff = (clip_rect.min.y - prim_rect.min.y).min(prim_rect.height());
-        if diff > 0.0 {
-            prim_rect.min.y += diff;
-            offset.y = -diff;
-        }
-
-        let diff = prim_rect.max.y - clip_rect.max.y;
-        if diff > 0.0 {
-            prim_rect.max.y -= diff;
-        }
-    }
-
-    offset
+    let (stops, _) = stops_and_min_alpha(&keys[..MAX_GRADIENT_STOPS]);
+    assert_eq!(stops.len(), MAX_GRADIENT_STOPS);
 }
 
 #[test]
@@ -125,15 +78,15 @@ fn test_struct_sizes() {
     //     test expectations and move on.
     // (b) You made a structure larger. This is not necessarily a problem, but should only
     //     be done with care, and after checking if talos performance regresses badly.
-    assert_eq!(mem::size_of::<LinearGradient>(), 72, "LinearGradient size changed");
-    assert_eq!(mem::size_of::<LinearGradientTemplate>(), 80, "LinearGradientTemplate size changed");
-    assert_eq!(mem::size_of::<LinearGradientKey>(), 72, "LinearGradientKey size changed");
+    assert_eq!(mem::size_of::<api::interned_prims::LinearGradient>(), 72, "LinearGradient size changed");
+    assert_eq!(mem::size_of::<LinearGradientTemplate>(), 104, "LinearGradientTemplate size changed");
+    assert_eq!(mem::size_of::<LinearGradientKey>(), 104, "LinearGradientKey size changed");
 
-    assert_eq!(mem::size_of::<RadialGradient>(), 72, "RadialGradient size changed");
-    assert_eq!(mem::size_of::<RadialGradientTemplate>(), 80, "RadialGradientTemplate size changed");
-    assert_eq!(mem::size_of::<RadialGradientKey>(), 72, "RadialGradientKey size changed");
+    assert_eq!(mem::size_of::<api::interned_prims::RadialGradient>(), 72, "RadialGradient size changed");
+    assert_eq!(mem::size_of::<RadialGradientTemplate>(), 112, "RadialGradientTemplate size changed");
+    assert_eq!(mem::size_of::<RadialGradientKey>(), 112, "RadialGradientKey size changed");
 
-    assert_eq!(mem::size_of::<ConicGradient>(), 72, "ConicGradient size changed");
-    assert_eq!(mem::size_of::<ConicGradientTemplate>(), 80, "ConicGradientTemplate size changed");
-    assert_eq!(mem::size_of::<ConicGradientKey>(), 72, "ConicGradientKey size changed");
+    assert_eq!(mem::size_of::<api::interned_prims::ConicGradient>(), 72, "ConicGradient size changed");
+    assert_eq!(mem::size_of::<ConicGradientTemplate>(), 112, "ConicGradientTemplate size changed");
+    assert_eq!(mem::size_of::<ConicGradientKey>(), 112, "ConicGradientKey size changed");
 }

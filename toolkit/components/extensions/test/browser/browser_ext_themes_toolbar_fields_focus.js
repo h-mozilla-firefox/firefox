@@ -50,7 +50,7 @@ add_task(async function test_toolbar_field_focus() {
     "Text Color is changed"
   );
   Assert.equal(
-    style.outlineColor,
+    style.borderColor,
     `rgb(${hexToRGB(TOOLBAR_FOCUS_BORDER).join(", ")})`,
     "Focus ring color"
   );

@@ -8,8 +8,7 @@
 #include "mozilla/AutoRestore.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/ScopeExit.h"
-#include "mozilla/StaticPrefs_intl.h"
-#include "mozilla/gfx/2D.h"
+#include "mozilla/Utf16.h"
 #include "mozilla/intl/LineBreaker.h"  // for LineBreaker::ComputeBreakPositions
 #include "mozilla/intl/Locale.h"
 #include "mozilla/intl/UnicodeProperties.h"
@@ -18,6 +17,7 @@
 #include "nsHyphenator.h"
 
 using mozilla::AutoRestore;
+using mozilla::Span;
 using mozilla::intl::LineBreaker;
 using mozilla::intl::LineBreakRule;
 using mozilla::intl::Locale;
@@ -26,11 +26,16 @@ using mozilla::intl::UnicodeProperties;
 using mozilla::intl::WordBreakRule;
 
 // There is no break opportunity between any pair of characters that has line
-// break class of either AL (Alphabetic), IS (Infix Numeric Separator), NU
-// (Numeric), or QU (Quotation). See
-// https://www.unicode.org/Public/UCD/latest/ucd/LineBreak.txt for Unicode code
-// point and line break class mapping.
-static constexpr uint8_t kNonBreakableASCII[] = {
+// break class of either AI (Ambiguous), AL (Alphabetic), IS (Infix Numeric
+// Separator), NU (Numeric), or QU (Quotation). This is based on UAX #14,
+// Unicode Version 15.1.0. See
+// https://www.unicode.org/Public/15.1.0/ucd/LineBreak.txt for Unicode code
+// point and line break class mapping. If upgrading ICU4X, we have to match
+// with Unicode version.
+//
+// TODO(m_kato):
+// We should generate this table by a script (Bug 2081587).
+static constexpr uint8_t kNonBreakableLatin1[] = {
     // clang-format off
 // 0x20-0x2f
 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0,
@@ -44,15 +49,31 @@ static constexpr uint8_t kNonBreakableASCII[] = {
 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 // 0x70-0x7f
 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0,
+// 0x80-0x8f
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+// 0x90-0x9f
+0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+// 0xa0-0xaf
+0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1,
+// 0xb0-0xbf
+0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+// 0xc0-0xcf
+1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+// 0xd0-0xdf
+1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+// 0xe0-0xef
+1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+// 0xf0-0xff
+1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     // clang-format on
 };
 
 template <typename T>
 static constexpr bool IsNonBreakableChar(T aChar) {
-  if (aChar < 0x20 || aChar > 0x7f) {
+  if (aChar < 0x20 || aChar > 0xff) {
     return false;
   }
-  return !!kNonBreakableASCII[aChar - 0x20];
+  return !!kNonBreakableLatin1[aChar - 0x20];
 }
 
 nsLineBreaker::~nsLineBreaker() {
@@ -119,13 +140,13 @@ static void SetupCapitalization(const char16_t* aWord, uint32_t aLength,
   bool capitalizeNextChar = true;
   for (uint32_t i = 0; i < aLength; ++i) {
     uint32_t ch = aWord[i];
-    if (i + 1 < aLength && NS_IS_SURROGATE_PAIR(ch, aWord[i + 1])) {
-      ch = SURROGATE_TO_UCS4(ch, aWord[i + 1]);
+    if (i + 1 < aLength && mozilla::IsSurrogatePair(ch, aWord[i + 1])) {
+      ch = mozilla::SurrogateToUCS4(ch, aWord[i + 1]);
     }
     aCapitalization[i] =
         nsLineBreaker::ShouldCapitalize(ch, capitalizeNextChar);
 
-    if (!IS_IN_BMP(ch)) {
+    if (!mozilla::IsInBMP(ch)) {
       ++i;
     }
   }
@@ -159,9 +180,8 @@ nsresult nsLineBreaker::FlushCurrentWord() {
            gfxTextRun::CompressedGlyph::FLAG_BREAK_TYPE_NONE,
            length * sizeof(uint8_t));
   } else {
-    LineBreaker::ComputeBreakPositions(
-        mCurrentWord.Elements(), length, mWordBreak, mLineBreak,
-        mScriptIsChineseOrJapanese, breakState.Elements());
+    LineBreaker::ComputeBreakPositions(mCurrentWord, mWordBreak, mLineBreak,
+                                       mScriptIsChineseOrJapanese, breakState);
   }
 
   bool autoHyphenate = mCurrentWordLanguage && !mCurrentWordContainsMixedLang;
@@ -342,8 +362,10 @@ nsresult nsLineBreaker::AppendText(nsAtom* aHyphenationLanguage,
             // will set it to false.
             AutoRestore<uint8_t> saveWordStartBreakState(breakState[wordStart]);
             LineBreaker::ComputeBreakPositions(
-                aText + wordStart, offset - wordStart, mWordBreak, mLineBreak,
-                mScriptIsChineseOrJapanese, breakState.Elements() + wordStart);
+                Span<const char16_t>(aText + wordStart, offset - wordStart),
+                mWordBreak, mLineBreak, mScriptIsChineseOrJapanese,
+                Span<uint8_t>(breakState.Elements() + wordStart,
+                              offset - wordStart));
           }
           if (hyphenator) {
             FindHyphenationPoints(hyphenator, aText + wordStart, aText + offset,
@@ -433,9 +455,9 @@ void nsLineBreaker::FindHyphenationPoints(nsHyphenator* aHyphenator,
     // Get current character, converting surrogate pairs to UCS4 for char
     // category lookup.
     uint32_t ch = string[i];
-    if (NS_IS_HIGH_SURROGATE(ch) && i + 1 < string.Length() &&
-        NS_IS_LOW_SURROGATE(string[i + 1])) {
-      ch = SURROGATE_TO_UCS4(ch, string[i + 1]);
+    if (mozilla::IsHighSurrogate(ch) && i + 1 < string.Length() &&
+        mozilla::IsLowSurrogate(string[i + 1])) {
+      ch = mozilla::SurrogateToUCS4(ch, string[i + 1]);
     }
 
     // According to CSS Text, "Nonspacing combining marks (Unicode General
@@ -475,7 +497,7 @@ void nsLineBreaker::FindHyphenationPoints(nsHyphenator* aHyphenator,
     }
 
     // If the character was outside the BMP, skip past the low surrogate.
-    if (!IS_IN_BMP(ch)) {
+    if (!mozilla::IsInBMP(ch)) {
       ++i;
     }
   }
@@ -602,8 +624,10 @@ nsresult nsLineBreaker::AppendText(nsAtom* aHyphenationLanguage,
           // will set it to false.
           AutoRestore<uint8_t> saveWordStartBreakState(breakState[wordStart]);
           LineBreaker::ComputeBreakPositions(
-              aText + wordStart, offset - wordStart, mWordBreak, mLineBreak,
-              mScriptIsChineseOrJapanese, breakState.Elements() + wordStart);
+              Span<const uint8_t>(aText + wordStart, offset - wordStart),
+              mWordBreak, mLineBreak, mScriptIsChineseOrJapanese,
+              Span<uint8_t>(breakState.Elements() + wordStart,
+                            offset - wordStart));
         }
       }
 

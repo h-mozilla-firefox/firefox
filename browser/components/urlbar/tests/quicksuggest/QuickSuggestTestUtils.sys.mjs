@@ -21,7 +21,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs",
   TestUtils: "resource://testing-common/TestUtils.sys.mjs",
   UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
-  UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
   YelpSubjectType:
     "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
@@ -426,6 +426,7 @@ class _QuickSuggestTestUtils {
     click_url = "https://example.com/amp-click",
     title = "Amp Suggestion",
     score = 0.3,
+    suggestion_id = "amp-suggestion-id",
   } = {}) {
     return {
       keywords,
@@ -439,6 +440,7 @@ class _QuickSuggestTestUtils {
       advertiser: "Amp",
       iab_category: "22 - Shopping",
       icon: "1234",
+      suggestion_id,
     };
   }
 
@@ -469,16 +471,25 @@ class _QuickSuggestTestUtils {
     suggestedIndex = 0,
     isSuggestedIndexRelativeToGroup = true,
     isBestMatch = false,
+    bestMatchType = undefined,
     requestId = undefined,
     dismissalKey = undefined,
     categories = [],
+    suggestionId = "amp-suggestion-id",
   } = {}) {
+    if (bestMatchType === undefined) {
+      bestMatchType = isBestMatch
+        ? lazy.UrlbarShared.BEST_MATCH_TYPE.SMALL
+        : lazy.UrlbarShared.BEST_MATCH_TYPE.NONE;
+    }
+
     let result = {
       suggestedIndex,
       isSuggestedIndexRelativeToGroup,
       isBestMatch,
-      type: lazy.UrlbarUtils.RESULT_TYPE.URL,
-      source: lazy.UrlbarUtils.RESULT_SOURCE.SEARCH,
+      bestMatchType,
+      type: lazy.UrlbarShared.RESULT_TYPE.URL,
+      source: lazy.UrlbarShared.RESULT_SOURCE.SEARCH,
       heuristic: false,
       payload: {
         title: fullKeyword,
@@ -489,6 +500,7 @@ class _QuickSuggestTestUtils {
         requestId,
         source,
         provider,
+        suggestionId,
         isSponsored: true,
         sponsoredImpressionUrl: impressionUrl,
         sponsoredClickUrl: clickUrl,
@@ -517,6 +529,7 @@ class _QuickSuggestTestUtils {
         rawClickUrl: clickUrl,
         score: 0.3,
         ftsMatchInfo: null,
+        suggestionId,
       });
     } else {
       result.payload.icon = icon;
@@ -578,8 +591,8 @@ class _QuickSuggestTestUtils {
     let result = {
       suggestedIndex,
       isSuggestedIndexRelativeToGroup,
-      type: lazy.UrlbarUtils.RESULT_TYPE.URL,
-      source: lazy.UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: lazy.UrlbarShared.RESULT_TYPE.URL,
+      source: lazy.UrlbarShared.RESULT_SOURCE.SEARCH,
       heuristic: false,
       payload: {
         title: fullKeyword,
@@ -922,8 +935,8 @@ class _QuickSuggestTestUtils {
     let result = {
       isBestMatch: true,
       suggestedIndex: 1,
-      type: lazy.UrlbarUtils.RESULT_TYPE.URL,
-      source: lazy.UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: lazy.UrlbarShared.RESULT_TYPE.URL,
+      source: lazy.UrlbarShared.RESULT_SOURCE.SEARCH,
       heuristic: false,
       payload: {
         source,
@@ -980,8 +993,8 @@ class _QuickSuggestTestUtils {
     return {
       isBestMatch: true,
       suggestedIndex: 1,
-      type: lazy.UrlbarUtils.RESULT_TYPE.URL,
-      source: lazy.UrlbarUtils.RESULT_SOURCE.OTHER_NETWORK,
+      type: lazy.UrlbarShared.RESULT_TYPE.URL,
+      source: lazy.UrlbarShared.RESULT_SOURCE.OTHER_NETWORK,
       heuristic: false,
       payload: {
         telemetryType: "mdn",
@@ -1045,8 +1058,8 @@ class _QuickSuggestTestUtils {
     }
 
     let result = {
-      type: lazy.UrlbarUtils.RESULT_TYPE.URL,
-      source: lazy.UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: lazy.UrlbarShared.RESULT_TYPE.URL,
+      source: lazy.UrlbarShared.RESULT_SOURCE.SEARCH,
       isBestMatch: !!isTopPick,
       suggestedIndex,
       isSuggestedIndexRelativeToGroup,
@@ -1131,8 +1144,8 @@ class _QuickSuggestTestUtils {
     };
 
     return {
-      type: lazy.UrlbarUtils.RESULT_TYPE.URL,
-      source: lazy.UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: lazy.UrlbarShared.RESULT_TYPE.URL,
+      source: lazy.UrlbarShared.RESULT_SOURCE.SEARCH,
       heuristic: false,
       isBestMatch: true,
       suggestedIndex: 1,
@@ -1173,6 +1186,9 @@ class _QuickSuggestTestUtils {
    *   Whether the result is expected to be sponsored.
    * @param {boolean} [options.isBestMatch]
    *   Whether the result is expected to be a best match.
+   * @param {string} [options.bestMatchType]
+   *   The result's expected best-match type, a `UrlbarShared.BEST_MATCH_TYPE`
+   *   value.
    * @returns {Promise<object>}
    *   The quick suggest result.
    */
@@ -1183,6 +1199,7 @@ class _QuickSuggestTestUtils {
     index = -1,
     isSponsored = true,
     isBestMatch = false,
+    bestMatchType = undefined,
   }) {
     this.Assert.ok(
       url || originalUrl,
@@ -1224,7 +1241,7 @@ class _QuickSuggestTestUtils {
       "UrlbarProviderQuickSuggest",
       "Result provider name is UrlbarProviderQuickSuggest"
     );
-    this.Assert.equal(details.type, lazy.UrlbarUtils.RESULT_TYPE.URL);
+    this.Assert.equal(details.type, lazy.UrlbarShared.RESULT_TYPE.URL);
     this.Assert.equal(details.isSponsored, isSponsored, "Result isSponsored");
     if (url) {
       this.Assert.equal(details.url, url, "Result URL");
@@ -1240,6 +1257,22 @@ class _QuickSuggestTestUtils {
     this.Assert.equal(!!result.isBestMatch, isBestMatch, "Result isBestMatch");
 
     let { row } = details.element;
+
+    if (!isBestMatch) {
+      this.Assert.ok(
+        !row.hasAttribute("top-pick-type"),
+        "Row should not have top-pick-type"
+      );
+    } else {
+      if (bestMatchType === undefined) {
+        bestMatchType = lazy.UrlbarShared.BEST_MATCH_TYPE.LARGE;
+      }
+      this.Assert.equal(
+        row.getAttribute("top-pick-type"),
+        bestMatchType,
+        "Row should have expected top-pick-type"
+      );
+    }
 
     let bottomLabel = row._elements.get("bottomLabel");
     this.Assert.ok(bottomLabel, "Result bottom label should exist");

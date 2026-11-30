@@ -5,6 +5,7 @@
 #include "mozilla/SnappyFrameUtils.h"
 
 #include "crc32c.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/EndianUtils.h"
 #include "nsDebug.h"
 #include "snappy/snappy.h"
@@ -196,6 +197,11 @@ nsresult SnappyFrameUtils::ParseCompressedData(char* aDest, size_t aDestLength,
   *aBytesReadOut = 0;
   size_t offset = 0;
 
+  // A CompressedData chunk must contain at least the masked CRC.
+  if (NS_WARN_IF(aDataLength < kCRCLength)) {
+    return NS_ERROR_CORRUPTED_CONTENT;
+  }
+
   uint32_t readCrc = LittleEndian::readUint32(aData + offset);
   offset += kCRCLength;
 
@@ -229,10 +235,13 @@ nsresult SnappyFrameUtils::ParseCompressedData(char* aDest, size_t aDestLength,
 
 // static
 size_t SnappyFrameUtils::MaxCompressedBufferLength(size_t aSourceLength) {
-  size_t neededLength = kHeaderLength;
+  CheckedInt<size_t> neededLength = kHeaderLength;
   neededLength += kCRCLength;
   neededLength += snappy::MaxCompressedLength(aSourceLength);
-  return neededLength;
+  if (!neededLength.isValid()) {
+    return SIZE_MAX;
+  }
+  return neededLength.value();
 }
 
 }  // namespace detail

@@ -22,6 +22,8 @@ due to the JSONSchema validation library used by Experimenter not fully
 supporting self-references and bundled schema.
 """
 
+from __future__ import annotations
+
 import sys
 from argparse import ArgumentParser
 from itertools import chain
@@ -63,16 +65,13 @@ SCHEMAS = [
         schema_id="chrome://browser/content/asrouter/schemas/MessagingExperiment.schema.json",
         schema_path=Path("MessagingExperiment.schema.json"),
         message_types={
+            "ActionOnlyMessage": (
+                SCHEMA_DIR / "OnboardingMessage" / "ActionOnlyMessage.schema.json"
+            ),
             "BookmarksBarButton": (
                 SCHEMA_DIR / "OnboardingMessage" / "BookmarksBarButton.schema.json"
             ),
-            "CFRUrlbarChiclet": (
-                SCHEMA_DIR / "CFR" / "templates" / "CFRUrlbarChiclet.schema.json"
-            ),
-            "ExtensionDoorhanger": (
-                SCHEMA_DIR / "CFR" / "templates" / "ExtensionDoorhanger.schema.json"
-            ),
-            "InfoBar": SCHEMA_DIR / "CFR" / "templates" / "InfoBar.schema.json",
+            "InfoBar": SCHEMA_DIR / "InfoBar" / "InfoBar.schema.json",
             "MenuMessage": (
                 SCHEMA_DIR / "OnboardingMessage" / "MenuMessage.schema.json"
             ),
@@ -81,6 +80,9 @@ SCHEMAS = [
             ),
             "NewtabMessage": (
                 SCHEMA_DIR / "OnboardingMessage" / "NewtabMessage.schema.json"
+            ),
+            "SidebarChatBotPromo": (
+                SCHEMA_DIR / "OnboardingMessage" / "SidebarChatBotPromo.schema.json"
             ),
             "SmartWindowNewtabPromo": (
                 SCHEMA_DIR / "OnboardingMessage" / "SmartWindowNewtabPromo.schema.json"
@@ -95,12 +97,14 @@ SCHEMAS = [
             "UpdateAction": (
                 SCHEMA_DIR / "OnboardingMessage" / "UpdateAction.schema.json"
             ),
+            "UrlbarAction": (
+                SCHEMA_DIR / "OnboardingMessage" / "UrlbarAction.schema.json"
+            ),
         },
         bundle_common=True,
         test_corpus={
             "ReachExperiments": Path("corpus", "ReachExperiments.messages.json"),
             # These are generated via extract-test-corpus.js
-            "CFRMessageProvider": Path("corpus", "CFRMessageProvider.messages.json"),
             "OnboardingMessageProvider": Path(
                 "corpus", "OnboardingMessageProvider.messages.json"
             ),
@@ -425,7 +429,7 @@ def validate_corpus(schema_def: SchemaDefinition, schema: dict[str, Any]):
         print(f"    Validating messages from {provider}:")
 
         try:
-            with provider_path.open("r") as f:
+            with provider_path.open("r", encoding="utf-8") as f:
                 messages = json.load(f)
         except FileNotFoundError as e:
             if not provider_path.parent.exists():

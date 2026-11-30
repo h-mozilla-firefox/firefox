@@ -35,6 +35,7 @@ EXPORTS.mozilla = [
     "CheckedInt.h",
     "CompactPair.h",
     "Compiler.h",
+    "CumulativeAverage.h",
     "DbgMacro.h",
     "DebugOnly.h",
     "DefineEnum.h",
@@ -67,6 +68,7 @@ EXPORTS.mozilla = [
     "MacroForEach.h",
     "MathAlgorithms.h",
     "Maybe.h",
+    "MaybeFmt.h",
     "MaybeOneOf.h",
     "MaybeStorageBase.h",
     "MemoryChecking.h",
@@ -98,6 +100,7 @@ EXPORTS.mozilla = [
     "Saturate.h",
     "ScopeExit.h",
     "SegmentedVector.h",
+    "SEH.h",
     "SHA1.h",
     "SharedLibrary.h",
     "SmallPointerArray.h",
@@ -112,6 +115,7 @@ EXPORTS.mozilla = [
     "ThreadLocal.h",
     "ThreadSafety.h",
     "ThreadSafeWeakPtr.h",
+    "TiedFields.h",
     "ToString.h",
     "Try.h",
     "TypedEnumBits.h",
@@ -119,6 +123,7 @@ EXPORTS.mozilla = [
     "UniquePtr.h",
     "UniquePtrExtensions.h",
     "UsingEnum.h",
+    "Utf16.h",
     "Utf8.h",
     "Variant.h",
     "Vector.h",
@@ -164,7 +169,6 @@ UNIFIED_SOURCES += [
     "double-conversion/double-conversion/string-to-double.cc",
     "double-conversion/double-conversion/strtod.cc",
     "FloatingPoint.cpp",
-    "HashFunctions.cpp",
     "Poison.cpp",
     "RandomNum.cpp",
     "RefCounted.cpp",
@@ -197,3 +201,8 @@ DIRS += ["../build/pure_virtual"]
 
 if CONFIG["MOZ_BUILD_APP"] != "memory":
     FINAL_LIBRARY = "mozglue"
+
+LICENSED_UNDER += ["mit"]
+LICENSED_UNDER["mit"].paths = [
+    "Span.h",
+]

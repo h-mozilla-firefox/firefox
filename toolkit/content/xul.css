@@ -107,7 +107,7 @@ tab[selected]:not([ignorefocus]) {
  * tests rely on this.
  *
  * TODO(emilio): Remove this and fix the tests / front-end code:
- *  * browser/base/content/test/general/browser_tabfocus.js
+ *  * browser/base/content/test/browser-general/browser_tabfocus.js
  */
 tab:focus {
   -moz-user-focus: normal;
@@ -141,54 +141,43 @@ label html|span.accesskey {
   text-decoration-skip-ink: none;
 }
 
-description:where([value]) {
-  /* Preserves legacy behavior, maybe could be removed */
-  display: flex;
-}
-
-label:where([value]) {
-  /* Preserves legacy behavior, maybe could be removed */
-  display: inline-flex;
-}
-
 :is(label, description)[value] {
   white-space: nowrap;
-}
 
-:is(label, description)[value]::before {
-  /* This displays the value attribute, along with the underlined
-   * accesskey if needed */
-  content: -moz-label-content;
-  display: block;
+  &::before {
+    /* This displays the value attribute, along with the underlined
+     * accesskey if needed */
+    content: attr(value);
+  }
+
+  &[crop] {
+    min-width: 0;
+    /* This implements crop=end */
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Invert the direction to clip at the start rather than end */
+  &[crop="start"]::before {
+    direction: rtl;
+    /* Mark text as ltr to preserve punctuation/numeric order */
+    content: "\200e" attr(value);
+  }
+
+  &[crop="start"]:-moz-locale-dir(rtl)::before {
+    direction: ltr;
+    /* Mark text as rtl to preserve punctuation/numeric order */
+    content: "\200f" attr(value);
+  }
 }
 
 label[value=""]::before {
-  content: "\200b" !important; /* zwsp */
+  content: "\200b" / "" !important; /* zwsp */
 }
 
-:is(label, description)[value][crop] {
-  min-width: 0;
-}
-
-:is(label, description)[value][crop]::before {
-  min-width: 0;
-  max-width: 100%;
-  /* This implements crop=end */
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Invert the direction to clip at the start rather than end */
-:is(label, description)[value][crop="start"]::before {
-  direction: rtl;
-  /* Mark text as ltr to preserve punctuation/numeric order */
-  content: "\200e" -moz-label-content;
-}
-
-:is(label, description)[value][crop="start"]:-moz-locale-dir(rtl)::before {
-  direction: ltr;
-  /* Mark text as rtl to preserve punctuation/numeric order */
-  content: "\200f" -moz-label-content;
+label[value][accesskey]::before {
+  /* We don't support crop="start" with accesskey */
+  content: -moz-label-content;
 }
 
 .checkbox-label-box,
@@ -379,9 +368,17 @@ tooltip {
   pointer-events: none;
 
   /**
-   * It's important that these styles are in a UA sheet, because the default
-   * tooltip is native anonymous content
+   * Enforce wrapping and some per-platform styles in the UA sheet so these
+   * rules apply in native anonymous content tooltips which lack author styles.
    */
+
+  > .tooltip-label {
+    word-wrap: break-word;
+    /* We must specify a min-width, otherwise word-wrap:break-word doesn't work.
+     * See Bug 630864. */
+    min-width: 1px;
+  }
+
   @media (-moz-platform: linux) {
     padding: 6px 10px; /* Matches Adwaita. */
     line-height: 1.4; /* For Noto Sans; note that 1.2 may clip descenders. */
@@ -436,7 +433,9 @@ treecol {
 
 treecol[hidden] {
   visibility: collapse;
-  display: flex;
+  /* `!important` to keep the column laid out (collapsed, not removed) over the
+     global `[hidden] { display: none !important }` rule. */
+  display: flex !important;
 }
 
 /* ::::: lines connecting cells ::::: */

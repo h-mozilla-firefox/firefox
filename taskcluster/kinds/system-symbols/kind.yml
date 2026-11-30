@@ -13,7 +13,6 @@ transforms:
     - gecko_taskgraph.transforms.task:transforms
 
 task-defaults:
-    run-on-repo-type: [hg]
     attributes:
         cron: true
         # This enables uploading symbols.
@@ -29,6 +28,8 @@ task-defaults:
     worker-type: b-linux
     worker:
         env:
+            DEBUGINFOD_RETRY_LIMIT: "0"
+            DEBUGINFOD_TIMEOUT: "3"
             MACH_BUILD_PYTHON_NATIVE_PACKAGE_SOURCE: system
 
 tasks:

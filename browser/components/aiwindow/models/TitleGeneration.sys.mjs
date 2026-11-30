@@ -5,11 +5,19 @@
  */
 
 import {
-  openAIEngine,
   renderPrompt,
   MODEL_FEATURES,
 } from "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs";
+import { AuthProvider } from "moz-src:///browser/components/aiwindow/models/AuthProvider.sys.mjs";
 import { sanitizeUntrustedContent } from "moz-src:///browser/components/aiwindow/models/ChatUtils.sys.mjs";
+
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  buildConversation:
+    "moz-src:///browser/components/aiwindow/models/PromptLoader.sys.mjs",
+  loadPrompt:
+    "moz-src:///browser/components/aiwindow/models/PromptLoader.sys.mjs",
+});
 
 /**
  * Generate a default title from the first four words of a message.
@@ -52,46 +60,31 @@ export async function generateChatTitle(
   flowId = null
 ) {
   try {
-    // Build the OpenAI engine
-    const engine = await openAIEngine.build(
-      MODEL_FEATURES.TITLE_GENERATION,
-      flowId
-    );
+    const [conversation, { prompt: rawPrompt }] = await Promise.all([
+      lazy.buildConversation(MODEL_FEATURES.TITLE_GENERATION, { flowId }),
+      lazy.loadPrompt(MODEL_FEATURES.TITLE_GENERATION),
+    ]);
 
     const tabInfo = current_tab || { url: "", title: "", description: "" };
     tabInfo.title = sanitizeUntrustedContent(tabInfo.title);
 
-    // Load and render the prompt with actual values
-    const rawPrompt = await engine.loadPrompt(MODEL_FEATURES.TITLE_GENERATION);
-    const systemPrompt = renderPrompt(rawPrompt, {
-      current_tab: JSON.stringify(tabInfo),
+    // The first assistant reply is context for the prompt, not a turn to
+    // continue: some providers (e.g. Mistral) reject a conversation that ends
+    // on an assistant message, which made title generation fall back to the
+    // default title. Its framing lives in the Remote Settings prompt.
+    conversation.setSystemMessage(
+      renderPrompt(rawPrompt, {
+        current_tab: JSON.stringify(tabInfo),
+        assistant_response: assistantResponse,
+      })
+    );
+    conversation.addUserMessage(message);
+
+    const response = await conversation.run({
+      token: await AuthProvider.getToken(),
     });
 
-    // Prepare messages for the LLM
-    const messages = [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: message },
-    ];
-
-    if (assistantResponse) {
-      messages.push({ role: "assistant", content: assistantResponse });
-    }
-
-    // Get config for inference parameters if exists
-    const config = engine.getConfig(engine.feature);
-    const inferenceParams = config?.parameters || {};
-
-    const response = await engine.run({
-      args: messages,
-      fxAccountToken: await openAIEngine.getFxAccountToken(),
-      ...inferenceParams,
-    });
-
-    // Extract the generated title from the response
-    const title =
-      response?.finalOutput?.trim() || generateDefaultTitle(message);
-
-    return title;
+    return response?.finalOutput?.trim() || generateDefaultTitle(message);
   } catch (error) {
     console.error("Failed to generate chat title:", error);
     return generateDefaultTitle(message);

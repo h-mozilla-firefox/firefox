@@ -9,12 +9,6 @@ ChromeUtils.defineESModuleGetters(lazy, {
   TestUtils: "resource://testing-common/TestUtils.sys.mjs",
 });
 
-add_setup(async function () {
-  await SpecialPowers.pushPrefEnv({
-    set: [["test.wait300msAfterTabSwitch", true]],
-  });
-});
-
 add_task(async function test_basic() {
   // Make sure places visit chains are saved correctly with a redirect
   // transitions.
@@ -157,7 +151,7 @@ add_task(async function test_userpass() {
   await visitUriPromise;
 
   // Check the title.
-  await BrowserTestUtils.waitForCondition(async () => {
+  await TestUtils.waitForCondition(async () => {
     let titleForExposable = await lazy.PlacesTestUtils.getDatabaseValue(
       "moz_places",
       "title",

@@ -16,7 +16,7 @@ NS_IMPL_NS_NEW_HTML_ELEMENT(Area)
 namespace mozilla::dom {
 
 HTMLAreaElement::HTMLAreaElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : nsGenericHTMLElement(std::move(aNodeInfo)), Link(this) {}
 
 HTMLAreaElement::~HTMLAreaElement() = default;
@@ -73,6 +73,20 @@ void HTMLAreaElement::UnbindFromTree(UnbindContext& aContext) {
   // Without removing the link state we risk a dangling pointer in the
   // mStyledLinks hashtable
   Link::UnbindFromTree();
+}
+
+bool HTMLAreaElement::ParseAttribute(int32_t aNamespaceID, nsAtom* aAttribute,
+                                     const nsAString& aValue,
+                                     nsIPrincipal* aMaybeScriptedPrincipal,
+                                     nsAttrValue& aResult) {
+  if (aNamespaceID == kNameSpaceID_None) {
+    if (aAttribute == nsGkAtoms::referrerpolicy) {
+      return ParseReferrerAttribute(aValue, aResult);
+    }
+  }
+
+  return nsGenericHTMLElement::ParseAttribute(aNamespaceID, aAttribute, aValue,
+                                              aMaybeScriptedPrincipal, aResult);
 }
 
 void HTMLAreaElement::AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,

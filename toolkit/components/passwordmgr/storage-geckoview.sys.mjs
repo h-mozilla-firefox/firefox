@@ -19,12 +19,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
 export class LoginManagerStorage extends LoginManagerStorage_json {
   static #storage = null;
 
-  static create(callback) {
+  static create() {
     if (!LoginManagerStorage.#storage) {
       LoginManagerStorage.#storage = new LoginManagerStorage();
-      LoginManagerStorage.#storage.initialize().then(callback);
-    } else if (callback) {
-      callback();
+      LoginManagerStorage.#storage.initialize();
     }
 
     return LoginManagerStorage.#storage;
@@ -32,6 +30,10 @@ export class LoginManagerStorage extends LoginManagerStorage_json {
 
   get _crypto() {
     throw Components.Exception("", Cr.NS_ERROR_NOT_IMPLEMENTED);
+  }
+
+  get backendName() {
+    return "geckoview";
   }
 
   initialize() {
@@ -266,6 +268,6 @@ export class LoginManagerStorage extends LoginManagerStorage_json {
 }
 
 ChromeUtils.defineLazyGetter(LoginManagerStorage.prototype, "log", () => {
-  let logger = lazy.LoginHelper.createLogger("Login storage");
+  let logger = lazy.LoginHelper.createLogger("LoginStorage");
   return logger.log.bind(logger);
 });

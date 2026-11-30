@@ -4,6 +4,10 @@
 
 #include "sdp/SdpHelper.h"
 
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
 #include <set>
 
 #include "nsDebug.h"
@@ -41,8 +45,8 @@ nsresult SdpHelper::CopyTransportParams(const size_t numComponents,
   // Now we copy over attributes that won't be added by the usual logic
   if (oldLocalAttrs.HasAttribute(SdpAttribute::kCandidateAttribute) &&
       numComponents) {
-    UniquePtr<SdpMultiStringAttribute> candidateAttrs(
-        new SdpMultiStringAttribute(SdpAttribute::kCandidateAttribute));
+    auto candidateAttrs = std::make_unique<SdpMultiStringAttribute>(
+        SdpAttribute::kCandidateAttribute);
     for (const std::string& candidate : oldLocalAttrs.GetCandidate()) {
       size_t component;
       nsresult rv = GetComponent(candidate, &component);
@@ -52,19 +56,20 @@ nsresult SdpHelper::CopyTransportParams(const size_t numComponents,
       }
     }
     if (!candidateAttrs->mValues.empty()) {
-      newLocalAttrs.SetAttribute(candidateAttrs.release());
+      newLocalAttrs.SetAttribute(std::move(candidateAttrs));
     }
   }
 
   if (oldLocalAttrs.HasAttribute(SdpAttribute::kEndOfCandidatesAttribute)) {
-    newLocalAttrs.SetAttribute(
-        new SdpFlagAttribute(SdpAttribute::kEndOfCandidatesAttribute));
+    newLocalAttrs.SetAttribute(std::make_unique<SdpFlagAttribute>(
+        SdpAttribute::kEndOfCandidatesAttribute));
   }
 
   if (numComponents == 2 &&
       oldLocalAttrs.HasAttribute(SdpAttribute::kRtcpAttribute)) {
     // copy rtcp attribute if we had one that we are using
-    newLocalAttrs.SetAttribute(new SdpRtcpAttribute(oldLocalAttrs.GetRtcp()));
+    newLocalAttrs.SetAttribute(
+        std::make_unique<SdpRtcpAttribute>(oldLocalAttrs.GetRtcp()));
   }
 
   return NS_OK;
@@ -111,6 +116,37 @@ bool SdpHelper::IceCredentialsDiffer(const SdpMediaSection& msection1,
   return false;
 }
 
+bool SdpHelper::FingerprintsDiffer(const SdpMediaSection& msection1,
+                                   const SdpMediaSection& msection2) {
+  const SdpAttributeList& attrs1(msection1.GetAttributeList());
+  const SdpAttributeList& attrs2(msection2.GetAttributeList());
+
+  bool has1 = attrs1.HasAttribute(SdpAttribute::kFingerprintAttribute);
+  bool has2 = attrs2.HasAttribute(SdpAttribute::kFingerprintAttribute);
+  if (has1 != has2) {
+    return true;
+  }
+  if (!has1) {
+    return false;
+  }
+
+  const auto& fps1 = attrs1.GetFingerprint().mFingerprints;
+  const auto& fps2 = attrs2.GetFingerprint().mFingerprints;
+  if (fps1.size() != fps2.size()) {
+    return true;
+  }
+
+  // Compare as sets; a peer could reorder the fingerprints without a meaningful
+  // change.
+  for (const auto& fp1 : fps1) {
+    if (std::find(fps2.begin(), fps2.end(), fp1) == fps2.end()) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 nsresult SdpHelper::GetComponent(const std::string& candidate,
                                  size_t* component) {
   unsigned int temp;
@@ -135,24 +171,25 @@ void SdpHelper::DisableMsection(Sdp* sdp, SdpMediaSection* msection) {
   if (msection->GetAttributeList().HasAttribute(SdpAttribute::kMidAttribute)) {
     mid = msection->GetAttributeList().GetMid();
     if (sdp->GetAttributeList().HasAttribute(SdpAttribute::kGroupAttribute)) {
-      UniquePtr<SdpGroupAttributeList> newGroupAttr(
-          new SdpGroupAttributeList(sdp->GetAttributeList().GetGroup()));
+      auto newGroupAttr = std::make_unique<SdpGroupAttributeList>(
+          sdp->GetAttributeList().GetGroup());
       newGroupAttr->RemoveMid(mid);
-      sdp->GetAttributeList().SetAttribute(newGroupAttr.release());
+      sdp->GetAttributeList().SetAttribute(std::move(newGroupAttr));
     }
   }
 
   // Clear out attributes.
   msection->GetAttributeList().Clear();
 
-  auto* direction = new SdpDirectionAttribute(SdpDirectionAttribute::kInactive);
-  msection->GetAttributeList().SetAttribute(direction);
+  msection->GetAttributeList().SetAttribute(
+      std::make_unique<SdpDirectionAttribute>(
+          SdpDirectionAttribute::kInactive));
   msection->SetPort(0);
 
   // maintain the mid for easier identification on other side
   if (!mid.empty()) {
     msection->GetAttributeList().SetAttribute(
-        new SdpStringAttribute(SdpAttribute::kMidAttribute, mid));
+        std::make_unique<SdpStringAttribute>(SdpAttribute::kMidAttribute, mid));
   }
 
   msection->ClearCodecs();
@@ -167,6 +204,15 @@ void SdpHelper::DisableMsection(Sdp* sdp, SdpMediaSection* msection) {
       break;
     case SdpMediaSection::kApplication:
       msection->AddDataChannel("webrtc-datachannel", 0, 0, 0);
+      break;
+    case SdpMediaSection::kUnknown:
+      // The format list of an unknown media type is reproduced verbatim, so
+      // it only needs the placeholder when it would otherwise be empty. The
+      // formats are not payload types we can describe with an a=rtpmap, which
+      // is why this does not go through AddCodec.
+      if (msection->GetMediaTypeInfo().unknown->formatString.empty()) {
+        msection->SetUnknownFormatString("19");
+      }
       break;
     default:
       // We need to have something here to fit the grammar, this seems safe
@@ -325,16 +371,16 @@ nsresult SdpHelper::AddCandidateToSdp(Sdp* sdp,
   UniquePtr<SdpMultiStringAttribute> candidates;
   if (!attrList.HasAttribute(SdpAttribute::kCandidateAttribute)) {
     // Create new
-    candidates.reset(
-        new SdpMultiStringAttribute(SdpAttribute::kCandidateAttribute));
+    candidates = std::make_unique<SdpMultiStringAttribute>(
+        SdpAttribute::kCandidateAttribute);
   } else {
     // Copy existing
-    candidates.reset(new SdpMultiStringAttribute(
+    candidates = std::make_unique<SdpMultiStringAttribute>(
         *static_cast<const SdpMultiStringAttribute*>(
-            attrList.GetAttribute(SdpAttribute::kCandidateAttribute))));
+            attrList.GetAttribute(SdpAttribute::kCandidateAttribute)));
   }
   candidates->PushEntry(candidate);
-  attrList.SetAttribute(candidates.release());
+  attrList.SetAttribute(std::move(candidates));
 
   return NS_OK;
 }
@@ -366,8 +412,8 @@ nsresult SdpHelper::SetIceGatheringComplete(Sdp* sdp, const uint16_t level,
     }
   }
 
-  attrList.SetAttribute(
-      new SdpFlagAttribute(SdpAttribute::kEndOfCandidatesAttribute));
+  attrList.SetAttribute(std::make_unique<SdpFlagAttribute>(
+      SdpAttribute::kEndOfCandidatesAttribute));
   // Remove trickle-ice option
   attrList.RemoveAttribute(SdpAttribute::kIceOptionsAttribute);
   return NS_OK;
@@ -387,9 +433,9 @@ void SdpHelper::SetDefaultAddresses(const std::string& defaultCandidateAddr,
     if (defaultRtcpCandidateAddr.find(':') != std::string::npos) {
       ipVersion = sdp::kIPv6;
     }
-    attrList.SetAttribute(new SdpRtcpAttribute(defaultRtcpCandidatePort,
-                                               sdp::kInternet, ipVersion,
-                                               defaultRtcpCandidateAddr));
+    attrList.SetAttribute(std::make_unique<SdpRtcpAttribute>(
+        defaultRtcpCandidatePort, sdp::kInternet, ipVersion,
+        defaultRtcpCandidateAddr));
   }
 }
 
@@ -483,10 +529,9 @@ nsresult SdpHelper::ParseMsid(const std::string& msidAttribute,
 void SdpHelper::SetupMsidSemantic(const std::vector<std::string>& msids,
                                   Sdp* sdp) const {
   if (!msids.empty()) {
-    UniquePtr<SdpMsidSemanticAttributeList> msidSemantics(
-        new SdpMsidSemanticAttributeList);
+    auto msidSemantics = std::make_unique<SdpMsidSemanticAttributeList>();
     msidSemantics->PushEntry("WMS", msids);
-    sdp->GetAttributeList().SetAttribute(msidSemantics.release());
+    sdp->GetAttributeList().SetAttribute(std::move(msidSemantics));
   }
 }
 
@@ -534,26 +579,26 @@ nsresult SdpHelper::CopyStickyParams(const SdpMediaSection& source,
   // There's no reason to renegotiate rtcp-mux
   if (sourceAttrs.HasAttribute(SdpAttribute::kRtcpMuxAttribute)) {
     destAttrs.SetAttribute(
-        new SdpFlagAttribute(SdpAttribute::kRtcpMuxAttribute));
+        std::make_unique<SdpFlagAttribute>(SdpAttribute::kRtcpMuxAttribute));
   }
 
   // mid should stay the same
   if (sourceAttrs.HasAttribute(SdpAttribute::kMidAttribute)) {
-    destAttrs.SetAttribute(new SdpStringAttribute(SdpAttribute::kMidAttribute,
-                                                  sourceAttrs.GetMid()));
+    destAttrs.SetAttribute(std::make_unique<SdpStringAttribute>(
+        SdpAttribute::kMidAttribute, sourceAttrs.GetMid()));
   }
 
   // Keep RTCP mode setting
   if (sourceAttrs.HasAttribute(SdpAttribute::kRtcpRsizeAttribute) &&
       source.GetMediaType() == SdpMediaSection::kVideo) {
     destAttrs.SetAttribute(
-        new SdpFlagAttribute(SdpAttribute::kRtcpRsizeAttribute));
+        std::make_unique<SdpFlagAttribute>(SdpAttribute::kRtcpRsizeAttribute));
   }
 
   // Keep extmap-allow-mixed setting
   if (sourceAttrs.HasAttribute(SdpAttribute::kExtmapAllowMixedAttribute)) {
-    destAttrs.SetAttribute(
-        new SdpFlagAttribute(SdpAttribute::kExtmapAllowMixedAttribute));
+    destAttrs.SetAttribute(std::make_unique<SdpFlagAttribute>(
+        SdpAttribute::kExtmapAllowMixedAttribute));
   }
   return NS_OK;
 }
@@ -627,12 +672,16 @@ void SdpHelper::AppendSdpParseErrors(
 
 /* static */
 bool SdpHelper::GetPtAsInt(const std::string& ptString, uint16_t* ptOutparam) {
-  char* end;
-  unsigned long pt = strtoul(ptString.c_str(), &end, 10);
-  size_t length = static_cast<size_t>(end - ptString.c_str());
-  if ((pt > UINT16_MAX) || (length != ptString.size())) {
+  // Parse pt string using from_chars
+  uint16_t pt = 0;
+  auto res = std::from_chars(ptString.data(), ptString.data() + ptString.size(),
+                             pt, 10);
+
+  // Ensure conversion succeeded, reached the end of the string, and fits in
+  if (res.ec != std::errc{} || res.ptr != ptString.data() + ptString.size()) {
     return false;
   }
+
   *ptOutparam = pt;
   return true;
 }
@@ -646,7 +695,7 @@ void SdpHelper::NegotiateAndAddExtmaps(
     return;
   }
 
-  UniquePtr<SdpExtmapAttributeList> localExtmap(new SdpExtmapAttributeList);
+  auto localExtmap = std::make_unique<SdpExtmapAttributeList>();
   auto& theirExtmap = remoteMsection.GetAttributeList().GetExtmap().mExtmaps;
   for (const auto& theirExt : theirExtmap) {
     for (auto& ourExt : localExtensions) {
@@ -676,7 +725,7 @@ void SdpHelper::NegotiateAndAddExtmaps(
   }
 
   if (!localExtmap->mExtmaps.empty()) {
-    localMsection->GetAttributeList().SetAttribute(localExtmap.release());
+    localMsection->GetAttributeList().SetAttribute(std::move(localExtmap));
   }
 }
 
@@ -752,11 +801,11 @@ static bool IsValidIceToken(const std::string& aToken) {
   return true;
 }
 
-nsresult SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
-                                                const sdp::SdpType aType) {
+Maybe<dom::PCError> SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
+                                                           sdp::SdpType aType) {
   BundledMids bundledMids;
   nsresult rv = GetBundledMids(aSdp, &bundledMids);
-  NS_ENSURE_SUCCESS(rv, rv);
+  NS_ENSURE_SUCCESS(rv, Some(dom::PCError::InvalidAccessError));
 
   for (size_t level = 0; level < aSdp.GetMediaSectionCount(); ++level) {
     const auto& msection = aSdp.GetMediaSection(level);
@@ -765,19 +814,22 @@ nsresult SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
       if (mediaAttrs.GetIceUfrag().empty()) {
         SDP_SET_ERROR("Invalid description, no ice-ufrag attribute at level "
                       << level);
-        return NS_ERROR_INVALID_ARG;
+        return Some(dom::PCError::InvalidAccessError);
       }
 
       if (mediaAttrs.GetIceUfrag().size() < kMinIceUfragLength) {
         SDP_SET_ERROR("Invalid description, ice-ufrag is too short at level "
                       << level);
-        return NS_ERROR_INVALID_ARG;
+        // Bug 2036111 - Syntax Errors Should Be Parser Generated
+        return Some(dom::PCError::SyntaxError);
       }
 
       if (mediaAttrs.GetIceUfrag().size() > kMaxIceUfragLength) {
         SDP_SET_ERROR("Invalid description, ice-ufrag is too long at level "
                       << level);
-        return NS_ERROR_INVALID_ARG;
+        // Bug 2027782 - need a WPT for this
+        // Bug 2036111 - Syntax Errors Should Be Parser Generated
+        return Some(dom::PCError::SyntaxError);
       }
 
       if (!IsValidIceToken(mediaAttrs.GetIceUfrag())) {
@@ -785,25 +837,28 @@ nsresult SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
             "Invalid description, ice-ufrag contains invalid characters at "
             "level "
             << level);
-        return NS_ERROR_INVALID_ARG;
+        // Bug 2036111 - Syntax Errors Should Be Parser Generated
+        return Some(dom::PCError::SyntaxError);
       }
 
       if (mediaAttrs.GetIcePwd().empty()) {
         SDP_SET_ERROR("Invalid description, no ice-pwd attribute at level "
                       << level);
-        return NS_ERROR_INVALID_ARG;
+        return Some(dom::PCError::InvalidAccessError);
       }
 
       if (mediaAttrs.GetIcePwd().size() < kMinIcePwdLength) {
         SDP_SET_ERROR("Invalid description, ice-pwd is too short at level "
                       << level);
-        return NS_ERROR_INVALID_ARG;
+        // Bug 2036111 - Syntax Errors Should Be Parser Generated
+        return Some(dom::PCError::SyntaxError);
       }
 
       if (mediaAttrs.GetIcePwd().size() > kMaxIcePwdLength) {
         SDP_SET_ERROR("Invalid description, ice-pwd is too long at level "
                       << level);
-        return NS_ERROR_INVALID_ARG;
+        // Bug 2036111 - Syntax Errors Should Be Parser Generated
+        return Some(dom::PCError::SyntaxError);
       }
 
       if (!IsValidIceToken(mediaAttrs.GetIcePwd())) {
@@ -811,13 +866,14 @@ nsresult SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
             "Invalid description, ice-pwd contains invalid characters at "
             "level "
             << level);
-        return NS_ERROR_INVALID_ARG;
+        // Bug 2056743 - ice-ufrag/pwd WPTs expect wrong error types
+        return Some(dom::PCError::SyntaxError);
       }
 
       if (!mediaAttrs.HasAttribute(SdpAttribute::kFingerprintAttribute)) {
         SDP_SET_ERROR("Invalid description, no fingerprint attribute at level "
                       << level);
-        return NS_ERROR_INVALID_ARG;
+        return Some(dom::PCError::InvalidAccessError);
       }
 
       const SdpFingerprintAttributeList& fingerprints(
@@ -827,7 +883,7 @@ nsresult SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
             "Invalid description, no supported fingerprint algorithms present "
             "at level "
             << level);
-        return NS_ERROR_INVALID_ARG;
+        return Some(dom::PCError::InvalidAccessError);
       }
 
       if (mediaAttrs.HasAttribute(SdpAttribute::kSetupAttribute, true)) {
@@ -836,7 +892,7 @@ nsresult SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
               "Invalid description, illegal setup attribute \"holdconn\" "
               "at level "
               << level);
-          return NS_ERROR_INVALID_ARG;
+          return Some(dom::PCError::InvalidAccessError);
         }
 
         if (aType == sdp::kAnswer &&
@@ -844,15 +900,15 @@ nsresult SdpHelper::ValidateTransportAttributes(const Sdp& aSdp,
           SDP_SET_ERROR(
               "Invalid answer, illegal setup attribute \"actpass\" at level "
               << level);
-          return NS_ERROR_INVALID_ARG;
+          return Some(dom::PCError::InvalidAccessError);
         }
       } else if (aType == sdp::kOffer) {
         SDP_SET_ERROR("Invalid offer, no setup attribute at level " << level);
-        return NS_ERROR_INVALID_ARG;
+        return Some(dom::PCError::InvalidAccessError);
       }
     }
   }
-  return NS_OK;
+  return Nothing();
 }
 
 }  // namespace mozilla

@@ -13,9 +13,12 @@
 
 # Flank: https://flank.github.io/flank/
 
+from __future__ import annotations
+
 import argparse
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from enum import Enum
@@ -100,7 +103,10 @@ def setup_environment():
 
 
 def execute_tests(
-    flank_config: str, apk_app: Path, apk_test: Optional[Path] = None
+    flank_config: str,
+    apk_app: Path,
+    apk_test: Optional[Path] = None,
+    baseline_profile_max_iterations: Optional[str] = None,
 ) -> int:
     """Run UI tests on Firebase Test Lab using Flank.
 
@@ -138,6 +144,12 @@ def execute_tests(
         flank_command.extend([
             "--client-details",
             f"matrixLabel={urlparse(matrixLabel).path.rpartition('/')[-1]},geckoRev={geckoRev}",
+        ])
+
+    if "baseline-profile" in flank_config and baseline_profile_max_iterations:
+        flank_command.extend([
+            "--environment-variables",
+            f"baselineProfileMaxIterations={baseline_profile_max_iterations}",
         ])
 
     # Add androidTest APK if provided (optional) as robo test or instrumentation test
@@ -194,6 +206,17 @@ def process_results(
         run_command([copy_artifacts_script, "crash_log"])
 
 
+def publish_mapping(mapping: Path) -> None:
+    """Copy the R8 mapping file next to the test results so stack traces from
+    the run can be retraced.
+
+    Args:
+        mapping: Absolute path to the mapping.txt of the APK under test
+    """
+    os.makedirs(Worker.RESULTS_DIR.value, exist_ok=True)
+    shutil.copy(mapping, os.path.join(Worker.RESULTS_DIR.value, "mapping.txt"))
+
+
 def main():
     """Parse command line arguments and execute the test runner."""
     parser = argparse.ArgumentParser(
@@ -217,6 +240,16 @@ def main():
         help="Type of artifact to copy after running the tests",
         default=None,
     )
+    parser.add_argument(
+        "--mapping",
+        help="Absolute path to the R8 mapping file of the APK under test",
+        default=None,
+    )
+    parser.add_argument(
+        "--baseline-profile-max-iterations",
+        help="Maximum iterations for baseline profile generation",
+        default=None,
+    )
     args = parser.parse_args()
 
     setup_environment()
@@ -227,7 +260,11 @@ def main():
         flank_config=args.flank_config,
         apk_app=Path(args.apk_app).resolve(),
         apk_test=apk_test_path,
+        baseline_profile_max_iterations=args.baseline_profile_max_iterations,
     )
+
+    if args.mapping:
+        publish_mapping(Path(args.mapping).resolve())
 
     # Determine the instrumentation type to process the results differently
     instrumentation_type = "instrumentation" if args.apk_test else "robo"

@@ -87,7 +87,7 @@ NS_IMPL_ISUPPORTS(AsyncBlockerTimerCallback, nsITimerCallback, nsINamed)
 AsyncBlockerTimerCallback::~AsyncBlockerTimerCallback() = default;
 
 NS_IMETHODIMP
-AsyncBlockerTimerCallback::Notify(nsITimer* timer) {
+AsyncBlockerTimerCallback::Notify(nsITimer* /*timer*/) {
   // If we resolve through this, it means
   // blockers.WaitUntilClear() started to wait for
   // the completion of the timeout which is not
@@ -109,7 +109,7 @@ TEST_F(TestAsyncBlockers, NoRegister_WaitUntilClear) {
   nsCOMPtr<nsITimer> timer = NS_NewTimer();
   ASSERT_TRUE(timer);
 
-  RefPtr<AsyncBlockerTimerCallback> timerCb = new AsyncBlockerTimerCallback();
+  RefPtr timerCb = MakeRefPtr<AsyncBlockerTimerCallback>();
   timer->InitWithCallback(timerCb, 1 * 1000, nsITimer::TYPE_ONE_SHOT);
 
   blockers.WaitUntilClear(10 * 1000)->Then(GetCurrentSerialEventTarget(),

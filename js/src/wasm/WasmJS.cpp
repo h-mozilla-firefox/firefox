@@ -23,6 +23,7 @@
 
 #include "jsapi.h"
 
+#include "builtin/ModuleObject.h"      // js::ModuleObject
 #include "ds/IdValuePair.h"            // js::IdValuePair
 #include "frontend/FrontendContext.h"  // AutoReportFrontendContext
 #include "gc/GCContext.h"
@@ -32,6 +33,7 @@
 #include "jit/JitOptions.h"
 #include "jit/Simulator.h"
 #include "js/ColumnNumber.h"  // JS::ColumnNumberOneOrigin
+#include "js/Context.h"       // js::AssertHeapIsIdle
 #include "js/ForOfIterator.h"
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/Printf.h"
@@ -46,7 +48,10 @@
 #include "vm/GlobalObject.h"       // js::GlobalObject
 #include "vm/HelperThreadState.h"  // js::PromiseHelperTask
 #include "vm/Interpreter.h"
+#include "vm/JSAtomUtils.h"  // js::AtomizeUTF8Chars
+#include "vm/JSContext.h"    // CHECK_THREAD
 #include "vm/JSFunction.h"
+#include "vm/Modules.h"        // js::GetImportedModule
 #include "vm/PlainObject.h"    // js::PlainObject
 #include "vm/PromiseObject.h"  // js::PromiseObject
 #include "vm/SharedArrayObject.h"
@@ -139,6 +144,202 @@ static bool IsWasmSuspendingWrapper(const Value& v) {
   return v.isObject() && js::IsWasmSuspendingObject(&v.toObject());
 }
 
+static bool GetBuiltinImportValue(JSContext* cx, const Import& import,
+                                  BuiltinModuleId builtinModule,
+                                  const ModuleMetadata& moduleMeta,
+                                  const CodeMetadata& codeMeta,
+                                  HandleObject importObj,
+                                  BuiltinModuleInstances& builtinInstances,
+                                  MutableHandleValue importFieldValue) {
+  if (builtinModule == BuiltinModuleId::JSStringConstants) {
+    MOZ_RELEASE_ASSERT(import.kind == DefinitionKind::Global);
+
+    RootedString stringConstant(cx, import.field.toJSString(cx));
+    if (!stringConstant) {
+      ReportOutOfMemory(cx);
+      return false;
+    }
+    importFieldValue.set(StringValue(stringConstant));
+    return true;
+  }
+
+  MutableHandle<JSObject*> builtinInstance = builtinInstances[builtinModule];
+
+  // If this module has not been instantiated yet, do so now.
+  if (!builtinInstance) {
+    // Use the first imported memory, if it exists, when compiling the
+    // builtin module.
+    const Import* firstMemoryImport =
+        (codeMeta.memories.empty() ||
+         codeMeta.memories[0].importIndex.isNothing())
+            ? nullptr
+            : &moduleMeta.imports[*codeMeta.memories[0].importIndex];
+
+    // Compile and instantiate the builtin module. This uses our module's
+    // importObj so that it can read the memory import that we provided
+    // above.
+    if (!wasm::InstantiateBuiltinModule(cx, builtinModule, firstMemoryImport,
+                                        importObj, builtinInstance)) {
+      return false;
+    }
+  }
+
+  RootedId fieldName(cx);
+  if (!import.field.toPropertyKey(cx, &fieldName)) {
+    return false;
+  }
+  return GetProperty(cx, builtinInstance, builtinInstance, fieldName,
+                     importFieldValue);
+}
+
+static bool AppendImportValue(JSContext* cx, const Import& import,
+                              uint32_t importTypeIndex,
+                              const CodeMetadata& codeMeta,
+                              HandleValue importFieldValue,
+                              ImportValues* imports) {
+  switch (import.kind) {
+    case DefinitionKind::Function: {
+      if (!IsCallableNonCCW(importFieldValue) &&
+          !IsWasmSuspendingWrapper(importFieldValue)) {
+        return ThrowBadImportType(cx, import.field, "Function");
+      }
+
+      if (!imports->funcs.append(&importFieldValue.toObject())) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+
+      break;
+    }
+    case DefinitionKind::Table: {
+      if (!importFieldValue.isObject() ||
+          !importFieldValue.toObject().is<WasmTableObject>()) {
+        return ThrowBadImportType(cx, import.field, "Table");
+      }
+
+      Rooted<WasmTableObject*> obj(
+          cx, &importFieldValue.toObject().as<WasmTableObject>());
+      if (obj->table().elemType() !=
+          codeMeta.tables[importTypeIndex].elemType()) {
+        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                 JSMSG_WASM_BAD_TBL_TYPE_LINK);
+        return false;
+      }
+
+      if (!imports->tables.append(obj)) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+      break;
+    }
+    case DefinitionKind::Memory: {
+      if (!importFieldValue.isObject() ||
+          !importFieldValue.toObject().is<WasmMemoryObject>()) {
+        return ThrowBadImportType(cx, import.field, "Memory");
+      }
+
+      if (!imports->memories.append(
+              &importFieldValue.toObject().as<WasmMemoryObject>())) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+      break;
+    }
+    case DefinitionKind::Tag: {
+      if (!importFieldValue.isObject() ||
+          !importFieldValue.toObject().is<WasmTagObject>()) {
+        return ThrowBadImportType(cx, import.field, "Tag");
+      }
+
+      Rooted<WasmTagObject*> obj(
+          cx, &importFieldValue.toObject().as<WasmTagObject>());
+
+      // Checks whether the signature of the imported exception object matches
+      // the signature declared in the exception import's TagDesc.
+      if (!TagType::matches(*obj->tagType(),
+                            *codeMeta.tags[importTypeIndex].type)) {
+        UniqueChars fieldQuoted = import.field.toQuotedString(cx);
+        UniqueChars moduleQuoted = import.module.toQuotedString(cx);
+        if (!fieldQuoted || !moduleQuoted) {
+          ReportOutOfMemory(cx);
+          return false;
+        }
+        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                 JSMSG_WASM_BAD_TAG_SIG, moduleQuoted.get(),
+                                 fieldQuoted.get());
+        return false;
+      }
+
+      if (!imports->tagObjs.append(obj)) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+      break;
+    }
+    case DefinitionKind::Global: {
+      const GlobalDesc& global = codeMeta.globals[importTypeIndex];
+      MOZ_ASSERT(global.importIndex() == importTypeIndex);
+
+      RootedVal val(cx);
+      if (importFieldValue.isObject() &&
+          importFieldValue.toObject().is<WasmGlobalObject>()) {
+        Rooted<WasmGlobalObject*> obj(
+            cx, &importFieldValue.toObject().as<WasmGlobalObject>());
+
+        if (obj->isMutable() != global.isMutable()) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_BAD_GLOB_MUT_LINK);
+          return false;
+        }
+
+        bool matches = global.isMutable()
+                           ? obj->type() == global.type()
+                           : ValType::isSubTypeOf(obj->type(), global.type());
+        if (!matches) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_BAD_GLOB_TYPE_LINK);
+          return false;
+        }
+
+        if (imports->globalObjs.length() <= importTypeIndex &&
+            !imports->globalObjs.resize(importTypeIndex + 1)) {
+          ReportOutOfMemory(cx);
+          return false;
+        }
+        imports->globalObjs[importTypeIndex] = obj;
+        val = obj->val();
+      } else {
+        if (!global.type().isRefType()) {
+          if (global.type() == ValType::I64 && !importFieldValue.isBigInt()) {
+            return ThrowBadImportType(cx, import.field, "BigInt");
+          }
+          if (global.type() != ValType::I64 && !importFieldValue.isNumber()) {
+            return ThrowBadImportType(cx, import.field, "Number");
+          }
+        }
+
+        if (global.isMutable()) {
+          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                   JSMSG_WASM_BAD_GLOB_MUT_LINK);
+          return false;
+        }
+
+        if (!Val::fromJSValue(cx, global.type(), importFieldValue, &val)) {
+          return false;
+        }
+      }
+
+      if (!imports->globalValues.append(val)) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
+
+      break;
+    }
+  }
+  return true;
+}
+
 bool js::wasm::GetImports(JSContext* cx, const Module& module,
                           HandleObject importObj, ImportValues* imports) {
   const ModuleMetadata& moduleMeta = module.moduleMeta();
@@ -152,47 +353,21 @@ bool js::wasm::GetImports(JSContext* cx, const Module& module,
   BuiltinModuleInstances builtinInstances(cx);
   RootedValue importModuleValue(cx);
   RootedObject importModuleObject(cx);
-  bool isImportedStringModule = false;
   RootedValue importFieldValue(cx);
 
-  uint32_t tagIndex = 0;
-  const TagDescVector& tags = codeMeta.tags;
-  uint32_t globalIndex = 0;
-  const GlobalDescVector& globals = codeMeta.globals;
+  uint32_t funcIndex = 0;
   uint32_t tableIndex = 0;
-  const TableDescVector& tables = codeMeta.tables;
+  uint32_t memoryIndex = 0;
+  uint32_t globalIndex = 0;
+  uint32_t tagIndex = 0;
   for (const Import& import : moduleMeta.imports) {
     Maybe<BuiltinModuleId> builtinModule =
         ImportMatchesBuiltinModule(import, builtinModules);
     if (builtinModule) {
-      if (*builtinModule == BuiltinModuleId::JSStringConstants) {
-        isImportedStringModule = true;
-        importModuleObject = nullptr;
-      } else {
-        MutableHandle<JSObject*> builtinInstance =
-            builtinInstances[*builtinModule];
-
-        // If this module has not been instantiated yet, do so now.
-        if (!builtinInstance) {
-          // Use the first imported memory, if it exists, when compiling the
-          // builtin module.
-          const Import* firstMemoryImport =
-              (codeMeta.memories.empty() ||
-               codeMeta.memories[0].importIndex.isNothing())
-                  ? nullptr
-                  : &moduleMeta.imports[*codeMeta.memories[0].importIndex];
-
-          // Compile and instantiate the builtin module. This uses our module's
-          // importObj so that it can read the memory import that we provided
-          // above.
-          if (!wasm::InstantiateBuiltinModule(cx, *builtinModule,
-                                              firstMemoryImport, importObj,
-                                              builtinInstance)) {
-            return false;
-          }
-        }
-        isImportedStringModule = false;
-        importModuleObject = builtinInstance;
+      if (!GetBuiltinImportValue(cx, import, *builtinModule, moduleMeta,
+                                 codeMeta, importObj, builtinInstances,
+                                 &importFieldValue)) {
+        return false;
       }
     } else {
       RootedId moduleName(cx);
@@ -217,20 +392,8 @@ bool js::wasm::GetImports(JSContext* cx, const Module& module,
         return false;
       }
 
-      isImportedStringModule = false;
       importModuleObject = &importModuleValue.toObject();
-    }
-    MOZ_RELEASE_ASSERT(!isImportedStringModule ||
-                       import.kind == DefinitionKind::Global);
 
-    if (isImportedStringModule) {
-      RootedString stringConstant(cx, import.field.toJSString(cx));
-      if (!stringConstant) {
-        ReportOutOfMemory(cx);
-        return false;
-      }
-      importFieldValue = StringValue(stringConstant);
-    } else {
       RootedId fieldName(cx);
       if (!import.field.toPropertyKey(cx, &fieldName)) {
         return false;
@@ -241,151 +404,33 @@ bool js::wasm::GetImports(JSContext* cx, const Module& module,
       }
     }
 
+    uint32_t importTypeIndex = 0;
     switch (import.kind) {
-      case DefinitionKind::Function: {
-        if (!IsCallableNonCCW(importFieldValue) &&
-            !IsWasmSuspendingWrapper(importFieldValue)) {
-          return ThrowBadImportType(cx, import.field, "Function");
-        }
-
-        if (!imports->funcs.append(&importFieldValue.toObject())) {
-          ReportOutOfMemory(cx);
-          return false;
-        }
-
+      case DefinitionKind::Function:
+        importTypeIndex = funcIndex++;
         break;
-      }
-      case DefinitionKind::Table: {
-        const uint32_t index = tableIndex++;
-        if (!importFieldValue.isObject() ||
-            !importFieldValue.toObject().is<WasmTableObject>()) {
-          return ThrowBadImportType(cx, import.field, "Table");
-        }
-
-        Rooted<WasmTableObject*> obj(
-            cx, &importFieldValue.toObject().as<WasmTableObject>());
-        if (obj->table().elemType() != tables[index].elemType()) {
-          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                   JSMSG_WASM_BAD_TBL_TYPE_LINK);
-          return false;
-        }
-
-        if (!imports->tables.append(obj)) {
-          ReportOutOfMemory(cx);
-          return false;
-        }
+      case DefinitionKind::Table:
+        importTypeIndex = tableIndex++;
         break;
-      }
-      case DefinitionKind::Memory: {
-        if (!importFieldValue.isObject() ||
-            !importFieldValue.toObject().is<WasmMemoryObject>()) {
-          return ThrowBadImportType(cx, import.field, "Memory");
-        }
-
-        if (!imports->memories.append(
-                &importFieldValue.toObject().as<WasmMemoryObject>())) {
-          ReportOutOfMemory(cx);
-          return false;
-        }
+      case DefinitionKind::Memory:
+        importTypeIndex = memoryIndex++;
         break;
-      }
-      case DefinitionKind::Tag: {
-        const uint32_t index = tagIndex++;
-        if (!importFieldValue.isObject() ||
-            !importFieldValue.toObject().is<WasmTagObject>()) {
-          return ThrowBadImportType(cx, import.field, "Tag");
-        }
-
-        Rooted<WasmTagObject*> obj(
-            cx, &importFieldValue.toObject().as<WasmTagObject>());
-
-        // Checks whether the signature of the imported exception object matches
-        // the signature declared in the exception import's TagDesc.
-        if (!TagType::matches(*obj->tagType(), *tags[index].type)) {
-          UniqueChars fieldQuoted = import.field.toQuotedString(cx);
-          UniqueChars moduleQuoted = import.module.toQuotedString(cx);
-          if (!fieldQuoted || !moduleQuoted) {
-            ReportOutOfMemory(cx);
-            return false;
-          }
-          JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                   JSMSG_WASM_BAD_TAG_SIG, moduleQuoted.get(),
-                                   fieldQuoted.get());
-          return false;
-        }
-
-        if (!imports->tagObjs.append(obj)) {
-          ReportOutOfMemory(cx);
-          return false;
-        }
+      case DefinitionKind::Global:
+        importTypeIndex = globalIndex++;
         break;
-      }
-      case DefinitionKind::Global: {
-        const uint32_t index = globalIndex++;
-        const GlobalDesc& global = globals[index];
-        MOZ_ASSERT(global.importIndex() == index);
-
-        RootedVal val(cx);
-        if (importFieldValue.isObject() &&
-            importFieldValue.toObject().is<WasmGlobalObject>()) {
-          Rooted<WasmGlobalObject*> obj(
-              cx, &importFieldValue.toObject().as<WasmGlobalObject>());
-
-          if (obj->isMutable() != global.isMutable()) {
-            JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                     JSMSG_WASM_BAD_GLOB_MUT_LINK);
-            return false;
-          }
-
-          bool matches = global.isMutable()
-                             ? obj->type() == global.type()
-                             : ValType::isSubTypeOf(obj->type(), global.type());
-          if (!matches) {
-            JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                     JSMSG_WASM_BAD_GLOB_TYPE_LINK);
-            return false;
-          }
-
-          if (imports->globalObjs.length() <= index &&
-              !imports->globalObjs.resize(index + 1)) {
-            ReportOutOfMemory(cx);
-            return false;
-          }
-          imports->globalObjs[index] = obj;
-          val = obj->val();
-        } else {
-          if (!global.type().isRefType()) {
-            if (global.type() == ValType::I64 && !importFieldValue.isBigInt()) {
-              return ThrowBadImportType(cx, import.field, "BigInt");
-            }
-            if (global.type() != ValType::I64 && !importFieldValue.isNumber()) {
-              return ThrowBadImportType(cx, import.field, "Number");
-            }
-          }
-
-          if (global.isMutable()) {
-            JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                                     JSMSG_WASM_BAD_GLOB_MUT_LINK);
-            return false;
-          }
-
-          if (!Val::fromJSValue(cx, global.type(), importFieldValue, &val)) {
-            return false;
-          }
-        }
-
-        if (!imports->globalValues.append(val)) {
-          ReportOutOfMemory(cx);
-          return false;
-        }
-
+      case DefinitionKind::Tag:
+        importTypeIndex = tagIndex++;
         break;
-      }
+    }
+
+    if (!AppendImportValue(cx, import, importTypeIndex, codeMeta,
+                           importFieldValue, imports)) {
+      return false;
     }
   }
 
-  MOZ_ASSERT(globalIndex == globals.length() ||
-             !globals[globalIndex].isImport());
+  MOZ_ASSERT(globalIndex == codeMeta.globals.length() ||
+             !codeMeta.globals[globalIndex].isImport());
 
   return true;
 }
@@ -398,9 +443,9 @@ static bool DescribeScriptedCaller(JSContext* cx, ScriptedCaller* caller,
 
   JS::AutoFilename af;
   if (JS::DescribeScriptedCaller(&af, cx, &caller->line)) {
-    caller->filename =
+    caller->source =
         FormatIntroducedFilename(af.get(), caller->line, introducer);
-    if (!caller->filename) {
+    if (!caller->source) {
       ReportOutOfMemory(cx);
       return false;
     }
@@ -413,7 +458,7 @@ static bool CreateCompileError(JSContext* cx, const ScriptedCaller& caller,
                                HandleObject stack, const char* error,
                                MutableHandleObject errorObj) {
   RootedString fileName(cx);
-  if (const char* fn = caller.filename.get()) {
+  if (const char* fn = caller.source.get()) {
     fileName = JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(fn, strlen(fn)));
   } else {
     fileName = JS_GetEmptyString(cx);
@@ -471,7 +516,8 @@ bool wasm::Eval(JSContext* cx, Handle<TypedArrayObject*> code,
                         code->byteLength().valueOr(0));
   UniqueChars error;
   UniqueCharsVector warnings;
-  SharedModule module = CompileBuffer(
+  // TODO(wasm-cm): Support components
+  SharedModule module = CompileModule(
       *compileArgs, BytecodeBufferOrSource(source), &error, &warnings, nullptr);
   if (!module) {
     if (error) {
@@ -542,8 +588,9 @@ bool wasm::CompileAndSerialize(JSContext* cx,
 
   UniqueChars error;
   UniqueCharsVector warnings;
+  // TODO(wasm-cm): Support components
   SharedModule module =
-      CompileBuffer(*compileArgs, BytecodeBufferOrSource(bytecodeSource),
+      CompileModule(*compileArgs, BytecodeBufferOrSource(bytecodeSource),
                     &error, &warnings, &listener);
   if (!module) {
     fprintf(stderr, "Compilation error: %s\n", error ? error.get() : "oom");
@@ -589,14 +636,12 @@ static bool ReportCompileWarnings(JSContext* cx,
   return true;
 }
 
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
 // https://webassembly.github.io/esm-integration/js-api/index.html#esm-integration
-bool js::wasm::CompileForESM(JSContext* cx,
-                             const JS::ReadOnlyCompileOptions& options,
-                             const BytecodeSource& bytecodeSource,
-                             MutableHandleObject moduleObj) {
-  // Step 1. Let stableBytes be a copy of the bytes held by the buffer bytes.
-  // (Performed by caller)
+JS_PUBLIC_API JS::SharedWasmCompileArgs JS::BuildCompileArgsForESM(
+    JSContext* cx, const JS::ReadOnlyCompileOptions& options) {
+  MOZ_ASSERT(!cx->zone()->isAtomsZone());
+  AssertHeapIsIdle();
+  CHECK_THREAD(cx);
 
   FeatureOptions featureOptions;
   // Step 4 (reordered). Let builtinSetNames be « "js-string" ».
@@ -605,56 +650,132 @@ bool js::wasm::CompileForESM(JSContext* cx,
   featureOptions.jsStringConstants = true;
   UniqueChars ns = DuplicateString(cx, "wasm:js/string-constants");
   if (!ns) {
-    return false;
+    return nullptr;
   }
   featureOptions.jsStringConstantsNamespace =
       cx->new_<ShareableChars>(std::move(ns));
   if (!featureOptions.jsStringConstantsNamespace) {
+    return nullptr;
+  }
+
+  ScriptedCaller scriptedCaller;
+  if (options.filename()) {
+    scriptedCaller.source = DuplicateString(cx, options.filename().c_str());
+    if (!scriptedCaller.source) {
+      return nullptr;
+    }
+    scriptedCaller.kind = ScriptedCallerKind::Url;
+  }
+  return CompileArgs::buildAndReport(cx, std::move(scriptedCaller),
+                                     featureOptions, /* reportOOM */ true);
+}
+
+using ImportPtrVector = Vector<const Import*, 0, SystemAllocPolicy>;
+
+// https://webassembly.github.io/esm-integration/js-api/index.html#external-imports
+static bool GetExternalImports(JSContext* cx, const Module& module,
+                               ImportPtrVector* imports) {
+  MOZ_ASSERT(imports->empty());
+
+  // Step 1. Let module be moduleObject.[[Module]].
+  const ModuleMetadata& moduleMeta = module.moduleMeta();
+
+  // Step 2. Let builtinSetNames be moduleObject.[[BuiltinSets]].
+  const BuiltinModuleIds& builtinModules =
+      module.codeMeta().features().builtinModules;
+
+  // Step 3. Let importedStringModule be moduleObject.[[ImportedStringModule]].
+  Maybe<Span<const char>> importedStringModule;
+  if (builtinModules.jsStringConstants) {
+    importedStringModule = Some(
+        MakeStringSpan(builtinModules.jsStringConstantsNamespace->chars.get()));
+  }
+
+  // Step 4. Let imports be « ».
+  if (!imports->reserve(moduleMeta.imports.length())) {
+    ReportOutOfMemory(cx);
     return false;
   }
+
+  // Step 5. For each (moduleName, name, type) of module_imports(module),
+  for (const Import& import : moduleMeta.imports) {
+    // Step 5.1. If find a builtin for (moduleName, name, type)
+    //           and builtinSetNames is not null, then continue.
+    if (ImportMatchesBuiltinModule(import, builtinModules)) {
+      continue;
+    }
+
+    // Step 5.2. If importedStringModule is not null and moduleName equals
+    //           importedStringModule, then continue.
+    if (importedStringModule &&
+        import.module.utf8Bytes() == *importedStringModule) {
+      continue;
+    }
+
+    // Step 5.3. Append (moduleName, name, type) to imports.
+    imports->infallibleAppend(&import);
+  }
+
+  // Step 6. Return imports.
+  return true;
+}
+
+JS_PUBLIC_API JS::ESMCompileResult JS::CompileForESM(
+    const WasmCompileArgs& compileArgs, const uint8_t* bytes, size_t length) {
+  // Step 1. Let stableBytes be a copy of the bytes held by the buffer bytes.
+  // (Performed by caller)
+  BytecodeSource bytecodeSource(bytes, length);
 
   // Step 2. Compile the WebAssembly module stableBytes and store the result
   //         as module.
-  ScriptedCaller scriptedCaller;
-  if (options.filename()) {
-    scriptedCaller.filename = DuplicateString(cx, options.filename().c_str());
-    if (!scriptedCaller.filename) {
-      return false;
-    }
-    scriptedCaller.filenameIsURL = true;
+  ESMCompileResult result;
+  result.module = CompileModule(static_cast<const CompileArgs&>(compileArgs),
+                                BytecodeBufferOrSource(bytecodeSource),
+                                &result.error, &result.warnings, nullptr);
+  if (result.module) {
+    result.status = ESMCompileResult::Status::Success;
+  } else if (result.error) {
+    result.status = ESMCompileResult::Status::Failed;
+  } else {
+    result.status = ESMCompileResult::Status::OutOfMemory;
   }
-  SharedCompileArgs compileArgs = CompileArgs::buildAndReport(
-      cx, std::move(scriptedCaller), featureOptions, /* reportOOM */ true);
-  if (!compileArgs) {
-    return false;
-  }
+  return result;
+}
 
-  UniqueChars error;
-  UniqueCharsVector warnings;
-  SharedModule module =
-      CompileBuffer(*compileArgs, BytecodeBufferOrSource(bytecodeSource),
-                    &error, &warnings, nullptr);
+JS_PUBLIC_API bool JS::FinishCompileForESM(
+    JSContext* cx, const WasmCompileArgs& compileArgs,
+    const JS::ESMCompileResult& compileResult, MutableHandleObject moduleObj) {
+  MOZ_ASSERT(!cx->zone()->isAtomsZone());
+  AssertHeapIsIdle();
+  CHECK_THREAD(cx);
 
-  if (!ReportCompileWarnings(cx, warnings)) {
+  const Module* module = static_cast<const Module*>(compileResult.module.get());
+
+  if (!ReportCompileWarnings(cx, compileResult.warnings)) {
     return false;
   }
 
   // Step 3. If module is error, throw a CompileError exception.
-  if (!module) {
-    if (!error) {
+  switch (compileResult.status) {
+    case ESMCompileResult::Status::OutOfMemory:
       JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
                                JSMSG_OUT_OF_MEMORY);
       return false;
-    }
-    RootedObject errorObj(cx);
-    RootedObject nullStack(cx, nullptr);
-    if (!CreateCompileError(cx, compileArgs->scriptedCaller, nullStack,
-                            error.get(), &errorObj)) {
+    case ESMCompileResult::Status::Failed: {
+      RootedObject errorObj(cx);
+      RootedObject nullStack(cx, nullptr);
+      if (!CreateCompileError(
+              cx, static_cast<const CompileArgs&>(compileArgs).scriptedCaller,
+              nullStack, compileResult.error.get(), &errorObj)) {
+        return false;
+      }
+      RootedValue errorVal(cx, ObjectValue(*errorObj));
+      cx->setPendingException(errorVal, js::ShouldCaptureStack::Maybe);
       return false;
     }
-    RootedValue errorVal(cx, ObjectValue(*errorObj));
-    cx->setPendingException(errorVal, js::ShouldCaptureStack::Maybe);
-    return false;
+    case ESMCompileResult::Status::Success:
+      MOZ_ASSERT(module);
+      break;
   }
 
   // Step 6. Construct a WebAssembly module object from module, bytes,
@@ -673,23 +794,32 @@ bool js::wasm::CompileForESM(JSContext* cx,
   }
 
   // Step 7. Let requestedModules be a set.
-  // TODO: Populate requestedModules for evaluation phase imports (Bug 2030454).
+  // (Performed when creating the module record)
 
   const ModuleMetadata& moduleMeta = module->moduleMeta();
-  const CodeMetadata& codeMeta = module->codeMeta();
 
-  // Step 8. For each (moduleName, name, type) in
-  // module_imports(module.[[Module]]),
-  for (const Import& import : moduleMeta.imports) {
-    Span<const char> moduleName = import.module.utf8Bytes();
-    Span<const char> name = import.field.utf8Bytes();
+  ImportPtrVector externalImports;
+  if (!GetExternalImports(cx, *module, &externalImports)) {
+    return false;
+  }
+
+  // Step 8. For each (moduleName, name, type) of the external imports of
+  // module,
+  for (const Import* import : externalImports) {
+    Span<const char> moduleName = import->module.utf8Bytes();
+    Span<const char> name = import->field.utf8Bytes();
 
     // Step 8.1. If moduleName starts with the prefix "wasm-js:",
     if (CharsStartsWith(moduleName, MakeStringSpan("wasm-js:"))) {
       // Step 8.1.1. Throw a LinkError exception.
+      UniqueChars moduleNameQuoted = import->module.toQuotedString(cx);
+      if (!moduleNameQuoted) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
       JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
                                JSMSG_WASM_ESM_RESERVED_MODULE_NAME,
-                               moduleName.data());
+                               moduleNameQuoted.get());
       return false;
     }
 
@@ -697,24 +827,19 @@ bool js::wasm::CompileForESM(JSContext* cx,
     if (CharsStartsWith(name, MakeStringSpan("wasm:")) ||
         CharsStartsWith(name, MakeStringSpan("wasm-js:"))) {
       // Step 8.2.1. Throw a LinkError exception.
+      UniqueChars nameQuoted = import->field.toQuotedString(cx);
+      if (!nameQuoted) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
       JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                               JSMSG_WASM_ESM_RESERVED_FIELD_NAME, name.data());
+                               JSMSG_WASM_ESM_RESERVED_FIELD_NAME,
+                               nameQuoted.get());
       return false;
     }
 
-    // Step 8.3. Note: The following step only applies when integrating with the
-    // JS String Builtins proposal.
-
-    // Step 8.4. If Find a builtin with (moduleName, name, type) and builtins
-    // module.[[BuiltinSets]] is not null, then continue.
-    if (ImportMatchesBuiltinModule(moduleName,
-                                   codeMeta.features().builtinModules)) {
-      continue;
-    }
-
-    // Step 8.4.1. Append moduleName to requestedModules.
-    // TODO: Populate requestedModules for evaluation phase imports (Bug
-    // 2030454).
+    // Step 8.3. Append moduleName to requestedModules.
+    // (Performed when creating the module record)
   }
 
   // Step 9. For each (name, type) in module_exports(module.[[Module]])
@@ -725,14 +850,420 @@ bool js::wasm::CompileForESM(JSContext* cx,
     if (CharsStartsWith(name, MakeStringSpan("wasm:")) ||
         CharsStartsWith(name, MakeStringSpan("wasm-js:"))) {
       // Step 9.1.1. Throw a LinkError exception.
+      UniqueChars nameQuoted = exp.fieldName().toQuotedString(cx);
+      if (!nameQuoted) {
+        ReportOutOfMemory(cx);
+        return false;
+      }
       JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
                                JSMSG_WASM_ESM_RESERVED_EXPORT_NAME,
-                               name.data());
+                               nameQuoted.get());
       return false;
     }
   }
 
   moduleObj.set(wasmModuleObject);
+  return true;
+}
+
+bool wasm::GetModuleExportNames(
+    JSContext* cx, HandleObject wasmModuleObject,
+    MutableHandle<JS::StackGCVector<JSString*>> exportNames) {
+  MOZ_ASSERT(exportNames.empty());
+
+  const ModuleMetadata& moduleMeta =
+      wasmModuleObject->as<WasmModuleObject>().module().moduleMeta();
+
+  if (!exportNames.reserve(moduleMeta.exports.length())) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  Rooted<JSString*> exportName(cx);
+  for (const Export& exp : moduleMeta.exports) {
+    Span<const char> name = exp.fieldName().utf8Bytes();
+    exportName = AtomizeUTF8Chars(cx, name.data(), name.size());
+    if (!exportName) {
+      return false;
+    }
+
+    exportNames.infallibleAppend(exportName);
+  }
+
+  return true;
+}
+
+bool wasm::GetModuleImports(
+    JSContext* cx, HandleObject wasmModuleObject,
+    MutableHandle<JS::StackGCVector<std::pair<JSString*, JSString*>>> imports) {
+  MOZ_ASSERT(imports.empty());
+
+  const Module& module = wasmModuleObject->as<WasmModuleObject>().module();
+
+  ImportPtrVector externalImports;
+  if (!GetExternalImports(cx, module, &externalImports)) {
+    return false;
+  }
+
+  if (!imports.reserve(externalImports.length())) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  Rooted<JSString*> moduleSpecifier(cx);
+  Rooted<JSString*> fieldName(cx);
+  for (const Import* imp : externalImports) {
+    Span<const char> moduleName = imp->module.utf8Bytes();
+    Span<const char> field = imp->field.utf8Bytes();
+
+    moduleSpecifier =
+        AtomizeUTF8Chars(cx, moduleName.data(), moduleName.size());
+    if (!moduleSpecifier) {
+      return false;
+    }
+
+    fieldName = AtomizeUTF8Chars(cx, field.data(), field.size());
+    if (!fieldName) {
+      return false;
+    }
+
+    imports.infallibleAppend(
+        std::make_pair(moduleSpecifier.get(), fieldName.get()));
+  }
+
+  return true;
+}
+
+#ifdef NIGHTLY_BUILD
+// https://webassembly.github.io/esm-integration/js-api/index.html#module-execution
+bool js::WasmModuleExecute(JSContext* cx, Handle<ModuleObject*> record) {
+  // Step 1. Assert: promiseCapability was not provided.
+
+  // Step 2. Let record be this WebAssembly Module Record.
+
+  // Step 3. Let module be record.[[ModuleSource]].[[Module]].
+  Rooted<WasmModuleObject*> module(
+      cx, &record->moduleSource()->as<WasmModuleObject>());
+
+  // Step 4. Let imports be « ».
+  Rooted<ImportValues> imports(cx);
+
+  BuiltinModuleInstances builtinInstances(cx);
+  const ModuleMetadata& importModuleMeta = module->module().moduleMeta();
+  const CodeMetadata& importCodeMeta = module->module().codeMeta();
+  uint32_t funcIndex = 0;
+  uint32_t tableIndex = 0;
+  uint32_t memoryIndex = 0;
+  uint32_t globalIndex = 0;
+  uint32_t tagIndex = 0;
+  size_t entryIndex = 0;
+
+  MOZ_ASSERT(wasm::HasSupport(cx));
+
+  SharedCoreModuleType moduleType;
+  if (!importModuleMeta.buildModuleType(&moduleType)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  HashMap<const ModuleMetadata*, SharedCoreModuleType,
+          DefaultHasher<const ModuleMetadata*>, SystemAllocPolicy>
+      resolvedModuleTypes;
+
+  // Step 5. For each (importedModuleName, name, importtype) in
+  //         module_imports(module),
+  size_t importIndex = 0;
+  for (const Import& imp : importModuleMeta.imports) {
+    const CoreImportType& importType = moduleType->imports()[importIndex++];
+    uint32_t importTypeIndex = 0;
+    switch (imp.kind) {
+      case DefinitionKind::Function:
+        importTypeIndex = funcIndex++;
+        break;
+      case DefinitionKind::Table:
+        importTypeIndex = tableIndex++;
+        break;
+      case DefinitionKind::Memory:
+        importTypeIndex = memoryIndex++;
+        break;
+      case DefinitionKind::Global:
+        importTypeIndex = globalIndex++;
+        break;
+      case DefinitionKind::Tag:
+        importTypeIndex = tagIndex++;
+        break;
+    }
+
+    // Step 5.1. If Find a builtin with (importedModuleName, name) and builtins
+    //           module.[[BuiltinSets]] is not null, then continue.
+    Maybe<BuiltinModuleId> builtinModule = ImportMatchesBuiltinModule(
+        imp, importCodeMeta.features().builtinModules);
+    if (builtinModule) {
+      // A builtin module's own imports are read out of the import object, so
+      // passing nullptr here is only safe for builtins that declare none. The
+      // builtins reachable from ESM declare none; InstantiateBuiltinModule
+      // enforces that.
+
+      // Unlike the spec's "continue" above, an entry must still be appended:
+      // the ImportValues vectors are positional per kind, holding one entry
+      // per declared import of that kind, builtin-satisfied or not.
+      RootedValue importFieldValue(cx);
+      if (!GetBuiltinImportValue(cx, imp, *builtinModule, importModuleMeta,
+                                 importCodeMeta, nullptr, builtinInstances,
+                                 &importFieldValue)) {
+        return false;
+      }
+      if (!AppendImportValue(cx, imp, importTypeIndex, importCodeMeta,
+                             importFieldValue, imports.address())) {
+        return false;
+      }
+      continue;
+    }
+
+    // record.[[ImportEntries]] is built from the same list, with the builtin
+    // imports above skipped, so it is walked in lockstep here.
+    MOZ_RELEASE_ASSERT(entryIndex < record->importEntries().size());
+    const ImportEntry& import = record->importEntries()[entryIndex++];
+    Rooted<ModuleRequestObject*> moduleRequest(cx, import.moduleRequest());
+    Rooted<JSAtom*> importedModuleName(cx, moduleRequest->specifier());
+    Rooted<JSAtom*> name(cx, import.importName());
+
+    // Step 5.2. Let importedModule be GetImportedModule(record,
+    //           importedModuleName).
+    Rooted<ModuleObject*> importedModule(
+        cx, GetImportedModule(cx, record, moduleRequest));
+    if (!importedModule) {
+      return false;
+    }
+
+    // Step 5.3. Let resolution be importedModule.ResolveExport(name).
+    Rooted<Value> resolution(cx);
+    ModuleErrorInfo errorInfo{import.lineNumber(), import.columnNumber()};
+    if (!ModuleResolveExport(cx, importedModule, name, &resolution,
+                             &errorInfo)) {
+      return false;
+    }
+
+    // Step 5.4. Assert: resolution is a ResolvedBinding Record, as validated
+    //           during environment initialization.
+    MOZ_RELEASE_ASSERT(IsResolvedBinding(cx, resolution));
+
+    // Step 5.5. Let resolvedModule be resolution.[[Module]].
+    Rooted<ResolvedBindingObject*> resolvedBinding(
+        cx, &resolution.toObject().as<ResolvedBindingObject>());
+    Rooted<ModuleObject*> resolvedModule(cx, resolvedBinding->module());
+
+    // Step 5.6. Let resolvedName be resolution.[[BindingName]].
+    RootedId resolvedName(cx, AtomToId(resolvedBinding->bindingName()));
+
+    // Step 5.7. If resolvedModule is a WebAssembly Module Record,
+    if (resolvedModule->isWasmModule()) {
+      // Step 5.7.1. If resolvedModule.[[Instance]] is ~empty~, throw a
+      //             {LinkError} exception.
+      Rooted<JSObject*> resolvedInstance(cx, resolvedModule->wasmInstance());
+      if (!resolvedInstance) {
+        JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                                  JSMSG_WASM_ESM_NOT_INSTANTIATED);
+        return false;
+      }
+
+      // Step 5.7.2. Assert: resolvedModule.[[Instance]] is a WebAssembly
+      //             Instance object.
+      MOZ_ASSERT(resolvedInstance->is<WasmInstanceObject>());
+
+      // Step 5.7.3. Assert: resolvedModule.[[ModuleSource]] is a WebAssembly
+      //             Module object.
+      MOZ_ASSERT(resolvedModule->moduleSource()->is<WasmModuleObject>());
+
+      // Step 5.7.4. Let module be resolvedModule.[[ModuleSource]].[[Module]].
+      Rooted<WasmModuleObject*> module(
+          cx, &resolvedModule->moduleSource()->as<WasmModuleObject>());
+
+      // Step 5.7.5. Let externval be
+      //             instance_export(resolvedModule.[[Instance]], resolvedName).
+      Rooted<JSObject*> instanceExports(
+          cx, &resolvedInstance->as<WasmInstanceObject>().exportsObj());
+
+      RootedValue externVal(cx);
+      if (!GetProperty(cx, instanceExports, instanceExports, resolvedName,
+                       &externVal)) {
+        return false;
+      }
+
+      // Step 5.7.6. Assert: externval is not error.
+      MOZ_ASSERT(!externVal.isUndefined());
+
+      // Step 5.7.7. Assert: module_exports(module) contains an element
+      //             (resolvedName, type).
+      const ModuleMetadata* resolvedModuleMeta = &module->module().moduleMeta();
+      auto resolvedModuleType =
+          resolvedModuleTypes.lookupForAdd(resolvedModuleMeta);
+      if (!resolvedModuleType) {
+        SharedCoreModuleType type;
+        if (!resolvedModuleMeta->buildModuleType(&type) ||
+            !resolvedModuleTypes.add(resolvedModuleType, resolvedModuleMeta,
+                                     std::move(type))) {
+          ReportOutOfMemory(cx);
+          return false;
+        }
+      }
+
+      UniqueChars resolvedNameChars =
+          StringToNewUTF8CharsZ(cx, *resolvedBinding->bindingName());
+      if (!resolvedNameChars) {
+        return false;
+      }
+      Maybe<const CoreExternType&> externType =
+          resolvedModuleType->value()->instanceType()->getExport(
+              CacheableName::fromUTF8Chars(std::move(resolvedNameChars)));
+      MOZ_ASSERT(externType);
+
+      // Step 5.7.8. Let externtype be the value of type for the element
+      //             (resolvedName, type) in module_exports(module).
+
+      // Step 5.7.9. If importtype is not an extern subtype of externtype, throw
+      //             a LinkError exception.
+      if (!CoreExternType::matches(*externType, importType.type)) {
+        UniqueChars moduleNameQuoted = imp.module.toQuotedString(cx);
+        UniqueChars nameQuoted = imp.field.toQuotedString(cx);
+        if (!moduleNameQuoted || !nameQuoted) {
+          ReportOutOfMemory(cx);
+          return false;
+        }
+
+        JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                                 JSMSG_WASM_ESM_IMPORT_TYPE,
+                                 moduleNameQuoted.get(), nameQuoted.get());
+        return false;
+      }
+
+      // Step 5.7.10. Append externval to imports.
+      if (!AppendImportValue(cx, imp, importTypeIndex, importCodeMeta,
+                             externVal, imports.address())) {
+        return false;
+      }
+    } else {
+      // Step 5.8. Otherwise,
+      // Step 5.8.1. Let env be resolvedModule.[[Environment]].
+      Rooted<ModuleEnvironmentObject*> env(cx, resolvedModule->environment());
+      MOZ_ASSERT(env);
+
+      // Step 5.8.2. Let v be ? env.GetBindingValue(resolvedName, true).
+      RootedValue v(cx);
+      if (!GetProperty(cx, env, env, resolvedName, &v)) {
+        return false;
+      }
+      if (v.isMagic(JS_UNINITIALIZED_LEXICAL)) {
+        ReportUninitializedModuleBinding(cx, resolvedName);
+        return false;
+      }
+
+      // Steps 5.8.3 - 5.8.6
+      if (!AppendImportValue(cx, imp, importTypeIndex, importCodeMeta, v,
+                             imports.address())) {
+        return false;
+      }
+    }
+  }
+  MOZ_ASSERT(entryIndex == record->importEntries().size());
+
+  // Step 6. Instantiate the core of a WebAssembly module module with imports,
+  //         and let instance be the result.
+  RootedObject proto(
+      cx, GlobalObject::getOrCreatePrototype(cx, JSProto_WasmInstance));
+  if (!proto) {
+    return false;
+  }
+
+  Rooted<WasmInstanceObject*> instanceObject(cx);
+  if (!module->module().instantiate(cx, imports.get(), proto,
+                                    &instanceObject)) {
+    return false;
+  }
+
+  // Step 7. Set record.[[Instance]] to instance.
+  record->setWasmInstance(instanceObject);
+
+  Rooted<JSObject*> exportsObject(cx, &instanceObject->exportsObj());
+
+  const ModuleMetadata& moduleMeta = module->module().moduleMeta();
+
+  RootedValueVector exportValues(cx);
+  if (!exportValues.reserve(moduleMeta.exports.length())) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  // Step 8. For each (name, externtype) of module_exports(module),
+  for (const Export& exp : moduleMeta.exports) {
+    Span<const char> nameBytes = exp.fieldName().utf8Bytes();
+    Rooted<JSAtom*> exportName(
+        cx, AtomizeUTF8Chars(cx, nameBytes.data(), nameBytes.size()));
+    if (!exportName) {
+      return false;
+    }
+
+    RootedId exportId(cx, AtomToId(exportName));
+    RootedValue value(cx);
+
+    // Step 8.1. If externtype is of the form global mut globaltype,
+    if (exp.kind() == DefinitionKind::Global) {
+      RootedValue externVal(cx);
+      if (!GetProperty(cx, exportsObject, exportsObject, exportId,
+                       &externVal)) {
+        return false;
+      }
+
+      // Step 8.1.1. Assert: externval is of the form global globaladdr.
+      MOZ_ASSERT(externVal.isObject() &&
+                 externVal.toObject().is<WasmGlobalObject>());
+
+      // Step 8.1.2. Let global globaladdr be externval.
+      Rooted<WasmGlobalObject*> globalObject(
+          cx, &externVal.toObject().as<WasmGlobalObject>());
+
+      // Step 8.1.3. Let global_value be global_read(store, globaladdr).
+      RootedVal globalValue(cx, globalObject->val().get());
+
+      // Step 8.1.4. If globaltype does not match v128 or exnref,
+      if (globalObject->type().isExposable()) {
+        // Step 8.1.4.2. Perform !
+        // record.[[Environment]].InitializeBinding(name,
+        //                                          ToJSValue(global_value)).
+        if (!globalValue.get().toJSValue(cx, &value)) {
+          MOZ_ASSERT(cx->isThrowingOutOfMemory());
+          return false;
+        }
+
+        // Step 8.1.4.3. If mut is var, then associate all future mutations of
+        // globaladdr with the ECMA-262 binding record for name in
+        // record.[[Environment]], such that
+        // record.[[Environment]].GetBindingValue(resolution.[[BindingName]],
+        // true) always returns ToJSValue(global_read(store, globaladdr)) for
+        // the current surrounding agent’s associated store store.
+        // TODO(Bug 2078378): Implement this.
+      } else {
+        // Step 8.1.4.1. Note: The condition above leaves unsupported JS values
+        // as uninitialized in TDZ and therefore as a reference error on access.
+        // When integrating with shared globals, they may be excluded here
+        // similarly to v128 and exnref above. (reordered)
+        value.setMagic(JS_UNINITIALIZED_LEXICAL);
+      }
+    } else {
+      // Step 8.2. Otherwise,
+      // Step 8.2.1. Perform ! record.[[Environment]].InitializeBinding(name, !
+      //             Get(instance.[[Exports]], name)).
+      if (!GetProperty(cx, exportsObject, exportsObject, exportId, &value)) {
+        return false;
+      }
+    }
+
+    exportValues.infallibleAppend(value);
+  }
+
+  ModuleObject::initWasmExportBindings(cx, record, exportValues);
+  ModuleObject::onTopLevelEvaluationFinished(record);
+
   return true;
 }
 #endif
@@ -840,14 +1371,14 @@ static bool EnforceAddressValue(JSContext* cx, HandleValue v,
   switch (addressType) {
     case AddressType::I32:
       MOZ_ASSERT(value <= UINT32_MAX);
-      addressValue.set(NumberValue(value));
+      addressValue.setNumber(value);
       return true;
     case AddressType::I64: {
       BigInt* bi = BigInt::createFromUint64(cx, value);
       if (!bi) {
         return false;
       }
-      addressValue.set(BigIntValue(bi));
+      addressValue.setBigInt(bi);
       return true;
     }
     default:
@@ -1045,8 +1576,8 @@ static JSObject* CreateWasmConstructor(JSContext* cx, JSProtoKey key) {
     return nullptr;
   }
 
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
-  if (JS::Prefs::experimental_source_phase_imports()) {
+#ifdef NIGHTLY_BUILD
+  if (JS::Prefs::experimental_wasm_esm_integration()) {
     if constexpr (std::is_same_v<Class, WasmModuleObject>) {
       RootedObject proto(cx, GlobalObject::getOrCreateConstructor(
                                  cx, JSProto_AbstractModuleSource));
@@ -1059,7 +1590,6 @@ static JSObject* CreateWasmConstructor(JSContext* cx, JSProtoKey key) {
     }
   }
 #endif
-
   return NewNativeConstructor(cx, Class::construct, 1, className);
 }
 
@@ -1311,10 +1841,10 @@ const JSClass& WasmModuleObject::protoClass_ = PlainObject::class_;
 
 static constexpr char WasmModuleName[] = "Module";
 
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
 // https://webassembly.github.io/esm-integration/js-api/index.html#modules
 static JSObject* CreateWasmModulePrototype(JSContext* cx, JSProtoKey key) {
-  if (JS::Prefs::experimental_source_phase_imports()) {
+#ifdef NIGHTLY_BUILD
+  if (JS::Prefs::experimental_wasm_esm_integration()) {
     RootedObject abstractModuleSourceProto(
         cx,
         GlobalObject::getOrCreatePrototype(cx, JSProto_AbstractModuleSource));
@@ -1324,18 +1854,14 @@ static JSObject* CreateWasmModulePrototype(JSContext* cx, JSProtoKey key) {
     return GlobalObject::createBlankPrototypeInheriting(
         cx, &WasmModuleObject::protoClass_, abstractModuleSourceProto);
   }
+#endif
   return GlobalObject::createBlankPrototype(cx, cx->global(),
                                             &WasmModuleObject::protoClass_);
 }
-#endif
 
 const ClassSpec WasmModuleObject::classSpec_ = {
     CreateWasmConstructor<WasmModuleObject, WasmModuleName>,
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
     CreateWasmModulePrototype,
-#else
-    GenericCreatePrototype<WasmModuleObject>,
-#endif
     WasmModuleObject::static_methods,
     nullptr,
     WasmModuleObject::methods,
@@ -1835,67 +2361,73 @@ struct MOZ_STACK_CLASS AutoPinBufferSourceLength {
 };
 
 // Checks if the `obj` is a buffer source (according to WebIDL rules) and
-// returns a view to the underlying memory. Callers should be sure to use
-// AutoPinBufferSourceLength for the resulting lifetime of the bytecode
-// source.
-static bool GetBytecodeSource(JSContext* cx, Handle<JSObject*> obj,
-                              unsigned errorNumber, BytecodeSource* bytecode,
-                              bool* isShared) {
+// returns the underlying memory. Callers should be sure to use
+// AutoPinBufferSourceLength for the resulting lifetime of the memory.
+static bool GetBufferSourceMemory(JSContext* cx, Handle<JSObject*> obj,
+                                  unsigned errorNumber,
+                                  SharedMem<uint8_t*>* dataPointer,
+                                  size_t* byteLength, bool* isShared) {
   JSObject* unwrapped = CheckedUnwrapStatic(obj);
-
-  SharedMem<uint8_t*> dataPointer;
-  size_t byteLength;
   if (!unwrapped || !IsBufferSource(cx, unwrapped, /*allowShared*/ true,
-                                    /*allowResizable*/ true, &dataPointer,
-                                    &byteLength, isShared)) {
+                                    /*allowResizable*/ true, dataPointer,
+                                    byteLength, isShared)) {
     JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr, errorNumber);
     return false;
   }
-
-  *bytecode = BytecodeSource(dataPointer.unwrap(), byteLength);
   return true;
 }
 
-// The same as `GetBytecodeSource`, but instead returns an owned bytecode
-// buffer copy. Callers don't need to use AutoPinBufferSourceLength because
-// they own the resulting memory.
+// Returns an owned bytecode buffer copy of a buffer source. Callers don't need
+// to use AutoPinBufferSourceLength because they own the resulting memory.
 static bool GetBytecodeBuffer(JSContext* cx, Handle<JSObject*> obj,
                               unsigned errorNumber, BytecodeBuffer* bytecode) {
-  BytecodeSource source;
+  SharedMem<uint8_t*> dataPointer;
+  size_t byteLength;
   bool isShared;
-  if (!GetBytecodeSource(cx, obj, errorNumber, &source, &isShared)) {
+  if (!GetBufferSourceMemory(cx, obj, errorNumber, &dataPointer, &byteLength,
+                             &isShared)) {
     return false;
   }
   AutoPinBufferSourceLength pin(cx, obj);
 
-  if (!BytecodeBuffer::fromSource(source, bytecode)) {
+  bool ok =
+      isShared
+          ? BytecodeBuffer::fromSharedMemory(dataPointer, byteLength, bytecode)
+          : BytecodeBuffer::fromSource(
+                BytecodeSource(dataPointer.unwrapUnshared(), byteLength),
+                bytecode);
+  if (!ok) {
     ReportOutOfMemory(cx);
     return false;
   }
   return true;
 }
 
-// The same as `GetBytecodeSource`, but instead returns an owned bytecode
-// buffer if the buffer source is shared.
+// Returns a bytecode source over a buffer source, or an owned bytecode buffer
+// copy if the buffer source is shared. Callers should be sure to use
+// AutoPinBufferSourceLength for the resulting lifetime of the bytecode.
 static bool GetBytecodeBufferOrSource(JSContext* cx, Handle<JSObject*> obj,
                                       unsigned errorNumber,
                                       BytecodeBufferOrSource* bytecode) {
-  BytecodeSource source;
+  SharedMem<uint8_t*> dataPointer;
+  size_t byteLength;
   bool isShared;
-  if (!GetBytecodeSource(cx, obj, errorNumber, &source, &isShared)) {
+  if (!GetBufferSourceMemory(cx, obj, errorNumber, &dataPointer, &byteLength,
+                             &isShared)) {
     return false;
   }
 
   if (!isShared) {
-    *bytecode = BytecodeBufferOrSource(source);
+    *bytecode = BytecodeBufferOrSource(
+        BytecodeSource(dataPointer.unwrapUnshared(), byteLength));
     return true;
   }
 
-  // The buffer source is shared, we need to make a copy to ensure it we have an
+  // The buffer source is shared, we need to make a copy to ensure we have an
   // immutable copy.
   AutoPinBufferSourceLength pin(cx, obj);
   BytecodeBuffer buffer;
-  if (!BytecodeBuffer::fromSource(source, &buffer)) {
+  if (!BytecodeBuffer::fromSharedMemory(dataPointer, byteLength, &buffer)) {
     ReportOutOfMemory(cx);
     return false;
   }
@@ -1965,7 +2497,7 @@ bool WasmModuleObject::construct(JSContext* cx, unsigned argc, Value* vp) {
     }
     AutoPinBufferSourceLength pin(cx, sourceObj.get());
 
-    module = CompileBuffer(*compileArgs, bytecode, &error, &warnings, nullptr);
+    module = CompileModule(*compileArgs, bytecode, &error, &warnings, nullptr);
   }
 
   if (!ReportCompileWarnings(cx, warnings)) {
@@ -2002,6 +2534,206 @@ const Module& WasmModuleObject::module() const {
   MOZ_ASSERT(is<WasmModuleObject>());
   return *(const Module*)getReservedSlot(MODULE_SLOT).toPrivate();
 }
+
+// ============================================================================
+// WebAssembly.Component class and methods
+
+#ifdef ENABLE_WASM_COMPONENTS
+
+const JSClassOps WasmComponentObject::classOps_ = {
+    nullptr,                        // addProperty
+    nullptr,                        // delProperty
+    nullptr,                        // enumerate
+    nullptr,                        // newEnumerate
+    nullptr,                        // resolve
+    nullptr,                        // mayResolve
+    WasmComponentObject::finalize,  // finalize
+    nullptr,                        // call
+    nullptr,                        // construct
+    nullptr,                        // trace
+};
+
+const JSClass WasmComponentObject::class_ = {
+    "WebAssembly.Component",
+    JSCLASS_DELAY_METADATA_BUILDER |
+        JSCLASS_HAS_RESERVED_SLOTS(WasmComponentObject::RESERVED_SLOTS) |
+        JSCLASS_FOREGROUND_FINALIZE,
+    &WasmComponentObject::classOps_,
+    &WasmComponentObject::classSpec_,
+};
+
+const JSClass& WasmComponentObject::protoClass_ = PlainObject::class_;
+
+static constexpr char WasmComponentName[] = "Component";
+
+const ClassSpec WasmComponentObject::classSpec_ = {
+    CreateWasmConstructor<WasmComponentObject, WasmComponentName>,
+    GenericCreatePrototype<WasmComponentObject>,
+    WasmComponentObject::static_methods,
+    nullptr,
+    WasmComponentObject::methods,
+    WasmComponentObject::properties,
+    nullptr,
+    ClassSpec::DontDefineConstructor,
+};
+
+const JSPropertySpec WasmComponentObject::properties[] = {
+    JS_STRING_SYM_PS(toStringTag, "WebAssembly.Component", JSPROP_READONLY),
+    JS_PS_END,
+};
+
+const JSFunctionSpec WasmComponentObject::methods[] = {
+    JS_FS_END,
+};
+
+const JSFunctionSpec WasmComponentObject::static_methods[] = {
+    JS_FS_END,
+};
+
+/* static */
+WasmComponentObject* WasmComponentObject::create(JSContext* cx,
+                                                 const Component& component,
+                                                 HandleObject proto) {
+  AutoSetNewObjectMetadata metadata(cx);
+  auto* obj = NewObjectWithGivenProto<WasmComponentObject>(cx, proto);
+  if (!obj) {
+    return nullptr;
+  }
+
+  // See comment in WasmModuleObject::create. Because we also compile code when
+  // creating components, we perform a flush here as well.
+  jit::FlushExecutionContext();
+
+  InitReservedSlot(obj, COMPONENT_SLOT, const_cast<Component*>(&component),
+                   component.gcMallocBytesExcludingCode(),
+                   MemoryUse::WasmComponent);
+  component.AddRef();
+
+  // TODO(wasm-cm): Not only is the amount being passed to incJitMemory probably
+  // wrong here (per the comment on tier1CodeMemoryUsed), but we may also need
+  // to separately account for any code memory allocated later, as bug 1569888
+  // alludes to.
+  size_t codeMemory = component.tier1CodeMemoryUsed();
+  if (codeMemory) {
+    cx->zone()->incJitMemory(codeMemory);
+  }
+
+  return obj;
+}
+
+/* static */
+void WasmComponentObject::finalize(JS::GCContext* gcx, JSObject* obj) {
+  const Component& component = obj->as<WasmComponentObject>().component();
+  size_t codeMemory = component.tier1CodeMemoryUsed();
+  if (codeMemory) {
+    obj->zone()->decJitMemory(codeMemory);
+  }
+  gcx->release(obj, &component, component.gcMallocBytesExcludingCode(),
+               MemoryUse::WasmComponent);
+}
+
+/* static */
+bool WasmComponentObject::construct(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs callArgs = CallArgsFromVp(argc, vp);
+
+  Log(cx, "sync new Component() started");
+
+  if (!ThrowIfNotConstructing(cx, callArgs, "Component")) {
+    return false;
+  }
+
+  JS::RootedVector<JSString*> parameterStrings(cx);
+  JS::RootedVector<Value> parameterArgs(cx);
+  bool canCompileStrings = false;
+  if (!cx->isRuntimeCodeGenEnabled(JS::RuntimeCode::WASM, nullptr,
+                                   JS::CompilationType::Undefined,
+                                   parameterStrings, nullptr, parameterArgs,
+                                   NullHandleValue, &canCompileStrings)) {
+    return false;
+  }
+  if (!canCompileStrings) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_CSP_BLOCKED_WASM, "WebAssembly.Component");
+    return false;
+  }
+
+  if (!callArgs.requireAtLeast(cx, "WebAssembly.Component", 1)) {
+    return false;
+  }
+
+  if (!callArgs[0].isObject()) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_BUF_ARG);
+    return false;
+  }
+
+  FeatureOptions options;
+  if (!options.init(cx, callArgs.get(1))) {
+    return false;
+  }
+
+  SharedCompileArgs compileArgs =
+      InitCompileArgs(cx, options, "WebAssembly.Component");
+  if (!compileArgs) {
+    return false;
+  }
+
+  UniqueChars error;
+  UniqueCharsVector warnings;
+  SharedComponent component;
+  {
+    // Limit the lifetime of the bytecode to just compilation and ensure we pin
+    // the buffer. No user code should be running here anyways, so this is very
+    // conservative.
+    BytecodeBufferOrSource bytecode;
+    Rooted<JSObject*> sourceObj(cx, &callArgs[0].toObject());
+    if (!GetBytecodeBufferOrSource(cx, sourceObj, JSMSG_WASM_BAD_BUF_ARG,
+                                   &bytecode)) {
+      return false;
+    }
+    AutoPinBufferSourceLength pin(cx, sourceObj.get());
+
+    component =
+        CompileComponent(*compileArgs, bytecode, &error, &warnings, nullptr);
+  }
+
+  if (!ReportCompileWarnings(cx, warnings)) {
+    return false;
+  }
+  if (!component) {
+    if (error) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_COMPILE_ERROR, error.get());
+      return false;
+    }
+    return ThrowCompileOutOfMemory(cx);
+  }
+
+  RootedObject proto(
+      cx, GetWasmConstructorPrototype(cx, callArgs, JSProto_WasmComponent));
+  if (!proto) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  RootedObject componentObj(cx,
+                            WasmComponentObject::create(cx, *component, proto));
+  if (!componentObj) {
+    return false;
+  }
+
+  Log(cx, "sync new Component() succeeded");
+
+  callArgs.rval().setObject(*componentObj);
+  return true;
+}
+
+const Component& WasmComponentObject::component() const {
+  MOZ_ASSERT(is<WasmComponentObject>());
+  return *(const Component*)getReservedSlot(COMPONENT_SLOT).toPrivate();
+}
+
+#endif  // ENABLE_WASM_COMPONENTS
 
 // ============================================================================
 // WebAssembly.Instance class and methods
@@ -2070,7 +2802,7 @@ const JSFunctionSpec WasmInstanceObject::static_methods[] = {
 
 bool WasmInstanceObject::isNewborn() const {
   MOZ_ASSERT(is<WasmInstanceObject>());
-  return getReservedSlot(INSTANCE_SLOT).isUndefined();
+  return getReservedSlotTyped(INSTANCE_SLOT).isUndefined();
 }
 
 // WeakScopeMap maps from function index to js::Scope. This maps is weak
@@ -2174,13 +2906,13 @@ WasmInstanceObject* WasmInstanceObject::create(
 
     MOZ_ASSERT(obj->isTenured(), "assumed by WasmTableObject write barriers");
 
-    InitReservedSlot(obj, SCOPES_SLOT, scopes.release(),
+    InitReservedSlot(obj, SCOPES_SLOT.index(), scopes.release(),
                      MemoryUse::WasmInstanceScopes);
 
-    InitReservedSlot(obj, GLOBALS_SLOT, indirectGlobalObjs.release(),
+    InitReservedSlot(obj, GLOBALS_SLOT.index(), indirectGlobalObjs.release(),
                      MemoryUse::WasmInstanceGlobals);
 
-    obj->initReservedSlot(INSTANCE_SCOPE_SLOT, UndefinedValue());
+    obj->initReservedSlotTyped(INSTANCE_SCOPE_SLOT, UndefinedValue());
 
     // The INSTANCE_SLOT may not be initialized if Instance allocation fails,
     // leading to an observable "newborn" state in tracing/finalization.
@@ -2193,7 +2925,7 @@ WasmInstanceObject* WasmInstanceObject::create(
       return nullptr;
     }
 
-    InitReservedSlot(obj, INSTANCE_SLOT, instance,
+    InitReservedSlot(obj, INSTANCE_SLOT.index(), instance,
                      MemoryUse::WasmInstanceInstance);
     MOZ_ASSERT(!obj->isNewborn());
   }
@@ -2207,8 +2939,8 @@ WasmInstanceObject* WasmInstanceObject::create(
 }
 
 void WasmInstanceObject::initExportsObj(JSObject& exportsObj) {
-  MOZ_ASSERT(getReservedSlot(EXPORTS_OBJ_SLOT).isUndefined());
-  setReservedSlot(EXPORTS_OBJ_SLOT, ObjectValue(exportsObj));
+  MOZ_ASSERT(getReservedSlotTyped(EXPORTS_OBJ_SLOT).isUndefined());
+  setReservedSlotTyped(EXPORTS_OBJ_SLOT, ObjectValue(exportsObj));
 }
 
 static bool GetImportArg(JSContext* cx, HandleValue importArg,
@@ -2281,11 +3013,11 @@ bool WasmInstanceObject::construct(JSContext* cx, unsigned argc, Value* vp) {
 
 Instance& WasmInstanceObject::instance() const {
   MOZ_ASSERT(!isNewborn());
-  return *(Instance*)getReservedSlot(INSTANCE_SLOT).toPrivate();
+  return *(Instance*)getReservedSlotTyped(INSTANCE_SLOT).toPrivate();
 }
 
 JSObject& WasmInstanceObject::exportsObj() const {
-  return getReservedSlot(EXPORTS_OBJ_SLOT).toObject();
+  return getReservedSlotTyped(EXPORTS_OBJ_SLOT).toObject();
 }
 
 WasmFunctionScope* WasmInstanceObject::getExistingFunctionScope(
@@ -2298,12 +3030,12 @@ WasmFunctionScope* WasmInstanceObject::getExistingFunctionScope(
 }
 
 WasmInstanceObject::UnspecifiedScopeMap& WasmInstanceObject::scopes() const {
-  return *(UnspecifiedScopeMap*)(getReservedSlot(SCOPES_SLOT).toPrivate());
+  return *(UnspecifiedScopeMap*)(getReservedSlotTyped(SCOPES_SLOT).toPrivate());
 }
 
 WasmInstanceObject::GlobalObjectVector& WasmInstanceObject::indirectGlobals()
     const {
-  return *(GlobalObjectVector*)getReservedSlot(GLOBALS_SLOT).toPrivate();
+  return *(GlobalObjectVector*)getReservedSlotTyped(GLOBALS_SLOT).toPrivate();
 }
 
 /* static */
@@ -2317,8 +3049,9 @@ bool WasmInstanceObject::getExportedFunction(
 /* static */
 WasmInstanceScope* WasmInstanceObject::getScope(
     JSContext* cx, Handle<WasmInstanceObject*> instanceObj) {
-  if (!instanceObj->getReservedSlot(INSTANCE_SCOPE_SLOT).isUndefined()) {
-    return (WasmInstanceScope*)instanceObj->getReservedSlot(INSTANCE_SCOPE_SLOT)
+  if (!instanceObj->getReservedSlotTyped(INSTANCE_SCOPE_SLOT).isUndefined()) {
+    return (WasmInstanceScope*)instanceObj
+        ->getReservedSlotTyped(INSTANCE_SCOPE_SLOT)
         .toGCThing();
   }
 
@@ -2328,8 +3061,8 @@ WasmInstanceScope* WasmInstanceObject::getScope(
     return nullptr;
   }
 
-  instanceObj->setReservedSlot(INSTANCE_SCOPE_SLOT,
-                               PrivateGCThingValue(instanceScope));
+  instanceObj->setReservedSlotTyped(INSTANCE_SCOPE_SLOT,
+                                    PrivateGCThingValue(instanceScope));
 
   return instanceScope;
 }
@@ -2363,6 +3096,174 @@ WasmFunctionScope* WasmInstanceObject::getFunctionScope(
 
   return funcScope;
 }
+
+#ifdef ENABLE_WASM_COMPONENTS
+// ============================================================================
+// WebAssembly.ComponentInstance class and methods
+
+const JSClassOps WasmComponentInstanceObject::classOps_ = {
+    .finalize = WasmComponentInstanceObject::finalize,
+    .trace = WasmComponentInstanceObject::trace,
+};
+
+const JSClass WasmComponentInstanceObject::class_ = {
+    "WebAssembly.ComponentInstance",
+    JSCLASS_DELAY_METADATA_BUILDER |
+        JSCLASS_HAS_RESERVED_SLOTS(
+            WasmComponentInstanceObject::RESERVED_SLOTS) |
+        JSCLASS_FOREGROUND_FINALIZE,
+    &WasmComponentInstanceObject::classOps_,
+    &WasmComponentInstanceObject::classSpec_,
+};
+
+const JSClass& WasmComponentInstanceObject::protoClass_ = PlainObject::class_;
+
+static constexpr char WasmComponentInstanceName[] = "ComponentInstance";
+
+const ClassSpec WasmComponentInstanceObject::classSpec_ = {
+    CreateWasmConstructor<WasmComponentInstanceObject,
+                          WasmComponentInstanceName>,
+    GenericCreatePrototype<WasmComponentInstanceObject>,
+    WasmComponentInstanceObject::static_methods,
+    nullptr,
+    WasmComponentInstanceObject::methods,
+    WasmComponentInstanceObject::properties,
+    nullptr,
+    ClassSpec::DontDefineConstructor,
+};
+
+const JSPropertySpec WasmComponentInstanceObject::properties[] = {
+    JS_STRING_SYM_PS(toStringTag, "WebAssembly.ComponentInstance",
+                     JSPROP_READONLY),
+    JS_PS_END,
+};
+
+const JSFunctionSpec WasmComponentInstanceObject::methods[] = {
+    JS_FS_END,
+};
+
+const JSFunctionSpec WasmComponentInstanceObject::static_methods[] = {
+    JS_FS_END,
+};
+
+bool WasmComponentInstanceObject::isNewborn() const {
+  MOZ_ASSERT(is<WasmComponentInstanceObject>());
+  return getReservedSlotTyped(INSTANCE_SLOT).isUndefined();
+}
+
+/* static */
+void WasmComponentInstanceObject::finalize(JS::GCContext* gcx, JSObject* obj) {
+  WasmComponentInstanceObject& instance =
+      obj->as<WasmComponentInstanceObject>();
+  if (!instance.isNewborn()) {
+    ComponentInstance::destroy(&instance.instance());
+    gcx->removeCellMemory(obj, sizeof(ComponentInstance),
+                          MemoryUse::WasmComponentInstanceInstance);
+  }
+}
+
+/* static */
+void WasmComponentInstanceObject::trace(JSTracer* trc, JSObject* obj) {
+  WasmComponentInstanceObject& instanceObj =
+      obj->as<WasmComponentInstanceObject>();
+  if (!instanceObj.isNewborn()) {
+    instanceObj.instance().tracePrivate(trc);
+  }
+}
+
+/* static */
+WasmComponentInstanceObject* WasmComponentInstanceObject::create(
+    JSContext* cx, HandleObject proto, const SharedComponent component) {
+  ComponentInstance* instance = nullptr;
+  Rooted<WasmComponentInstanceObject*> obj(cx);
+
+  {
+    // We must delay creating metadata for this object until after all its
+    // slots have been initialized. We must also create the metadata before
+    // calling init as that may allocate new objects.
+    AutoSetNewObjectMetadata metadata(cx);
+    obj = NewObjectWithGivenProto<WasmComponentInstanceObject>(cx, proto);
+    if (!obj) {
+      return nullptr;
+    }
+
+    // The INSTANCE_SLOT may not be initialized if instance allocation fails,
+    // leading to an observable "newborn" state in tracing/finalization.
+    MOZ_ASSERT(obj->isNewborn());
+
+    // Create this just before constructing the instance to avoid rooting
+    // hazards.
+    instance = ComponentInstance::create(cx, obj, component);
+    if (!instance) {
+      return nullptr;
+    }
+
+    InitReservedSlot(obj, INSTANCE_SLOT.index(), instance,
+                     MemoryUse::WasmComponentInstanceInstance);
+    MOZ_ASSERT(!obj->isNewborn());
+  }
+
+  if (!instance->init(cx)) {
+    return nullptr;
+  }
+
+  return obj;
+}
+
+/* static */
+bool WasmComponentInstanceObject::construct(JSContext* cx, unsigned argc,
+                                            Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  Log(cx, "sync new ComponentInstance() started");
+
+  if (!ThrowIfNotConstructing(cx, args, "ComponentInstance")) {
+    return false;
+  }
+
+  if (!args.requireAtLeast(cx, "WebAssembly.ComponentInstance", 1)) {
+    return false;
+  }
+
+  if (!args[0].isObject()) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_COMPONENT_ARG);
+    return false;
+  }
+
+  Rooted<WasmComponentObject*> componentObj(
+      cx, args[0].toObject().maybeUnwrapIf<WasmComponentObject>());
+  if (!componentObj) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_COMPONENT_ARG);
+    return false;
+  }
+
+  // TODO(wasm-cm): Introduce imports
+
+  RootedObject proto(
+      cx, GetWasmConstructorPrototype(cx, args, JSProto_WasmComponentInstance));
+  if (!proto) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  Rooted<WasmComponentInstanceObject*> instanceObj(cx);
+  if (!componentObj->component().instantiate(cx, proto, &instanceObj)) {
+    return false;
+  }
+
+  Log(cx, "sync new ComponentInstance() succeeded");
+
+  args.rval().setObject(*instanceObj);
+  return true;
+}
+
+ComponentInstance& WasmComponentInstanceObject::instance() const {
+  MOZ_ASSERT(!isNewborn());
+  return *(ComponentInstance*)getReservedSlotTyped(INSTANCE_SLOT).toPrivate();
+}
+#endif
 
 // ============================================================================
 // WebAssembly.Memory class and methods
@@ -2428,8 +3329,8 @@ WasmMemoryObject* WasmMemoryObject::create(
     return nullptr;
   }
 
-  obj->initReservedSlot(BUFFER_SLOT, ObjectValue(*buffer));
-  obj->initReservedSlot(ISHUGE_SLOT, BooleanValue(isHuge));
+  obj->initReservedSlotTyped(BUFFER_SLOT, ObjectValue(*buffer));
+  obj->initReservedSlotTyped(ISHUGE_SLOT, BooleanValue(isHuge));
   MOZ_ASSERT(!obj->hasObservers());
 
   return obj;
@@ -2529,7 +3430,7 @@ ArrayBufferObjectMaybeShared* WasmMemoryObject::refreshBuffer(
                                   JSMSG_SC_SAB_REFCNT_OFLO);
         return nullptr;
       }
-      memoryObj->setReservedSlot(BUFFER_SLOT, ObjectValue(*newBuffer));
+      memoryObj->setReservedSlotTyped(BUFFER_SLOT, ObjectValue(*newBuffer));
       return newBuffer;
     }
   }
@@ -2542,7 +3443,7 @@ bool WasmMemoryObject::bufferGetterImpl(JSContext* cx, const CallArgs& args) {
       cx, &args.thisv().toObject().as<WasmMemoryObject>());
 
   Rooted<ArrayBufferObjectMaybeShared*> buffer(cx, &memoryObj->buffer());
-  MOZ_RELEASE_ASSERT(buffer->isWasm() && !buffer->isPreparedForAsmJS());
+  MOZ_RELEASE_ASSERT(buffer->isWasm());
 
   ArrayBufferObjectMaybeShared* refreshedBuffer =
       WasmMemoryObject::refreshBuffer(cx, memoryObj, buffer);
@@ -2657,7 +3558,7 @@ bool WasmMemoryObject::toFixedLengthBufferImpl(JSContext* cx,
       cx, &args.thisv().toObject().as<WasmMemoryObject>());
 
   Rooted<ArrayBufferObjectMaybeShared*> buffer(cx, &memory->buffer());
-  MOZ_RELEASE_ASSERT(buffer->isWasm() && !buffer->isPreparedForAsmJS());
+  MOZ_RELEASE_ASSERT(buffer->isWasm());
   // If IsFixedLengthArrayBuffer(buffer) is true, return buffer.
   if (!buffer->isResizable()) {
     ArrayBufferObjectMaybeShared* refreshedBuffer =
@@ -2665,7 +3566,7 @@ bool WasmMemoryObject::toFixedLengthBufferImpl(JSContext* cx,
     if (!refreshedBuffer) {
       return false;
     }
-    args.rval().set(ObjectValue(*refreshedBuffer));
+    args.rval().setObject(*refreshedBuffer);
     return true;
   }
 
@@ -2691,8 +3592,8 @@ bool WasmMemoryObject::toFixedLengthBufferImpl(JSContext* cx,
   if (!fixedBuffer) {
     return false;
   }
-  memory->setReservedSlot(BUFFER_SLOT, ObjectValue(*fixedBuffer));
-  args.rval().set(ObjectValue(*fixedBuffer));
+  memory->setReservedSlotTyped(BUFFER_SLOT, ObjectValue(*fixedBuffer));
+  args.rval().setObject(*fixedBuffer);
   return true;
 }
 
@@ -2712,7 +3613,7 @@ bool WasmMemoryObject::toResizableBufferImpl(JSContext* cx,
   Rooted<ArrayBufferObjectMaybeShared*> buffer(cx, &memory->buffer());
   // If IsFixedLengthArrayBuffer(buffer) is false, return buffer.
   if (buffer->isResizable()) {
-    args.rval().set(ObjectValue(*buffer));
+    args.rval().setObject(*buffer);
     return true;
   }
 
@@ -2744,8 +3645,8 @@ bool WasmMemoryObject::toResizableBufferImpl(JSContext* cx,
   if (!resizableBuffer) {
     return false;
   }
-  memory->setReservedSlot(BUFFER_SLOT, ObjectValue(*resizableBuffer));
-  args.rval().set(ObjectValue(*resizableBuffer));
+  memory->setReservedSlotTyped(BUFFER_SLOT, ObjectValue(*resizableBuffer));
+  args.rval().setObject(*resizableBuffer);
   return true;
 }
 
@@ -2781,7 +3682,7 @@ const JSFunctionSpec WasmMemoryObject::static_methods[] = {
 };
 
 ArrayBufferObjectMaybeShared& WasmMemoryObject::buffer() const {
-  return getReservedSlot(BUFFER_SLOT)
+  return getReservedSlotTyped(BUFFER_SLOT)
       .toObject()
       .as<ArrayBufferObjectMaybeShared>();
 }
@@ -2852,13 +3753,13 @@ bool WasmMemoryObject::isShared() const {
 }
 
 bool WasmMemoryObject::hasObservers() const {
-  return !getReservedSlot(OBSERVERS_SLOT).isUndefined();
+  return !getReservedSlotTyped(OBSERVERS_SLOT).isUndefined();
 }
 
 WasmMemoryObject::InstanceSet& WasmMemoryObject::observers() const {
   MOZ_ASSERT(hasObservers());
   return *reinterpret_cast<InstanceSet*>(
-      getReservedSlot(OBSERVERS_SLOT).toPrivate());
+      getReservedSlotTyped(OBSERVERS_SLOT).toPrivate());
 }
 
 WasmMemoryObject::InstanceSet* WasmMemoryObject::getOrCreateObservers(
@@ -2870,7 +3771,7 @@ WasmMemoryObject::InstanceSet* WasmMemoryObject::getOrCreateObservers(
       return nullptr;
     }
 
-    InitReservedSlot(this, OBSERVERS_SLOT, observers.release(),
+    InitReservedSlot(this, OBSERVERS_SLOT.index(), observers.release(),
                      MemoryUse::WasmMemoryObservers);
   }
 
@@ -2878,7 +3779,7 @@ WasmMemoryObject::InstanceSet* WasmMemoryObject::getOrCreateObservers(
 }
 
 bool WasmMemoryObject::isHuge() const {
-  return getReservedSlot(ISHUGE_SLOT).toBoolean();
+  return getReservedSlotTyped(ISHUGE_SLOT).toBoolean();
 }
 
 bool WasmMemoryObject::movingGrowable() const {
@@ -3001,7 +3902,7 @@ uint64_t WasmMemoryObject::grow(Handle<WasmMemoryObject*> memory,
     return uint64_t(int64_t(-1));
   }
 
-  memory->setReservedSlot(BUFFER_SLOT, ObjectValue(*newBuf));
+  memory->setReservedSlotTyped(BUFFER_SLOT, ObjectValue(*newBuf));
 
   // Only notify moving-grow-observers after the BUFFER_SLOT has been updated
   // since observers will call buffer().
@@ -3068,7 +3969,7 @@ const ClassSpec WasmTableObject::classSpec_ = {
 
 bool WasmTableObject::isNewborn() const {
   MOZ_ASSERT(is<WasmTableObject>());
-  return getReservedSlot(TABLE_SLOT).isUndefined();
+  return getReservedSlotTyped(TABLE_SLOT).isUndefined();
 }
 
 /* static */
@@ -3110,7 +4011,6 @@ WasmTableObject* WasmTableObject::create(JSContext* cx, const TableType& type,
   MOZ_ASSERT(obj->isNewborn());
 
   TableDesc td(type, Nothing(),
-               /*isAsmJS*/ false,
                /*isImported=*/true, /*isExported=*/true);
 
   SharedTable table = Table::create(cx, td, obj);
@@ -3119,7 +4019,7 @@ WasmTableObject* WasmTableObject::create(JSContext* cx, const TableType& type,
   }
 
   size_t size = table->gcMallocBytes();
-  InitReservedSlot(obj, TABLE_SLOT, table.forget().take(), size,
+  InitReservedSlot(obj, TABLE_SLOT.index(), table.forget().take(), size,
                    MemoryUse::WasmTableTable);
 
   MOZ_ASSERT(!obj->isNewborn());
@@ -3429,7 +4329,7 @@ const JSFunctionSpec WasmTableObject::static_methods[] = {
 };
 
 Table& WasmTableObject::table() const {
-  return *(Table*)getReservedSlot(TABLE_SLOT).toPrivate();
+  return *(Table*)getReservedSlotTyped(TABLE_SLOT).toPrivate();
 }
 
 bool WasmTableObject::fillRange(JSContext* cx, uint32_t index, uint32_t length,
@@ -3446,7 +4346,6 @@ bool WasmTableObject::fillRange(JSContext* cx, uint32_t index, uint32_t length,
   }
   switch (tab.repr()) {
     case TableRepr::Func:
-      MOZ_RELEASE_ASSERT(!tab.isAsmJS());
       tab.fillFuncRef(index, length, FuncRef::fromAnyRefUnchecked(any.get()),
                       cx);
       break;
@@ -3523,13 +4422,13 @@ WasmGlobalObject* WasmGlobalObject::create(JSContext* cx, HandleVal value,
   MOZ_ASSERT(obj->isNewborn());
   MOZ_ASSERT(obj->isTenured(), "assumed by global.set post barriers");
 
-  GCPtrVal* val = js_new<GCPtrVal>(Val());
+  HeapPtrVal* val = js_new<HeapPtrVal>(Val());
   if (!val) {
     ReportOutOfMemory(cx);
     return nullptr;
   }
-  obj->initReservedSlot(MUTABLE_SLOT, JS::BooleanValue(isMutable));
-  InitReservedSlot(obj, VAL_SLOT, val, MemoryUse::WasmGlobalCell);
+  obj->initReservedSlotTyped(MUTABLE_SLOT, JS::BooleanValue(isMutable));
+  InitReservedSlot(obj, VAL_SLOT.index(), val, MemoryUse::WasmGlobalCell);
 
   // It's simpler to initialize the cell after the object has been created,
   // to avoid needing to root the cell before the object creation.
@@ -3662,6 +4561,12 @@ bool WasmGlobalObject::valueSetterImpl(JSContext* cx, const CallArgs& args) {
     return false;
   }
 
+  if (!global->type().isExposable()) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_VAL_TYPE);
+    return false;
+  }
+
   RootedVal val(cx);
   if (!Val::fromJSValue(cx, global->type(), args.get(0), &val)) {
     return false;
@@ -3698,17 +4603,19 @@ const JSFunctionSpec WasmGlobalObject::static_methods[] = {
 };
 
 bool WasmGlobalObject::isMutable() const {
-  return getReservedSlot(MUTABLE_SLOT).toBoolean();
+  return getReservedSlotTyped(MUTABLE_SLOT).toBoolean();
 }
 
 ValType WasmGlobalObject::type() const { return val().get().type(); }
 
-GCPtrVal& WasmGlobalObject::mutableVal() {
-  return *reinterpret_cast<GCPtrVal*>(getReservedSlot(VAL_SLOT).toPrivate());
+HeapPtrVal& WasmGlobalObject::mutableVal() {
+  return *reinterpret_cast<HeapPtrVal*>(
+      getReservedSlotTyped(VAL_SLOT).toPrivate());
 }
 
-const GCPtrVal& WasmGlobalObject::val() const {
-  return *reinterpret_cast<GCPtrVal*>(getReservedSlot(VAL_SLOT).toPrivate());
+const HeapPtrVal& WasmGlobalObject::val() const {
+  return *reinterpret_cast<HeapPtrVal*>(
+      getReservedSlotTyped(VAL_SLOT).toPrivate());
 }
 
 void WasmGlobalObject::setVal(wasm::HandleVal value) {
@@ -3859,7 +4766,7 @@ WasmTagObject* WasmTagObject::create(JSContext* cx,
   }
 
   tagType.get()->AddRef();
-  obj->initReservedSlot(TYPE_SLOT, PrivateValue((void*)tagType.get()));
+  obj->initReservedSlotTyped(TYPE_SLOT, PrivateValue((void*)tagType.get()));
 
   return obj;
 }
@@ -3900,7 +4807,7 @@ const JSFunctionSpec WasmTagObject::static_methods[] = {
 };
 
 const TagType* WasmTagObject::tagType() const {
-  return (const TagType*)getFixedSlot(TYPE_SLOT).toPrivate();
+  return (const TagType*)getFixedSlotTyped(TYPE_SLOT).toPrivate();
 };
 
 const wasm::ValTypeVector& WasmTagObject::valueTypes() const {
@@ -4051,7 +4958,7 @@ bool WasmExceptionObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   RootedObject stack(cx);
   bool captureStack =
       options.traceStack || JS::Prefs::wasm_exception_force_stack_trace();
-  if (captureStack && !CaptureStack(cx, &stack)) {
+  if (captureStack && !CaptureStack(cx, &stack, MAX_REPORTED_STACK_DEPTH)) {
     ReportOutOfMemory(cx);
     return false;
   }
@@ -4123,12 +5030,12 @@ WasmExceptionObject* WasmExceptionObject::create(JSContext* cx,
   }
 
   MOZ_ASSERT(obj->isNewborn());
-  obj->initFixedSlot(TAG_SLOT, ObjectValue(*tag));
+  obj->initFixedSlotTyped(TAG_SLOT, ObjectValue(*tag));
   tagType->AddRef();
-  obj->initFixedSlot(TYPE_SLOT, PrivateValue((void*)tagType));
-  InitReservedSlot(obj, DATA_SLOT, data, tagType->tagSize(),
+  obj->initFixedSlotTyped(TYPE_SLOT, PrivateValue((void*)tagType));
+  InitReservedSlot(obj, DATA_SLOT.index(), data, tagType->tagSize(),
                    MemoryUse::WasmExceptionData);
-  obj->initFixedSlot(STACK_SLOT, ObjectOrNullValue(stack));
+  obj->initFixedSlotTyped(STACK_SLOT, ObjectOrNullValue(stack));
 
   MOZ_ASSERT(!obj->isNewborn());
 
@@ -4161,7 +5068,7 @@ WasmExceptionObject* WasmExceptionObject::wrapJSValue(JSContext* cx,
 
 bool WasmExceptionObject::isNewborn() const {
   MOZ_ASSERT(is<WasmExceptionObject>());
-  return getReservedSlot(DATA_SLOT).isUndefined();
+  return getReservedSlotTyped(DATA_SLOT).isUndefined();
 }
 
 bool WasmExceptionObject::isWrappedJSValue() const {
@@ -4282,11 +5189,11 @@ bool WasmExceptionObject::getStack(JSContext* cx, unsigned argc, Value* vp) {
 }
 
 JSObject* WasmExceptionObject::stack() const {
-  return getReservedSlot(STACK_SLOT).toObjectOrNull();
+  return getReservedSlotTyped(STACK_SLOT).toObjectOrNull();
 }
 
 uint8_t* WasmExceptionObject::typedMem() const {
-  return (uint8_t*)getReservedSlot(DATA_SLOT).toPrivate();
+  return (uint8_t*)getReservedSlotTyped(DATA_SLOT).toPrivate();
 }
 
 bool WasmExceptionObject::loadArg(JSContext* cx, size_t offset,
@@ -4345,11 +5252,11 @@ const JSFunctionSpec WasmExceptionObject::static_methods[] = {
 };
 
 const TagType* WasmExceptionObject::tagType() const {
-  return (const TagType*)getReservedSlot(TYPE_SLOT).toPrivate();
+  return (const TagType*)getReservedSlotTyped(TYPE_SLOT).toPrivate();
 }
 
 WasmTagObject& WasmExceptionObject::tag() const {
-  return getReservedSlot(TAG_SLOT).toObject().as<WasmTagObject>();
+  return getReservedSlotTyped(TAG_SLOT).toObject().as<WasmTagObject>();
 }
 
 // ============================================================================
@@ -4778,7 +5685,7 @@ struct CompileBufferTask : PromiseHelperTask {
 
   void execute() override {
     module =
-        CompileBuffer(*compileArgs, BytecodeBufferOrSource(std::move(bytecode)),
+        CompileModule(*compileArgs, BytecodeBufferOrSource(std::move(bytecode)),
                       &error, &warnings, nullptr);
   }
 
@@ -5071,6 +5978,10 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
   enum StreamState { Env, Code, Tail, Closed };
   ExclusiveWaitableData<StreamState> streamState_;
 
+  // Total number of bytes streamed so far. Written and read on the stream
+  // thread only; used to cap the total module size (see consumeChunk).
+  size_t bytesLength_;
+
   // Immutable:
   const bool instantiate_;
   const PersistentRootedObject importObj_;
@@ -5107,8 +6018,8 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
 
   void noteResponseURLs(const char* url, const char* sourceMapUrl) override {
     if (url) {
-      compileArgs_->scriptedCaller.filename = DuplicateString(url);
-      compileArgs_->scriptedCaller.filenameIsURL = true;
+      compileArgs_->scriptedCaller.source = DuplicateString(url);
+      compileArgs_->scriptedCaller.kind = ScriptedCallerKind::Url;
     }
     if (sourceMapUrl) {
       compileArgs_->sourceMapURL = DuplicateString(sourceMapUrl);
@@ -5161,6 +6072,22 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
   }
 
   bool consumeChunk(const uint8_t* begin, size_t length) override {
+    // Enforce the MaxModuleBytes limit early.
+    if (length > MaxModuleBytes - bytesLength_) {
+      // The state tells us whether we are before or after the helper thread
+      // started.
+      if (streamState_.lock().get() == Env) {
+        return rejectAndDestroyBeforeHelperThreadStarted(StreamOOMCode);
+      }
+      return rejectAndDestroyAfterHelperThreadStarted(StreamOOMCode);
+    }
+    bytesLength_ += length;
+    return consumeChunkImpl(begin, length);
+  }
+
+  // The chunk-processing worker. consumeChunk() re-dispatches trailing bytes to
+  // the next state through this method so that they are counted once, above.
+  bool consumeChunkImpl(const uint8_t* begin, size_t length) {
     switch (streamState_.lock().get()) {
       case Env: {
         if (!envBytes_->append(begin, length)) {
@@ -5198,7 +6125,7 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
         streamState_.lock().get() = Code;
 
         if (extraBytes) {
-          return consumeChunk(begin + length - extraBytes, extraBytes);
+          return consumeChunkImpl(begin + length - extraBytes, extraBytes);
         }
 
         return true;
@@ -5222,7 +6149,7 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
         streamState_.lock().get() = Tail;
 
         if (uint32_t extraBytes = length - copyLength) {
-          return consumeChunk(begin + copyLength, extraBytes);
+          return consumeChunkImpl(begin + copyLength, extraBytes);
         }
 
         return true;
@@ -5245,7 +6172,7 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
     switch (streamState_.lock().get()) {
       case Env: {
         BytecodeBuffer bytecode(envBytes_, nullptr, nullptr);
-        module_ = CompileBuffer(*compileArgs_,
+        module_ = CompileModule(*compileArgs_,
                                 BytecodeBufferOrSource(std::move(bytecode)),
                                 &compileError_, &warnings_, nullptr);
         setClosedAndDestroyBeforeHelperThreadStarted();
@@ -5352,6 +6279,7 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
                     HandleObject importObj)
       : PromiseHelperTask(cx, promise),
         streamState_(mutexid::WasmStreamStatus, Env),
+        bytesLength_(0),
         instantiate_(instantiate),
         importObj_(cx, importObj),
         compileArgs_(&compileArgs),
@@ -5387,10 +6315,10 @@ class CompileStreamTask : public PromiseHelperTask, public JS::StreamConsumer {
 // WebAssembly.{compileStreaming,instantiateStreaming} while waiting for
 // the Promise<Response> to resolve to a (hopefully) Promise.
 class ResolveResponseClosure : public NativeObject {
-  static const unsigned COMPILE_ARGS_SLOT = 0;
-  static const unsigned PROMISE_OBJ_SLOT = 1;
-  static const unsigned INSTANTIATE_SLOT = 2;
-  static const unsigned IMPORT_OBJ_SLOT = 3;
+  JS_DEFINE_TYPED_SLOT(0, COMPILE_ARGS_SLOT, Private);
+  JS_DEFINE_TYPED_SLOT(1, PROMISE_OBJ_SLOT, Object);
+  JS_DEFINE_TYPED_SLOT(2, INSTANTIATE_SLOT, Boolean);
+  JS_DEFINE_TYPED_SLOT(3, IMPORT_OBJ_SLOT, Object, Null);
   static const JSClassOps classOps_;
 
   static void finalize(JS::GCContext* gcx, JSObject* obj) {
@@ -5415,25 +6343,28 @@ class ResolveResponseClosure : public NativeObject {
     }
 
     args.AddRef();
-    InitReservedSlot(obj, COMPILE_ARGS_SLOT, const_cast<CompileArgs*>(&args),
+    InitReservedSlot(obj, COMPILE_ARGS_SLOT.index(),
+                     const_cast<CompileArgs*>(&args),
                      MemoryUse::WasmResolveResponseClosure);
-    obj->setReservedSlot(PROMISE_OBJ_SLOT, ObjectValue(*promise));
-    obj->setReservedSlot(INSTANTIATE_SLOT, BooleanValue(instantiate));
-    obj->setReservedSlot(IMPORT_OBJ_SLOT, ObjectOrNullValue(importObj));
+    obj->initReservedSlotTyped(PROMISE_OBJ_SLOT, ObjectValue(*promise));
+    obj->initReservedSlotTyped(INSTANTIATE_SLOT, BooleanValue(instantiate));
+    obj->initReservedSlotTyped(IMPORT_OBJ_SLOT, ObjectOrNullValue(importObj));
     return obj;
   }
 
   CompileArgs& compileArgs() const {
-    return *(CompileArgs*)getReservedSlot(COMPILE_ARGS_SLOT).toPrivate();
+    return *(CompileArgs*)getReservedSlotTyped(COMPILE_ARGS_SLOT).toPrivate();
   }
   PromiseObject& promise() const {
-    return getReservedSlot(PROMISE_OBJ_SLOT).toObject().as<PromiseObject>();
+    return getReservedSlotTyped(PROMISE_OBJ_SLOT)
+        .toObject()
+        .as<PromiseObject>();
   }
   bool instantiate() const {
-    return getReservedSlot(INSTANTIATE_SLOT).toBoolean();
+    return getReservedSlotTyped(INSTANTIATE_SLOT).toBoolean();
   }
   JSObject* importObj() const {
-    return getReservedSlot(IMPORT_OBJ_SLOT).toObjectOrNull();
+    return getReservedSlotTyped(IMPORT_OBJ_SLOT).toObjectOrNull();
   }
 };
 
@@ -5698,12 +6629,20 @@ bool WasmSuspendingObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   RootedObject callable(cx, &args[0].toObject());
+
+  RootedObject proto(
+      cx, GetWasmConstructorPrototype(cx, args, JSProto_WasmSuspending));
+  if (!proto) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
   Rooted<WasmSuspendingObject*> suspending(
-      cx, NewBuiltinClassInstance<WasmSuspendingObject>(cx));
+      cx, NewObjectWithGivenProto<WasmSuspendingObject>(cx, proto));
   if (!suspending) {
     return false;
   }
-  suspending->setWrappedFunction(callable);
+  suspending->initWrappedFunction(callable);
   args.rval().setObject(*suspending);
   return true;
 }
@@ -5765,7 +6704,7 @@ static bool WebAssembly_mozIntGemm(JSContext* cx, unsigned argc, Value* vp) {
     ReportOutOfMemory(cx);
     return false;
   }
-  args.rval().set(ObjectValue(*module.get()));
+  args.rval().setObject(*module.get());
   return true;
 }
 
@@ -5797,8 +6736,8 @@ static JSObject* CreateWebAssemblyObject(JSContext* cx, JSProtoKey key) {
   MOZ_RELEASE_ASSERT(HasSupport(cx));
 
   RootedObject proto(cx, &cx->global()->getObjectPrototype());
-  return NewTenuredObjectWithGivenProto(cx, &WasmNamespaceObject::class_,
-                                        proto);
+  return NewObjectWithGivenProto(cx, &WasmNamespaceObject::class_, proto,
+                                 {.newKind = TenuredObject});
 }
 
 struct NameAndProtoKey {
@@ -5883,6 +6822,24 @@ static bool WebAssemblyClassFinish(JSContext* cx, HandleObject object,
                           JSPROP_READONLY | JSPROP_ENUMERATE)) {
     return false;
   }
+
+#ifdef ENABLE_WASM_COMPONENTS
+  if (ComponentsAvailable(cx)) {
+    constexpr NameAndProtoKey componentEntry = {"Component",
+                                                JSProto_WasmComponent};
+    if (!WebAssemblyDefineConstructor(cx, wasm, componentEntry, &ctorValue,
+                                      &id)) {
+      return false;
+    }
+
+    constexpr NameAndProtoKey componentInstanceEntry = {
+        "ComponentInstance", JSProto_WasmComponentInstance};
+    if (!WebAssemblyDefineConstructor(cx, wasm, componentInstanceEntry,
+                                      &ctorValue, &id)) {
+      return false;
+    }
+  }
+#endif
 
 #ifdef ENABLE_WASM_JSPI
   constexpr NameAndProtoKey jspiEntries[] = {

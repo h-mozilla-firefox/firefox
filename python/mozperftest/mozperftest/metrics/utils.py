@@ -26,6 +26,7 @@ KNOWN_PERFHERDER_PROPS = set([
     "lowerIsBetter",
     "shouldAlert",
     "alertThreshold",
+    "alertSeverity",
 ])
 KNOWN_SUITE_PROPS = set(
     set(["results", "transformer", "transformer-options", "extraOptions", "framework"])
@@ -61,7 +62,7 @@ def open_file(path):
     :return dict/str: Returns a dict for JSON data, and
         a str for any other type.
     """
-    print("Reading %s" % path)
+    print(f"Reading {path}")
     with open(path) as f:
         if os.path.splitext(path)[-1] == ".json":
             return json.load(f)

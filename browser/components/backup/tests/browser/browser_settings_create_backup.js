@@ -4,6 +4,7 @@
 "use strict";
 
 let TEST_PROFILE_PATH;
+let gDefaultParentDir;
 const SCHEDULED_BACKUPS_ENABLED_PREF = "browser.backup.scheduled.enabled";
 const BACKUP_DEFAULT_LOCATION_PREF = "browser.backup.location";
 
@@ -23,7 +24,24 @@ add_setup(async () => {
     ],
   });
 
+  // The default backup location comes from the machine's OneDrive or Documents
+  // folder. Point it somewhere we control so no task depends on what the
+  // machine has. docsDirFolderPath is stubbed per-task rather than here,
+  // because test_no_default_folder stubs it itself.
+  gDefaultParentDir = await IOUtils.getFile(
+    await IOUtils.createUniqueDirectory(
+      PathUtils.tempDir,
+      "testBackupDefaultParent"
+    )
+  );
+  let sandbox = sinon.createSandbox();
+  sandbox.stub(BackupService, "oneDriveFolderPath").get(() => null);
+  getAndMaybeInitBackupService().resetDefaultParentInternalState();
+
   registerCleanupFunction(async () => {
+    sandbox.restore();
+    getAndMaybeInitBackupService().resetDefaultParentInternalState();
+    await IOUtils.remove(gDefaultParentDir.path, { recursive: true });
     // we'll make sure to clean this whole dir up after the test
     await IOUtils.remove(TEST_PROFILE_PATH, { recursive: true });
   });
@@ -54,9 +72,7 @@ add_task(async function test_no_default_folder() {
       "Button to turn on scheduled backups should be found"
     );
 
-    turnOnButton.click();
-
-    await settings.updateComplete;
+    await openTurnOnScheduledBackupsDialog(settings);
 
     let turnOnScheduledBackups = settings.turnOnScheduledBackupsEl;
 
@@ -68,9 +84,9 @@ add_task(async function test_no_default_folder() {
     let filePathInputDefault = turnOnScheduledBackups.filePathInputDefaultEl;
 
     Assert.equal(
-      filePathInputDefault.value,
-      "",
-      "Default input displays the expected text"
+      filePathInputDefault.getAttribute("data-l10n-id"),
+      "turn-on-scheduled-backups-location-choose-folder",
+      "Default input shows the choose-folder prompt"
     );
 
     let dialog = settings.turnOnScheduledBackupsDialogEl;
@@ -81,15 +97,17 @@ add_task(async function test_no_default_folder() {
   });
 
   docStub.restore();
+  sandbox.stub(BackupService, "docsDirFolderPath").get(() => gDefaultParentDir);
 
   await BrowserTestUtils.withNewTab("about:preferences#sync", async browser => {
     let settings = await waitForBackupSettings(browser);
+
+    await openTurnOnScheduledBackupsDialog(settings);
 
     Assert.ok(
       settings.turnOnScheduledBackupsEl,
       "turn-on-scheduled-backups should be found"
     );
-    settings.scheduledBackupsButtonEl.click();
 
     const documentsPath = BackupService.DEFAULT_PARENT_DIR_PATH;
 
@@ -188,7 +206,7 @@ add_task(async function test_create_new_backup_trigger() {
     // the file should show once it's created
     Assert.ok(fileName, "the archive was created");
 
-    await BrowserTestUtils.waitForCondition(
+    await TestUtils.waitForCondition(
       () => !settings.backupInProgressMessageBarEl,
       "A backup is no longer in progress, the message bar should disappear"
     );

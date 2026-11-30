@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import argparse
 import csv
 import math
@@ -53,6 +55,7 @@ def get_parser_fetch_logs() -> argparse.Namespace:
     group.add_argument(
         "commits",
         nargs="*",
+        default=[],
         help="repo:commit e.g. mozilla-central:fae24810aef1 for the runs to include",
     )
     group.add_argument(

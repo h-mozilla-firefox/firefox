@@ -47,25 +47,14 @@ async function checkAboutPreferences({
   checkboxIsDisabled,
   hasPassword = false,
 }) {
-  let srdEnabled = Services.prefs.getBoolPref(
-    "browser.settings-redesign.enabled",
-    false
-  );
   await BrowserTestUtils.withNewTab(
-    srdEnabled
-      ? "about:preferences#passwordsAutofill"
-      : "about:preferences#privacy",
+    "about:preferences#passwordsAutofill",
     async browser => {
-      let target;
-      if (srdEnabled) {
-        target = hasPassword ? "changePrimaryPassword" : "addPrimaryPassword";
-      } else {
-        target = "useMasterPassword";
-      }
+      let target = hasPassword ? "changePrimaryPassword" : "addPrimaryPassword";
       is(
         browser.contentDocument.getElementById(target).disabled,
         checkboxIsDisabled,
-        `SRD ${srdEnabled} - Master Password checkbox is in the correct state: ` +
+        `Master Password checkbox is in the correct state: ` +
           checkboxIsDisabled
       );
     }
@@ -91,7 +80,7 @@ add_task(async function test_policy_disable_masterpassword() {
   await checkDeviceManager({ buttonIsDisabled: true });
   await checkAboutPreferences({ checkboxIsDisabled: true });
 
-  mpToken.changePassword("", MASTER_PASSWORD);
+  await mpToken.changePassword("", MASTER_PASSWORD);
   ok(mpToken.hasPassword, "Master password was set");
 
   // If a Primary Password is already set, there's no point in disabling
@@ -100,6 +89,6 @@ add_task(async function test_policy_disable_masterpassword() {
   await checkAboutPreferences({ checkboxIsDisabled: false, hasPassword: true });
 
   // Clean up
-  mpToken.changePassword(MASTER_PASSWORD, "");
+  await mpToken.changePassword(MASTER_PASSWORD, "");
   ok(!mpToken.hasPassword, "Master password was cleaned up");
 });

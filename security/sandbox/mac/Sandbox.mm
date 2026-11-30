@@ -22,8 +22,8 @@
 #include "SandboxPolicyContent.h"
 #include "SandboxPolicyGMP.h"
 #include "SandboxPolicyGPU.h"
+#include "SandboxPolicyHWInference.h"
 #include "SandboxPolicyRDD.h"
-#include "SandboxPolicySocket.h"
 #include "SandboxPolicyUtility.h"
 #if defined(MOZ_PROFILE_GENERATE)
 #  include "SandboxPolicyPGO.h"
@@ -32,8 +32,8 @@
 #include "mozilla/Assertions.h"
 
 #include "mozilla/GeckoArgs.h"
-#include "mozilla/ipc/UtilityProcessSandboxing.h"
 #include "mozilla/SandboxSettings.h"
+#include "mozilla/ipc/UtilityProcessSandboxing.h"
 
 // Undocumented sandbox setup routines.
 extern "C" int sandbox_init_with_parameters(const char* profile, uint64_t flags,
@@ -84,12 +84,14 @@ void OSXVersion::GetSystemVersion(int32_t& aMajor, int32_t& aMinor,
 
   CFURLRef url = CFURLCreateWithString(
       kCFAllocatorDefault,
-      CFSTR("file:///System/Library/CoreServices/SystemVersion.plist"), NULL);
+      CFSTR("file:///System/Library/CoreServices/SystemVersion.plist"),
+      nullptr);
   CFReadStreamRef stream = CFReadStreamCreateWithFile(kCFAllocatorDefault, url);
   CFReadStreamOpen(stream);
   CFDictionaryRef sysVersionPlist =
       (CFDictionaryRef)CFPropertyListCreateWithStream(
-          kCFAllocatorDefault, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+          kCFAllocatorDefault, stream, 0, kCFPropertyListImmutable, nullptr,
+          nullptr);
   CFReadStreamClose(stream);
   CFRelease(stream);
   CFRelease(url);
@@ -156,7 +158,7 @@ bool GetRealPath(std::string& aOutputPath, const char* aInputPath) {
 bool ProcessIsRosettaTranslated() {
   int ret = 0;
   size_t size = sizeof(ret);
-  if (sysctlbyname("sysctl.proc_translated", &ret, &size, NULL, 0) == -1) {
+  if (sysctlbyname("sysctl.proc_translated", &ret, &size, nullptr, 0) == -1) {
     if (errno != ENOENT) {
       fprintf(stderr, "Failed to check for translation environment\n");
     }
@@ -181,7 +183,6 @@ void MacSandboxInfo::AppendAsParams(std::vector<std::string>& aParams) const {
 #endif
       break;
     case MacSandboxType_RDD:
-    case MacSandboxType_Socket:
     case MacSandboxType_Utility:
       break;
     case MacSandboxType_GMP:
@@ -302,7 +303,8 @@ bool StartMacSandbox(MacSandboxInfo const& aInfo, std::string& aErrorMessage) {
   std::string userCacheDir;
   std::string bundleIDCacheDir;
 
-  if (aInfo.type == MacSandboxType_Utility) {
+  if (aInfo.type == MacSandboxType_Utility &&
+      aInfo.utilityKind != ipc::SandboxingKind::HW_INFERENCE) {
     profile = const_cast<char*>(SandboxPolicyUtility);
 
     switch (aInfo.utilityKind) {
@@ -346,18 +348,6 @@ bool StartMacSandbox(MacSandboxInfo const& aInfo, std::string& aErrorMessage) {
       params.push_back("CRASH_PORT");
       params.push_back(aInfo.crashServerPort.c_str());
     }
-  } else if (aInfo.type == MacSandboxType_Socket) {
-    profile = const_cast<char*>(SandboxPolicySocket);
-    params.push_back("SHOULD_LOG");
-    params.push_back(aInfo.shouldLog ? "TRUE" : "FALSE");
-    params.push_back("APP_PATH");
-    params.push_back(aInfo.appPath.c_str());
-    if (!aInfo.crashServerPort.empty()) {
-      params.push_back("CRASH_PORT");
-      params.push_back(aInfo.crashServerPort.c_str());
-    }
-    params.push_back("HOME_PATH");
-    params.push_back(getenv("HOME"));
   } else if (aInfo.type == MacSandboxType_GMP) {
     profile = const_cast<char*>(SandboxPolicyGMP);
     params.push_back("SHOULD_LOG");
@@ -459,6 +449,9 @@ bool StartMacSandbox(MacSandboxInfo const& aInfo, std::string& aErrorMessage) {
     }
   } else if (aInfo.type == MacSandboxType_GPU) {
     profile = const_cast<char*>(SandboxPolicyGPU);
+    if (ProcessIsX86_64()) {
+      profile.append(SandboxPolicyGPUx86_64Addend);
+    }
     params.push_back("SHOULD_LOG");
     params.push_back(aInfo.shouldLog ? "TRUE" : "FALSE");
     params.push_back("MAC_OS_VERSION");
@@ -491,8 +484,40 @@ bool StartMacSandbox(MacSandboxInfo const& aInfo, std::string& aErrorMessage) {
     params.push_back("ALLOW_REMOTE_APPLE_IMAGEIO");
     params.push_back(getenv("MOZ_BLOCK_REMOTE_APPLE_IMAGEIO") ? "FALSE"
                                                               : "TRUE");
+  } else if (aInfo.type == MacSandboxType_Utility &&
+             aInfo.utilityKind == ipc::SandboxingKind::HW_INFERENCE) {
+    profile = const_cast<char*>(SandboxPolicyHWInference);
+    params.push_back("SHOULD_LOG");
+    params.push_back(aInfo.shouldLog ? "TRUE" : "FALSE");
+    params.push_back("MAC_OS_VERSION");
+    params.push_back(combinedVersion.c_str());
+    params.push_back("APP_PATH");
+    params.push_back(aInfo.appPath.c_str());
+    params.push_back("HOME_PATH");
+    params.push_back(getenv("HOME"));
+    if (!aInfo.crashServerPort.empty()) {
+      params.push_back("CRASH_PORT");
+      params.push_back(aInfo.crashServerPort.c_str());
+    }
+
+    params.push_back("DARWIN_USER_CACHE_DIR");
+    char confStrBuf[PATH_MAX];
+    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, confStrBuf, sizeof(confStrBuf))) {
+      return false;
+    }
+    if (!GetRealPath(userCacheDir, confStrBuf)) {
+      return false;
+    }
+    params.push_back(userCacheDir.c_str());
+
+    // For accessing shader cache paths in the cache dir that
+    // are derived from the applications bundle ID.
+    bundleIDCacheDir = userCacheDir;
+    bundleIDCacheDir.append("/" MOZ_CHILD_PROCESS_BUNDLEID);
+    params.push_back("BUNDLE_ID_CACHE_DIR");
+    params.push_back(bundleIDCacheDir.c_str());
   } else {
-    char* msg = NULL;
+    char* msg = nullptr;
     asprintf(&msg, "Unexpected sandbox type %u", aInfo.type);
     if (msg) {
       aErrorMessage.assign(msg);
@@ -533,12 +558,12 @@ bool StartMacSandbox(MacSandboxInfo const& aInfo, std::string& aErrorMessage) {
   // The parameters array is null terminated.
   params.push_back(nullptr);
 
-  char* errorbuf = NULL;
+  char* errorbuf = nullptr;
   int rv = sandbox_init_with_parameters(profile.c_str(), 0, params.data(),
                                         &errorbuf);
   if (rv) {
     if (errorbuf) {
-      char* msg = NULL;
+      char* msg = nullptr;
       asprintf(&msg, "sandbox_init() failed with error \"%s\"", errorbuf);
       if (msg) {
         aErrorMessage.assign(msg);
@@ -641,7 +666,7 @@ bool GetContentSandboxParamsFromArgs(int aArgc, char** aArgv,
 #endif  // DEBUG
 
     // Handle crash server positional argument
-    if (strstr(aArgv[i], "gecko-crash-server-pipe") != NULL) {
+    if (strstr(aArgv[i], "gecko-crash-server-pipe") != nullptr) {
       aInfo.crashServerPort.assign(aArgv[i]);
       continue;
     }
@@ -712,7 +737,7 @@ bool GetUtilitySandboxParamsFromArgs(int aArgc, char** aArgv,
     }
 
     // Handle crash server positional argument
-    if (strstr(aArgv[i], "gecko-crash-server-pipe") != NULL) {
+    if (strstr(aArgv[i], "gecko-crash-server-pipe") != nullptr) {
       aInfo.crashServerPort.assign(aArgv[i]);
       continue;
     }
@@ -735,11 +760,6 @@ bool GetUtilitySandboxParamsFromArgs(int aArgc, char** aArgv,
   }
 
   return true;
-}
-
-bool GetSocketSandboxParamsFromArgs(int aArgc, char** aArgv,
-                                    MacSandboxInfo& aInfo) {
-  return GetUtilitySandboxParamsFromArgs(aArgc, aArgv, aInfo, false);
 }
 
 bool GetPluginSandboxParamsFromArgs(int aArgc, char** aArgv,
@@ -790,7 +810,7 @@ bool GetPluginSandboxParamsFromArgs(int aArgc, char** aArgv,
     }
 
     // Handle crash server positional argument
-    if (strstr(aArgv[i], "gecko-crash-server-pipe") != NULL) {
+    if (strstr(aArgv[i], "gecko-crash-server-pipe") != nullptr) {
       aInfo.crashServerPort.assign(aArgv[i]);
       continue;
     }
@@ -874,11 +894,6 @@ bool StartMacSandboxIfEnabled(const MacSandboxType aSandboxType, int aArgc,
         return false;
       }
       break;
-    case MacSandboxType_Socket:
-      if (!GetSocketSandboxParamsFromArgs(aArgc, aArgv, info)) {
-        return false;
-      }
-      break;
     case MacSandboxType_Utility:
       if (!GetUtilitySandboxParamsFromArgs(aArgc, aArgv, info)) {
         return false;
@@ -892,12 +907,12 @@ bool StartMacSandboxIfEnabled(const MacSandboxType aSandboxType, int aArgc,
   return StartMacSandbox(info, aErrorMessage);
 }
 
-bool IsMacSandboxStarted() { return sandbox_check(getpid(), NULL, 0) == 1; }
+bool IsMacSandboxStarted() { return sandbox_check(getpid(), nullptr, 0) == 1; }
 
 #ifdef DEBUG
 // sandbox_check returns 1 if the specified process is sandboxed
 void AssertMacSandboxEnabled() {
-  MOZ_ASSERT(sandbox_check(getpid(), NULL, 0) == 1);
+  MOZ_ASSERT(sandbox_check(getpid(), nullptr, 0) == 1);
 }
 #endif /* DEBUG */
 

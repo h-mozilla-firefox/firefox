@@ -42,11 +42,17 @@ marionette-unittest:
             webrender-sw:
                 by-test-platform:
                     .*-wayland.*: []
+                    # Compositor shutdown assertion in DisconnectApzcTreeManager
+                    # on headless macOS aarch64 VM workers (Bug 2039987 family).
+                    macosx1500-aarch64-vms/debug: []
                     .*/debug: built-projects
                     default: []
             default:
                 by-test-platform:
                     .*-wayland.*: []
+                    # Compositor shutdown assertion in DisconnectApzcTreeManager
+                    # on headless macOS aarch64 VM workers (Bug 2039987 family).
+                    macosx1500-aarch64-vms/debug: []
                     default: built-projects
     tier:
         by-variant:
@@ -55,7 +61,7 @@ marionette-unittest:
     max-run-time:
         by-test-platform:
             .*-asan.*: 3600
-            .*-tsan.*: 4500
+            .*-tsan.*: 5400
             .*/debug: 3600
             default: 1800
     instance-size: default
@@ -84,12 +90,18 @@ marionette-integration:
             webrender-sw:
                 by-test-platform:
                     .*-wayland.*: []
+                    # Compositor shutdown assertion in DisconnectApzcTreeManager
+                    # on headless macOS aarch64 VM workers (Bug 2039987 family).
+                    macosx1500-aarch64-vms/debug: []
                     .*/debug: built-projects
                     default: []
             inc-origin-init: []
             default:
                 by-test-platform:
                     .*-wayland.*: []
+                    # Compositor shutdown assertion in DisconnectApzcTreeManager
+                    # on headless macOS aarch64 VM workers (Bug 2039987 family).
+                    macosx1500-aarch64-vms/debug: []
                     default: built-projects
     tier:
         by-variant:
@@ -98,7 +110,7 @@ marionette-integration:
     max-run-time:
         by-test-platform:
             .*-asan.*: 3600
-            .*-tsan.*: 3600
+            .*-tsan.*: 5400
             .*-ccov.*: 3600
             .*/debug: 3600
             default: 2700

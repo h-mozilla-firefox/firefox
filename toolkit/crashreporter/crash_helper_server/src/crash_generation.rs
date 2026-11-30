@@ -2,12 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-pub mod crash_annotations {
-    include!(concat!(env!("OUT_DIR"), "/crash_annotations.rs"));
-}
-
 use super::{
-    breakpad_crash_generator::BreakpadProcessId,
+    breakpad_crash_generator::{BreakpadCrashGenerator, BreakpadProcessId},
     phc::{self, StackTrace},
 };
 
@@ -15,26 +11,39 @@ use super::{
 mod linux;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use linux::get_auxv_info;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use linux::{create_platform_specific_annotations, process_uptime};
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod macos;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+use macos::{create_platform_specific_annotations, process_uptime};
 
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+use windows::{create_platform_specific_annotations, process_uptime};
 
 use anyhow::{Context, Result};
-use crash_annotations::{
-    should_include_annotation, type_of_annotation, CrashAnnotation, CrashAnnotationType,
+use crash_helper_common::{
+    ApplicationInfo, AsRawProcessHandle, AsRawThreadHandle, BreakpadChar, BreakpadString,
+    ExtraCrashData, GeckoChildId, Pid, ProcessHandle, RawProcessHandle, ThreadHandle,
+    crash_annotations::{
+        CrashAnnotation, CrashAnnotationType, should_include_annotation, type_of_annotation,
+    },
 };
-use crash_helper_common::{BreakpadChar, BreakpadString, GeckoChildId, Pid};
-use mozannotation_server::{AnnotationData, CAnnotation};
+use mozannotation_server::{AnnotationData, CAnnotation, errors::AnnotationsRetrievalError};
 use num_traits::FromPrimitive;
 use std::{
     collections::HashMap,
     convert::TryInto,
-    ffi::{c_char, c_void, CStr, CString, OsStr, OsString},
+    ffi::{CString, OsStr, OsString, c_void},
     fs::File,
     io::{Seek, SeekFrom, Write},
     mem::size_of,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) struct CrashReport {
@@ -56,9 +65,9 @@ impl CrashReport {
  ******************************************************************************/
 
 #[derive(PartialEq)]
-enum MinidumpOrigin {
-    Breakpad,
-    WindowsErrorReporting,
+enum ProcessType {
+    Parent,
+    Child,
 }
 
 pub(crate) struct CrashGenerator
@@ -68,23 +77,31 @@ where
     // generation thread, so it needs to be `Send`.
     Self: Send,
 {
-    #[allow(unused)]
-    minidump_path: OsString,
+    main_process_handle: ProcessHandle,
+    minidump_path: PathBuf,
     reports_by_pid: HashMap<Pid, Vec<CrashReport>>,
     reports_by_id: HashMap<GeckoChildId, CrashReport>,
 }
 
 impl CrashGenerator {
-    pub(crate) fn new(minidump_path: OsString) -> CrashGenerator {
+    pub(crate) fn new(
+        main_process_handle: ProcessHandle,
+        minidump_path: OsString,
+    ) -> CrashGenerator {
         CrashGenerator {
-            minidump_path,
+            main_process_handle,
+            minidump_path: PathBuf::from(minidump_path),
             reports_by_pid: HashMap::<Pid, Vec<CrashReport>>::new(),
             reports_by_id: HashMap::<GeckoChildId, CrashReport>::new(),
         }
     }
 
-    pub(crate) fn set_path(&mut self, path: OsString) {
-        self.minidump_path = path.clone();
+    pub(crate) fn set_minidump_path(&mut self, path: &OsString) {
+        self.minidump_path = PathBuf::from(path);
+    }
+
+    pub(crate) fn get_minidump_path(&self) -> OsString {
+        self.minidump_path.as_os_str().to_owned()
     }
 
     pub(crate) fn move_report_to_id(&mut self, pid: Pid, id: GeckoChildId) {
@@ -111,38 +128,179 @@ impl CrashGenerator {
         self.reports_by_id.remove(&id)
     }
 
-    fn finalize_crash_report(
+    pub(crate) fn generate_minidump(
         &mut self,
-        process_id: BreakpadProcessId,
-        error: Option<CString>,
+        id: GeckoChildId,
+        target_process: &ProcessHandle,
+        target_thread: &ThreadHandle,
+    ) -> Option<CrashReport> {
+        let path = BreakpadCrashGenerator::generate_minidump(
+            id,
+            AsRawProcessHandle::as_raw_handle(target_process),
+            AsRawThreadHandle::as_raw_handle(target_thread),
+            self.minidump_path.clone(),
+        );
+
+        if let Some(path) = path {
+            let error = self.finalize_crash_report(
+                AsRawProcessHandle::as_raw_handle(target_process),
+                /* extra_data */ None,
+                &path,
+                if id == 0 { ProcessType::Parent } else { ProcessType::Child },
+            );
+            Some(CrashReport::new(path.as_os_str(), &error))
+        } else {
+            None
+        }
+    }
+
+    // This function assumes that the crashing process remains alive for the
+    // entire duration of the call. This is currently guaranteed by calling
+    // it from the Breakpad minidump callback which is guaranteed to run
+    // synchronously before the process is killed. If the process has already
+    // been killed this function will encounter and produce a partial report.
+    fn finalize_crash_report(
+        &self,
+        process: RawProcessHandle,
+        extra_data: Option<&ExtraCrashData>,
         minidump_path: &Path,
-        origin: MinidumpOrigin,
-    ) {
+        process_type: ProcessType,
+    ) -> Option<CString> {
+        let (error, extra_annotations) = extra_data
+            .map(|d| (d.error.clone(), d.annotations.clone()))
+            .unwrap_or_default();
+        let global_annotations = self.retrieve_main_process_annotations();
+        let annotations = retrieve_annotations(process, process_type);
+        let annotations = [
+            STATIC_ANNOTATIONS.get().cloned().context("MissingStaticAnnotations"),
+            Ok(self.crash_time_annotations(process)),
+            global_annotations.context("MissingMainProcessAnnotations"),
+            annotations.context("MissingChildProcessAnnotations"),
+            Ok(extra_annotations),
+        ]
+        .into_iter()
+        .fold(HashMap::new(), fold_annotations);
+
         let mut extra_path = PathBuf::from(minidump_path);
         extra_path.set_extension("extra");
+        let extra_file_written = write_extra_file(annotations, &extra_path).is_ok();
 
-        let annotations = retrieve_annotations(&process_id, origin);
-        let extra_file_written = annotations
-            .map(|annotations| write_extra_file(&annotations, &extra_path))
-            .is_ok();
-
-        let path = minidump_path.as_os_str();
-        let error = if !extra_file_written {
-            Some(CString::new("MissingAnnotations").unwrap())
+        if !extra_file_written {
+            Some(c"MissingAnnotations".to_owned())
         } else {
             error
-        };
+        }
+    }
 
+    fn insert_crash_report(
+        &mut self,
+        process_id: &BreakpadProcessId,
+        path: &Path,
+        error: Option<CString>,
+    ) {
+        let path = path.as_os_str();
         let entry = self.reports_by_pid.entry(process_id.pid);
         entry
             .and_modify(|entry| entry.push(CrashReport::new(path, &error)))
             .or_insert_with(|| vec![CrashReport::new(path, &error)]);
     }
+
+    fn retrieve_main_process_annotations(
+        &self,
+    ) -> Result<Vec<CAnnotation>, AnnotationsRetrievalError> {
+        mozannotation_server::retrieve_annotations(
+            AsRawProcessHandle::as_raw_handle(&self.main_process_handle),
+            CrashAnnotation::Count as usize,
+        )
+    }
+
+    fn crash_time_annotations(&self, process: RawProcessHandle) -> Vec<CAnnotation> {
+        let crash_event_id = new_unique_crash_event_id();
+        let crash_time = crash_time();
+        let uptime_ts = process_uptime_ts(process);
+
+        vec![
+            make_annotation(CrashAnnotation::CrashEventID, &crash_event_id),
+            make_annotation(CrashAnnotation::CrashTime, &crash_time),
+            make_annotation(CrashAnnotation::UptimeTS, &uptime_ts),
+        ]
+    }
+}
+
+fn new_unique_crash_event_id() -> String {
+    uuid::Uuid::new_v4()
+        .as_hyphenated()
+        .encode_lower(&mut uuid::Uuid::encode_buffer())
+        .to_string()
+}
+
+fn crash_time() -> String {
+    // This is unlikely to fail, but in the odd case use 0 as a crash time,
+    // it will stick out like a sore thumb among the other crash reports so
+    // we'll notice.
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::from_secs(0u64))
+        .as_secs()
+        .to_string()
+}
+
+fn process_uptime_ts(process: RawProcessHandle) -> String {
+    // Ensure we never return negative values
+    process_uptime(process).max(0.0).to_string()
 }
 
 /******************************************************************************
  * Crash annotations                                                          *
  ******************************************************************************/
+
+fn make_annotation(id: CrashAnnotation, data: &str) -> CAnnotation {
+    CAnnotation {
+        id: id as u32,
+        data: AnnotationData::String(CString::new(data).expect("Should be a valid C string")),
+    }
+}
+
+fn make_error_annotation(error: impl std::fmt::Display) -> CAnnotation {
+    make_annotation(CrashAnnotation::DumperError, &format!("{}", error))
+}
+
+static STATIC_ANNOTATIONS: OnceLock<Vec<CAnnotation>> = OnceLock::new();
+
+/// Initialize if needed the static annotations that will get included in every crash report.
+///
+/// Any potential error will be recorded as an annotation rather than returned.
+pub(crate) fn initialize_static_annotations(app_info: &ApplicationInfo) {
+    let _ = STATIC_ANNOTATIONS.get_or_init(|| {
+        let mut annotations = required_annotations(app_info);
+        match create_platform_specific_annotations(app_info) {
+            Ok(mut platform_annotations) => annotations.append(&mut platform_annotations),
+            Err(error) => annotations.push(make_error_annotation(error)),
+        }
+        annotations
+    });
+}
+
+fn required_annotations(app_info: &ApplicationInfo) -> Vec<CAnnotation> {
+    let install_time = app_info.get_install_time().to_string();
+
+    vec![
+        make_annotation(CrashAnnotation::BuildID, app_info.get_buildid()),
+        make_annotation(CrashAnnotation::InstallTime, &install_time),
+        make_annotation(CrashAnnotation::ProductID, app_info.get_app_id()),
+        make_annotation(CrashAnnotation::ProductName, app_info.get_app_name()),
+        make_annotation(
+            CrashAnnotation::ReleaseChannel,
+            app_info.get_release_channel(),
+        ),
+        make_annotation(
+            CrashAnnotation::ServerURL,
+            app_info.get_server_url().as_ref(),
+        ),
+        make_annotation(CrashAnnotation::Vendor, app_info.get_vendor()),
+        make_annotation(CrashAnnotation::Version, app_info.get_version()),
+    ]
+}
 
 macro_rules! read_numeric_annotation {
     ($t:ty,$d:expr) => {
@@ -164,7 +322,7 @@ macro_rules! read_numeric_annotation {
 
 fn write_phc_annotations(file: &mut File, buff: &[u8]) -> Result<()> {
     let addr_info = phc::AddrInfo::from_bytes(buff)?;
-    if addr_info.kind == phc::Kind::Unknown {
+    if addr_info.kind == phc::PHC_KIND_UNKNOWN {
         return Ok(());
     }
 
@@ -214,111 +372,119 @@ fn serialize_phc_stack(stack_trace: &StackTrace) -> String {
 /// # Safety
 ///
 /// The caller must guarantee that the `generator` parameter points to a
-/// Mutex<CrashGenerator> object and that `error_ptr` and `minidump_path_ptr`
-/// point to valid strings.
+/// Mutex<CrashGenerator> object and that `extra_data` and `minidump_path_ptr`
+/// point to valid objects or are null. The ownership remains to the caller for
+/// those two objects.
 pub(crate) unsafe extern "C" fn finalize_breakpad_minidump(
     generator: *const c_void,
     process_id: BreakpadProcessId,
-    error_ptr: *const c_char,
+    extra_data: Option<&ExtraCrashData>,
     minidump_path_ptr: *const BreakpadChar,
 ) {
     let generator = generator as *const Mutex<CrashGenerator>;
     let minidump_path = PathBuf::from(<OsString as BreakpadString>::from_ptr(minidump_path_ptr));
-    let error = if !error_ptr.is_null() {
-        // SAFETY: The string is a valid C string we passed in ourselves.
-        Some(CStr::from_ptr(error_ptr).to_owned())
-    } else {
-        None
-    };
 
     let mut generator = generator.as_ref().unwrap().lock().unwrap();
-    generator.finalize_crash_report(process_id, error, &minidump_path, MinidumpOrigin::Breakpad);
+    let error = generator.finalize_crash_report(
+        process_id.get_native(),
+        extra_data,
+        &minidump_path,
+        ProcessType::Child,
+    );
+    generator.insert_crash_report(&process_id, &minidump_path, error);
 }
 
 fn retrieve_annotations(
-    process_id: &BreakpadProcessId,
-    origin: MinidumpOrigin,
+    process: RawProcessHandle,
+    process_type: ProcessType,
 ) -> Result<Vec<CAnnotation>> {
-    let res = mozannotation_server::retrieve_annotations(
-        process_id.get_native(),
-        CrashAnnotation::Count as usize,
-    );
-
-    let mut annotations = res?;
-    if origin == MinidumpOrigin::WindowsErrorReporting {
-        annotations.push(CAnnotation {
-            id: CrashAnnotation::WindowsErrorReporting as u32,
-            data: AnnotationData::ByteBuffer(vec![1]),
-        });
+    if process_type == ProcessType::Parent {
+        return Ok(vec![]);
     }
 
-    // Add a unique identifier for this crash event.
-    let crash_event_id = uuid::Uuid::new_v4()
-        .as_hyphenated()
-        .encode_lower(&mut uuid::Uuid::encode_buffer())
-        .to_string();
-    annotations.push(CAnnotation {
-        id: CrashAnnotation::CrashEventID as u32,
-        data: AnnotationData::String(
-            CString::new(crash_event_id).context("uuid contains nul byte")?,
-        ),
-    });
-
-    Ok(annotations)
+    Ok(mozannotation_server::retrieve_annotations(process, CrashAnnotation::Count as usize)?)
 }
 
-fn write_extra_file(annotations: &Vec<CAnnotation>, path: &Path) -> Result<()> {
+/// Helper function to merge a vector of annotations retrieved from a process memory into
+/// a more malleable data format. This function is intended to be used through fold()ing, hence
+/// the peculiar form of its arguments.
+///
+/// Notably, the second member of the `to_merge` argument is the error message that should be recorded
+/// *as the `DumperError` annotation* should the source not be available.
+fn fold_annotations(
+    mut merged: HashMap<u32, AnnotationData>,
+    to_merge: Result<Vec<CAnnotation>>,
+) -> HashMap<u32, AnnotationData> {
+
+    let mut merge_annotation = |annotation: CAnnotation| {
+        let _ = merged.insert(annotation.id, annotation.data);
+    };
+
+    match to_merge {
+        Ok(annotations) => annotations
+            .into_iter()
+            .filter(|annotation| !matches!(annotation.data, AnnotationData::Empty))
+            .for_each(merge_annotation),
+        Err(err) => merge_annotation(make_error_annotation(err)),
+    }
+    merged
+}
+
+fn prepare_annotation_data(id: CrashAnnotation, data: &AnnotationData) -> Option<Vec<u8>> {
+    match type_of_annotation(id) {
+        CrashAnnotationType::String => match data {
+            AnnotationData::String(string) => Some(escape_value(string.as_bytes())),
+            AnnotationData::ByteBuffer(buffer) => Some(escape_value(buffer)),
+            _ => None,
+        },
+        CrashAnnotationType::Boolean => {
+            if let AnnotationData::ByteBuffer(buff) = data {
+                if buff.len() == 1 {
+                    Some(vec![if buff[0] != 0 { b'1' } else { b'0' }])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        CrashAnnotationType::U32 => {
+            read_numeric_annotation!(u32, data)
+        }
+        CrashAnnotationType::U64 => {
+            read_numeric_annotation!(u64, data)
+        }
+        CrashAnnotationType::USize => {
+            read_numeric_annotation!(usize, data)
+        }
+        CrashAnnotationType::Object => None, // This cannot be found in memory
+    }
+}
+
+fn write_extra_file(annotations: HashMap<u32, AnnotationData>, path: &Path) -> Result<()> {
     let mut annotations_written: usize = 0;
     let mut file = File::create(path)?;
     write!(&mut file, "{{")?;
 
-    for annotation in annotations {
-        if let Some(annotation_id) = CrashAnnotation::from_u32(annotation.id) {
-            if annotation_id == CrashAnnotation::PHCBaseAddress {
-                if let AnnotationData::ByteBuffer(buff) = &annotation.data {
-                    write_phc_annotations(&mut file, buff)?;
-                }
-
-                continue;
+    for (id, value) in annotations {
+        let Some(annotation_id) = CrashAnnotation::from_u32(id) else {
+            continue;
+        };
+        if annotation_id == CrashAnnotation::PHCBaseAddress {
+            if let AnnotationData::ByteBuffer(buff) = &value {
+                write_phc_annotations(&mut file, buff)?;
             }
 
-            let value = match type_of_annotation(annotation_id) {
-                CrashAnnotationType::String => match &annotation.data {
-                    AnnotationData::String(string) => Some(escape_value(string.as_bytes())),
-                    AnnotationData::ByteBuffer(buffer) => Some(escape_value(buffer)),
-                    _ => None,
-                },
-                CrashAnnotationType::Boolean => {
-                    if let AnnotationData::ByteBuffer(buff) = &annotation.data {
-                        if buff.len() == 1 {
-                            Some(vec![if buff[0] != 0 { b'1' } else { b'0' }])
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                CrashAnnotationType::U32 => {
-                    read_numeric_annotation!(u32, &annotation.data)
-                }
-                CrashAnnotationType::U64 => {
-                    read_numeric_annotation!(u64, &annotation.data)
-                }
-                CrashAnnotationType::USize => {
-                    read_numeric_annotation!(usize, &annotation.data)
-                }
-                CrashAnnotationType::Object => None, // This cannot be found in memory
-            };
-
-            if let Some(value) = value {
-                if !value.is_empty() && should_include_annotation(annotation_id, &value) {
-                    write!(&mut file, "\"{annotation_id:}\":\"")?;
-                    file.write_all(&value)?;
-                    write!(&mut file, "\",")?;
-                    annotations_written += 1;
-                }
-            }
+            continue;
+        }
+        let Some(value) = prepare_annotation_data(annotation_id, &value) else {
+            continue;
+        };
+        if !value.is_empty() && should_include_annotation(annotation_id, &value) {
+            write!(&mut file, "\"{annotation_id:}\":\"")?;
+            file.write_all(&value)?;
+            write!(&mut file, "\",")?;
+            annotations_written += 1;
         }
     }
 
@@ -354,5 +520,43 @@ fn hex_digit_as_ascii_char(value: u8) -> u8 {
         b'0' + value
     } else {
         b'a' + (value - 10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_annotations_trivial() {
+        let annotations = vec![
+            make_annotation(CrashAnnotation::ProductName, "Firefox"),
+            make_annotation(CrashAnnotation::Vendor, "Mozilla"),
+        ];
+
+        let merged = fold_annotations(HashMap::new(), Ok(annotations));
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged.get(&(CrashAnnotation::ProductName as u32)),
+            Some(&AnnotationData::String(CString::new("Firefox").unwrap()))
+        );
+        assert_eq!(
+            merged.get(&(CrashAnnotation::Vendor as u32)),
+            Some(&AnnotationData::String(CString::new("Mozilla").unwrap()))
+        );
+    }
+
+    #[test]
+    fn fold_annotations_error() {
+        let merged = fold_annotations(HashMap::new(), None.context("MissingMainProcessAnnotations"));
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged.get(&(CrashAnnotation::DumperError as u32)),
+            Some(&AnnotationData::String(
+                CString::new("MissingMainProcessAnnotations").unwrap()
+            ))
+        );
     }
 }

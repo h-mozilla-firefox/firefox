@@ -299,6 +299,9 @@ class Editor extends EventEmitter {
       autoCloseEnabled: useAutoClose,
       theme: "mozilla",
       themeSwitching: true,
+      // Accessible name for the editor's text area. Consumers hosting something
+      // more specific than source code should pass their own.
+      editorLabel: null,
       autocomplete: false,
       autocompleteOpts: {},
       // Expect a CssProperties object (see devtools/client/fronts/css-properties.js)
@@ -536,6 +539,32 @@ class Editor extends EventEmitter {
     } else {
       this.#setup(el);
     }
+  }
+
+  /**
+   * Checks if the update to the content of the current document
+   * from a direct user interaction.
+   *
+   * @param {object} viewUpdate
+   * @returns {boolean}
+   */
+  isViewUpdateFromUserInput(viewUpdate) {
+    const {
+      codemirrorState: { Transaction },
+    } = this.#CodeMirror6;
+    // Make sure document has changed, ensuring user events like selections don't count.
+    if (viewUpdate.docChanged) {
+      // Check transactions for any that are direct user input, not changes from Y.js or another extension.
+      for (const transaction of viewUpdate.transactions) {
+        // Not using Transaction.isUserEvent because that only checks for a specific User event type ( "input", "delete", etc.).
+        // Checking the annotation directly allows for any type of user event.
+        const userEventType = transaction.annotation(Transaction.userEvent);
+        if (userEventType) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   // This update listener allows listening to the changes
@@ -800,6 +829,7 @@ class Editor extends EventEmitter {
       domEventHandlersCompartment: new Compartment(),
       foldGutterCompartment: new Compartment(),
       languageCompartment: new Compartment(),
+      readOnlyCompartment: new Compartment(),
     };
 
     const { lineContentMarkerEffect, lineContentMarkerExtension } =
@@ -827,6 +857,13 @@ class Editor extends EventEmitter {
     }
 
     const extensions = [
+      // CodeMirror gives the content area role="textbox" but no accessible name, and
+      // relies on `contenteditable` for focus, which leaves its DOM tabIndex at -1.
+      EditorView.contentAttributes.of({
+        "aria-label":
+          this.config.editorLabel || L10N.getStr("sourceEditor.label"),
+        tabindex: "0",
+      }),
       bracketMatching(),
       this.#compartments.indentCompartment.of(indentUnit.of(indentStr)),
       this.#compartments.tabSizeCompartment.of(
@@ -835,7 +872,9 @@ class Editor extends EventEmitter {
       this.#compartments.lineWrapCompartment.of(
         this.config.lineWrapping ? EditorView.lineWrapping : []
       ),
-      EditorState.readOnly.of(this.config.readOnly),
+      this.#compartments.readOnlyCompartment.of(
+        EditorState.readOnly.of(this.config.readOnly)
+      ),
       this.#compartments.lineNumberCompartment.of(
         this.config.lineNumbers ? lineNumbers() : []
       ),
@@ -1412,9 +1451,14 @@ class Editor extends EventEmitter {
                 class: marker.positionClassName,
               });
               classDecoration.markerType = marker.id;
-              newMarkerDecorations.push(
-                classDecoration.range(position.from, position.to)
-              );
+              // Do not try to render empty ranges (i.e `from` must be less than `to` for text styling)
+              // Mark decorations (e.g text highlights, bolding, colors) add class elements around existing characters,
+              // when there are zero characters, trying to style zero characters will cause CodeMirror to error
+              if (position.from < position.to) {
+                newMarkerDecorations.push(
+                  classDecoration.range(position.from, position.to)
+                );
+              }
             }
           }
           continue;
@@ -1849,7 +1893,7 @@ class Editor extends EventEmitter {
       return [];
     }
     const {
-      codemirrorView: { Decoration, ViewPlugin, EditorView, MatchDecorator },
+      codemirrorView: { Decoration, ViewPlugin, EditorView },
       codemirrorSearch: { RegExpCursor },
     } = this.#CodeMirror6;
 
@@ -1860,24 +1904,42 @@ class Editor extends EventEmitter {
     this.searchState.cursors = Array.from(searchCursor);
     this.searchState.currentCursorIndex = -1;
 
-    const patternMatcher = new MatchDecorator({
-      regexp: pattern,
-      decorate: (add, from, to) => {
-        add(from, to, Decoration.mark({ class: className }));
-      },
-    });
-
     const searchHighlightView = ViewPlugin.fromClass(
       class {
         decorations;
         constructor(view) {
-          this.decorations = patternMatcher.createDeco(view);
+          this.decorations = this.getDecorations(view);
         }
         update(viewUpdate) {
-          this.decorations = patternMatcher.updateDeco(
-            viewUpdate,
-            this.decorations
-          );
+          // Only recalculate if the document or viewport changes
+          if (viewUpdate.docChanged || viewUpdate.viewportChanged) {
+            this.decorations = this.getDecorations(viewUpdate.view);
+          }
+        }
+        getDecorations(view) {
+          const decorations = [];
+
+          // Only loop through lines currently visible on screen
+          for (const { from, to } of view.visibleRanges) {
+            const text = view.state.doc.sliceString(from, to);
+            let match;
+
+            while ((match = pattern.exec(text)) !== null) {
+              // Prevent infinite loops manually if regex returns a 0-length match (i.e patterns like \$\g)
+              if (match[0].length === 0) {
+                pattern.lastIndex++;
+                continue;
+              }
+
+              const start = from + match.index;
+              const end = start + match[0].length;
+
+              decorations.push(
+                Decoration.mark({ class: className }).range(start, end)
+              );
+            }
+          }
+          return Decoration.set(decorations);
         }
       },
       {
@@ -2342,7 +2404,7 @@ class Editor extends EventEmitter {
     if (this.config.cm6) {
       const el = this.getElementAtLine(line);
       return {
-        text: el.innerText,
+        text: cm.state.doc.line(line).text,
         // TODO: Expose those, or see usage for those and do things differently
         line: null,
         gutterMarkers: null,
@@ -2360,15 +2422,24 @@ class Editor extends EventEmitter {
    * Get the functions symbols for the current source loaded in the
    * the editor.
    *
+   * @param {number} sourceId - The id for the source, this used to cache and retrieve a cached syntax tree
    * @param {number} maxResults - The maximum no of results to display
    */
-  async getFunctionSymbols(maxResults) {
+  async getFunctionSymbols(sourceId, maxResults) {
     const cm = editors.get(this);
-    const { codemirrorLanguage } = this.#CodeMirror6;
+    const {
+      codemirrorLanguage,
+      codemirrorLangJavascript: { javascriptLanguage },
+    } = this.#CodeMirror6;
 
     const functionSymbols = [];
     let resultsCount = 0;
     await lezerUtils.walkTree(cm, codemirrorLanguage, {
+      tree: lezerUtils.getTree(
+        javascriptLanguage,
+        sourceId,
+        cm.state.doc.toString()
+      ),
       filterSet: lezerUtils.nodeTypeSets.functionsDeclAndExpr,
       enterVisitor: node => {
         if (resultsCount == maxResults) {
@@ -2397,7 +2468,6 @@ class Editor extends EventEmitter {
         });
         resultsCount++;
       },
-      forceParseTo: cm.state.doc.length,
     });
 
     return functionSymbols;
@@ -2406,14 +2476,23 @@ class Editor extends EventEmitter {
   /**
    * Get the class symbols for the current source loaded in the the editor.
    *
+   * @param {number} sourceId - The id for the source, this used to cache and retrieve a cached syntax tree
    * @returns
    */
-  async getClassSymbols() {
+  async getClassSymbols(sourceId) {
     const cm = editors.get(this);
-    const { codemirrorLanguage } = this.#CodeMirror6;
+    const {
+      codemirrorLanguage,
+      codemirrorLangJavascript: { javascriptLanguage },
+    } = this.#CodeMirror6;
 
     const classSymbols = [];
     await lezerUtils.walkTree(cm, codemirrorLanguage, {
+      tree: lezerUtils.getTree(
+        javascriptLanguage,
+        sourceId,
+        cm.state.doc.toString()
+      ),
       filterSet: lezerUtils.nodeTypeSets.classes,
       enterVisitor: node => {
         const classVarDefNode = node.node.firstChild.nextSibling;
@@ -2428,7 +2507,6 @@ class Editor extends EventEmitter {
           },
         });
       },
-      forceParseTo: cm.state.doc.length,
     });
 
     return classSymbols;
@@ -3599,6 +3677,22 @@ class Editor extends EventEmitter {
     this.config.lineWrapping = value;
   }
 
+  setReadOnly(readOnly) {
+    const cm = editors.get(this);
+    if (!this.config.cm6) {
+      return null;
+    }
+    const {
+      codemirrorState: { EditorState },
+    } = this.#CodeMirror6;
+
+    return cm.dispatch({
+      effects: this.#compartments.readOnlyCompartment.reconfigure(
+        EditorState.readOnly.of(readOnly)
+      ),
+    });
+  }
+
   /**
    * Sets an option for the editor.  For most options it just defers to
    * CodeMirror.setOption, but certain ones are maintained within the editor
@@ -4007,7 +4101,11 @@ class Editor extends EventEmitter {
   getEditorFileMode() {
     const cm = editors.get(this);
     if (this.config.cm6) {
-      return cm.contentDOM.dataset.language;
+      const {
+        codemirrorLanguage: { language },
+      } = this.#CodeMirror6;
+
+      return cm.state.facet(language)?.name;
     }
     return cm.getOption("mode").name;
   }
@@ -4050,6 +4148,13 @@ class Editor extends EventEmitter {
     const offset = this.#positionToOffset(line);
     const el = this.#getElementAtOffset(offset);
     return el.closest(".cm-line");
+  }
+
+  // Used only in tests
+  // Only used for CM6
+  isReadOnly() {
+    const cm = editors.get(this);
+    return cm.state.readOnly;
   }
 
   // Used only in tests
@@ -4220,9 +4325,7 @@ class Editor extends EventEmitter {
    * Register all key shortcuts.
    */
   #initSearchShortcuts(win) {
-    const shortcuts = new KeyShortcuts({
-      window: win,
-    });
+    const shortcuts = new KeyShortcuts(win);
     const keys = ["find.key", "findNext.key", "findPrev.key"];
 
     if (OS === "Darwin") {

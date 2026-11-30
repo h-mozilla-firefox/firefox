@@ -6,6 +6,7 @@
 
 #include "ClientHandleParent.h"
 #include "ClientManagerService.h"
+#include "ClientPrincipalUtils.h"
 #include "ClientSourceOpParent.h"
 #include "ClientValidation.h"
 #include "mozilla/SchedulerGroup.h"
@@ -82,6 +83,16 @@ IPCResult ClientSourceParent::RecvThaw() {
 
 IPCResult ClientSourceParent::RecvInheritController(
     const ClientControlledArgs& aArgs) {
+  // A Client may only inherit a controller from a same-origin service worker.
+  // A cross-origin controller would be a same-origin policy violation, so
+  // since the child side enforces this with a release assertion we treat a
+  // failure here as fatal.
+  if (NS_WARN_IF(
+          !ClientMatchPrincipalInfo(mClientInfo.PrincipalInfo(),
+                                    aArgs.serviceWorker().principalInfo()))) {
+    return IPC_FAIL(this, "Invalid controller principal!");
+  }
+
   mController.reset();
   mController.emplace(aArgs.serviceWorker());
 
@@ -144,11 +155,11 @@ bool ClientSourceParent::DeallocPClientSourceOpParent(
 
 ClientSourceParent::ClientSourceParent(
     const ClientSourceConstructorArgs& aArgs,
-    const Maybe<ContentParentId>& aContentParentId)
+    ThreadsafeContentParentHandle* aContentParentHandle)
     : mClientInfo(aArgs.id(), aArgs.agentClusterId(), aArgs.type(),
                   aArgs.principalInfo(), aArgs.creationTime(), aArgs.url(),
                   aArgs.frameType()),
-      mContentParentId(aContentParentId),
+      mContentParentHandle(aContentParentHandle),
       mService(ClientManagerService::GetOrCreateInstance()),
       mExecutionReady(false),
       mFrozen(false) {}
@@ -163,7 +174,10 @@ IPCResult ClientSourceParent::Init() {
   // Ensure the principal is reasonable before adding ourself to the service.
   // Since we validate the principal on the child side as well, any failure
   // here is treated as fatal.
-  if (NS_WARN_IF(!ClientIsValidPrincipalInfo(mClientInfo.PrincipalInfo()))) {
+  if (NS_WARN_IF(!ClientIsValidPrincipalInfo(
+          mClientInfo.PrincipalInfo(),
+          mContentParentHandle ? mContentParentHandle->LoadedOrigins()
+                               : nullptr))) {
     mService->ForgetFutureSource(mClientInfo.ToIPC());
     return IPC_FAIL(Manager(), "Invalid PrincipalInfo!");
   }

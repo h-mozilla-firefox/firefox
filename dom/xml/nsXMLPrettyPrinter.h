@@ -6,6 +6,7 @@
 #define nsXMLPrettyPrinter_h_
 
 #include "nsCOMPtr.h"
+#include "nsIWeakReferenceUtils.h"
 #include "nsStubDocumentObserver.h"
 
 class nsXMLPrettyPrinter : public nsStubDocumentObserver {
@@ -26,11 +27,12 @@ class nsXMLPrettyPrinter : public nsStubDocumentObserver {
    * displayed window.
    *
    * @param aDocument  document to prettyprint
+   * @param aShowXSLTDisabledMessage if we should suggest an XSLT extension
    * @param [out] aDidPrettyPrint if true, and error not returned, actually
    *              went ahead with prettyprinting the document.
    */
   nsresult PrettyPrint(mozilla::dom::Document* aDocument,
-                       bool* aDidPrettyPrint);
+                       bool aShowXSLTDisabledMessage, bool* aDidPrettyPrint);
 
   /**
    * Unhook the prettyprinter
@@ -50,6 +52,7 @@ class nsXMLPrettyPrinter : public nsStubDocumentObserver {
 
   mozilla::dom::Document*
       mDocument;  // weak. Set as long as we're observing the document
+  nsWeakPtr mElement;
   bool mUnhookPending;
 };
 

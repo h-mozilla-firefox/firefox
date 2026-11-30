@@ -8,9 +8,9 @@
 #include "mozilla/Atomics.h"
 #include "mozilla/DataMutex.h"
 #include "mozilla/net/rust_helper.h"
-#include "nsString.h"
 #include "nsIDNSService.h"
 #include "nsIProtocolProxyService2.h"
+#include "nsString.h"
 #include "nsTHashMap.h"
 
 class nsICancelable;
@@ -36,7 +36,6 @@ class TRRServiceBase : public nsIProxyConfigChangedCallback {
   // created first time, mTRRConnectionInfoInited will be set to true.
   // When aForceReinit is true, we always create the conncetion info again.
   virtual void InitTRRConnectionInfo(bool aForceReinit = false);
-  bool TRRConnectionInfoInited() const { return mTRRConnectionInfoInited; }
 
   void SetHttp3FirstForServer(const nsACString& aServer, bool aEnabled);
   bool GetHttp3FirstForServer(const nsACString& aServer);
@@ -87,6 +86,10 @@ class TRRServiceBase : public nsIProxyConfigChangedCallback {
       nsIDNSService::MODE_NATIVEONLY};
   Atomic<bool, Relaxed> mURISetByDetection{false};
   Atomic<bool, Relaxed> mTRRConnectionInfoInited{false};
+  // Incremented every time a new connection info lookup is started. The async
+  // ProxyConfigLookup callback only stores its result if this still matches,
+  // so a stale lookup can't overwrite the result of a newer one.
+  Atomic<uint32_t, Relaxed> mTRRConnectionInfoGeneration{0};
   DataMutex<RefPtr<nsHttpConnectionInfo>> mDefaultTRRConnectionInfo;
   bool mNativeHTTPSQueryEnabled{false};
 

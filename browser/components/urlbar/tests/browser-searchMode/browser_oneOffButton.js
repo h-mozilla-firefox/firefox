@@ -13,6 +13,7 @@ add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
     set: [["browser.urlbar.scotchBonnet.enableOverride", false]],
   });
+  UrlbarTestUtils.registerZeroPrefixProvider();
   await SearchTestUtils.installSearchExtension({
     name: TEST_ENGINE_NAME,
     keyword: "@test",
@@ -69,7 +70,7 @@ add_task(async function () {
   ok(oneOffs.selectedButton, "There is a selected one-off button");
   await UrlbarTestUtils.assertSearchMode(window, {
     engineName: oneOffs.selectedButton.engine.name,
-    source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     entry: "oneoff",
     isPreview: true,
   });
@@ -100,7 +101,7 @@ add_task(async function () {
   ok(oneOffs.selectedButton, "There is a selected one-off button");
   await UrlbarTestUtils.assertSearchMode(window, {
     engineName: oneOffs.selectedButton.engine.name,
-    source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     entry: "oneoff",
     isPreview: true,
   });

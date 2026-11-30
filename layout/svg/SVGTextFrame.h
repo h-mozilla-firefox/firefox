@@ -9,16 +9,16 @@
 #include "gfxRect.h"
 #include "gfxTextRun.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/DisplaySVGItem.h"
 #include "mozilla/EnumeratedArray.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/PresShellForwards.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/SVGContainerFrame.h"
-#include "mozilla/gfx/2D.h"
-#include "nsIContent.h"  // for GetContent
 #include "nsStubMutationObserver.h"
 #include "nsTextFrame.h"
 
+class nsIContent;
 class gfxContext;
 
 namespace mozilla {
@@ -33,10 +33,10 @@ struct TextRenderedRun;
 class TextRenderedRunIterator;
 
 namespace dom {
-struct DOMPointInit;
 class DOMSVGPoint;
 class SVGRect;
 class SVGGeometryElement;
+class SVGTextContentElement;
 }  // namespace dom
 }  // namespace mozilla
 
@@ -123,22 +123,6 @@ struct CharPosition {
   static gfxPoint UnspecifiedPoint() {
     return gfxPoint(UnspecifiedCoord(), UnspecifiedCoord());
   }
-};
-
-/**
- * A runnable to mark glyph positions as needing to be recomputed
- * and to invalid the bounds of the SVGTextFrame frame.
- */
-class GlyphMetricsUpdater : public Runnable {
- public:
-  NS_DECL_NSIRUNNABLE
-  explicit GlyphMetricsUpdater(SVGTextFrame* aFrame)
-      : Runnable("GlyphMetricsUpdater"), mFrame(aFrame) {}
-  static void Run(SVGTextFrame* aFrame);
-  void Revoke() { mFrame = nullptr; }
-
- private:
-  SVGTextFrame* mFrame;
 };
 
 /**
@@ -239,21 +223,35 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
   void NotifySVGChanged(ChangeFlags aFlags) override;
   void PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
                 imgDrawingParams& aImgParams) override;
+
+  /**
+   * Emits WebRender text primitives for the rendered runs of this frame, one
+   * reference frame per run. Returns an error when some run cannot be drawn
+   * with WebRender, in which case nothing has been emitted. With aDryRun the
+   * commands are built and then discarded; this is how the blob grouping code
+   * decides whether the item can be active.
+   */
+  WebRenderCommandsResult CreateWebRenderCommands(
+      wr::DisplayListBuilder& aBuilder, wr::IpcResourceUpdateQueue& aResources,
+      const layers::StackingContextHelper& aSc,
+      layers::RenderRootStateManager* aManager,
+      nsDisplayListBuilder* aDisplayListBuilder, DisplaySVGText* aItem,
+      bool aDryRun);
   nsIFrame* GetFrameForPoint(const gfxPoint& aPoint) override;
   void ReflowSVG() override;
   SVGBBox GetBBoxContribution(const Matrix& aToBBoxUserspace,
                               SVGBBoxFlags aFlags) override;
 
   // SVG DOM text methods:
-  uint32_t GetNumberOfChars(nsIContent* aContent);
-  float GetComputedTextLength(nsIContent* aContent);
-  MOZ_CAN_RUN_SCRIPT_BOUNDARY void SelectSubString(nsIContent* aContent,
-                                                   uint32_t charnum,
-                                                   uint32_t nchars,
-                                                   ErrorResult& aRv);
+  uint32_t GetNumberOfChars(dom::SVGTextContentElement* aElement);
+  float GetComputedTextLength(dom::SVGTextContentElement* aElement);
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void SelectSubString(
+      dom::SVGTextContentElement* aElement, uint32_t charnum, uint32_t nchars,
+      ErrorResult& aRv);
   bool RequiresSlowFallbackForSubStringLength();
-  float GetSubStringLengthFastPath(nsIContent* aContent, uint32_t charnum,
-                                   uint32_t nchars, ErrorResult& aRv);
+  float GetSubStringLengthFastPath(dom::SVGTextContentElement* aElement,
+                                   uint32_t charnum, uint32_t nchars,
+                                   ErrorResult& aRv);
   /**
    * This fallback version of GetSubStringLength takes
    * into account glyph positioning and requires us to have flushed layout
@@ -262,24 +260,29 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
    * exception is text in a textPath where we need to ignore characters that
    * fall off the end of the textPath path.
    */
-  float GetSubStringLengthSlowFallback(nsIContent* aContent, uint32_t charnum,
-                                       uint32_t nchars, ErrorResult& aRv);
+  float GetSubStringLengthSlowFallback(dom::SVGTextContentElement* aElement,
+                                       uint32_t charnum, uint32_t nchars,
+                                       ErrorResult& aRv);
 
-  int32_t GetCharNumAtPosition(nsIContent* aContent,
-                               const dom::DOMPointInit& aPoint);
+  int32_t GetCharNumAtPosition(dom::SVGTextContentElement* aElement,
+                               const gfx::Point& aPoint);
 
   already_AddRefed<dom::DOMSVGPoint> GetStartPositionOfChar(
-      nsIContent* aContent, uint32_t aCharNum, ErrorResult& aRv);
-  already_AddRefed<dom::DOMSVGPoint> GetEndPositionOfChar(nsIContent* aContent,
-                                                          uint32_t aCharNum,
-                                                          ErrorResult& aRv);
-  already_AddRefed<dom::SVGRect> GetExtentOfChar(nsIContent* aContent,
-                                                 uint32_t aCharNum,
-                                                 ErrorResult& aRv);
-  float GetRotationOfChar(nsIContent* aContent, uint32_t aCharNum,
-                          ErrorResult& aRv);
+      dom::SVGTextContentElement* aElement, uint32_t aCharNum,
+      ErrorResult& aRv);
+  already_AddRefed<dom::DOMSVGPoint> GetEndPositionOfChar(
+      dom::SVGTextContentElement* aElement, uint32_t aCharNum,
+      ErrorResult& aRv);
+  already_AddRefed<dom::SVGRect> GetExtentOfChar(
+      dom::SVGTextContentElement* aElement, uint32_t aCharNum,
+      ErrorResult& aRv);
+  float GetRotationOfChar(dom::SVGTextContentElement* aElement,
+                          uint32_t aCharNum, ErrorResult& aRv);
 
   // SVGTextFrame methods:
+
+  SVGBBox GetSubtreeBBox(const nsIFrame* aSubtree,
+                         const Matrix& aToBBoxUserspace, SVGBBoxFlags aFlags);
 
   /**
    * Handles a base or animated attribute value change to a descendant
@@ -435,14 +438,14 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
    * relative to the specified text child content element.
    *
    * @param aIndex The global character index.
-   * @param aContent The descendant text child content element that
+   * @param aElement The descendant text child content element that
    *   the returned addressable index will be relative to; null
    *   means the same as the <text> element.
    * @return The addressable index, or -1 if the index cannot be
    *   represented as an addressable index relative to aContent.
    */
-  int32_t ConvertTextElementCharIndexToAddressableIndex(int32_t aIndex,
-                                                        nsIContent* aContent);
+  int32_t ConvertTextElementCharIndexToAddressableIndex(
+      int32_t aIndex, dom::SVGTextContentElement* aElement);
 
   /**
    * Recursive helper for ResolvePositions below.
@@ -641,6 +644,44 @@ class SVGTextFrame final : public SVGDisplayContainerFrame {
   EnumeratedArray<WhichRange, CachedMeasuredRange> mCachedRanges;
 
   Maybe<nsTextFrame::PropertyProvider> mCachedProvider;
+};
+
+class DisplaySVGText final : public DisplaySVGItem {
+ public:
+  DisplaySVGText(nsDisplayListBuilder* aBuilder, SVGTextFrame* aFrame)
+      : DisplaySVGItem(aBuilder, aFrame) {
+    MOZ_COUNT_CTOR(DisplaySVGText);
+  }
+
+  MOZ_COUNTED_DTOR_FINAL(DisplaySVGText)
+
+  NS_DISPLAY_DECL_NAME("DisplaySVGText", TYPE_SVG_TEXT)
+
+  nsDisplayItemGeometry* AllocateGeometry(
+      nsDisplayListBuilder* aBuilder) override {
+    return new nsDisplayItemGenericGeometry(this, aBuilder);
+  }
+
+  nsRect GetComponentAlphaBounds(
+      nsDisplayListBuilder* aBuilder) const override {
+    bool snap;
+    return GetBounds(aBuilder, &snap);
+  }
+
+  // Whether the text can be drawn with WebRender primitives (a dry run of
+  // CreateWebRenderCommands).
+  bool ShouldBeActive(mozilla::wr::DisplayListBuilder& aBuilder,
+                      mozilla::wr::IpcResourceUpdateQueue& aResources,
+                      const mozilla::layers::StackingContextHelper& aSc,
+                      mozilla::layers::RenderRootStateManager* aManager,
+                      nsDisplayListBuilder* aDisplayListBuilder);
+
+  WebRenderCommandsResult CreateWebRenderCommands(
+      mozilla::wr::DisplayListBuilder& aBuilder,
+      mozilla::wr::IpcResourceUpdateQueue& aResources,
+      const mozilla::layers::StackingContextHelper& aSc,
+      mozilla::layers::RenderRootStateManager* aManager,
+      nsDisplayListBuilder* aDisplayListBuilder) override;
 };
 
 }  // namespace mozilla

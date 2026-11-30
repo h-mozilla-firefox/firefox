@@ -4,23 +4,22 @@
 
 #include "DecoderFactory.h"
 
-#include "ImageUtils.h"
-#include "nsMimeTypes.h"
-#include "mozilla/RefPtr.h"
-
 #include "AnimationSurfaceProvider.h"
-#include "Decoder.h"
 #include "DecodedSurfaceProvider.h"
+#include "Decoder.h"
 #include "IDecodingTask.h"
 #include "ImageOps.h"
-#include "nsPNGDecoder.h"
-#include "nsGIFDecoder2.h"
-#include "nsJPEGDecoder.h"
+#include "ImageUtils.h"
+#include "mozilla/RefPtr.h"
+#include "nsAVIFDecoder.h"
 #include "nsBMPDecoder.h"
+#include "nsGIFDecoder2.h"
 #include "nsICODecoder.h"
 #include "nsIconDecoder.h"
+#include "nsJPEGDecoder.h"
+#include "nsMimeTypes.h"
+#include "nsPNGDecoder.h"
 #include "nsWebPDecoder.h"
-#include "nsAVIFDecoder.h"
 
 #ifdef MOZ_JXL
 #  include "nsJXLDecoder.h"
@@ -150,7 +149,7 @@ already_AddRefed<Decoder> DecoderFactory::GetDecoder(DecoderType aType,
 /* static */
 nsresult DecoderFactory::CreateDecoder(
     DecoderType aType, NotNull<RasterImage*> aImage,
-    NotNull<SourceBuffer*> aSourceBuffer, const IntSize& aIntrinsicSize,
+    NotNull<SourceBuffer*> aSourceBuffer, const IntSize& /*aIntrinsicSize*/,
     const IntSize& aOutputSize, DecoderFlags aDecoderFlags,
     SurfaceFlags aSurfaceFlags, IDecodingTask** aOutTask) {
   if (aType == DecoderType::UNKNOWN) {
@@ -387,7 +386,7 @@ already_AddRefed<Decoder> DecoderFactory::CreateDecoderForICOResource(
 
   // Initialize the decoder, copying settings from @aICODecoder.
   decoder->SetMetadataDecode(aIsMetadataDecode);
-  decoder->SetIterator(std::forward<SourceBufferIterator>(aIterator));
+  decoder->SetIterator(std::move(aIterator));
   if (!aIsMetadataDecode) {
     decoder->SetOutputSize(aICODecoder->OutputSize());
   }

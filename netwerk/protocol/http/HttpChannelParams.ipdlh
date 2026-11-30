@@ -47,11 +47,11 @@ struct HttpChannelOnStartRequestArgs
   bool applyConversion;
   bool isResolvedByTRR;
   bool allRedirectsSameOrigin;
+  bool allRedirectsSameOriginIgnoringInternal;
   bool isFirstPartOfMultiPart;
   bool isLastPartOfMultiPart;
   CrossOriginOpenerPolicy openerPolicy;
   bool shouldWaitForOnStartRequestSent;
-  bool dataFromSocketProcess;
   bool hasHTTPSRR;
   bool isProxyUsed;
   uint8_t redirectCount;

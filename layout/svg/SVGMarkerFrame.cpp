@@ -21,8 +21,7 @@ using namespace mozilla::image;
 
 nsContainerFrame* NS_NewSVGMarkerFrame(mozilla::PresShell* aPresShell,
                                        mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGMarkerFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGMarkerFrame(aStyle, aPresShell->GetPresContext());
 }
 
 namespace mozilla {
@@ -109,7 +108,7 @@ void SVGMarkerFrame::PaintMark(gfxContext& aContext,
 
   const SVGViewBox viewBox = marker->GetViewBox();
 
-  if (!viewBox.IsValid()) {
+  if (viewBox.IsEmpty()) {
     // We must disable rendering if the viewBox width or height are zero.
     return;
   }
@@ -133,11 +132,10 @@ void SVGMarkerFrame::PaintMark(gfxContext& aContext,
   // The CTM of each frame referencing us may be different.
   SVGFrame->NotifySVGChanged(
       ISVGDisplayableFrame::ChangeFlag::TransformChanged);
-  auto contextPaint = MakeRefPtr<SVGContextPaintImpl>();
-  contextPaint->Init(aContext.GetDrawTarget(),
-                     aToMarkedFrameUserSpace * aContext.CurrentMatrixDouble(),
-                     aMarkedFrame, SVGContextPaint::GetContextPaint(marker),
-                     aImgParams);
+  auto contextPaint = MakeRefPtr<SVGContextPaint>(
+      aContext.GetDrawTarget(),
+      aToMarkedFrameUserSpace * aContext.CurrentMatrixDouble(), aMarkedFrame,
+      SVGContextPaint::GetContextPaint(marker), aImgParams);
   AutoSetRestoreSVGContextPaint autoSetRestore(contextPaint,
                                                marker->OwnerDoc());
   SVGUtils::PaintFrameWithEffects(kid, aContext, markTM, aImgParams);
@@ -166,7 +164,7 @@ SVGBBox SVGMarkerFrame::GetMarkBBoxContribution(const Matrix& aToBBoxUserspace,
 
   const SVGViewBox viewBox = content->GetViewBox();
 
-  if (!viewBox.IsValid()) {
+  if (viewBox.IsEmpty()) {
     return bbox;
   }
 
@@ -225,8 +223,8 @@ SVGMarkerFrame::AutoMarkerReferencer::~AutoMarkerReferencer() {
 
 nsContainerFrame* NS_NewSVGMarkerAnonChildFrame(
     mozilla::PresShell* aPresShell, mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGMarkerAnonChildFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGMarkerAnonChildFrame(aStyle,
+                                              aPresShell->GetPresContext());
 }
 
 namespace mozilla {

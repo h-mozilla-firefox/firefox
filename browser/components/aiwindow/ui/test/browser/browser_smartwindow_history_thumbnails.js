@@ -36,7 +36,7 @@ describe("smartwindow history thumbnails", () => {
       // Reject any background engine requests (e.g. title-generation) that were
       // never explicitly responded to via respondTo() so their suspended async
       // chains resolve and release the window for GC
-      mockEngineMan.rejectAllRequests();
+      await mockEngineMan.rejectAllRequests();
       mockEngineMan.cleanupMocks();
     }
 
@@ -193,6 +193,41 @@ describe("smartwindow history thumbnails", () => {
           newTabCount,
           tabCount,
           `Should have a bigger new tab count (${newTabCount}) than initial tab count (${tabCount})`
+        );
+      });
+    });
+
+    describe("when the tab is reloaded and conversation is restored from db", () => {
+      it("re-renders the ai-chat-grid", async () => {
+        const browser = win.gBrowser.selectedBrowser;
+
+        await typeInSmartbar(browser, "show me sites in browsing history");
+        await submitSmartbar(browser);
+
+        await mockResponseWithSearchBrowsingHistory(
+          mockEngineMan,
+          fakeHistoryResults
+        );
+
+        Assert.ok(
+          await checkForElementInChatMessage(browser, "ai-chat-grid", -1),
+          "Grid should render before the chat reloads"
+        );
+
+        // Wait for ai-chat-content to get reloaded so that
+        // checkForElementInChatMessage's mutation observer can check
+        // the correct DOM element.
+        const chatContentReloaded = BrowserTestUtils.browserLoaded(
+          browser,
+          true,
+          "about:aichatcontent"
+        );
+        browser.reload();
+        await chatContentReloaded;
+
+        Assert.ok(
+          await checkForElementInChatMessage(browser, "ai-chat-grid", -1),
+          "Grid should re-render after the chat reloads from the persisted conversation"
         );
       });
     });

@@ -1,48 +1,43 @@
+use crate::module_list::ModuleInfo;
+
 use {
     super::{
+        Pid,
         app_memory::AppMemoryList,
         auxv::AuxvDumpInfo,
-        crash_context::CrashContext,
+        crash_context_ext::CrashContextExt,
         dso_debug,
         dumper_cpu_info::CpuInfoError,
-        maps_reader::{MappingInfo, MappingList, MapsReaderError},
-        mem_reader::CopyFromProcessError,
-        module_reader,
+        maps_reader::{MappingInfo, MappingList},
+        module_list,
+        process_inspection::{self, ProcessInspector, process_reader::CopyFromProcessError},
+        remote_process_inspection,
         serializers::*,
         thread_info::{ThreadInfo, ThreadInfoError},
-        Pid,
     },
     crate::{
         dir_section::{DirSection, DumpBuf},
         mem_writer::{
-            write_string_to_location, Buffer, MemoryArrayWriter, MemoryWriter, MemoryWriterError,
+            Buffer, MemoryArrayWriter, MemoryWriter, MemoryWriterError, write_string_to_location,
         },
         minidump_format::*,
+        module_reader,
         serializers::*,
     },
     error_graph::{ErrorList, WriteErrorList},
     errors::{ContinueProcessError, InitError, StopProcessError, WriterError},
     failspot::failspot,
-    nix::{
-        errno::Errno,
-        sys::{ptrace, signal, wait},
-    },
     procfs_core::{
-        process::{MMPermissions, ProcState, Stat},
         FromRead,
+        process::{MMPermissions, ProcState, Stat},
     },
     std::{
-        io::{Seek, Write},
-        path,
+        io::{Read, Seek, Write},
+        path::PathBuf,
         time::{Duration, Instant},
     },
     thiserror::Error,
 };
-
-#[cfg(target_os = "android")]
-use super::android::late_process_mappings;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use super::thread_info;
 
 pub use super::auxv::{AuxvType, DirectAuxvDumpInfo};
 
@@ -59,7 +54,13 @@ pub mod thread_names_stream;
 
 /// The default timeout after a `SIGSTOP` after which minidump writing proceeds
 /// regardless of the process state
-pub const STOP_TIMEOUT: Duration = Duration::from_millis(100);
+pub const STOP_TIMEOUT: Duration = if cfg!(target_os = "android") {
+    // For whatever reason, Android can be terribly slow for stopping processes
+    // This often leads to our tests failing intermittently
+    Duration::from_secs(5)
+} else {
+    Duration::from_millis(100)
+};
 
 #[cfg(target_pointer_width = "32")]
 pub const AT_SYSINFO_EHDR: u32 = 33;
@@ -78,10 +79,11 @@ pub struct MinidumpWriterConfig {
     memory_blocks: Vec<MDMemoryDescriptor>,
     principal_mapping: Option<MappingInfo>,
     sanitize_stack: bool,
-    crash_context: Option<CrashContext>,
+    crash_context: Option<CrashContextExt>,
     crashing_thread_context: CrashingThreadContext,
     stop_timeout: Duration,
     direct_auxv_dump_info: Option<DirectAuxvDumpInfo>,
+    process_inspector: Box<dyn ProcessInspector>,
 }
 
 #[derive(Debug)]
@@ -91,6 +93,7 @@ pub struct MinidumpWriter {
     pub threads: Vec<Thread>,
     pub auxv: AuxvDumpInfo,
     pub mappings: Vec<MappingInfo>,
+    pub modules: Vec<ModuleInfo>,
     pub page_size: usize,
     pub sanitize_stack: bool,
     pub minidump_size_limit: Option<u64>,
@@ -101,9 +104,10 @@ pub struct MinidumpWriter {
     principal_mapping_address: Option<usize>,
     pub principal_mapping: Option<MappingInfo>,
     pub blamed_thread: Pid,
-    pub crash_context: Option<CrashContext>,
+    pub crash_context: Option<CrashContextExt>,
     pub app_memory: AppMemoryList,
     pub memory_blocks: Vec<MDMemoryDescriptor>,
+    pub process_inspector: Box<dyn ProcessInspector>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +141,7 @@ impl MinidumpWriterConfig {
             crashing_thread_context: Default::default(),
             stop_timeout: STOP_TIMEOUT,
             direct_auxv_dump_info: Default::default(),
+            process_inspector: process_inspection::local(process_id),
         }
     }
 
@@ -160,7 +165,7 @@ impl MinidumpWriterConfig {
         self
     }
 
-    pub fn set_crash_context(&mut self, crash_context: CrashContext) -> &mut Self {
+    pub fn set_crash_context(&mut self, crash_context: CrashContextExt) -> &mut Self {
         self.crash_context = Some(crash_context);
         self
     }
@@ -197,6 +202,20 @@ impl MinidumpWriterConfig {
         self.direct_auxv_dump_info = Some(direct_auxv_dump_info);
         self
     }
+
+    /// Set the transport used to communicate with the remote executor
+    ///
+    /// The [`MinidumpWriter`] is created in local mode by default. Specifying a remote Transport
+    /// changes it to remote mode, where it will forward all process inspection syscalls to a
+    /// remote process for execution.
+    pub fn set_remote_transport<T: remote_process_inspection::transport::Backend + 'static>(
+        &mut self,
+        transport: T,
+    ) -> &mut Self {
+        self.process_inspector = process_inspection::remote(transport);
+        self
+    }
+
     /// Generates a minidump and writes to the destination provided. Returns the in-memory
     /// version of the minidump as well.
     pub fn write(self, destination: &mut (impl Write + Seek)) -> Result<Vec<u8>, WriterError> {
@@ -230,6 +249,7 @@ impl MinidumpWriterConfig {
             threads: Default::default(),
             auxv,
             mappings: Default::default(),
+            modules: Default::default(),
             page_size: Default::default(),
             sanitize_stack: self.sanitize_stack,
             minidump_size_limit: self.minidump_size_limit,
@@ -243,6 +263,7 @@ impl MinidumpWriterConfig {
             crash_context: self.crash_context,
             app_memory: self.app_memory,
             memory_blocks: self.memory_blocks,
+            process_inspector: self.process_inspector,
         }
     }
 }
@@ -262,6 +283,7 @@ impl MinidumpWriter {
         // Even if we completely fail to fill in any additional Auxv info, we can still press
         // forward.
         if let Err(e) = self.auxv.try_filling_missing_info(
+            self.process_inspector.as_ref(),
             self.process_id,
             soft_errors.subwriter(InitError::FillMissingAuxvInfoErrors),
         ) {
@@ -281,9 +303,11 @@ impl MinidumpWriter {
             soft_errors.push(InitError::EnumerateMappingsFailed(Box::new(e)));
         }
 
-        self.page_size = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)?
-            .expect("page size apparently unlimited: doesn't make sense.")
-            as usize;
+        self.page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE).try_into().unwrap() };
+        assert!(
+            self.page_size > 0,
+            "somehow we weren't able to get the page size - should never happen"
+        );
 
         let threads_count = self.threads.len();
 
@@ -293,14 +317,14 @@ impl MinidumpWriter {
             soft_errors.push(InitError::SuspendNoThreadsLeft(threads_count));
         }
 
-        #[cfg(target_os = "android")]
-        {
-            late_process_mappings(self.process_id, &mut self.mappings)?;
+        // The module list is derived from mappings.
+        if let Err(e) = self.enumerate_modules(&mut soft_errors) {
+            soft_errors.push(InitError::EnumerateModulesFailed(Box::new(e)));
         }
 
         if self.skip_stacks_if_mapping_unreferenced {
             if let Some(address) = self.principal_mapping_address {
-                self.principal_mapping = self.find_mapping_no_bias(address).cloned();
+                self.principal_mapping = self.find_mapping(address).cloned();
             }
 
             if !self.crash_thread_references_principal_mapping() {
@@ -345,13 +369,20 @@ impl MinidumpWriter {
         // we should have a mostly-intact dump
         dir_section.write_to_file(buffer, None)?;
 
-        let dirent = self.write_thread_list_stream(buffer)?;
+        let dirent = self.write_thread_list_stream(
+            buffer,
+            soft_errors.subwriter(WriterError::WriteThreadListErrors),
+        )?;
         dir_section.write_to_file(buffer, Some(dirent))?;
 
-        let dirent = self.write_mappings(buffer)?;
+        let dirent = self.write_mappings(
+            buffer,
+            soft_errors.subwriter(WriterError::WriteModuleListErrors),
+        )?;
         dir_section.write_to_file(buffer, Some(dirent))?;
 
-        self.write_app_memory(buffer)?;
+        self.write_app_memory(buffer)
+            .map_err(WriterError::SectionAppMemoryError)?;
         dir_section.write_to_file(buffer, None)?;
 
         let dirent = self.write_memory_list_stream(buffer)?;
@@ -361,6 +392,7 @@ impl MinidumpWriter {
         dir_section.write_to_file(buffer, Some(dirent))?;
 
         let dirent = systeminfo_stream::write(
+            self.process_inspector.as_ref(),
             buffer,
             soft_errors.subwriter(WriterError::WriteSystemInfoErrors),
         )?;
@@ -369,93 +401,66 @@ impl MinidumpWriter {
         let dirent = self.write_memory_info_list_stream(buffer)?;
         dir_section.write_to_file(buffer, Some(dirent))?;
 
-        let dirent = match write_file(buffer, "/proc/cpuinfo") {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::LinuxCpuInfo as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteCpuInfoFailed(e));
-                Default::default()
-            }
+        let mut proc_root = {
+            let mut pr = String::with_capacity(24);
+            use std::fmt::Write;
+            write!(&mut pr, "/proc/{}/", self.blamed_thread).unwrap(); // infallbile barring OOM
+            pr
         };
-        dir_section.write_to_file(buffer, Some(dirent))?;
 
-        let dirent = match write_file(buffer, &format!("/proc/{}/status", self.blamed_thread)) {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::LinuxProcStatus as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteThreadProcStatusFailed(e));
-                Default::default()
-            }
-        };
-        dir_section.write_to_file(buffer, Some(dirent))?;
+        macro_rules! file_entry {
+            (res $write:expr, $kind:ident, $err:ident) => {
+                let dirent = match $write {
+                    Ok(location) => MDRawDirectory {
+                        stream_type: MDStreamType::$kind as u32,
+                        location,
+                    },
+                    Err(e) => {
+                        soft_errors.push(WriterError::$err(e));
+                        Default::default()
+                    }
+                };
+                dir_section.write_to_file(buffer, Some(dirent))?;
+            };
+            ($fname:literal, $kind:ident, $err:ident) => {
+                let trunc = proc_root.len();
+                proc_root.push_str($fname);
 
-        let dirent = match write_file(buffer, "/etc/lsb-release")
-            .or_else(|_| write_file(buffer, "/etc/os-release"))
+                file_entry!(res write_file(self.process_inspector.as_ref(), buffer, &proc_root), $kind, $err);
+
+                proc_root.truncate(trunc);
+            };
+        }
+
+        file_entry!(
+            res write_file(self.process_inspector.as_ref(), buffer, "/proc/cpuinfo"),
+            LinuxCpuInfo,
+            WriteCpuInfoFailed
+        );
+        file_entry!("status", LinuxProcStatus, WriteThreadProcStatusFailed);
+
+        // Unfortunately neither of these files exist on Android, and there doesn't seem
+        // to be a way to read equivalent information from elsewhere on the file system
+        #[cfg(not(target_os = "android"))]
         {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::LinuxLsbRelease as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteOsReleaseInfoFailed(e));
-                Default::default()
-            }
-        };
-        dir_section.write_to_file(buffer, Some(dirent))?;
+            file_entry!(
+                res write_file(self.process_inspector.as_ref(), buffer, "/etc/lsb-release")
+                    .or_else(|_| write_file(self.process_inspector.as_ref(), buffer, "/etc/os-release")),
+                LinuxLsbRelease,
+                WriteOsReleaseInfoFailed
+            );
+        }
 
-        let dirent = match write_file(buffer, &format!("/proc/{}/cmdline", self.blamed_thread)) {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::LinuxCmdLine as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteCommandLineFailed(e));
-                Default::default()
-            }
-        };
-        dir_section.write_to_file(buffer, Some(dirent))?;
+        file_entry!("cmdline", LinuxCmdLine, WriteCommandLineFailed);
+        file_entry!("environ", LinuxEnviron, WriteEnvironmentFailed);
+        file_entry!("auxv", LinuxAuxv, WriteEnvironmentFailed);
+        file_entry!("maps", LinuxMaps, WriteMapsFailed);
 
-        let dirent = match write_file(buffer, &format!("/proc/{}/environ", self.blamed_thread)) {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::LinuxEnviron as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteEnvironmentFailed(e));
-                Default::default()
-            }
-        };
-        dir_section.write_to_file(buffer, Some(dirent))?;
-
-        let dirent = match write_file(buffer, &format!("/proc/{}/auxv", self.blamed_thread)) {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::LinuxAuxv as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteAuxvFailed(e));
-                Default::default()
-            }
-        };
-        dir_section.write_to_file(buffer, Some(dirent))?;
-
-        let dirent = match write_file(buffer, &format!("/proc/{}/maps", self.blamed_thread)) {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::LinuxMaps as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteMapsFailed(e));
-                Default::default()
-            }
-        };
-        dir_section.write_to_file(buffer, Some(dirent))?;
-
-        let dirent = match dso_debug::write_dso_debug_stream(buffer, self.process_id, &self.auxv) {
+        let dirent = match dso_debug::write_dso_debug_stream(
+            self.process_inspector.as_ref(),
+            buffer,
+            &self.auxv,
+        ) {
             Ok(dirent) => dirent,
             Err(e) => {
                 soft_errors.push(WriterError::WriteDSODebugStreamFailed(e));
@@ -464,17 +469,7 @@ impl MinidumpWriter {
         };
         dir_section.write_to_file(buffer, Some(dirent))?;
 
-        let dirent = match write_file(buffer, &format!("/proc/{}/limits", self.blamed_thread)) {
-            Ok(location) => MDRawDirectory {
-                stream_type: MDStreamType::MozLinuxLimits as u32,
-                location,
-            },
-            Err(e) => {
-                soft_errors.push(WriterError::WriteLimitsFailed(e));
-                Default::default()
-            }
-        };
-        dir_section.write_to_file(buffer, Some(dirent))?;
+        file_entry!("limits", MozLinuxLimits, WriteLimitsFailed);
 
         let dirent = self.write_thread_names_stream(buffer)?;
         dir_section.write_to_file(buffer, Some(dirent))?;
@@ -502,34 +497,17 @@ impl MinidumpWriter {
     }
 
     fn crash_thread_references_principal_mapping(&self) -> bool {
-        if self.crash_context.is_none() || self.principal_mapping.is_none() {
+        let (Some(crash_context), Some(mapping)) =
+            (self.crash_context.as_ref(), self.principal_mapping.as_ref())
+        else {
             return false;
-        }
+        };
 
-        let low_addr = self
-            .principal_mapping
-            .as_ref()
-            .unwrap()
-            .system_mapping_info
-            .start_address;
-        let high_addr = self
-            .principal_mapping
-            .as_ref()
-            .unwrap()
-            .system_mapping_info
-            .end_address;
-
-        let pc = self
-            .crash_context
-            .as_ref()
-            .unwrap()
-            .get_instruction_pointer();
-        let stack_pointer = self.crash_context.as_ref().unwrap().get_stack_pointer();
-
-        if pc >= low_addr && pc < high_addr {
+        if mapping.contains_address(crash_context.get_instruction_pointer()) {
             return true;
         }
 
+        let stack_pointer = crash_context.get_stack_pointer();
         let (valid_stack_pointer, stack_len) = match self.get_stack_info(stack_pointer) {
             Ok(x) => x,
             Err(_) => {
@@ -537,8 +515,9 @@ impl MinidumpWriter {
             }
         };
 
-        let stack_copy = match MinidumpWriter::copy_from_process(
-            self.blamed_thread,
+        let stack_copy = match MinidumpWriter::read_until_guard(
+            self.process_inspector.as_ref(),
+            self.page_size,
             valid_stack_pointer,
             stack_len,
         ) {
@@ -556,42 +535,13 @@ impl MinidumpWriter {
     }
 
     /// Suspends a thread by attaching to it.
-    fn suspend_thread(child: Pid) -> Result<(), WriterError> {
-        use WriterError::PtraceAttachError as AttachErr;
-
-        let pid = nix::unistd::Pid::from_raw(child);
-        // This may fail if the thread has just died or debugged.
-        ptrace::attach(pid).map_err(|e| AttachErr(child, e))?;
-        loop {
-            match wait::waitpid(pid, Some(wait::WaitPidFlag::__WALL)) {
-                Ok(status) => {
-                    let wait::WaitStatus::Stopped(_, status) = status else {
-                        return Err(WriterError::WaitPidError(
-                            child,
-                            nix::errno::Errno::UnknownErrno,
-                        ));
-                    };
-
-                    // Any signal will stop the thread, make sure it is SIGSTOP. Otherwise, this
-                    // signal will be delivered after PTRACE_DETACH, and the thread will enter
-                    // the "T (stopped)" state.
-                    if status == nix::sys::signal::SIGSTOP {
-                        break;
-                    }
-
-                    // Signals other than SIGSTOP that are received need to be reinjected,
-                    // or they will otherwise get lost.
-                    if let Err(err) = ptrace::cont(pid, status) {
-                        return Err(WriterError::WaitPidError(child, err));
-                    }
-                }
-                Err(Errno::EINTR) => continue,
-                Err(e) => {
-                    ptrace_detach(child)?;
-                    return Err(WriterError::WaitPidError(child, e));
-                }
-            }
-        }
+    fn suspend_thread(
+        process_inspector: &dyn ProcessInspector,
+        tid: Pid,
+    ) -> Result<(), WriterError> {
+        process_inspector
+            .suspend_thread(tid)
+            .map_err(WriterError::SuspendThreadFailed)?;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             // On x86, the stack pointer is NULL or -1, when executing trusted code in
@@ -602,7 +552,7 @@ impl MinidumpWriter {
             // We thus test the stack pointer and exclude any threads that are part of
             // the seccomp sandbox's trusted code.
             let skip_thread;
-            let regs = thread_info::ThreadInfo::getregs(pid.into());
+            let regs = process_inspector.get_gen_regs(tid);
             if let Ok(regs) = regs {
                 #[cfg(target_arch = "x86_64")]
                 {
@@ -616,16 +566,23 @@ impl MinidumpWriter {
                 skip_thread = true;
             }
             if skip_thread {
-                ptrace_detach(child)?;
-                return Err(WriterError::DetachSkippedThread(child));
+                process_inspector
+                    .resume_thread(tid)
+                    .map_err(WriterError::ResumeThreadFailed)?;
+                return Err(WriterError::DetachSkippedThread(tid));
             }
         }
         Ok(())
     }
 
     /// Resumes a thread by detaching from it.
-    fn resume_thread(child: Pid) -> Result<(), WriterError> {
-        ptrace_detach(child)
+    fn resume_thread(
+        process_inspector: &dyn ProcessInspector,
+        tid: Pid,
+    ) -> Result<(), WriterError> {
+        process_inspector
+            .resume_thread(tid)
+            .map_err(WriterError::ResumeThreadFailed)
     }
 
     fn suspend_threads(&mut self, mut soft_errors: impl WriteErrorList<WriterError>) {
@@ -633,23 +590,25 @@ impl MinidumpWriter {
         // If the thread either disappeared before we could attach to it, or if
         // it was part of the seccomp sandbox's trusted code, it is OK to
         // silently drop it from the minidump.
-        self.threads.retain(|x| match Self::suspend_thread(x.tid) {
-            Ok(()) => true,
-            Err(e) => {
-                soft_errors.push(e);
-                false
+        self.threads.retain(|x| {
+            match Self::suspend_thread(self.process_inspector.as_ref(), x.tid) {
+                Ok(()) => true,
+                Err(e) => {
+                    soft_errors.push(e);
+                    false
+                }
             }
         });
 
         self.threads_suspended = true;
 
-        failspot::failspot!(<crate::FailSpotName>::SuspendThreads soft_errors.push(WriterError::PtraceAttachError(1234, nix::Error::EPERM)))
+        failspot::failspot!(<crate::FailSpotName>::SuspendThreads soft_errors.push(WriterError::PtraceAttachError(1234, libc::EPERM)))
     }
 
     fn resume_threads(&mut self, mut soft_errors: impl WriteErrorList<WriterError>) {
         if self.threads_suspended {
             for thread in &self.threads {
-                match Self::resume_thread(thread.tid) {
+                match Self::resume_thread(self.process_inspector.as_ref(), thread.tid) {
                     Ok(()) => (),
                     Err(e) => {
                         soft_errors.push(e);
@@ -664,21 +623,26 @@ impl MinidumpWriter {
     ///
     /// This will block waiting for the process to stop until `timeout` has passed.
     fn stop_process(&mut self, timeout: Duration) -> Result<(), StopProcessError> {
-        failspot!(StopProcess bail(nix::Error::EPERM));
+        failspot!(if StopProcess {
+            self.process_inspector.fail_one_syscall_with(libc::EPERM);
+        });
 
-        signal::kill(
-            nix::unistd::Pid::from_raw(self.process_id),
-            Some(signal::SIGSTOP),
-        )?;
+        self.process_inspector
+            .stop_process()
+            .map_err(StopProcessError::Stop)?;
 
         // Something like waitpid for non-child processes would be better, but we have no such
         // tool, so we poll the status.
         const POLL_INTERVAL: Duration = Duration::from_millis(1);
-        let proc_file = format!("/proc/{}/stat", self.process_id);
+        let proc_file = PathBuf::from(format!("/proc/{}/stat", self.process_id));
         let end = Instant::now() + timeout;
 
         loop {
-            if let Ok(ProcState::Stopped) = Stat::from_file(&proc_file)?.state() {
+            let stat_file = self
+                .process_inspector
+                .read_file(proc_file.clone())
+                .map_err(StopProcessError::ReadFileFailed)?;
+            if let Ok(ProcState::Stopped) = Stat::from_read(stat_file)?.state() {
                 return Ok(());
             }
 
@@ -693,11 +657,9 @@ impl MinidumpWriter {
     ///
     /// Unlike `stop_process`, this function does not wait for the process to continue.
     fn continue_process(&mut self) -> Result<(), ContinueProcessError> {
-        signal::kill(
-            nix::unistd::Pid::from_raw(self.process_id),
-            Some(signal::SIGCONT),
-        )?;
-        Ok(())
+        self.process_inspector
+            .continue_process()
+            .map_err(ContinueProcessError)
     }
 
     /// Parse /proc/$pid/task to list all the threads of the process identified by
@@ -707,21 +669,20 @@ impl MinidumpWriter {
         mut soft_errors: impl WriteErrorList<InitError>,
     ) -> Result<(), InitError> {
         let pid = self.process_id;
-        let filename = format!("/proc/{pid}/task");
-        let task_path = path::PathBuf::from(&filename);
-        if !task_path.is_dir() {
-            return Err(InitError::ProcPidTaskNotDirectory(filename));
-        }
+        let task_path = format!("/proc/{pid}/task");
 
-        for entry in std::fs::read_dir(task_path).map_err(|e| InitError::IOError(filename, e))? {
-            let entry = match entry {
-                Ok(entry) => entry,
+        for file_name in self
+            .process_inspector
+            .read_dir(task_path.into())
+            .map_err(InitError::ReadProcTaskFailed)?
+        {
+            let file_name = match file_name {
+                Ok(file_name) => file_name,
                 Err(e) => {
                     soft_errors.push(InitError::ReadProcessThreadEntryFailed(e));
                     continue;
                 }
             };
-            let file_name = entry.file_name();
             let tid = match file_name.to_str().and_then(|name| name.parse::<Pid>().ok()) {
                 Some(tid) => tid,
                 None => {
@@ -730,14 +691,20 @@ impl MinidumpWriter {
                 }
             };
 
+            if failspot!(ThreadName) {
+                self.process_inspector.fail_one_syscall_with(libc::EPERM);
+            }
+
             // Read the thread-name (if there is any)
-            let name_result = failspot!(if ThreadName {
-                Err(std::io::Error::other(
-                    "testing requested failure reading thread name",
-                ))
-            } else {
-                std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
-            });
+            let name_result = self
+                .process_inspector
+                .read_file(format!("/proc/{pid}/task/{tid}/comm").into())
+                .map_err(std::io::Error::other)
+                .and_then(|mut file| {
+                    let mut s = String::new();
+                    file.read_to_string(&mut s)?;
+                    Ok(s)
+                });
 
             let name = match name_result {
                 Ok(name) => Some(name.trim_end().to_string()),
@@ -761,36 +728,38 @@ impl MinidumpWriter {
         // case its entry when creating the list of mappings.
         // See http://www.trilithium.com/johan/2005/08/linux-gate/ for more
         // information.
-        let maps_path = format!("/proc/{}/maps", self.process_id);
-        let maps_file =
-            std::fs::File::open(&maps_path).map_err(|e| InitError::IOError(maps_path, e))?;
+        self.mappings = MappingInfo::for_pid(
+            self.process_inspector.as_ref(),
+            self.process_id,
+            self.auxv.get_linux_gate_address(),
+        )
+        .map_err(InitError::AggregateMappingsFailed)?;
 
-        let maps = procfs_core::process::MemoryMaps::from_read(maps_file)
-            .map_err(InitError::ReadProcessMapFileFailed)?;
+        Ok(())
+    }
 
-        self.mappings = MappingInfo::aggregate(maps, self.auxv.get_linux_gate_address())
-            .map_err(InitError::AggregateMappingsFailed)?;
+    /// Builds the list of loaded modules written to the `ModuleListStream`.
+    /// Typically, those would be ELF objects loaded by the dynamic linker, but
+    /// the user can also provide additional modules to be included through
+    /// the configuration object.
+    fn enumerate_modules(
+        &mut self,
+        mut soft_errors: impl WriteErrorList<InitError>,
+    ) -> Result<(), InitError> {
+        let mut candidates =
+            module_list::from_mappings(self.process_inspector.as_ref(), &self.mappings);
+        candidates.append(&mut module_list::from_user_mappings(
+            &self.user_mapping_list,
+        ));
 
-        // Although the initial executable is usually the first mapping, it's not
-        // guaranteed (see http://crosbug.com/25355); therefore, try to use the
-        // actual entry point to find the mapping.
-        if let Some(entry_point_loc) = self
-            .auxv
-            .get_entry_address()
-            .map(|u| usize::try_from(u).unwrap())
-        {
-            // If this module contains the entry-point, and it's not already the first
-            // one, then we need to make it be first.  This is because the minidump
-            // format assumes the first module is the one that corresponds to the main
-            // executable (as codified in
-            // processor/minidump.cc:MinidumpModuleList::GetMainModule()).
-            if let Some(entry_mapping_idx) = self.mappings.iter().position(|mapping| {
-                (mapping.start_address..mapping.start_address + mapping.size)
-                    .contains(&entry_point_loc)
-            }) {
-                self.mappings.swap(0, entry_mapping_idx);
-            }
-        }
+        self.modules = module_list::resolve(
+            candidates,
+            self.auxv
+                .get_entry_address()
+                .map(|u| usize::try_from(u).unwrap()),
+            soft_errors.subwriter(InitError::ResolveModuleListErrors),
+        );
+
         Ok(())
     }
 
@@ -798,12 +767,20 @@ impl MinidumpWriter {
     /// Fill out the |tgid|, |ppid| and |pid| members of |info|. If unavailable,
     /// these members are set to -1. Returns true if all three members are
     /// available.
-    pub fn get_thread_info_by_index(&self, index: usize) -> Result<ThreadInfo, ThreadInfoError> {
+    pub fn get_thread_info_by_index(
+        &self,
+        index: usize,
+        soft_errors: impl WriteErrorList<ThreadInfoError>,
+    ) -> Result<ThreadInfo, ThreadInfoError> {
         if index > self.threads.len() {
             return Err(ThreadInfoError::IndexOutOfBounds(index, self.threads.len()));
         }
 
-        ThreadInfo::create(self.process_id, self.threads[index].tid)
+        ThreadInfo::create(
+            self.process_inspector.as_ref(),
+            self.threads[index].tid,
+            soft_errors,
+        )
     }
 
     // Returns a valid stack pointer and the mapping that contains the stack.
@@ -813,46 +790,40 @@ impl MinidumpWriter {
     pub fn get_stack_info(&self, int_stack_pointer: usize) -> Result<(usize, usize), WriterError> {
         // Round the stack pointer to the nearest page, this will cause us to
         // capture data below the stack pointer which might still be relevant.
-        let mut stack_pointer = int_stack_pointer & !(self.page_size - 1);
-        let mut mapping = self.find_mapping(stack_pointer);
+        let (stack_pointer, mapping) = self
+            .skip_guard_pages(int_stack_pointer & !(self.page_size - 1))
+            .ok_or(WriterError::NoStackPointerMapping)?;
+        Ok((stack_pointer, mapping.end_address() - stack_pointer))
+    }
 
+    /// Returns the first page at or above `address` that may be part of a
+    /// stack, and the mapping containing it.
+    fn skip_guard_pages(&self, mut address: usize) -> Option<(usize, &MappingInfo)> {
         // The guard page has been 1 MiB in size since kernel 4.12, older
         // kernels used a 4 KiB one instead. Note the saturating add, as 32-bit
         // processes can have a stack pointer within 1MiB of usize::MAX
-        let guard_page_max_addr = stack_pointer.saturating_add(1024 * 1024);
+        let guard_page_max_addr = address.saturating_add(1024 * 1024);
+        let mem = self.process_inspector.process_reader();
 
-        // If we found no mapping, or the mapping we found has no permissions
-        // then we might have hit a guard page, try looking for a mapping in
-        // addresses past the stack pointer. Stack grows towards lower addresses
-        // on the platforms we care about so the stack should appear after the
-        // guard page.
-        while !Self::may_be_stack(mapping) && (stack_pointer <= guard_page_max_addr) {
-            stack_pointer += self.page_size;
-            mapping = self.find_mapping(stack_pointer);
+        while address <= guard_page_max_addr {
+            if let Some(mapping) = self.find_mapping(address)
+                && Self::may_be_stack(mapping)
+                // Actually read a byte. Permissions sometimes lie.
+                && matches!(mem.read(address, &mut [0u8]), Ok(1))
+            {
+                return Some((address, mapping));
+            }
+            // Look upwards since the stack grows downwards on supported platforms
+            address = address.checked_add(self.page_size)?;
         }
 
-        mapping
-            .map(|mapping| {
-                let valid_stack_pointer = if mapping.contains_address(stack_pointer) {
-                    stack_pointer
-                } else {
-                    mapping.start_address
-                };
-
-                let stack_len = mapping.size - (valid_stack_pointer - mapping.start_address);
-                (valid_stack_pointer, stack_len)
-            })
-            .ok_or(WriterError::NoStackPointerMapping)
+        None
     }
 
-    fn may_be_stack(mapping: Option<&MappingInfo>) -> bool {
-        if let Some(mapping) = mapping {
-            return mapping
-                .permissions
-                .intersects(MMPermissions::READ | MMPermissions::WRITE);
-        }
-
-        false
+    fn may_be_stack(mapping: &MappingInfo) -> bool {
+        mapping
+            .permissions
+            .intersects(MMPermissions::READ | MMPermissions::WRITE)
     }
 
     pub fn sanitize_stack_copy(
@@ -889,7 +860,7 @@ impl MinidumpWriter {
         let shift = 32 - 11;
         // let MappingInfo* last_hit_mapping = nullptr;
         // let MappingInfo* hit_mapping = nullptr;
-        let stack_mapping = self.find_mapping_no_bias(stack_pointer);
+        let stack_mapping = self.find_mapping(stack_pointer);
         let mut last_hit_mapping: Option<&MappingInfo> = None;
         // The magnitude below which integers are considered to be to be
         // 'small', and not constitute a PII risk. These are included to
@@ -922,11 +893,11 @@ impl MinidumpWriter {
         for x in &mut stack_copy[0..offset] {
             *x = 0;
         }
-        let mut chunks = stack_copy[offset..].chunks_exact_mut(std::mem::size_of::<usize>());
+        let (chunks, remainder) = stack_copy[offset..].as_chunks_mut::<{ size_of::<usize>() }>();
 
         // Apply sanitization to each complete pointer-aligned word in the
         // stack.
-        for sp in &mut chunks {
+        for sp in chunks {
             let addr = usize::from_ne_bytes(sp.to_vec().as_slice().try_into()?);
             let addr_signed = isize::from_ne_bytes(sp.to_vec().as_slice().try_into()?);
 
@@ -934,31 +905,30 @@ impl MinidumpWriter {
                 continue;
             }
 
-            if let Some(stack_map) = stack_mapping {
-                if stack_map.contains_address(addr) {
-                    continue;
-                }
+            if let Some(stack_map) = stack_mapping
+                && stack_map.contains_address(addr)
+            {
+                continue;
             }
-            if let Some(last_hit) = last_hit_mapping {
-                if last_hit.contains_address(addr) {
-                    continue;
-                }
+            if let Some(last_hit) = last_hit_mapping
+                && last_hit.contains_address(addr)
+            {
+                continue;
             }
 
             let test = addr >> shift;
-            if could_hit_mapping[(test >> 3) & array_mask] & (1 << (test & 7)) != 0 {
-                if let Some(hit_mapping) = self.find_mapping_no_bias(addr) {
-                    if hit_mapping.is_executable() {
-                        last_hit_mapping = Some(hit_mapping);
-                        continue;
-                    }
-                }
+            if (could_hit_mapping[(test >> 3) & array_mask] & (1 << (test & 7)) != 0)
+                && let Some(hit_mapping) = self.find_mapping(addr)
+                && hit_mapping.is_executable()
+            {
+                last_hit_mapping = Some(hit_mapping);
+                continue;
             }
             sp.copy_from_slice(&defaced);
         }
         // Zero any partial word at the top of the stack, if alignment is
         // such that that is required.
-        for sp in chunks.into_remainder() {
+        for sp in remainder {
             *sp = 0;
         }
         Ok(())
@@ -971,32 +941,66 @@ impl MinidumpWriter {
             .find(|map| address >= map.start_address && address - map.start_address < map.size)
     }
 
-    // Find the mapping which the given memory address falls in. Uses the
-    // unadjusted mapping address range from the kernel, rather than the
-    // biased range.
-    pub fn find_mapping_no_bias(&self, address: usize) -> Option<&MappingInfo> {
-        self.mappings.iter().find(|map| {
-            address >= map.system_mapping_info.start_address
-                && address < map.system_mapping_info.end_address
-        })
+    /// Reads the build ID out of the ELF object loaded at `start_address`.
+    pub fn build_id_from_process_memory(
+        &self,
+        start_address: usize,
+    ) -> Result<Vec<u8>, WriterError> {
+        let reader = self.process_inspector.process_reader();
+        module_reader::read_build_id_from_module(module_reader::ProcessModuleMemoryReader::new(
+            &reader,
+            start_address,
+        ))
+        .map_err(WriterError::ModuleReaderError)
     }
 
-    pub fn from_process_memory_for_index<T: module_reader::ReadFromModule>(
-        &mut self,
-        idx: usize,
-    ) -> Result<T, WriterError> {
-        assert!(idx < self.mappings.len());
-
-        Self::from_process_memory_for_mapping(&self.mappings[idx], self.process_id)
+    /// Reads the `DT_SONAME` out of the ELF object loaded at `start_address`.
+    pub fn soname_from_process_memory(&self, start_address: usize) -> Result<String, WriterError> {
+        let reader = self.process_inspector.process_reader();
+        module_reader::read_soname_from_module(module_reader::ProcessModuleMemoryReader::new(
+            &reader,
+            start_address,
+        ))
+        .map_err(WriterError::ModuleReaderError)
     }
 
-    pub fn from_process_memory_for_mapping<T: module_reader::ReadFromModule>(
-        mapping: &MappingInfo,
-        pid: Pid,
-    ) -> Result<T, WriterError> {
-        Ok(T::read_from_module(
-            module_reader::ProcessReader::new(pid, mapping.start_address).into(),
-        )?)
+    /// Copies a block of bytes from the target process, returning the heap
+    /// allocated copy
+    #[inline]
+    pub fn copy_from_process(
+        process_inspector: &dyn ProcessInspector,
+        src: usize,
+        length: usize,
+    ) -> Result<Vec<u8>, CopyFromProcessError> {
+        let mem = process_inspector.process_reader();
+        mem.read_all_to_vec(src, length)
+    }
+
+    /// Copies up to `length` bytes from the target process, stopping at the
+    /// first page that can't be read, typically a guard page. Fails only if
+    /// nothing could be read at all.
+    pub fn read_until_guard(
+        process_inspector: &dyn ProcessInspector,
+        page_size: usize,
+        src: usize,
+        length: usize,
+    ) -> Result<Vec<u8>, CopyFromProcessError> {
+        let mem = process_inspector.process_reader();
+        let mut output = vec![0u8; length];
+        let mut offset = 0;
+        while offset < length {
+            let chunk = (length - offset).min(page_size - (src + offset) % page_size);
+            if let Err(e) = mem.read_exact(src + offset, &mut output[offset..offset + chunk]) {
+                if offset == 0 {
+                    return Err(e);
+                }
+                break;
+            }
+            offset += chunk;
+        }
+
+        output.truncate(offset);
+        Ok(output)
     }
 }
 
@@ -1009,27 +1013,19 @@ impl Drop for MinidumpWriter {
     }
 }
 
-/// PTRACE_DETACH the given pid.
-///
-/// This handles special errno cases (ESRCH) which we won't consider errors.
-fn ptrace_detach(child: Pid) -> Result<(), WriterError> {
-    let pid = nix::unistd::Pid::from_raw(child);
-    ptrace::detach(pid, None).or_else(|e| {
-        // errno is set to ESRCH if the pid no longer exists, but we don't want to error in that
-        // case.
-        if e == nix::Error::ESRCH {
-            Ok(())
-        } else {
-            Err(WriterError::PtraceDetachError(child, e))
-        }
-    })
-}
-
 fn write_file(
+    process_inspector: &dyn ProcessInspector,
     buffer: &mut DumpBuf,
     filename: &str,
 ) -> std::result::Result<MDLocationDescriptor, MemoryWriterError> {
-    let content = std::fs::read(filename)?;
+    let content = process_inspector
+        .read_file(filename.into())
+        .map_err(std::io::Error::other)
+        .and_then(|mut file| {
+            let mut v = Vec::new();
+            file.read_to_end(&mut v)?;
+            Ok(v)
+        })?;
 
     let section = MemoryArrayWriter::write_bytes(buffer, &content);
     Ok(section.location())

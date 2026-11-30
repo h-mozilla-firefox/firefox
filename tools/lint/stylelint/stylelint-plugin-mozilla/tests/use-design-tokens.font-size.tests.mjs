@@ -6,7 +6,7 @@
 
 // Bug 1948378: remove this exception when the eslint import plugin fully
 // supports exports in package.json files
-// eslint-disable-next-line import/no-unresolved
+// eslint-disable-next-line import-x/no-unresolved
 import { testRule } from "stylelint-test-rule-node";
 import stylelint from "stylelint";
 import useDesignTokens from "../rules/use-design-tokens.mjs";
@@ -27,10 +27,6 @@ testRule({
     {
       code: ".a { font-size: var(--font-size-root); }",
       description: "Using root font-size token is valid.",
-    },
-    {
-      code: ".a { font-size: var(--font-size-xsmall); }",
-      description: "Using xsmall font-size token is valid.",
     },
     {
       code: ".a { font-size: var(--font-size-small); }",

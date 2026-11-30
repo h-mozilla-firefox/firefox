@@ -14,13 +14,20 @@ const { sinon } = ChromeUtils.importESModule(
 ChromeUtils.defineESModuleGetters(lazy, {
   SpecialMessageActions:
     "resource://messaging-system/lib/SpecialMessageActions.sys.mjs",
-  IPPFxaActivateAuthProvider:
-    "moz-src:///toolkit/components/ipprotection/fxa/IPPFxaActivateAuthProvider.sys.mjs",
   IPProtection:
     "moz-src:///browser/components/ipprotection/IPProtection.sys.mjs",
   IPProtectionWidget:
     "moz-src:///browser/components/ipprotection/IPProtection.sys.mjs",
 });
+
+const { IPProtectionActivator } = ChromeUtils.importESModule(
+  "moz-src:///toolkit/components/ipprotection/IPProtectionActivator.sys.mjs"
+);
+
+const { IPPDummyAuthProvider } = ChromeUtils.importESModule(
+  "resource://testing-common/ipprotection/IPPDummyAuthProvider.sys.mjs"
+);
+IPProtectionActivator.setAuthProvider(IPPDummyAuthProvider);
 
 const { BANDWIDTH } = ChromeUtils.importESModule(
   "chrome://browser/content/ipprotection/ipprotection-constants.mjs"
@@ -29,6 +36,8 @@ const { BANDWIDTH } = ChromeUtils.importESModule(
 const FEATURE_PREF = "browser.ipProtection.enabled";
 const SITE_EXCEPTIONS_FEATURE_PREF =
   "browser.ipProtection.features.siteExceptions";
+const SITE_INCLUSIONS_FEATURE_PREF =
+  "browser.ipProtection.features.siteInclusions";
 const AUTOSTART_FEATURE_ENABLED_PREF =
   "browser.ipProtection.features.autoStart";
 const BANDWIDTH_FEATURE_ENABLED_PREF = "browser.ipProtection.bandwidth.enabled";
@@ -61,6 +70,7 @@ add_setup(async function ippSetup() {
 async function setupVpnPrefs({
   feature = false,
   siteExceptions = false,
+  siteInclusions = false,
   autostartFeatureEnabled = false,
   bandwidth = false,
   autostart = false,
@@ -72,6 +82,7 @@ async function setupVpnPrefs({
   let prefs = [
     [FEATURE_PREF, feature],
     [SITE_EXCEPTIONS_FEATURE_PREF, siteExceptions],
+    [SITE_INCLUSIONS_FEATURE_PREF, siteInclusions],
     [AUTOSTART_FEATURE_ENABLED_PREF, autostartFeatureEnabled],
     [BANDWIDTH_FEATURE_ENABLED_PREF, bandwidth],
     [AUTOSTART_PREF, autostart],
@@ -217,6 +228,7 @@ add_task(async function test_exclusions_add_button() {
       EventUtils.sendString(site1, win);
       Assert.ok(!addButton.disabled, "Add button is enabled");
 
+      await addButton.updateComplete;
       addButton.click();
 
       await siteListUpdatedPromise;
@@ -333,11 +345,13 @@ add_task(async function test_exclusions_telemetry() {
       const site2 = "https://example.com";
       urlField.focus();
       EventUtils.sendString(site2, win);
+      await addButton.updateComplete;
       addButton.click();
 
       const site3 = "https://another.example.com";
       urlField.focus();
       EventUtils.sendString(site3, win);
+      await addButton.updateComplete;
       addButton.click();
 
       await siteListUpdatedPromise;
@@ -358,6 +372,7 @@ add_task(async function test_exclusions_telemetry() {
       Assert.ok(existingItem, "Should find the existing entry");
 
       existingItem.click();
+      await removeButton.updateComplete;
       removeButton.click();
 
       await siteListUpdatedPromise;
@@ -553,6 +568,7 @@ add_task(async function test_not_opted_in_section_visible_when_empty() {
   await setupVpnPrefs({
     feature: true,
     entitlementCache: "",
+    siteInclusions: false,
   });
 
   await BrowserTestUtils.withNewTab(
@@ -576,6 +592,39 @@ add_task(async function test_not_opted_in_section_visible_when_empty() {
   );
 });
 
+// Tests that the not opted in section shows with the correct copy once site inclusions is enabled
+add_task(
+  async function test_not_opted_in_section_visible_with_site_inclusions_enabled() {
+    await setupVpnPrefs({
+      feature: true,
+      entitlementCache: "",
+      siteInclusions: true,
+    });
+
+    await BrowserTestUtils.withNewTab(
+      { gBrowser, url: "about:preferences#privacy" },
+      async function (browser) {
+        let settingGroup = testSettingsGroupVisible(browser);
+        let notOptedInSection = settingGroup?.querySelector(
+          "#ipProtectionNotOptedInV2"
+        );
+        is_element_visible(
+          notOptedInSection,
+          "Not opted in section version two is shown"
+        );
+
+        let getStartedButton = settingGroup?.querySelector(
+          "#getStartedButtonV2"
+        );
+        is_element_visible(
+          getStartedButton,
+          "Get started button version two is shown"
+        );
+      }
+    );
+  }
+);
+
 // Test that clicking the "Get started" button start the optin flow.
 add_task(async function test_get_started_button() {
   let sandbox = sinon.createSandbox();
@@ -584,11 +633,7 @@ add_task(async function test_get_started_button() {
     .callsFake(async function () {
       return true;
     });
-  sandbox
-    .stub(lazy.IPPFxaActivateAuthProvider, "enroll")
-    .callsFake(async function () {
-      return true;
-    });
+  let enrollSpy = sandbox.spy(IPPDummyAuthProvider, "enroll");
 
   await setupVpnPrefs({
     feature: true,
@@ -627,7 +672,7 @@ add_task(async function test_get_started_button() {
       );
 
       Assert.ok(
-        lazy.IPPFxaActivateAuthProvider.enroll.calledOnce,
+        enrollSpy.calledOnce,
         "enroll should be called once when Get started button is clicked"
       );
     }
@@ -647,9 +692,7 @@ add_task(
     let fxaStub = sandbox
       .stub(lazy.SpecialMessageActions, "fxaSignInFlow")
       .resolves(true);
-    let enrollStub = sandbox
-      .stub(lazy.IPPFxaActivateAuthProvider, "enroll")
-      .resolves(true);
+    let enrollSpy = sandbox.spy(IPPDummyAuthProvider, "enroll");
 
     await setupVpnPrefs({
       feature: true,
@@ -673,7 +716,7 @@ add_task(
         window.document.addEventListener("popupshown", popupSpy, true);
 
         let enrollPromise = TestUtils.waitForCondition(
-          () => enrollStub.calledOnce,
+          () => enrollSpy.calledOnce,
           "enroll should be called after sign-in succeeds"
         );
 
@@ -686,7 +729,7 @@ add_task(
           "fxaSignInFlow should still be called when widget is not visible"
         );
         Assert.ok(
-          enrollStub.calledOnce,
+          enrollSpy.calledOnce,
           "enroll should still complete when widget is not visible"
         );
 
@@ -721,7 +764,6 @@ add_task(async function test_VPN_get_started_entrypoint() {
   let fxaStub = sandbox
     .stub(lazy.SpecialMessageActions, "fxaSignInFlow")
     .resolves(true);
-  sandbox.stub(lazy.IPPFxaActivateAuthProvider, "enroll").resolves(true);
 
   await setupVpnPrefs({
     feature: true,
@@ -767,6 +809,7 @@ add_task(async function test_not_opted_in_section_hidden_when_opted_in() {
   await setupVpnPrefs({
     feature: true,
     entitlementCache: '{"some":"data"}',
+    siteInclusions: false,
   });
 
   await BrowserTestUtils.withNewTab(
@@ -979,7 +1022,7 @@ add_task(async function test_bandwidth_usage_sub_gb_precision_in_preferences() {
       );
       Assert.equal(
         bandwidthEl.description.getAttribute("data-l10n-id"),
-        "ip-protection-bandwidth-left-mb",
+        "ip-protection-bandwidth-left-mb-1",
         "Should use the MB l10n string when remaining is less than 1 GB"
       );
     }
@@ -1060,3 +1103,56 @@ add_task(
     );
   }
 );
+
+// Test the site exclusions section shows when site inclusions is false
+add_task(async function test_site_rules_hidden_without_inclusions_feature() {
+  await setupVpnPrefs({
+    feature: true,
+    siteExceptions: true,
+    siteInclusions: false,
+    entitlementCache: '{"some":"data"}',
+  });
+
+  await BrowserTestUtils.withNewTab(
+    { gBrowser, url: "about:preferences#privacy" },
+    async function (browser) {
+      let settingGroup = testSettingsGroupVisible(browser);
+
+      is_element_visible(
+        settingGroup?.querySelector("#ipProtectionExceptions"),
+        "Site exceptions group is shown"
+      );
+      is_element_hidden(
+        settingGroup?.querySelector("#ipProtectionSiteRules"),
+        "Site rules button is hidden"
+      );
+    }
+  );
+
+  await SpecialPowers.popPrefEnv();
+});
+
+// Test the site rules section stays hidden for users who have not opted in,
+// even with the site inclusions feature on.
+add_task(async function test_site_rules_hidden_when_not_opted_in() {
+  await setupVpnPrefs({
+    feature: true,
+    siteExceptions: true,
+    siteInclusions: true,
+    entitlementCache: "",
+  });
+
+  await BrowserTestUtils.withNewTab(
+    { gBrowser, url: "about:preferences#privacy" },
+    async function (browser) {
+      let settingGroup = testSettingsGroupVisible(browser);
+
+      is_element_hidden(
+        settingGroup?.querySelector("#ipProtectionSiteRules"),
+        "Site rules button is hidden when not opted in"
+      );
+    }
+  );
+
+  await SpecialPowers.popPrefEnv();
+});

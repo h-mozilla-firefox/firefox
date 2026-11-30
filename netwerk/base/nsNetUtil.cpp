@@ -3,11 +3,13 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 // HttpLog.h should generally be included first
-#include "DecoderDoctorDiagnostics.h"
-#include "HttpLog.h"
-
 #include "nsNetUtil.h"
 
+#include "../mime/nsMIMEHeaderParamImpl.h"
+#include "DecoderDoctorDiagnostics.h"
+#include "DefaultURI.h"
+#include "HttpLog.h"
+#include "mozIThirdPartyUtil.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/Components.h"
@@ -17,109 +19,108 @@
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/Monitor.h"
 #include "mozilla/StaticPrefs_browser.h"
-#include "mozilla/StaticPrefs_extensions.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StaticPrefs_privacy.h"
 #include "mozilla/StaticPrefs_urlclassifier.h"
 #include "mozilla/StoragePrincipalHelper.h"
 #include "mozilla/TaskQueue.h"
+#include "mozilla/dom/BlobURLProtocolHandler.h"
+#include "mozilla/dom/BrowsingContext.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/PolicyContainer.h"
+#include "mozilla/dom/nsCSPUtils.h"
+#include "mozilla/dom/nsHTTPSOnlyUtils.h"
+#include "mozilla/dom/nsMixedContentBlocker.h"
+#include "mozilla/net/HttpBaseChannel.h"
+#include "mozilla/net/RedirectChannelRegistrar.h"
 #include "nsAboutProtocolUtils.h"
 #include "nsBufferedStreams.h"
 #include "nsCategoryCache.h"
+#include "nsChromeProtocolHandler.h"
 #include "nsComponentManagerUtils.h"
 #include "nsContentUtils.h"
+#include "nsDataHandler.h"
 #include "nsEscape.h"
 #include "nsFileStreams.h"
 #include "nsHashKeys.h"
 #include "nsHttp.h"
-#include "nsMimeTypes.h"
+#include "nsHttpChannel.h"
+#include "nsHttpHandler.h"
 #include "nsIAuthPrompt.h"
 #include "nsIAuthPrompt2.h"
 #include "nsIAuthPromptAdapterFactory.h"
 #include "nsIBufferedStreams.h"
-#include "nsBufferedStreams.h"
+#include "nsICertOverrideService.h"
+#include "nsICertStorage.h"
 #include "nsIChannelEventSink.h"
 #include "nsIClassifiedChannel.h"
+#include "nsIConsoleReportCollector.h"
 #include "nsIContentSniffer.h"
-#include "mozilla/dom/Document.h"
 #include "nsIDownloader.h"
+#include "nsIEnterprisePolicies.h"
 #include "nsIFileProtocolHandler.h"
 #include "nsIFileStreams.h"
 #include "nsIFileURL.h"
 #include "nsIIDNService.h"
+#include "nsIIncrementalStreamLoader.h"
 #include "nsIInputStreamChannel.h"
 #include "nsIInputStreamPump.h"
 #include "nsIInterfaceRequestorUtils.h"
 #include "nsILoadContext.h"
 #include "nsIMIMEHeaderParam.h"
+#include "nsINestedURI.h"
 #include "nsINode.h"
 #include "nsIObjectLoadingContent.h"
-#include "nsPersistentProperties.h"
 #include "nsIPrivateBrowsingChannel.h"
 #include "nsIPropertyBag2.h"
 #include "nsIProtocolProxyService.h"
-#include "mozilla/net/RedirectChannelRegistrar.h"
-#include "nsRequestObserverProxy.h"
+#include "nsIRedirectHistoryEntry.h"
+#include "nsIScriptError.h"
 #include "nsISensitiveInfoHiddenURI.h"
 #include "nsISimpleStreamListener.h"
+#include "nsISiteSecurityService.h"
 #include "nsISocketProvider.h"
 #include "nsIStandardURL.h"
 #include "nsIStreamLoader.h"
-#include "nsIIncrementalStreamLoader.h"
-#include "nsStringStream.h"
-#include "nsSyncStreamListener.h"
 #include "nsITextToSubURI.h"
 #include "nsIURIWithSpecialOrigin.h"
 #include "nsIViewSourceChannel.h"
 #include "nsInterfaceRequestorAgg.h"
-#include "nsINestedURI.h"
-#include "mozilla/dom/nsCSPUtils.h"
-#include "mozilla/dom/nsHTTPSOnlyUtils.h"
-#include "mozilla/dom/nsMixedContentBlocker.h"
-#include "mozilla/dom/BlobURLProtocolHandler.h"
-#include "mozilla/net/HttpBaseChannel.h"
-#include "nsHttpChannel.h"
-#include "nsIScriptError.h"
-#include "nsISiteSecurityService.h"
-#include "nsHttpHandler.h"
-#include "nsNSSComponent.h"
-#include "nsIRedirectHistoryEntry.h"
-#include "nsICertStorage.h"
-#include "nsICertOverrideService.h"
-#include "nsQueryObject.h"
-#include "mozIThirdPartyUtil.h"
-#include "../mime/nsMIMEHeaderParamImpl.h"
-#include "nsStandardURL.h"
-#include "DefaultURI.h"
-#include "nsChromeProtocolHandler.h"
-#include "nsJSProtocolHandler.h"
-#include "nsDataHandler.h"
-#include "mozilla/dom/BlobURLProtocolHandler.h"
-#include "nsStreamUtils.h"
-#include "nsSocketTransportService2.h"
-#include "nsViewSourceHandler.h"
 #include "nsJARURI.h"
+#include "nsJSProtocolHandler.h"
+#include "nsMimeTypes.h"
+#include "nsNSSComponent.h"
+#include "nsPersistentProperties.h"
+#include "nsQueryObject.h"
+#include "nsRequestObserverProxy.h"
+#include "nsSocketTransportService2.h"
+#include "nsStandardURL.h"
+#include "nsStreamUtils.h"
+#include "nsStringStream.h"
+#include "nsSyncStreamListener.h"
+#include "nsViewSourceHandler.h"
 #ifndef XP_IOS
 #  include "nsIconURI.h"
 #endif
-#include "nsAboutProtocolHandler.h"
-#include "nsResProtocolHandler.h"
+#include "DecoderTraits.h"
+#include "MediaContainerType.h"
+#include "imgLoader.h"
+#include "mozilla/dom/MediaList.h"
 #include "mozilla/net/CookieJarSettings.h"
-#include "mozilla/net/MozSrcProtocolHandler.h"
 #include "mozilla/net/ExtensionProtocolHandler.h"
 #include "mozilla/net/MozNewTabWallpaperProtocolHandler.h"
+#include "mozilla/net/MozSrcProtocolHandler.h"
 #include "mozilla/net/PageThumbProtocolHandler.h"
 #include "mozilla/net/SFV.h"
 #include "mozilla/net/SFVService.h"
+#include "nsAboutProtocolHandler.h"
+#include "nsCRT.h"
 #include "nsICookieService.h"
 #include "nsIXPConnect.h"
 #include "nsParserConstants.h"
-#include "nsCRT.h"
+#include "nsResProtocolHandler.h"
 #include "nsServiceManagerUtils.h"
-#include "mozilla/dom/MediaList.h"
-#include "MediaContainerType.h"
-#include "DecoderTraits.h"
-#include "imgLoader.h"
 
 #if defined(MOZ_THUNDERBIRD) || defined(MOZ_SUITE)
 #  include "nsNewMailnewsURI.h"
@@ -286,6 +287,13 @@ nsresult NS_NewChannelInternal(
   // loadinfo attached.
   NS_ENSURE_ARG_POINTER(outChannel);
 
+  if (aLoadInfo &&
+      aLoadInfo->InternalContentPolicyType() ==
+          nsIContentPolicy::TYPE_INTERNAL_FORCE_ALLOWED_DTD &&
+      !mozilla::StaticPrefs::dom_fetch_allow_force_allowed_dtd()) {
+    return NS_ERROR_CONTENT_BLOCKED;
+  }
+
   nsCOMPtr<nsIIOService> grip;
   nsresult rv = net_EnsureIOService(&aIoService, grip);
   NS_ENSURE_SUCCESS(rv, rv);
@@ -420,21 +428,22 @@ nsresult NS_NewChannel(nsIChannel** outChannel, nsIURI* aUri,
                        nsIInterfaceRequestor* aCallbacks /* = nullptr */,
                        nsLoadFlags aLoadFlags /* = nsIRequest::LOAD_NORMAL */,
                        nsIIOService* aIoService /* = nullptr */,
-                       uint32_t aSandboxFlags /* = 0 */) {
+                       uint32_t aSandboxFlags /* = 0 */,
+                       uint64_t aAssociatedBrowsingContextID /* = 0 */) {
   AssertLoadingPrincipalAndClientInfoMatch(
       aLoadingPrincipal, aLoadingClientInfo, aContentPolicyType);
 
   Maybe<ClientInfo> loadingClientInfo;
   loadingClientInfo.emplace(aLoadingClientInfo);
 
-  return NS_NewChannelInternal(outChannel, aUri,
-                               nullptr,  // aLoadingNode,
-                               aLoadingPrincipal,
-                               nullptr,  // aTriggeringPrincipal
-                               loadingClientInfo, aController, aSecurityFlags,
-                               aContentPolicyType, aCookieJarSettings,
-                               aPerformanceStorage, aLoadGroup, aCallbacks,
-                               aLoadFlags, aIoService, aSandboxFlags);
+  return NS_NewChannelInternal(
+      outChannel, aUri,
+      nullptr,  // aLoadingNode,
+      aLoadingPrincipal,
+      nullptr,  // aTriggeringPrincipal
+      loadingClientInfo, aController, aSecurityFlags, aContentPolicyType,
+      aCookieJarSettings, aPerformanceStorage, aLoadGroup, aCallbacks,
+      aLoadFlags, aIoService, aSandboxFlags, aAssociatedBrowsingContextID);
 }
 
 nsresult NS_NewChannelInternal(
@@ -448,9 +457,14 @@ nsresult NS_NewChannelInternal(
     nsILoadGroup* aLoadGroup /* = nullptr */,
     nsIInterfaceRequestor* aCallbacks /* = nullptr */,
     nsLoadFlags aLoadFlags /* = nsIRequest::LOAD_NORMAL */,
-    nsIIOService* aIoService /* = nullptr */,
-    uint32_t aSandboxFlags /* = 0 */) {
+    nsIIOService* aIoService /* = nullptr */, uint32_t aSandboxFlags /* = 0 */,
+    uint64_t aAssociatedBrowsingContextID /* = 0 */) {
   NS_ENSURE_ARG_POINTER(outChannel);
+
+  if (aContentPolicyType == nsIContentPolicy::TYPE_INTERNAL_FORCE_ALLOWED_DTD &&
+      !mozilla::StaticPrefs::dom_fetch_allow_force_allowed_dtd()) {
+    return NS_ERROR_CONTENT_BLOCKED;
+  }
 
   nsCOMPtr<nsIIOService> grip;
   nsresult rv = net_EnsureIOService(&aIoService, grip);
@@ -460,7 +474,7 @@ nsresult NS_NewChannelInternal(
   rv = aIoService->NewChannelFromURIWithClientAndController(
       aUri, aLoadingNode, aLoadingPrincipal, aTriggeringPrincipal,
       aLoadingClientInfo, aController, aSecurityFlags, aContentPolicyType,
-      aSandboxFlags, getter_AddRefs(channel));
+      aSandboxFlags, aAssociatedBrowsingContextID, getter_AddRefs(channel));
   if (NS_FAILED(rv)) {
     return rv;
   }
@@ -528,26 +542,11 @@ NS_NewChannelWithTriggeringPrincipal(
   NS_ASSERTION(aTriggeringPrincipal,
                "Can not create channel without a triggering Principal!");
 
-  nsCOMPtr<nsICookieJarSettings> cookieJarSettings;
-
-  // Special treatment for resources injected by add-ons if not document,
-  // iframe, workers.
-  if (!nsContentUtils::IsNonSubresourceInternalPolicyType(aContentPolicyType) &&
-      aTriggeringPrincipal &&
-      StaticPrefs::privacy_antitracking_isolateContentScriptResources() &&
-      nsContentUtils::IsExpandedPrincipal(aTriggeringPrincipal)) {
-    bool shouldResistFingerprinting =
-        nsContentUtils::ShouldResistFingerprinting_dangerous(
-            aLoadingNode->NodePrincipal(),
-            "CookieJarSettings can't exist yet, we're creating it",
-            RFPTarget::IsAlwaysEnabledForPrecompute);
-    cookieJarSettings = CookieJarSettings::Create(
-        nsICookieService::BEHAVIOR_REJECT,
-        StoragePrincipalHelper::PartitionKeyForExpandedPrincipal(
-            aTriggeringPrincipal),
-        OriginAttributes::IsFirstPartyEnabled(), false,
-        shouldResistFingerprinting);
-  } else {
+  nsCOMPtr<nsICookieJarSettings> cookieJarSettings =
+      StoragePrincipalHelper::MaybeCreateCookieJarSettingsForContentScript(
+          aTriggeringPrincipal, aLoadingNode->NodePrincipal(),
+          aContentPolicyType);
+  if (!cookieJarSettings) {
     // Let's inherit the cookie behavior and permission from the parent
     // document.
     cookieJarSettings = aLoadingNode->OwnerDoc()->CookieJarSettings();
@@ -1263,7 +1262,7 @@ nsresult NS_ParseRequestContentType(const nsACString& rawContentType,
   bool hadCharset;
   rv = util->ParseRequestContentType(rawContentType, charset, &hadCharset,
                                      contentType);
-  if (NS_SUCCEEDED(rv) && hadCharset) contentCharset = charset;
+  if (NS_SUCCEEDED(rv) && hadCharset) contentCharset = std::move(charset);
   return rv;
 }
 
@@ -1278,7 +1277,7 @@ nsresult NS_ParseResponseContentType(const nsACString& rawContentType,
   bool hadCharset;
   rv = util->ParseResponseContentType(rawContentType, charset, &hadCharset,
                                       contentType);
-  if (NS_SUCCEEDED(rv) && hadCharset) contentCharset = charset;
+  if (NS_SUCCEEDED(rv) && hadCharset) contentCharset = std::move(charset);
   return rv;
 }
 
@@ -1847,10 +1846,9 @@ class TlsAutoIncrement {
 nsresult NS_NewURI(nsIURI** aURI, const nsACString& aSpec,
                    const char* aCharset /* = nullptr */,
                    nsIURI* aBaseURI /* = nullptr */) {
-  // we don't expect any other processes than: socket, content or parent
+  // we don't expect any other processes than: content or parent
   // to be able to create a URL
-  MOZ_ASSERT(XRE_IsSocketProcess() || XRE_IsContentProcess() ||
-             XRE_IsParentProcess());
+  MOZ_ASSERT(XRE_IsContentProcess() || XRE_IsParentProcess());
   TlsAutoIncrement<decltype(gTlsURLRecursionCount)> inc(gTlsURLRecursionCount);
   if (inc.value() >= MAX_RECURSION_COUNT) {
     return NS_ERROR_MALFORMED_URI;
@@ -2138,6 +2136,31 @@ nsresult NS_GetSanitizedURIStringFromURI(nsIURI* aUri,
   return rv;
 }
 
+void NS_GetSanitizedSpecFromSpec(const nsACString& aSpec,
+                                 nsACString& aSanitizedSpec) {
+  aSanitizedSpec.Assign(aSpec);
+
+  // A password only ever reaches nsIURI through a userinfo component, and every
+  // nsIURI implementation that can report a non-empty password parses that
+  // component out of a literal '@' in the spec. Parsing a URI is far more
+  // expensive than scanning for that byte, so reject the common case first.
+  if (!aSpec.Contains('@')) {
+    return;
+  }
+
+  nsCOMPtr<nsIURI> uri;
+  nsAutoCString password;
+  if (NS_FAILED(NS_NewURI(getter_AddRefs(uri), aSpec)) ||
+      NS_FAILED(uri->GetPassword(password)) || password.IsEmpty()) {
+    return;
+  }
+
+  // The spec is known to carry a password, so never fall back to it.
+  if (NS_FAILED(NS_GetSanitizedURIStringFromURI(uri, aSanitizedSpec))) {
+    aSanitizedSpec.Truncate();
+  }
+}
+
 nsresult NS_LoadPersistentPropertiesFromURISpec(
     nsIPersistentProperties** outResult, const nsACString& aSpec) {
   nsCOMPtr<nsIURI> uri;
@@ -2247,8 +2270,7 @@ bool NS_HasBeenCrossOrigin(nsIChannel* aChannel, bool aReport) {
     return true;
   }
 
-  if (!StaticPrefs::extensions_web_accessible_workers_deprecated_behavior() &&
-      uri->SchemeIs("moz-extension")) {
+  if (uri->SchemeIs("moz-extension")) {
     nsContentPolicyType internalContentType =
         loadInfo->InternalContentPolicyType();
 
@@ -2624,14 +2646,15 @@ bool NS_ShouldRemoveAuthHeaderOnRedirect(nsIChannel* aOldChannel,
   return NS_FAILED(rv);
 }
 
-nsresult NS_LinkRedirectChannels(uint64_t channelId,
+nsresult NS_LinkRedirectChannels(uint64_t channelId, uint64_t aContentParentId,
                                  nsIParentChannel* parentChannel,
                                  nsIChannel** _result) {
   nsCOMPtr<nsIRedirectChannelRegistrar> registrar =
       RedirectChannelRegistrar::GetOrCreate();
   MOZ_ASSERT(registrar);
 
-  return registrar->LinkChannels(channelId, parentChannel, _result);
+  return registrar->LinkChannels(channelId, aContentParentId, parentChannel,
+                                 _result);
 }
 
 nsILoadInfo::CrossOriginEmbedderPolicy
@@ -2744,11 +2767,6 @@ nsresult NS_GetFilenameFromDisposition(nsAString& aFilename,
 }
 
 void net_EnsurePSMInit() {
-  if (XRE_IsSocketProcess()) {
-    EnsureNSSInitializedChromeOrContent();
-    return;
-  }
-
   MOZ_ASSERT(XRE_IsParentProcess());
   MOZ_ASSERT(NS_IsMainThread());
 
@@ -2935,9 +2953,80 @@ bool handleResultFunc(bool aAllowSTS, bool aIsStsHost) {
   }
   return false;
 };
+
+void NS_LogSecureUpgradeToConsole(nsIURI* aURI, nsILoadInfo* aLoadInfo,
+                                  nsIConsoleReportCollector* aReportCollector,
+                                  const nsACString& aMechanism) {
+  MOZ_ASSERT(aLoadInfo);
+  MOZ_ASSERT(aReportCollector);
+  if (!aLoadInfo || !aReportCollector) {
+    return;
+  }
+
+  // A WebSocket handshake runs on an http(s) channel; report the ws(s) URL
+  // the page opened.
+  nsCOMPtr<nsIURI> reportURI = aURI;
+  if (aLoadInfo->GetExternalContentPolicyType() ==
+      ExtContentPolicy::TYPE_WEBSOCKET) {
+    (void)NS_MutateURI(aURI).SetScheme("ws"_ns).Finalize(reportURI);
+  }
+
+  nsAutoCString scheme;
+  reportURI->GetScheme(scheme);
+  scheme.AppendLiteral("s");
+  nsAutoCString spec;
+  reportURI->GetSpec(spec);
+
+  aReportCollector->AddConsoleReport(
+      nsIScriptError::warningFlag, aMechanism,
+      PropertiesFile::SECURITY_PROPERTIES, spec, 0, 1,
+      "SecureUpgradeRequest"_ns,
+      {NS_ConvertUTF8toUTF16(aMechanism), NS_ConvertUTF8toUTF16(spec),
+       NS_ConvertUTF8toUTF16(scheme)});
+}
+
+// Whether |aURI| can be upgraded to https at all, regardless of the reason.
+static bool MayBeSecureUpgraded(nsIURI* aURI, nsILoadInfo* aLoadInfo,
+                                bool aRecordTelemetry) {
+  if (aURI->SchemeIs("https")) {
+    // If request is https, then there is nothing to do here.
+    if (aRecordTelemetry) {
+      aLoadInfo->SetHttpsUpgradeTelemetry(nsILoadInfo::ALREADY_HTTPS);
+    }
+    return false;
+  }
+  // If the target is already considered potentially trustworthy (loopback, a
+  // host on `dom.securecontext.allowlist`, or a .onion address), then it is
+  // not served over https and we shouldn't upgrade it.
+  if (nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(aURI)) {
+    return false;
+  }
+  // If no loadInfo exist there is nothing to upgrade here.
+  if (!aLoadInfo) {
+    return false;
+  }
+  // The loadInfo indicates no HTTPS upgrade.
+  if (aLoadInfo->GetSkipHTTPSUpgrade()) {
+    if (aRecordTelemetry) {
+      aLoadInfo->SetHttpsUpgradeTelemetry(nsILoadInfo::SKIP_HTTPS_UPGRADE);
+    }
+    return false;
+  }
+  return true;
+}
+
+bool NS_WillUpgradeInsecureRequest(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
+  // These are the reasons checked first by ShouldSecureUpgradeNoHSTS.
+  return aURI->SchemeIs("http") &&
+         MayBeSecureUpgraded(aURI, aLoadInfo, /* aRecordTelemetry */ false) &&
+         (aLoadInfo->GetUpgradeInsecureRequests() ||
+          aLoadInfo->GetBrowserUpgradeInsecureRequests());
+}
+
 // That function is a helper function of NS_ShouldSecureUpgrade to check if
-// CSP upgrade-insecure-requests, Mixed content auto upgrading or HTTPs-Only/-
-// First should upgrade the given request.
+// CSP upgrade-insecure-requests, Mixed content auto upgrading, HTTPs-Only/-
+// First, or an enterprise HttpsOnly site policy should upgrade the given
+// request.
 static bool ShouldSecureUpgradeNoHSTS(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
   // 2. CSP upgrade-insecure-requests
   if (aLoadInfo->GetUpgradeInsecureRequests()) {
@@ -2948,7 +3037,8 @@ static bool ShouldSecureUpgradeNoHSTS(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
     scheme.AppendLiteral("s");
     NS_ConvertUTF8toUTF16 reportSpec(aURI->GetSpecOrDefault());
     NS_ConvertUTF8toUTF16 reportScheme(scheme);
-    AutoTArray<nsString, 2> params = {reportSpec, reportScheme};
+    AutoTArray<nsString, 2> params = {std::move(reportSpec),
+                                      std::move(reportScheme)};
     uint64_t innerWindowId = aLoadInfo->GetInnerWindowID();
     CSP_LogLocalizedStr("upgradeInsecureRequest", params,
                         ""_ns,   // aSourceFile
@@ -2970,7 +3060,8 @@ static bool ShouldSecureUpgradeNoHSTS(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
     scheme.AppendLiteral("s");
     NS_ConvertUTF8toUTF16 reportSpec(aURI->GetSpecOrDefault());
     NS_ConvertUTF8toUTF16 reportScheme(scheme);
-    AutoTArray<nsString, 2> params = {reportSpec, reportScheme};
+    AutoTArray<nsString, 2> params = {std::move(reportSpec),
+                                      std::move(reportScheme)};
 
     nsAutoString localizedMsg;
     nsContentUtils::FormatLocalizedString(PropertiesFile::SECURITY_PROPERTIES,
@@ -3009,6 +3100,48 @@ static bool ShouldSecureUpgradeNoHSTS(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
     }
     return true;
   }
+
+  // 5. Enterprise policy HttpsOnly site policy.
+  // Use the top-level document URI so that subresources inherit the same
+  // HTTPS policy as their containing page rather than being checked
+  // independently.
+  const bool isHttpsOnlyByPolicy = [&]() {
+    nsCOMPtr<nsIEnterprisePolicies> policyService =
+        do_GetService("@mozilla.org/enterprisepolicies;1");
+    if (!policyService) {
+      return false;
+    }
+
+    int16_t status;
+    if (NS_FAILED(policyService->GetStatus(&status)) ||
+        status != nsIEnterprisePolicies::ACTIVE) {
+      return false;
+    }
+
+    nsCOMPtr<nsIURI> policyCheckURI;
+    nsCOMPtr<nsIPrincipal> topLevelPrincipal =
+        aLoadInfo->GetTopLevelPrincipal();
+
+    if (topLevelPrincipal) {
+      nsAutoCString siteOrigin;
+      if (NS_FAILED(topLevelPrincipal->GetSiteOriginNoSuffix(siteOrigin)) ||
+          NS_FAILED(NS_NewURI(getter_AddRefs(policyCheckURI), siteOrigin))) {
+        return false;
+      }
+    } else {
+      policyCheckURI = aURI;
+    }
+
+    bool isHttpAllowed = true;
+    return NS_SUCCEEDED(policyService->IsAllowedForURI(
+               "http"_ns, policyCheckURI, &isHttpAllowed)) &&
+           !isHttpAllowed;
+  }();
+
+  if (isHttpsOnlyByPolicy) {
+    return true;
+  }
+
   return false;
 }
 
@@ -3017,11 +3150,14 @@ static bool ShouldSecureUpgradeNoHSTS(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
 // 2. CSP upgrade-insecure-requests
 // 3. Mixed content auto upgrading
 // 4. Https-Only / first
-// (5. Https RR - will be checked in nsHttpChannel)
+// 5. Enterprise policy HttpsOnly
+// (6. Https RR - will be checked in nsHttpChannel)
 nsresult NS_ShouldSecureUpgrade(
-    nsIURI* aURI, nsILoadInfo* aLoadInfo, nsIPrincipal* aChannelResultPrincipal,
-    bool aAllowSTS, const OriginAttributes& aOriginAttributes,
-    bool& aShouldUpgrade, std::function<void(bool, nsresult)>&& aResultCallback,
+    nsIURI* aURI, nsILoadInfo* aLoadInfo,
+    nsIConsoleReportCollector* aReportCollector,
+    nsIPrincipal* aChannelResultPrincipal, bool aAllowSTS,
+    const OriginAttributes& aOriginAttributes, bool& aShouldUpgrade,
+    std::function<void(bool, nsresult)>&& aResultCallback,
     bool& aWillCallback) {
   MOZ_ASSERT(XRE_IsParentProcess());
   if (!XRE_IsParentProcess()) {
@@ -3035,30 +3171,7 @@ nsresult NS_ShouldSecureUpgrade(
   // data (it is read-only).
   // if the connection is not using SSL and either the exact host matches or
   // a superdomain wants to force HTTPS, do it.
-  bool isHttps = aURI->SchemeIs("https");
-
-  // If request is https, then there is nothing to do here.
-  if (isHttps) {
-    aLoadInfo->SetHttpsUpgradeTelemetry(nsILoadInfo::ALREADY_HTTPS);
-    aShouldUpgrade = false;
-    return NS_OK;
-  }
-  // If it is a mixed content trustworthy loopback, then we shouldn't upgrade
-  // it.
-  if (nsMixedContentBlocker::IsPotentiallyTrustworthyLoopbackURL(aURI)) {
-    aShouldUpgrade = false;
-    return NS_OK;
-  }
-  // If no loadInfo exist there is nothing to upgrade here.
-  if (!aLoadInfo) {
-    aShouldUpgrade = false;
-    return NS_OK;
-  }
-  // The loadInfo indicates no HTTPS upgrade.
-  bool skipHTTPSUpgrade = false;
-  (void)aLoadInfo->GetSkipHTTPSUpgrade(&skipHTTPSUpgrade);
-  if (skipHTTPSUpgrade) {
-    aLoadInfo->SetHttpsUpgradeTelemetry(nsILoadInfo::SKIP_HTTPS_UPGRADE);
+  if (!MayBeSecureUpgraded(aURI, aLoadInfo, /* aRecordTelemetry */ true)) {
     aShouldUpgrade = false;
     return NS_OK;
   }
@@ -3075,13 +3188,19 @@ nsresult NS_ShouldSecureUpgrade(
   static Atomic<bool, Relaxed> storageReady(false);
   if (!storageReady && gSocketTransportService && aResultCallback) {
     nsCOMPtr<nsILoadInfo> loadInfo = aLoadInfo;
+    nsCOMPtr<nsIConsoleReportCollector> reportCollector = aReportCollector;
     nsCOMPtr<nsIURI> uri = aURI;
     auto callbackWrapper = [resultCallback{std::move(aResultCallback)}, uri,
-                            loadInfo](bool aShouldUpgrade, nsresult aStatus) {
+                            loadInfo, reportCollector](bool aShouldUpgrade,
+                                                       nsresult aStatus) {
       MOZ_ASSERT(NS_IsMainThread());
 
       // 1. HSTS upgrade
       if (aShouldUpgrade || NS_FAILED(aStatus)) {
+        if (aShouldUpgrade && NS_SUCCEEDED(aStatus)) {
+          NS_LogSecureUpgradeToConsole(uri, loadInfo, reportCollector,
+                                       "HSTS"_ns);
+        }
         resultCallback(aShouldUpgrade, aStatus);
         return;
       }
@@ -3133,6 +3252,7 @@ nsresult NS_ShouldSecureUpgrade(
   // we can't pass the loadinfo to handleResultFunc since it's not threadsafe
   // hence we set the http telemetry information on the loadinfo here.
   if (aShouldUpgrade) {
+    NS_LogSecureUpgradeToConsole(aURI, aLoadInfo, aReportCollector, "HSTS"_ns);
     aLoadInfo->SetHttpsUpgradeTelemetry(nsILoadInfo::HSTS);
   }
   if (!aShouldUpgrade) {
@@ -3223,10 +3343,12 @@ nsresult NS_CompareLoadInfoAndLoadContext(nsIChannel* aChannel) {
        originAttrsLoadContext.mUserContextId,
        originAttrsLoadContext.mPrivateBrowsingId, aChannel));
 
-  MOZ_ASSERT(originAttrsLoadInfo.mUserContextId ==
-                 originAttrsLoadContext.mUserContextId,
+  MOZ_ASSERT(loadInfo->GetExternalContentPolicyType() ==
+                     ExtContentPolicy::TYPE_DOCUMENT ||
+                 originAttrsLoadInfo.mUserContextId ==
+                     originAttrsLoadContext.mUserContextId,
              "The value of mUserContextId in the loadContext and in the "
-             "loadInfo are not the same!");
+             "loadInfo are not the same for a non-document load!");
 
   MOZ_ASSERT(originAttrsLoadInfo.mPrivateBrowsingId ==
                  originAttrsLoadContext.mPrivateBrowsingId,
@@ -3394,6 +3516,11 @@ bool SchemeIsHttpOrHttps(nsIURI* aURI) {
   return aURI->SchemeIs("http") || aURI->SchemeIs("https");
 }
 
+bool SchemeIsHttpOrHttps(nsIPrincipal* aPrincipal) {
+  MOZ_ASSERT(aPrincipal);
+  return aPrincipal->SchemeIs("http") || aPrincipal->SchemeIs("https");
+}
+
 bool SchemeIsSpecial(const nsACString& aScheme) {
   // See https://url.spec.whatwg.org/#special-scheme
   return aScheme.EqualsIgnoreCase("ftp") || aScheme.EqualsIgnoreCase("file") ||
@@ -3527,7 +3654,7 @@ static bool Decode5987Format(nsAString& aEncoded) {
   rv = mimehdrpar->DecodeRFC5987Param(asciiValue, language, decoded);
   if (NS_FAILED(rv)) return false;
 
-  aEncoded = decoded;
+  aEncoded = std::move(decoded);
   return true;
 }
 
@@ -3726,7 +3853,7 @@ nsTArray<LinkHeader> ParseLinkHeader(const nsAString& aLinkData) {
             nsAutoString tmp;
             tmp = value;
             if (Decode5987Format(tmp)) {
-              titleStar = tmp;
+              titleStar = std::move(tmp);
               titleStar.CompressWhitespace();
             } else {
               // header value did not parse, throw it away
@@ -3764,9 +3891,9 @@ nsTArray<LinkHeader> ParseLinkHeader(const nsAString& aLinkData) {
   if (!header.mHref.IsEmpty() && !header.mRel.IsEmpty()) {
     if (!titleStar.IsEmpty()) {
       // prefer RFC 5987 variant over non-I18zed version
-      header.mTitle = titleStar;
+      header.mTitle = std::move(titleStar);
     }
-    linkHeaders.AppendElement(header);
+    linkHeaders.AppendElement(std::move(header));
   }
 
   return linkHeaders;
@@ -4077,17 +4204,11 @@ nsresult HasRootDomain(const nsACString& aInput, const nsACString& aHost,
     return NS_OK;
   }
 
-  // If aHost is not found, we know we do not have it as a root domain.
-  int32_t index = nsAutoCString(aInput).Find(aHost);
-  if (index == kNotFound) {
-    return NS_OK;
-  }
-
-  // Otherwise, we have aHost as our root domain iff the index of aHost is
-  // aHost.length subtracted from our length and (since we do not have an
-  // exact match) the character before the index is a dot or slash.
-  *aResult = index > 0 && (uint32_t)index == aInput.Length() - aHost.Length() &&
-             (aInput[index - 1] == '.' || aInput[index - 1] == '/');
+  // Otherwise, we have aHost as our root domain iff aInput ends in
+  // aHost, and the character before aHost is a dot
+  *aResult = !aHost.IsEmpty() && aInput.Length() > aHost.Length() &&
+             StringEndsWith(aInput, aHost) &&
+             aInput[aInput.Length() - aHost.Length() - 1] == '.';
   return NS_OK;
 }
 
@@ -4097,7 +4218,8 @@ void CheckForBrokenChromeURL(nsILoadInfo* aLoadInfo, nsIURI* aURI) {
   }
   nsAutoCString scheme;
   aURI->GetScheme(scheme);
-  if (!scheme.EqualsLiteral("chrome") && !scheme.EqualsLiteral("resource")) {
+  if (!scheme.EqualsLiteral("chrome") && !scheme.EqualsLiteral("resource") &&
+      !scheme.EqualsLiteral("moz-src")) {
     return;
   }
   nsAutoCString host;
@@ -4112,6 +4234,12 @@ void CheckForBrokenChromeURL(nsILoadInfo* aLoadInfo, nsIURI* aURI) {
   aURI->GetFilePath(filePath);
   // Fluent likes checking for files everywhere and expects failure.
   if (StringEndsWith(filePath, ".ftl"_ns)) {
+    return;
+  }
+
+  // l10n coverage data (localization/<locale>/coverage.json) is loaded
+  // speculatively and is absent for en-US and untranslated locales.
+  if (StringEndsWith(filePath, "/coverage.json"_ns)) {
     return;
   }
 
@@ -4134,6 +4262,9 @@ void CheckForBrokenChromeURL(nsILoadInfo* aLoadInfo, nsIURI* aURI) {
   // info-pages.css and aboutLicense.css are not - bug 1808987
   if (StringEndsWith(spec, "info-pages.css"_ns) ||
       StringEndsWith(spec, "aboutLicense.css"_ns) ||
+      // about:certificates is missing styles: bug 2055889
+      StringEndsWith(spec, "in-content/common.css"_ns) ||
+      StringEndsWith(spec, "text-and-typography.css"_ns) ||
       // Error page CSS is also missing: bug 1810039
       StringEndsWith(spec, "aboutNetError.css"_ns) ||
       StringEndsWith(spec, "aboutHttpsOnlyError.css"_ns) ||
@@ -4142,6 +4273,12 @@ void CheckForBrokenChromeURL(nsILoadInfo* aLoadInfo, nsIURI* aURI) {
       StringEndsWith(spec, "/popup.css"_ns) ||
       // Used by an extension installation test - bug 1809650
       StringBeginsWith(spec, "resource://android/assets/web_extensions/"_ns)) {
+    return;
+  }
+
+  // browser/ is not built for GeckoView, so toolkit code that references it
+  // can never resolve these here.
+  if (StringBeginsWith(spec, "moz-src:///browser/"_ns)) {
     return;
   }
 #endif
@@ -4155,13 +4292,6 @@ void CheckForBrokenChromeURL(nsILoadInfo* aLoadInfo, nsIURI* aURI) {
   // command line, which is then looked up in both app-specific and toolkit-wide
   // locations.
   if (spec.Find("backgroundtasks") != kNotFound) {
-    return;
-  }
-
-  // SessionStoreFunctions.sys.mjs may be missing at runtime in xpcshell tests:
-  // https://bugzilla.mozilla.org/show_bug.cgi?id=2018078#c3
-  if (spec.EqualsLiteral(
-          "resource:///modules/sessionstore/SessionStoreFunctions.sys.mjs")) {
     return;
   }
 
@@ -4212,6 +4342,31 @@ nsresult AddExtraHeaders(nsIHttpChannel* aHttpChannel,
     NS_ENSURE_SUCCESS(rv, rv);
   }
   return NS_OK;
+}
+
+nsILoadInfo::IPAddressSpace GetParentIPAddressSpace(nsILoadInfo* aLoadInfo) {
+  MOZ_ASSERT(aLoadInfo);
+
+  RefPtr<mozilla::dom::BrowsingContext> bc;
+  aLoadInfo->GetBrowsingContext(getter_AddRefs(bc));
+  if (bc) {
+    return bc->GetCurrentIPAddressSpace();
+  }
+
+  // Loads that are not tied to a browsing context (worker requests, and
+  // notification icon loads which have no requesting node) read the address
+  // space from the policy container propagated from the parent document.
+  nsCOMPtr<nsIPolicyContainer> policyContainer =
+      aLoadInfo->GetPolicyContainer();
+  if (policyContainer) {
+    nsILoadInfo::IPAddressSpace addressSpace =
+        PolicyContainer::Cast(policyContainer)->GetIPAddressSpace();
+    if (addressSpace != nsILoadInfo::Unknown) {
+      return addressSpace;
+    }
+  }
+
+  return aLoadInfo->GetParentIpAddressSpace();
 }
 
 bool IsLocalHostAccess(

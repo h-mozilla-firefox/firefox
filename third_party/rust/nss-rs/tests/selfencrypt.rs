@@ -10,13 +10,13 @@
 use nss_rs::{
     Error,
     constants::{TLS_AES_128_GCM_SHA256, TLS_VERSION_1_3},
-    init,
     selfencrypt::SelfEncrypt,
 };
+use test_fixture::fixture_init;
 
 #[test]
 fn se_create() {
-    init().unwrap();
+    fixture_init();
     SelfEncrypt::new(TLS_VERSION_1_3, TLS_AES_128_GCM_SHA256).expect("constructor works");
 }
 
@@ -24,7 +24,7 @@ const PLAINTEXT: &[u8] = b"PLAINTEXT";
 const AAD: &[u8] = b"AAD";
 
 fn sealed() -> (SelfEncrypt, Vec<u8>) {
-    init().unwrap();
+    fixture_init();
     let se = SelfEncrypt::new(TLS_VERSION_1_3, TLS_AES_128_GCM_SHA256).unwrap();
     let sealed = se.seal(AAD, PLAINTEXT).expect("sealing works");
     (se, sealed)
@@ -62,10 +62,11 @@ fn damage_version() {
     assert_eq!(res.unwrap_err(), Error::SelfEncrypt);
 }
 
-fn assert_bad_data<T>(res: Result<T, Error>) {
-    if let Err(Error::Nss { name, .. }) = res {
-        assert_eq!(name, "SEC_ERROR_BAD_DATA");
-    }
+fn assert_bad_data<T: std::fmt::Debug>(res: Result<T, Error>) {
+    let Err(Error::Nss { name, .. }) = res else {
+        panic!("expected SEC_ERROR_BAD_DATA, got {res:?}");
+    };
+    assert_eq!(name, "SEC_ERROR_BAD_DATA");
 }
 
 #[test]

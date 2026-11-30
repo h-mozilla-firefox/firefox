@@ -12,6 +12,8 @@
 #include "mozilla/dom/DOMException.h"
 #include "mozilla/dom/DOMExceptionBinding.h"
 #include "mozilla/dom/Exceptions.h"
+#include "mozilla/dom/QuotaExceededError.h"
+#include "mozilla/dom/QuotaExceededErrorBinding.h"
 #include "mozilla/dom/StructuredCloneTags.h"
 #include "mozilla/dom/ToJSValue.h"
 #include "nsReadableUtils.h"
@@ -75,9 +77,16 @@ void ClonedErrorHolder::Init(JSContext* aCx, JS::Handle<JSObject*> aError,
 
     stack = JS::ExceptionStackOrNull(aError);
   } else {
+    RefPtr<QuotaExceededError> quotaExn;
     RefPtr<DOMException> domExn;
     RefPtr<Exception> exn;
-    if (NS_SUCCEEDED(UNWRAP_OBJECT(DOMException, aError, domExn))) {
+    if (NS_SUCCEEDED(UNWRAP_OBJECT(QuotaExceededError, aError, quotaExn))) {
+      mType = Type::QuotaExceededError;
+      mCode = quotaExn->Code();
+      mQuota = quotaExn->GetQuota();
+      mRequested = quotaExn->GetRequested();
+      exn = std::move(quotaExn);
+    } else if (NS_SUCCEEDED(UNWRAP_OBJECT(DOMException, aError, domExn))) {
       mType = Type::DOMException;
       mCode = domExn->Code();
       exn = std::move(domExn);
@@ -173,12 +182,7 @@ static bool ReadStringPair(JSStructuredCloneReader* aReader,
 bool ClonedErrorHolder::WriteStructuredClone(JSContext* aCx,
                                              JSStructuredCloneWriter* aWriter,
                                              StructuredCloneHolder* aHolder) {
-  const auto& data = mStack.BufferData();
-  CheckedUint32 dataSize(data.Size());
-  if (!dataSize.isValid()) {
-    return false;
-  }
-
+  auto& data = mStack.BufferData();
   return JS_WriteUint32Pair(aWriter, SCTAG_DOM_CLONED_ERROR_OBJECT, 0) &&
          WriteStringPair(aWriter, mName, mMessage) &&
          WriteStringPair(aWriter, mFilename, mSourceLine) &&
@@ -187,7 +191,11 @@ bool ClonedErrorHolder::WriteStructuredClone(JSContext* aCx,
          JS_WriteUint32Pair(aWriter, mTokenOffset, mErrorNumber) &&
          JS_WriteUint32Pair(aWriter, uint32_t(mType), uint32_t(mExnType)) &&
          JS_WriteUint32Pair(aWriter, mCode, uint32_t(mResult)) &&
-         JS_WriteUint32Pair(aWriter, dataSize.value(),
+         JS_WriteUint32Pair(aWriter, !mQuota.IsNull(), !mRequested.IsNull()) &&
+         JS_WriteDouble(aWriter, mQuota.IsNull() ? 0.0 : mQuota.Value()) &&
+         JS_WriteDouble(aWriter,
+                        mRequested.IsNull() ? 0.0 : mRequested.Value()) &&
+         JS_WriteUint32Pair(aWriter, data.Size(),
                             JS_STRUCTURED_CLONE_VERSION) &&
          data.ForEachDataChunk([&](const char* aData, size_t aSize) {
            return JS_WriteBytes(aWriter, aData, aSize);
@@ -196,6 +204,8 @@ bool ClonedErrorHolder::WriteStructuredClone(JSContext* aCx,
 
 bool ClonedErrorHolder::Init(JSContext* aCx, JSStructuredCloneReader* aReader) {
   uint32_t type, exnType, result, code;
+  uint32_t hasQuota, hasRequested;
+  double quota, requested;
   if (!(ReadStringPair(aReader, mName, mMessage) &&
         ReadStringPair(aReader, mFilename, mSourceLine) &&
         JS_ReadUint32Pair(aReader, &mLineNumber,
@@ -203,6 +213,8 @@ bool ClonedErrorHolder::Init(JSContext* aCx, JSStructuredCloneReader* aReader) {
         JS_ReadUint32Pair(aReader, &mTokenOffset, &mErrorNumber) &&
         JS_ReadUint32Pair(aReader, &type, &exnType) &&
         JS_ReadUint32Pair(aReader, &code, &result) &&
+        JS_ReadUint32Pair(aReader, &hasQuota, &hasRequested) &&
+        JS_ReadDouble(aReader, &quota) && JS_ReadDouble(aReader, &requested) &&
         mStack.ReadStructuredCloneInternal(aCx, aReader))) {
     return false;
   }
@@ -216,6 +228,12 @@ bool ClonedErrorHolder::Init(JSContext* aCx, JSStructuredCloneReader* aReader) {
   mExnType = JSExnType(exnType);
   mResult = nsresult(result);
   mCode = code;
+  if (hasQuota) {
+    mQuota.SetValue(quota);
+  }
+  if (hasRequested) {
+    mRequested.SetValue(requested);
+  }
 
   return true;
 }
@@ -342,6 +360,8 @@ bool ClonedErrorHolder::ToErrorValue(JSContext* aCx,
   RefPtr<Exception> exn;
   if (mType == Type::Exception) {
     exn = new Exception(mMessage, mResult, mName, frame, nullptr);
+  } else if (mType == Type::QuotaExceededError) {
+    exn = new QuotaExceededError(mResult, mMessage, mQuota, mRequested, frame);
   } else {
     MOZ_ASSERT(mType == Type::DOMException);
     exn = new DOMException(mResult, mMessage, mName, mCode, frame);
@@ -353,6 +373,8 @@ bool ClonedErrorHolder::ToErrorValue(JSContext* aCx,
 bool ClonedErrorHolder::Holder::ReadStructuredCloneInternal(
     JSContext* aCx, JSStructuredCloneReader* aReader) {
   uint32_t length;
+  // The written version is no longer used, but is still read to preserve the
+  // on-wire format of already-persisted data.
   uint32_t version;
   if (!JS_ReadUint32Pair(aReader, &length, &version)) {
     return false;
@@ -371,8 +393,8 @@ bool ClonedErrorHolder::Holder::ReadStructuredCloneInternal(
     length -= size;
   }
 
-  mBuffer = MakeUnique<JSAutoStructuredCloneBuffer>(
-      mStructuredCloneScope, &StructuredCloneHolder::sCallbacks, this);
-  mBuffer->adopt(std::move(data), version, &StructuredCloneHolder::sCallbacks);
+  mData.emplace(std::move(data));
+  mData->setCallbacks(&StructuredCloneHolder::sCallbacks, nullptr,
+                      OwnTransferablePolicy::OwnsTransferablesIfAny);
   return true;
 }

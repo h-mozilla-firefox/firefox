@@ -3,25 +3,24 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "ImageLogging.h"  // Must appear first
 #include "nsPNGDecoder.h"
 
 #include <algorithm>
 #include <cstdint>
 
 #include "EXIF.h"
+#include "ImageLogging.h"  // Must appear first
+#include "RasterImage.h"
+#include "SurfaceCache.h"
+#include "SurfacePipeFactory.h"
 #include "gfxColor.h"
 #include "gfxPlatform.h"
 #include "imgFrame.h"
+#include "mozilla/DebugOnly.h"
 #include "nsColor.h"
 #include "nsRect.h"
 #include "nspr.h"
 #include "png.h"
-
-#include "RasterImage.h"
-#include "SurfaceCache.h"
-#include "SurfacePipeFactory.h"
-#include "mozilla/DebugOnly.h"
 
 using namespace mozilla::gfx;
 
@@ -999,7 +998,7 @@ nsresult nsPNGDecoder::FinishInternal() {
 #ifdef PNG_APNG_SUPPORTED
 // got the header of a new frame that's coming
 void nsPNGDecoder::frame_info_callback(png_structp png_ptr,
-                                       png_uint_32 frame_num) {
+                                       png_uint_32 /*frame_num*/) {
   nsPNGDecoder* decoder =
       static_cast<nsPNGDecoder*>(png_get_progressive_ptr(png_ptr));
 
@@ -1056,7 +1055,7 @@ void nsPNGDecoder::frame_info_callback(png_structp png_ptr,
 }
 #endif
 
-void nsPNGDecoder::end_callback(png_structp png_ptr, png_infop info_ptr) {
+void nsPNGDecoder::end_callback(png_structp png_ptr, png_infop /*info_ptr*/) {
   /* libpng comments:
    *
    * this function is called when the whole image has been read,
@@ -1085,8 +1084,11 @@ void nsPNGDecoder::error_callback(png_structp png_ptr,
   nsPNGDecoder* decoder =
       static_cast<nsPNGDecoder*>(png_get_progressive_ptr(png_ptr));
 
+  // A bad CRC on a critical chunk is recoverable: other browsers keep the rows
+  // they decoded before the bad chunk instead of failing the whole image.
   if (strstr(error_msg, "invalid chunk type") ||
-      strstr(error_msg, "bad header (invalid type)")) {
+      strstr(error_msg, "bad header (invalid type)") ||
+      strstr(error_msg, "CRC error")) {
     decoder->mErrorIsRecoverable = true;
   } else {
     decoder->mErrorIsRecoverable = false;
@@ -1095,7 +1097,7 @@ void nsPNGDecoder::error_callback(png_structp png_ptr,
   png_longjmp(png_ptr, 1);
 }
 
-void nsPNGDecoder::warning_callback(png_structp png_ptr,
+void nsPNGDecoder::warning_callback(png_structp /*png_ptr*/,
                                     png_const_charp warning_msg) {
   MOZ_LOG(sPNGLog, LogLevel::Warning, ("libpng warning: %s\n", warning_msg));
 }

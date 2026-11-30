@@ -27,6 +27,8 @@ namespace mozilla {
 class ErrorResult;
 template <class T>
 class OwningNonNull;
+struct StyleTransformComponent;
+using StyleTransformValue = CopyableTArray<StyleTransformComponent>;
 
 namespace dom {
 
@@ -38,6 +40,10 @@ class CSSTransformValue final : public CSSStyleValue {
  public:
   CSSTransformValue(nsCOMPtr<nsISupports> aParent,
                     nsTArray<RefPtr<CSSTransformComponent>> aValues);
+
+  static RefPtr<CSSTransformValue> Create(
+      nsCOMPtr<nsISupports> aParent,
+      const StyleTransformValue& aTransformValue);
 
   NS_DECL_ISUPPORTS_INHERITED
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(CSSTransformValue, CSSStyleValue)
@@ -56,8 +62,10 @@ class CSSTransformValue final : public CSSStyleValue {
   // https://drafts.css-houdini.org/css-typed-om-1/#dom-csstransformvalue-length
   uint32_t Length() const;
 
+  // https://drafts.css-houdini.org/css-typed-om-1/#dom-csstransformvalue-is2d
   bool Is2D() const;
 
+  // https://drafts.css-houdini.org/css-typed-om-1/#dom-csstransformvalue-tomatrix
   already_AddRefed<DOMMatrix> ToMatrix(ErrorResult& aRv);
 
   CSSTransformComponent* IndexedGetter(uint32_t aIndex, bool& aFound);

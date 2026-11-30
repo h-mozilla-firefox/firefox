@@ -14,6 +14,7 @@
 #include "mozilla/Casting.h"
 #include "mozilla/Logging.h"
 #include "mozilla/Services.h"
+#include "mozilla/dom/Promise.h"
 #include "mozpkix/Time.h"
 #include "mozpkix/pkixnss.h"
 #include "mozpkix/pkixtypes.h"
@@ -23,6 +24,7 @@
 #include "nsComponentManagerUtils.h"
 #include "nsICertificateDialogs.h"
 #include "nsIFile.h"
+#include "nsIInterfaceRequestorUtils.h"
 #include "nsIMutableArray.h"
 #include "nsIObserverService.h"
 #include "nsIPrompt.h"
@@ -30,7 +32,6 @@
 #include "nsNSSCertTrust.h"
 #include "nsNSSCertificate.h"
 #include "nsNSSComponent.h"
-#include "nsNSSHelper.h"
 #include "nsPKCS12Blob.h"
 #include "nsPromiseFlatString.h"
 #include "nsProxyRelease.h"
@@ -52,6 +53,8 @@
 
 using namespace mozilla;
 using namespace mozilla::psm;
+
+using mozilla::dom::Promise;
 
 extern LazyLogModule gPIPNSSLog;
 
@@ -81,8 +84,54 @@ nsNSSCertificateDB::FindCertByDBKey(const nsACString& aDBKey,
   if (!cert) {
     return NS_OK;
   }
-  nsCOMPtr<nsIX509Cert> nssCert = new nsNSSCertificate(cert.get());
+  RefPtr nssCert = MakeRefPtr<nsNSSCertificate>(cert.get());
   nssCert.forget(_cert);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsNSSCertificateDB::AsyncFindCertByDBKey(const nsACString& aDBKey,
+                                         JSContext* aCx,
+                                         mozilla::dom::Promise** aPromise) {
+  NS_ENSURE_ARG_POINTER(aCx);
+
+  nsIGlobalObject* globalObject = xpc::CurrentNativeGlobal(aCx);
+  if (!globalObject) {
+    return NS_ERROR_UNEXPECTED;
+  }
+  mozilla::ErrorResult result;
+  RefPtr<Promise> promise = Promise::Create(globalObject, result);
+  if (result.Failed()) {
+    return result.StealNSResult();
+  }
+  RefPtr<nsNSSCertificateDB> self(this);
+  auto promiseHolder =
+      MakeRefPtr<nsMainThreadPtrHolder<Promise>>(__func__, promise);
+  nsCOMPtr<nsIRunnable> runnable(NS_NewRunnableFunction(
+      __func__, [self, dbKey = nsCString{aDBKey},
+                 promiseHolder(std::move(promiseHolder))]() {
+        nsCOMPtr<nsIX509Cert> cert(nullptr);
+        nsresult rv = self->FindCertByDBKey(dbKey, getter_AddRefs(cert));
+        NS_DispatchToMainThread(NS_NewRunnableFunction(
+            __func__, [rv, cert(std::move(cert)),
+                       promiseHolder(std::move(promiseHolder))]() {
+              if (NS_SUCCEEDED(rv)) {
+                if (cert) {
+                  promiseHolder->get()->MaybeResolve(std::move(cert));
+                } else {
+                  promiseHolder->get()->MaybeResolve(JS::NullHandleValue);
+                }
+              } else {
+                promiseHolder->get()->MaybeReject(rv);
+              }
+            }));
+      }));
+  nsresult rv =
+      NS_DispatchBackgroundTask(runnable.forget(), NS_DISPATCH_EVENT_MAY_BLOCK);
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
+  promise.forget(aPromise);
   return NS_OK;
 }
 
@@ -168,28 +217,34 @@ nsresult nsNSSCertificateDB::getCertsFromPackage(
 // When using the sql-backed softoken, trust settings are authenticated using a
 // key in the secret database. Thus, if the user has a password, we need to
 // authenticate to the token in order to be able to change trust settings.
-SECStatus ChangeCertTrustWithPossibleAuthentication(
+nsresult ChangeCertTrustWithPossibleAuthentication(
     const UniqueCERTCertificate& cert, CERTCertTrust& trust, void* ctx) {
   MOZ_ASSERT(cert, "cert must be non-null");
   if (!cert) {
-    PR_SetError(SEC_ERROR_LIBRARY_FAILURE, 0);
-    return SECFailure;
+    return NS_ERROR_INVALID_ARG;
+  }
+
+  PRBool isTemp = PR_FALSE;
+  // This only fails if `cert` is null, which was checked above.
+  (void)CERT_GetCertIsTemp(cert.get(), &isTemp);
+  // Gecko does not support altering the trust of temporary certificates.
+  if (isTemp) {
+    return NS_ERROR_INVALID_ARG;
   }
 
   RefPtr<SharedCertVerifier> certVerifier(GetDefaultCertVerifier());
   if (!certVerifier) {
-    PR_SetError(SEC_ERROR_LIBRARY_FAILURE, 0);
-    return SECFailure;
+    return NS_ERROR_FAILURE;
   }
 
   // NSS ignores the first argument to CERT_ChangeCertTrust
   SECStatus srv = CERT_ChangeCertTrust(nullptr, cert.get(), &trust);
   if (srv != SECSuccess && PR_GetError() != SEC_ERROR_TOKEN_NOT_LOGGED_IN) {
-    return SECFailure;
+    return MapSECStatus(srv);
   }
   if (srv == SECSuccess) {
     certVerifier->ClearTrustCache();
-    return SECSuccess;
+    return NS_OK;
   }
 
   // CERT_ChangeCertTrust failed with SEC_ERROR_TOKEN_NOT_LOGGED_IN, so
@@ -204,15 +259,15 @@ SECStatus ChangeCertTrustWithPossibleAuthentication(
     srv = PK11_Authenticate(internalSlot.get(), PR_TRUE, ctx);
   }
   if (srv != SECSuccess) {
-    return srv;
+    return MapSECStatus(srv);
   }
   srv = CERT_ChangeCertTrust(nullptr, cert.get(), &trust);
   if (srv != SECSuccess) {
-    return srv;
+    return MapSECStatus(srv);
   }
 
   certVerifier->ClearTrustCache();
-  return SECSuccess;
+  return NS_OK;
 }
 
 static nsresult ImportCertsIntoPermanentStorage(
@@ -308,12 +363,10 @@ nsresult nsNSSCertificateDB::handleCACertDownload(NotNull<nsIArray*> x509Certs,
 
   if (!certToShow) return NS_ERROR_FAILURE;
 
-  nsCOMPtr<nsICertificateDialogs> dialogs;
-  nsresult rv = ::getNSSDialogs(getter_AddRefs(dialogs),
-                                NS_GET_IID(nsICertificateDialogs),
-                                NS_CERTIFICATEDIALOGS_CONTRACTID);
-  if (NS_FAILED(rv)) {
-    return rv;
+  nsCOMPtr<nsICertificateDialogs> dialogs(
+      do_GetService(NS_CERTIFICATEDIALOGS_CONTRACTID));
+  if (!dialogs) {
+    return NS_ERROR_FAILURE;
   }
 
   UniqueCERTCertificate tmpCert(certToShow->GetCert());
@@ -333,7 +386,8 @@ nsresult nsNSSCertificateDB::handleCACertDownload(NotNull<nsIArray*> x509Certs,
 
   uint32_t trustBits;
   bool allows;
-  rv = dialogs->ConfirmDownloadCACert(ctx, certToShow, &trustBits, &allows);
+  nsresult rv =
+      dialogs->ConfirmDownloadCACert(ctx, certToShow, &trustBits, &allows);
   if (NS_FAILED(rv)) return rv;
 
   if (!allows) return NS_ERROR_NOT_AVAILABLE;
@@ -356,10 +410,10 @@ nsresult nsNSSCertificateDB::handleCACertDownload(NotNull<nsIArray*> x509Certs,
   if (srv != SECSuccess) {
     return MapSECStatus(srv);
   }
-  srv =
+  rv =
       ChangeCertTrustWithPossibleAuthentication(tmpCert, trust.GetTrust(), ctx);
-  if (srv != SECSuccess) {
-    return MapSECStatus(srv);
+  if (NS_FAILED(rv)) {
+    return rv;
   }
 
   // Import additional delivered certificates that can be verified.
@@ -407,8 +461,8 @@ nsresult nsNSSCertificateDB::ConstructCertArrayFromUniqueCertList(
 
   for (CERTCertListNode* node = CERT_LIST_HEAD(aCertListIn.get());
        !CERT_LIST_END(node, aCertListIn.get()); node = CERT_LIST_NEXT(node)) {
-    RefPtr<nsIX509Cert> cert = new nsNSSCertificate(node->cert);
-    aCertListOut.AppendElement(cert);
+    RefPtr cert = MakeRefPtr<nsNSSCertificate>(node->cert);
+    aCertListOut.AppendElement(std::move(cert));
   }
   return NS_OK;
 }
@@ -435,7 +489,8 @@ nsNSSCertificateDB::ImportCertificates(uint8_t* data, uint32_t length,
 
   // Now let's create some certs to work with
   for (nsTArray<uint8_t>& certDER : certsArray) {
-    nsCOMPtr<nsIX509Cert> cert = new nsNSSCertificate(std::move(certDER));
+    nsCOMPtr<nsIX509Cert> cert =
+        MakeRefPtr<nsNSSCertificate>(std::move(certDER));
     nsresult rv = array->AppendElement(cert);
     if (NS_FAILED(rv)) {
       return rv;
@@ -529,19 +584,17 @@ void nsNSSCertificateDB::DisplayCertificateAlert(nsIInterfaceRequestor* ctx,
     return;
   }
 
-  nsCOMPtr<nsIInterfaceRequestor> my_ctx = ctx;
-  if (!my_ctx) {
-    my_ctx = new PipUIContext();
-  }
-
   // This shall be replaced by embedding ovverridable prompts
   // as discussed in bug 310446, and should make use of certToShow.
 
   nsAutoString tmpMessage;
   GetPIPNSSBundleString(stringID, tmpMessage);
-  nsCOMPtr<nsIPrompt> prompt(do_GetInterface(my_ctx));
+  nsCOMPtr<nsIPrompt> prompt(do_GetInterface(ctx));
   if (!prompt) {
-    return;
+    if (NS_FAILED(nsNSSComponent::GetNewPrompter(getter_AddRefs(prompt))) ||
+        !prompt) {
+      return;
+    }
   }
 
   prompt->Alert(nullptr, tmpMessage.get());
@@ -580,7 +633,7 @@ nsNSSCertificateDB::ImportUserCertificate(uint8_t* data, uint32_t length,
 
   UniquePK11SlotInfo slot(PK11_KeyForCertExists(cert.get(), nullptr, ctx));
   if (!slot) {
-    nsCOMPtr<nsIX509Cert> certToShow = new nsNSSCertificate(cert.get());
+    RefPtr certToShow = MakeRefPtr<nsNSSCertificate>(cert.get());
     DisplayCertificateAlert(ctx, "UserCertIgnoredNoPrivateKey", certToShow);
     return NS_ERROR_FAILURE;
   }
@@ -602,7 +655,7 @@ nsNSSCertificateDB::ImportUserCertificate(uint8_t* data, uint32_t length,
   slot = nullptr;
 
   {
-    nsCOMPtr<nsIX509Cert> certToShow = new nsNSSCertificate(cert.get());
+    RefPtr certToShow = MakeRefPtr<nsNSSCertificate>(cert.get());
     DisplayCertificateAlert(ctx, "UserCertImported", certToShow);
   }
 
@@ -651,13 +704,13 @@ nsNSSCertificateDB::DeleteCertificate(nsIX509Cert* aCert) {
       // For certificates that can't be deleted (e.g. built-in roots), un-set
       // all trust bits.
       nsNSSCertTrust trust(0, 0);
-      SECStatus srv = ChangeCertTrustWithPossibleAuthentication(
-          cert, trust.GetTrust(), nullptr);
-      if (srv != SECSuccess) {
-        return NS_ERROR_FAILURE;
+      rv = ChangeCertTrustWithPossibleAuthentication(cert, trust.GetTrust(),
+                                                     nullptr);
+      if (NS_FAILED(rv)) {
+        return rv;
       }
       if (!PK11_IsReadOnly(cert->slot)) {
-        srv = SEC_DeletePermCertificate(cert.get());
+        SECStatus srv = SEC_DeletePermCertificate(cert.get());
         if (srv != SECSuccess) {
           return NS_ERROR_FAILURE;
         }
@@ -700,9 +753,8 @@ nsNSSCertificateDB::SetCertTrust(nsIX509Cert* cert, uint32_t type,
   }
 
   UniqueCERTCertificate nsscert(cert->GetCert());
-  SECStatus srv = ChangeCertTrustWithPossibleAuthentication(
-      nsscert, trust.GetTrust(), nullptr);
-  return MapSECStatus(srv);
+  return ChangeCertTrustWithPossibleAuthentication(nsscert, trust.GetTrust(),
+                                                   nullptr);
 }
 
 NS_IMETHODIMP
@@ -716,12 +768,17 @@ nsNSSCertificateDB::IsCertTrusted(nsIX509Cert* cert, uint32_t certType,
     return rv;
   }
 
-  SECStatus srv;
-  UniqueCERTCertificate nsscert(cert->GetCert());
+  nsTArray<uint8_t> certDER;
+  rv = cert->GetRawDER(certDER);
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
+  SECItem certItem = {siBuffer, certDER.Elements(),
+                      static_cast<unsigned int>(certDER.Length())};
   CERTCertTrust nsstrust;
-  srv = CERT_GetCertTrust(nsscert.get(), &nsstrust);
+  SECStatus srv = CERT_GetDERCertTrust(&certItem, &nsstrust);
   if (srv != SECSuccess) {
-    // CERT_GetCertTrust returns SECFailure if given a temporary cert that
+    // CERT_GetDERCertTrust returns SECFailure if given a temporary cert that
     // doesn't have any trust information yet. This isn't an error.
     return NS_OK;
   }
@@ -783,7 +840,7 @@ nsNSSCertificateDB::ImportCertsFromFile(nsIFile* aFile, uint32_t aType) {
     return NS_ERROR_FAILURE;
   }
 
-  auto buf = MakeUnique<unsigned char[]>(fileInfo.size);
+  auto buf = std::make_unique<unsigned char[]>(fileInfo.size);
   int32_t bytesObtained = PR_Read(fd, buf.get(), fileInfo.size);
   PR_Close(fd);
 
@@ -791,13 +848,11 @@ nsNSSCertificateDB::ImportCertsFromFile(nsIFile* aFile, uint32_t aType) {
     return NS_ERROR_FAILURE;
   }
 
-  nsCOMPtr<nsIInterfaceRequestor> cxt = new PipUIContext();
-
   switch (aType) {
     case nsIX509Cert::CA_CERT:
-      return ImportCertificates(buf.get(), bytesObtained, aType, cxt);
+      return ImportCertificates(buf.get(), bytesObtained, aType, nullptr);
     case nsIX509Cert::EMAIL_CERT:
-      return ImportEmailCertificate(buf.get(), bytesObtained, cxt);
+      return ImportEmailCertificate(buf.get(), bytesObtained, nullptr);
     default:
       MOZ_ASSERT(false, "Unsupported type should have been filtered out");
       break;
@@ -902,7 +957,7 @@ nsresult nsNSSCertificateDB::ConstructX509FromSpan(
     return (PORT_GetError() == SEC_ERROR_NO_MEMORY) ? NS_ERROR_OUT_OF_MEMORY
                                                     : NS_ERROR_FAILURE;
 
-  nsCOMPtr<nsIX509Cert> nssCert = new nsNSSCertificate(cert.get());
+  RefPtr nssCert = MakeRefPtr<nsNSSCertificate>(cert.get());
   nssCert.forget(_retval);
   return NS_OK;
 }
@@ -1071,10 +1126,10 @@ nsNSSCertificateDB::AddCert(const nsACString& aCertDER,
   if (srv != SECSuccess) {
     return MapSECStatus(srv);
   }
-  srv = ChangeCertTrustWithPossibleAuthentication(tmpCert, trust.GetTrust(),
-                                                  nullptr);
-  if (srv != SECSuccess) {
-    return MapSECStatus(srv);
+  rv = ChangeCertTrustWithPossibleAuthentication(tmpCert, trust.GetTrust(),
+                                                 nullptr);
+  if (NS_FAILED(rv)) {
+    return rv;
   }
   newCert.forget(addedCertificate);
   return NS_OK;
@@ -1093,8 +1148,7 @@ nsNSSCertificateDB::SetCertTrustFromString(nsIX509Cert* cert,
   }
   UniqueCERTCertificate nssCert(cert->GetCert());
 
-  srv = ChangeCertTrustWithPossibleAuthentication(nssCert, trust, nullptr);
-  return MapSECStatus(srv);
+  return ChangeCertTrustWithPossibleAuthentication(nssCert, trust, nullptr);
 }
 
 NS_IMETHODIMP nsNSSCertificateDB::AsPKCS7Blob(
@@ -1168,8 +1222,7 @@ NS_IMETHODIMP nsNSSCertificateDB::AsPKCS7Blob(
   return NS_OK;
 }
 
-NS_IMETHODIMP
-nsNSSCertificateDB::GetCerts(nsTArray<RefPtr<nsIX509Cert>>& _retval) {
+static nsresult GetCertsSync(nsTArray<RefPtr<nsIX509Cert>>& certs) {
   nsresult rv = BlockUntilLoadableCertsLoaded();
   if (NS_FAILED(rv)) {
     return rv;
@@ -1180,14 +1233,52 @@ nsNSSCertificateDB::GetCerts(nsTArray<RefPtr<nsIX509Cert>>& _retval) {
     return rv;
   }
 
-  nsCOMPtr<nsIInterfaceRequestor> ctx = new PipUIContext();
   AutoSearchingForClientAuthCertificates _;
-  UniqueCERTCertList certList(PK11_ListCerts(PK11CertListUnique, ctx));
+  UniqueCERTCertList certList(PK11_ListCerts(PK11CertListUnique, nullptr));
   if (!certList) {
     return NS_ERROR_FAILURE;
   }
   return nsNSSCertificateDB::ConstructCertArrayFromUniqueCertList(certList,
-                                                                  _retval);
+                                                                  certs);
+}
+
+NS_IMETHODIMP
+nsNSSCertificateDB::GetCerts(JSContext* aCx, mozilla::dom::Promise** aPromise) {
+  NS_ENSURE_ARG_POINTER(aCx);
+
+  nsIGlobalObject* globalObject = xpc::CurrentNativeGlobal(aCx);
+  if (!globalObject) {
+    return NS_ERROR_UNEXPECTED;
+  }
+  mozilla::ErrorResult result;
+  RefPtr<Promise> promise = Promise::Create(globalObject, result);
+  if (result.Failed()) {
+    return result.StealNSResult();
+  }
+  auto promiseHolder =
+      MakeRefPtr<nsMainThreadPtrHolder<Promise>>(__func__, promise);
+
+  nsCOMPtr<nsIRunnable> runnable(NS_NewRunnableFunction(
+      __func__, [promiseHolder(std::move(promiseHolder))]() {
+        nsTArray<RefPtr<nsIX509Cert>> certs;
+        nsresult rv = GetCertsSync(certs);
+        NS_DispatchToMainThread(NS_NewRunnableFunction(
+            __func__, [rv, certs(std::move(certs)),
+                       promiseHolder(std::move(promiseHolder))]() {
+              if (NS_SUCCEEDED(rv)) {
+                promiseHolder->get()->MaybeResolve(std::move(certs));
+              } else {
+                promiseHolder->get()->MaybeReject(rv);
+              }
+            }));
+      }));
+  nsresult rv =
+      NS_DispatchBackgroundTask(runnable.forget(), NS_DISPATCH_EVENT_MAY_BLOCK);
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
+  promise.forget(aPromise);
+  return NS_OK;
 }
 
 static mozilla::Result<VerifyUsage, nsresult> MapX509UsageToVerifierUsage(
@@ -1267,8 +1358,8 @@ nsresult VerifyCertAtTime(nsIX509Cert* aCert, nsIX509CertDB::VerifyUsage aUsage,
 
   if (result == mozilla::pkix::Success) {
     for (auto& certDER : resultChain) {
-      RefPtr<nsIX509Cert> cert = new nsNSSCertificate(std::move(certDER));
-      aVerifiedChain.AppendElement(cert);
+      RefPtr cert = MakeRefPtr<nsNSSCertificate>(std::move(certDER));
+      aVerifiedChain.AppendElement(std::move(cert));
     }
 
     if (evStatus == EVStatus::EV) {

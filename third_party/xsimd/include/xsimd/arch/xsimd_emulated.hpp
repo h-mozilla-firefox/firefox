@@ -12,14 +12,13 @@
 #ifndef XSIMD_EMULATED_HPP
 #define XSIMD_EMULATED_HPP
 
+#include "../arch/xsimd_scalar.hpp"
+#include "../types/xsimd_emulated_register.hpp"
+#include "../types/xsimd_utils.hpp"
+
 #include <complex>
 #include <numeric>
 #include <type_traits>
-
-#include "../arch/xsimd_scalar.hpp"
-
-#include "../types/xsimd_emulated_register.hpp"
-#include "../types/xsimd_utils.hpp"
 
 namespace xsimd
 {
@@ -432,7 +431,7 @@ namespace xsimd
         }
 
         // isnan
-        template <class A, typename T, size_t N = 8 * sizeof(T) * batch<T, A>::size, class = std::enable_if_t<std::is_floating_point<T>::value>>
+        template <class A, typename T, size_t N = 8 * sizeof(T) * batch<T, A>::size, class = std::enable_if_t<std::is_floating_point_v<T>>>
         XSIMD_INLINE batch_bool<T, A> isnan(batch<T, A> const& self, requires_arch<emulated<N>>) noexcept
         {
             return detail::emulated_apply([](T v)

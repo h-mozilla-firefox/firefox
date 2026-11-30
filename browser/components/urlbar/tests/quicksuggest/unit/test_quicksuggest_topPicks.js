@@ -27,7 +27,7 @@ const MERINO_SUGGESTIONS = [
     provider: "top_picks",
     url: SUGGESTION_URL,
     title: "title",
-    icon: "icon",
+    icon: "https://example.com/top-picks-icon",
     is_sponsored: false,
     score: 1,
   },
@@ -166,15 +166,17 @@ function makeExpectedResult({
   let result = {
     isBestMatch,
     suggestedIndex,
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     heuristic: false,
     payload: {
       dupedHeuristic,
       telemetryType,
       title: "title",
       url: SUGGESTION_URL,
-      icon: "icon",
+      icon: UrlbarTestUtils.makeMozRemoteImageUrl(
+        "https://example.com/top-picks-icon"
+      ),
       isSponsored: false,
       shouldShowUrl: true,
       source: "merino",

@@ -101,7 +101,7 @@ export class LinkHandlerParent extends JSWindowActorParent {
           return;
         }
 
-        if (!aMsg.data.isRichIcon) {
+        if (aMsg.data.isTabIcon) {
           let tab = gBrowser.getTabForBrowser(browser);
           if (tab.hasAttribute("busy")) {
             tab.setAttribute("pendingicon", "true");
@@ -109,6 +109,12 @@ export class LinkHandlerParent extends JSWindowActorParent {
         }
 
         this.notifyTestListeners("LoadingIcon", aMsg.data);
+        break;
+
+      case "Link:ExpireFavicons":
+        lazy.PlacesUtils.favicons
+          .expireFaviconsForPage(this.manager.documentURI)
+          .catch(console.error);
         break;
 
       case "Link:SetIcon":
@@ -126,7 +132,7 @@ export class LinkHandlerParent extends JSWindowActorParent {
           return;
         }
 
-        if (!aMsg.data.isRichIcon) {
+        if (aMsg.data.isTabIcon) {
           this.clearPendingIcon(gBrowser, browser);
         }
 
@@ -164,7 +170,6 @@ export class LinkHandlerParent extends JSWindowActorParent {
     gBrowser,
     browser,
     {
-      pageURL,
       originalURL,
       expiration,
       iconURL,
@@ -172,6 +177,7 @@ export class LinkHandlerParent extends JSWindowActorParent {
       canStoreIcon,
       beforePageShow,
       isRichIcon,
+      isTabIcon,
     }
   ) {
     let tab = gBrowser.getTabForBrowser(browser);
@@ -208,7 +214,7 @@ export class LinkHandlerParent extends JSWindowActorParent {
       return;
     }
 
-    if (!isRichIcon) {
+    if (isTabIcon) {
       this.clearPendingIcon(gBrowser, browser);
     }
 
@@ -247,7 +253,7 @@ export class LinkHandlerParent extends JSWindowActorParent {
       try {
         lazy.PlacesUtils.favicons
           .setFaviconForPage(
-            Services.io.newURI(pageURL),
+            this.manager.documentURI,
             Services.io.newURI(originalURL),
             iconURI,
             expiration && lazy.PlacesUtils.toPRTime(expiration),
@@ -259,7 +265,7 @@ export class LinkHandlerParent extends JSWindowActorParent {
       }
     }
 
-    if (!isRichIcon) {
+    if (isTabIcon) {
       gBrowser.setIcon(tab, iconURL, originalURL, beforePageShow);
     }
   }

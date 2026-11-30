@@ -8,38 +8,46 @@ use crate::composite::CompositeState;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use api::channel::{Sender, unbounded_channel};
-use api::{DebugFlags, TextureCacheCategory};
+use api::{DebugFlags, RenderBackendId, TextureCacheCategory};
 use api::debugger::{DebuggerMessage, SetDebugFlagsMessage, ProfileCounterDescriptor};
 use api::debugger::{FrameLogMessage, InitProfileCountersMessage, ProfileCounterId};
-use api::debugger::{CompositorDebugInfo, CompositorDebugTile};
+use api::debugger::{CompositorDebugInfo, CompositorDebugTile, RenderDocReply, SceneDebugOverride};
+use api::debugger::{SetShaderSourceRequest, ShaderDiagnostic, ShaderReloadReply};
 use std::thread;
 use base64::prelude::*;
 use sha1::{Sha1, Digest};
-use hyper::{Request, Response, Body, service::{make_service_fn, service_fn}, Server};
+use hyper::{Request, Response, body::Incoming, service::service_fn};
+use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto::Builder as ServerBuilder;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
 use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
 
 /// A minimal wrapper around RenderApi's channel that can be cloned.
 #[derive(Clone)]
 struct DebugRenderApi {
     api_sender: Sender<ApiMsg>,
+    backend_id: RenderBackendId,
 }
 
 impl DebugRenderApi {
     fn new(api: &RenderApi) -> Self {
         Self {
             api_sender: api.get_api_sender(),
+            backend_id: api.backend_id(),
         }
     }
 
     fn get_debug_flags(&self) -> DebugFlags {
         let (tx, rx) = unbounded_channel();
-        let msg = ApiMsg::DebugCommand(DebugCommand::GetDebugFlags(tx));
+        let msg = ApiMsg::DebugCommand(self.backend_id, DebugCommand::GetDebugFlags(tx));
         self.api_sender.send(msg).unwrap();
         rx.recv().unwrap()
     }
 
     fn send_debug_cmd(&self, cmd: DebugCommand) {
-        let msg = ApiMsg::DebugCommand(cmd);
+        let msg = ApiMsg::DebugCommand(self.backend_id, cmd);
         self.api_sender.send(msg).unwrap();
     }
 }
@@ -63,6 +71,16 @@ pub enum DebugQueryKind {
     CompositorView {},
     /// Query the content of GPU textures
     Textures { category: Option<TextureCacheCategory> },
+    /// Query the picture / primitive tree of the current built scene
+    Scene {},
+    /// Query the list of shader sources and the variants built from them
+    Shaders {},
+    /// Query the source of one shader. With `features`, the preprocessed
+    /// source of that variant; without, the raw `.glsl` file.
+    ShaderSource {
+        name: String,
+        features: Option<Vec<String>>,
+    },
 }
 
 /// Details about the debug query being requested
@@ -142,6 +160,7 @@ impl Debugger {
         debug_flags: DebugFlags,
         profiler: &Profiler,
         command_log: &Option<RenderCommandLog>,
+        shader_errors: &[ShaderDiagnostic],
     ) {
         let mut clients_to_keep = Vec::new();
 
@@ -162,9 +181,19 @@ impl Debugger {
                 render_commands,
             };
 
-            if client.send_msg(DebuggerMessage::UpdateFrameLog(msg)) {
-                clients_to_keep.push(client);
+            if !client.send_msg(DebuggerMessage::UpdateFrameLog(msg)) {
+                continue;
             }
+
+            if !shader_errors.is_empty()
+                && !client.send_msg(DebuggerMessage::ShaderCompileErrors(
+                    shader_errors.to_vec(),
+                ))
+            {
+                continue;
+            }
+
+            clients_to_keep.push(client);
         }
 
         self.clients = clients_to_keep;
@@ -189,48 +218,58 @@ pub fn start(api: RenderApi) {
         };
 
         runtime.block_on(async {
-            let make_svc = make_service_fn(move |_conn| {
-                let api = api.clone();
-                async move {
-                    Ok::<_, Infallible>(service_fn(move |req| {
-                        handle_request(req, api.clone())
-                    }))
-                }
-            });
-
-            let addr = address.parse().unwrap();
-            let server = match Server::try_bind(&addr) {
-                Ok(s) => s,
+            let listener = match TcpListener::bind(address).await {
+                Ok(l) => l,
                 Err(e) => {
-                    eprintln!("WebRender debugger could not bind: {addr}: {e:?}");
+                    eprintln!("WebRender debugger could not bind: {address}: {e:?}");
                     return;
                 }
             };
 
-            if let Err(e) = server.serve(make_svc).await {
-                eprintln!("WebRender debugger error: {:?}", e);
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        eprintln!("WebRender debugger accept error: {:?}", e);
+                        continue;
+                    }
+                };
+
+                let api = api.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| {
+                        handle_request(req, api.clone())
+                    });
+                    if let Err(e) = ServerBuilder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection_with_upgrades(io, svc)
+                        .await
+                    {
+                        eprintln!("WebRender debugger connection error: {:?}", e);
+                    }
+                });
             }
         });
     });
 }
 
-async fn request_to_string(request: Request<Body>) -> Result<String, hyper::Error> {
-    let body_bytes = hyper::body::to_bytes(request.into_body()).await?;
+async fn request_to_string(request: Request<Incoming>) -> Result<String, hyper::Error> {
+    let body_bytes = request.into_body().collect().await?.to_bytes();
     Ok(String::from_utf8_lossy(&body_bytes).to_string())
 }
 
-fn string_response<S: Into<String>>(string: S) -> Response<Body> {
-    Response::new(Body::from(string.into()))
+fn string_response<S: Into<String>>(string: S) -> Response<Full<Bytes>> {
+    Response::new(Full::new(Bytes::from(string.into())))
 }
 
-fn status_response(status: u16) -> Response<Body> {
-    Response::builder().status(status).body(Body::from("")).unwrap()
+fn status_response(status: u16) -> Response<Full<Bytes>> {
+    Response::builder().status(status).body(Full::new(Bytes::new())).unwrap()
 }
 
 async fn handle_request(
-    request: Request<Body>,
+    request: Request<Incoming>,
     api: DebugRenderApi,
-) -> Result<Response<Body>, Infallible> {
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let path = request.uri().path();
     let query = request.uri().query().unwrap_or("");
     let args: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
@@ -288,6 +327,130 @@ async fn handle_request(
             );
             Ok(status_response(200))
         }
+        "/scene-override" => {
+            // Replace the per-primitive debug override (disabled and
+            // highlighted primitives) and re-render with it applied.
+            match request.method() {
+                &hyper::Method::POST => {
+                    let content = request_to_string(request).await.unwrap();
+                    let debug_override: SceneDebugOverride = match serde_json::from_str(&content) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            return Ok(string_response(format!("Invalid scene override: {}", err)));
+                        }
+                    };
+                    let (tx, rx) = unbounded_channel();
+                    api.send_debug_cmd(
+                        DebugCommand::SetSceneDebugOverride(debug_override, tx)
+                    );
+                    let reply = match rx.recv() {
+                        Ok(Ok(())) => {
+                            api.send_debug_cmd(DebugCommand::GenerateFrame);
+                            "ok".to_string()
+                        }
+                        Ok(Err(msg)) => msg,
+                        Err(..) => "No response received from WR".to_string(),
+                    };
+                    Ok(string_response(reply))
+                }
+                _ => {
+                    Ok(status_response(403))
+                }
+            }
+        }
+        "/shader-source" => {
+            // Read or replace the GLSL source of one shader file.
+            match request.method() {
+                &hyper::Method::GET => {
+                    let name = match args.get("name") {
+                        Some(name) => name.clone(),
+                        None => {
+                            return Ok(string_response("Missing 'name' parameter"));
+                        }
+                    };
+                    // The presence of `features` selects the preprocessed
+                    // source of one variant rather than the raw file. An empty
+                    // value is the featureless variant, not an absent one.
+                    let features = args.get("features").map(|features| {
+                        features
+                            .split(',')
+                            .filter(|feature| !feature.is_empty())
+                            .map(|feature| feature.to_string())
+                            .collect()
+                    });
+
+                    let (tx, rx) = unbounded_channel();
+                    let query = DebugQuery {
+                        result: tx,
+                        kind: DebugQueryKind::ShaderSource { name, features },
+                    };
+                    api.send_debug_cmd(DebugCommand::Query(query));
+                    let result = match rx.recv() {
+                        Ok(result) => result,
+                        Err(..) => "No response received from WR".into(),
+                    };
+                    Ok(string_response(result))
+                }
+                &hyper::Method::POST => {
+                    let content = request_to_string(request).await.unwrap();
+                    let request: SetShaderSourceRequest = match serde_json::from_str(&content) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            let reply = ShaderReloadReply::Error(
+                                format!("Invalid shader source request: {}", err)
+                            );
+                            return Ok(string_response(serde_json::to_string(&reply).unwrap()));
+                        }
+                    };
+
+                    let (tx, rx) = unbounded_channel();
+                    api.send_debug_cmd(DebugCommand::SetShaderSource(
+                        request.name,
+                        request.source,
+                        tx,
+                    ));
+                    let reply = match rx.recv() {
+                        Ok(reply) => reply,
+                        Err(..) => {
+                            ShaderReloadReply::Error("No response received from WR".into())
+                        }
+                    };
+
+                    // Only a successful swap changes what would be drawn.
+                    if matches!(reply, ShaderReloadReply::Ok { .. }) {
+                        api.send_debug_cmd(DebugCommand::GenerateFrame);
+                    }
+
+                    Ok(string_response(serde_json::to_string(&reply).unwrap()))
+                }
+                _ => {
+                    Ok(status_response(403))
+                }
+            }
+        }
+        "/renderdoc-capture" => {
+            // Capture the next composited frame with RenderDoc, replying with
+            // the path of the written .rdc (or an error message).
+            let (tx, rx) = unbounded_channel();
+            // CaptureRenderDoc forces a full invalidated rebuild and captures
+            // that rebuilt frame, so all picture-cache tiles are re-rasterized
+            // within the captured frame (a single-frame capture can't replay
+            // cached tile textures rendered in earlier frames).
+            api.send_debug_cmd(
+                DebugCommand::CaptureRenderDoc(tx)
+            );
+            // Reply with a JSON-serialized RenderDocReply so the client can tell
+            // success from failure explicitly, rather than sniffing the string.
+            // TODO: the debugger protocol could instead signal errors via HTTP
+            // status codes (and have the client surface non-2xx as an error),
+            // which would generalize to the other endpoints that already return
+            // 400/403/404 but whose bodies the client currently ignores.
+            let reply = match rx.recv() {
+                Ok(reply) => reply,
+                Err(..) => RenderDocReply::Error("No response received from WR".into()),
+            };
+            Ok(string_response(serde_json::to_string(&reply).unwrap()))
+        }
         "/query" => {
             // Query internal state about WR.
             let (tx, rx) = unbounded_channel();
@@ -300,6 +463,8 @@ async fn handle_request(
                 Some("target-textures") => DebugQueryKind::Textures { category: Some(TextureCacheCategory::RenderTarget) },
                 Some("tile-textures") => DebugQueryKind::Textures { category: Some(TextureCacheCategory::PictureTile) },
                 Some("standalone-textures") => DebugQueryKind::Textures { category: Some(TextureCacheCategory::Standalone) },
+                Some("scene") => DebugQueryKind::Scene {},
+                Some("shaders") => DebugQueryKind::Shaders {},
                 _ => {
                     return Ok(string_response("Unknown query"));
                 }
@@ -343,7 +508,7 @@ async fn handle_request(
 
                         // Spawn a task to handle writing to the WebSocket stream
                         tokio::spawn(async move {
-                            let mut stream = upgraded;
+                            let mut stream = TokioIo::new(upgraded);
                             while let Some(data) = rx.recv().await {
                                 if stream.write_all(&data).await.is_err() {
                                     break;
@@ -369,7 +534,7 @@ async fn handle_request(
                 .header("upgrade", "websocket")
                 .header("connection", "upgrade")
                 .header("sec-websocket-accept", accept_key)
-                .body(Body::from(""))
+                .body(Full::new(Bytes::new()))
                 .unwrap())
         }
         _ => {

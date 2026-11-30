@@ -75,7 +75,7 @@ class SdpAttribute {
   explicit SdpAttribute(const AttributeType type) : mType(type) {}
   virtual ~SdpAttribute() = default;
 
-  virtual SdpAttribute* Clone() const = 0;
+  virtual UniquePtr<SdpAttribute> Clone() const = 0;
 
   AttributeType GetType() const { return mType; }
 
@@ -141,8 +141,8 @@ class SdpConnectionAttribute : public SdpAttribute {
   explicit SdpConnectionAttribute(const SdpConnectionAttribute::ConnValue value)
       : SdpAttribute(kConnectionAttribute), mValue(value) {}
 
-  SdpAttribute* Clone() const override {
-    return new SdpConnectionAttribute(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpConnectionAttribute>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -181,8 +181,8 @@ class SdpDirectionAttribute : public SdpAttribute {
   explicit SdpDirectionAttribute(const Direction value)
       : SdpAttribute(kDirectionAttribute), mValue(value) {}
 
-  SdpAttribute* Clone() const override {
-    return new SdpDirectionAttribute(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpDirectionAttribute>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -282,8 +282,8 @@ class SdpDtlsMessageAttribute : public SdpAttribute {
     Parse(is, &error);
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpDtlsMessageAttribute(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpDtlsMessageAttribute>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -340,22 +340,22 @@ class SdpExtmapAttributeList : public SdpAttribute {
     uint16_t entry;
     SdpDirectionAttribute::Direction direction;
     bool direction_specified;
-    std::string extensionname;
-    std::string extensionattributes;
+    nsCString extensionname;
+    nsCString extensionattributes;
   };
 
   void PushEntry(const uint16_t entry,
                  const SdpDirectionAttribute::Direction direction,
                  const bool direction_specified,
-                 const std::string& extensionname,
-                 const std::string& extensionattributes = "") {
-    Extmap value = {entry, direction, direction_specified, extensionname,
-                    extensionattributes};
+                 const nsACString& extensionname,
+                 const nsACString& extensionattributes = ""_ns) {
+    Extmap value = {entry, direction, direction_specified,
+                    nsCString(extensionname), nsCString(extensionattributes)};
     mExtmaps.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpExtmapAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpExtmapAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -397,6 +397,8 @@ class SdpFingerprintAttributeList : public SdpAttribute {
   struct Fingerprint {
     HashAlgorithm hashFunc;
     std::vector<uint8_t> fingerprint;
+
+    bool operator==(const Fingerprint&) const = default;
   };
 
   // For use by application programmers. Enforces that it's a known and
@@ -447,8 +449,8 @@ class SdpFingerprintAttributeList : public SdpAttribute {
     mFingerprints.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpFingerprintAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpFingerprintAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -526,8 +528,8 @@ class SdpGroupAttributeList : public SdpAttribute {
     }
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpGroupAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpGroupAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -761,8 +763,8 @@ class SdpImageattrAttributeList : public SdpAttribute {
     std::vector<Set> recvSets;
   };
 
-  SdpAttribute* Clone() const override {
-    return new SdpImageattrAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpImageattrAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -794,8 +796,8 @@ class SdpMsidAttributeList : public SdpAttribute {
     mMsids.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpMsidAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpMsidAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -825,8 +827,8 @@ class SdpMsidSemanticAttributeList : public SdpAttribute {
     mMsidSemantics.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpMsidSemanticAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpMsidSemanticAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -852,8 +854,8 @@ class SdpRemoteCandidatesAttribute : public SdpAttribute {
       const std::vector<Candidate>& candidates)
       : SdpAttribute(kRemoteCandidatesAttribute), mCandidates(candidates) {}
 
-  SdpAttribute* Clone() const override {
-    return new SdpRemoteCandidatesAttribute(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpRemoteCandidatesAttribute>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -942,8 +944,8 @@ class SdpRidAttributeList : public SdpAttribute {
     std::vector<std::string> dependIds;
   };
 
-  SdpAttribute* Clone() const override {
-    return new SdpRidAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpRidAttributeList>(*this);
   }
 
   static bool CheckRidValidity(const std::string& aRid, std::string* aError);
@@ -987,7 +989,9 @@ class SdpRtcpAttribute : public SdpAttribute {
     MOZ_ASSERT(!address.empty());
   }
 
-  SdpAttribute* Clone() const override { return new SdpRtcpAttribute(*this); }
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpRtcpAttribute>(*this);
+  }
 
   virtual void Serialize(std::ostream& os) const override;
 
@@ -1063,8 +1067,8 @@ class SdpRtcpFbAttributeList : public SdpAttribute {
     mFeedbacks.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpRtcpFbAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpRtcpFbAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1147,8 +1151,8 @@ class SdpRtpmapAttributeList : public SdpAttribute {
     mRtpmaps.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpRtpmapAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpRtpmapAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1242,7 +1246,7 @@ class SdpFmtpAttributeList : public SdpAttribute {
         : codec_type(aCodec) {}
 
     virtual ~Parameters() = default;
-    virtual Parameters* Clone() const = 0;
+    virtual UniquePtr<Parameters> Clone() const = 0;
     virtual bool ShouldSerialize() const { return true; }
     virtual void Serialize(std::ostream& os) const = 0;
     virtual bool CompareEq(const Parameters& other) const = 0;
@@ -1257,8 +1261,8 @@ class SdpFmtpAttributeList : public SdpAttribute {
    public:
     RedParameters() : Parameters(SdpRtpmapAttributeList::kRed) {}
 
-    virtual Parameters* Clone() const override {
-      return new RedParameters(*this);
+    virtual UniquePtr<Parameters> Clone() const override {
+      return std::make_unique<RedParameters>(*this);
     }
 
     virtual void Serialize(std::ostream& os) const override {
@@ -1275,21 +1279,24 @@ class SdpFmtpAttributeList : public SdpAttribute {
   };
 
   struct Av1Parameters : public Parameters {
-    // https://aomediacodec.github.io/av1-rtp-spec/#722-rid-restrictions-mapping-for-av1
+    // https://aomediacodec.github.io/av1-rtp-spec/#rid
     Maybe<uint8_t> profile;
     static constexpr uint8_t kDefaultProfile = 0;
+    static constexpr uint8_t kMaxProfile = 2;
     Maybe<uint8_t> levelIdx;
     static constexpr uint8_t kDefaultLevelIdx = 5;
+    static constexpr uint8_t kMaxLevelIdx = 31;
     Maybe<uint8_t> tier;
     static constexpr uint8_t kDefaultTier = 0;
+    static constexpr uint8_t kMaxTier = 1;
 
     Av1Parameters() : Parameters(SdpRtpmapAttributeList::kAV1) {}
     Av1Parameters(const Av1Parameters&) = default;
 
     virtual ~Av1Parameters() = default;
 
-    virtual Parameters* Clone() const override {
-      return new Av1Parameters(*this);
+    virtual UniquePtr<Parameters> Clone() const override {
+      return std::make_unique<Av1Parameters>(*this);
     }
 
     // Returns the profile parameter if set, or the spec mandated default of 0.
@@ -1341,8 +1348,8 @@ class SdpFmtpAttributeList : public SdpAttribute {
 
     virtual ~RtxParameters() = default;
 
-    virtual Parameters* Clone() const override {
-      return new RtxParameters(*this);
+    virtual UniquePtr<Parameters> Clone() const override {
+      return std::make_unique<RtxParameters>(*this);
     }
 
     virtual void Serialize(std::ostream& os) const override {
@@ -1379,8 +1386,8 @@ class SdpFmtpAttributeList : public SdpAttribute {
       memset(sprop_parameter_sets, 0, sizeof(sprop_parameter_sets));
     }
 
-    virtual Parameters* Clone() const override {
-      return new H264Parameters(*this);
+    virtual UniquePtr<Parameters> Clone() const override {
+      return std::make_unique<H264Parameters>(*this);
     }
 
     virtual void Serialize(std::ostream& os) const override {
@@ -1450,8 +1457,8 @@ class SdpFmtpAttributeList : public SdpAttribute {
     explicit VP8Parameters(const SdpRtpmapAttributeList::CodecType type)
         : Parameters(type), max_fs(0), max_fr(0) {}
 
-    virtual Parameters* Clone() const override {
-      return new VP8Parameters(*this);
+    virtual UniquePtr<Parameters> Clone() const override {
+      return std::make_unique<VP8Parameters>(*this);
     }
 
     virtual void Serialize(std::ostream& os) const override {
@@ -1496,7 +1503,9 @@ class SdpFmtpAttributeList : public SdpAttribute {
           maxFrameSizeMs(kDefaultMaxFrameSize),
           useCbr(kDefaultUseCbr) {}
 
-    Parameters* Clone() const override { return new OpusParameters(*this); }
+    UniquePtr<Parameters> Clone() const override {
+      return std::make_unique<OpusParameters>(*this);
+    }
 
     void Serialize(std::ostream& os) const override {
       os << "maxplaybackrate=" << maxplaybackrate << ";stereo=" << stereo
@@ -1561,8 +1570,8 @@ class SdpFmtpAttributeList : public SdpAttribute {
         : Parameters(SdpRtpmapAttributeList::kTelephoneEvent),
           dtmfTones("0-15") {}
 
-    virtual Parameters* Clone() const override {
-      return new TelephoneEventParameters(*this);
+    virtual UniquePtr<Parameters> Clone() const override {
+      return std::make_unique<TelephoneEventParameters>(*this);
     }
 
     void Serialize(std::ostream& os) const override { os << dtmfTones; }
@@ -1586,7 +1595,7 @@ class SdpFmtpAttributeList : public SdpAttribute {
     Fmtp& operator=(const Fmtp& rhs) {
       if (this != &rhs) {
         format = rhs.format;
-        parameters.reset(rhs.parameters ? rhs.parameters->Clone() : nullptr);
+        parameters = rhs.parameters ? rhs.parameters->Clone() : nullptr;
       }
       return *this;
     }
@@ -1608,8 +1617,8 @@ class SdpFmtpAttributeList : public SdpAttribute {
 
   bool operator==(const SdpFmtpAttributeList& other) const;
 
-  SdpAttribute* Clone() const override {
-    return new SdpFmtpAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpFmtpAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1649,8 +1658,8 @@ class SdpSctpmapAttributeList : public SdpAttribute {
     mSctpmaps.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpSctpmapAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpSctpmapAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1681,7 +1690,9 @@ class SdpSetupAttribute : public SdpAttribute {
   explicit SdpSetupAttribute(const Role role)
       : SdpAttribute(kSetupAttribute), mRole(role) {}
 
-  SdpAttribute* Clone() const override { return new SdpSetupAttribute(*this); }
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpSetupAttribute>(*this);
+  }
 
   virtual void Serialize(std::ostream& os) const override;
 
@@ -1737,8 +1748,8 @@ class SdpSimulcastAttribute : public SdpAttribute {
  public:
   SdpSimulcastAttribute() : SdpAttribute(kSimulcastAttribute) {}
 
-  SdpAttribute* Clone() const override {
-    return new SdpSimulcastAttribute(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpSimulcastAttribute>(*this);
   }
 
   void Serialize(std::ostream& os) const override;
@@ -1814,8 +1825,8 @@ class SdpSsrcAttributeList : public SdpAttribute {
     mSsrcs.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpSsrcAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpSsrcAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1854,8 +1865,8 @@ class SdpSsrcGroupAttributeList : public SdpAttribute {
     mSsrcGroups.push_back(std::move(value));
   }
 
-  SdpAttribute* Clone() const override {
-    return new SdpSsrcGroupAttributeList(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpSsrcGroupAttributeList>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1896,8 +1907,8 @@ class SdpMultiStringAttribute : public SdpAttribute {
 
   void PushEntry(const std::string& entry) { mValues.push_back(entry); }
 
-  SdpAttribute* Clone() const override {
-    return new SdpMultiStringAttribute(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpMultiStringAttribute>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1916,8 +1927,8 @@ class SdpOptionsAttribute : public SdpAttribute {
 
   void Load(const std::string& value);
 
-  SdpAttribute* Clone() const override {
-    return new SdpOptionsAttribute(*this);
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpOptionsAttribute>(*this);
   }
 
   virtual void Serialize(std::ostream& os) const override;
@@ -1930,7 +1941,9 @@ class SdpFlagAttribute : public SdpAttribute {
  public:
   explicit SdpFlagAttribute(const AttributeType type) : SdpAttribute(type) {}
 
-  SdpAttribute* Clone() const override { return new SdpFlagAttribute(*this); }
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpFlagAttribute>(*this);
+  }
 
   virtual void Serialize(std::ostream& os) const override;
 };
@@ -1941,7 +1954,9 @@ class SdpStringAttribute : public SdpAttribute {
   explicit SdpStringAttribute(const AttributeType type, std::string_view value)
       : SdpAttribute(type), mValue(value) {}
 
-  SdpAttribute* Clone() const override { return new SdpStringAttribute(*this); }
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpStringAttribute>(*this);
+  }
 
   virtual void Serialize(std::ostream& os) const override;
 
@@ -1955,7 +1970,9 @@ class SdpNumberAttribute : public SdpAttribute {
                               const uint32_t value = 0)
       : SdpAttribute(type), mValue(value) {}
 
-  SdpAttribute* Clone() const override { return new SdpNumberAttribute(*this); }
+  UniquePtr<SdpAttribute> Clone() const override {
+    return std::make_unique<SdpNumberAttribute>(*this);
+  }
 
   virtual void Serialize(std::ostream& os) const override;
 

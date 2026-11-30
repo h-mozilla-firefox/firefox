@@ -7,36 +7,35 @@
  * actions for an actions search mode.
  */
 
-import {
-  UrlbarProvider,
-  UrlbarUtils,
-} from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
+import { UrlbarProvider } from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
+const lazy = XPCOMUtils.declareLazy({
+  ActionsProviderQuickActions:
+    "moz-src:///browser/components/urlbar/ActionsProviderQuickActions.sys.mjs",
+  UrlbarResult: "chrome://browser/content/urlbar/UrlbarResult.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
+});
 
 // Default icon shown for actions if no custom one is provided.
 const DEFAULT_ICON = "chrome://global/skin/icons/settings.svg";
 const DYNAMIC_TYPE_NAME = "actions";
-
-ChromeUtils.defineESModuleGetters(lazy, {
-  ActionsProviderQuickActions:
-    "moz-src:///browser/components/urlbar/ActionsProviderQuickActions.sys.mjs",
-  UrlbarResult: "moz-src:///browser/components/urlbar/UrlbarResult.sys.mjs",
-});
 
 /**
  * A provider that lets the user view all available actions while in searchMode.
  */
 export class UrlbarProviderActionsSearchMode extends UrlbarProvider {
   /**
-   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
+   * @returns {Values<typeof lazy.UrlbarShared.PROVIDER_TYPE>}
    */
   get type() {
-    return UrlbarUtils.PROVIDER_TYPE.PROFILE;
+    return lazy.UrlbarShared.PROVIDER_TYPE.PROFILE;
   }
 
   async isActive(queryContext) {
-    return queryContext.searchMode?.source == UrlbarUtils.RESULT_SOURCE.ACTIONS;
+    return (
+      queryContext.searchMode?.source == lazy.UrlbarShared.RESULT_SOURCE.ACTIONS
+    );
   }
 
   /**
@@ -53,9 +52,13 @@ export class UrlbarProviderActionsSearchMode extends UrlbarProvider {
       includesExactMatch: true,
     });
     results.forEach(resultKey => {
+      let action = lazy.ActionsProviderQuickActions.getAction(resultKey);
+      if (action.isUnsupported?.()) {
+        return;
+      }
       let result = new lazy.UrlbarResult({
-        type: UrlbarUtils.RESULT_TYPE.DYNAMIC,
-        source: UrlbarUtils.RESULT_SOURCE.ACTIONS,
+        type: lazy.UrlbarShared.RESULT_TYPE.DYNAMIC,
+        source: lazy.UrlbarShared.RESULT_SOURCE.ACTIONS,
         payload: {
           key: resultKey,
           dynamicType: DYNAMIC_TYPE_NAME,
@@ -66,18 +69,41 @@ export class UrlbarProviderActionsSearchMode extends UrlbarProvider {
     });
   }
 
+  /**
+   * Whether an action's button is shown disabled. Shared by the view template
+   * and the engagement handler so both agree without the latter reading the
+   * picked DOM element. Unsupported actions are filtered out in `startQuery`,
+   * so only inactive actions reach here.
+   *
+   * @param {object} action The quick action, from `getAction`.
+   * @returns {boolean} Whether the action is inactive.
+   */
+  #isActionInactive(action) {
+    return !!action.isInactive?.();
+  }
+
+  /**
+   * @param {UrlbarQueryContext} queryContext
+   * @param {UrlbarParentController} controller
+   * @param {object} details
+   */
   onEngagement(queryContext, controller, details) {
+    let { key, inputLength } = details.result.payload;
+    let action = lazy.ActionsProviderQuickActions.getAction(key);
+    if (this.#isActionInactive(action)) {
+      return;
+    }
     lazy.ActionsProviderQuickActions.pickAction(
       queryContext,
       controller,
-      details.element,
-      details.element.documentGlobal
+      key,
+      inputLength
     );
   }
 
   getViewTemplate(result) {
     let action = lazy.ActionsProviderQuickActions.getAction(result.payload.key);
-    let inActive = "isActive" in action && !action.isActive();
+    let isInactive = this.#isActionInactive(action);
     return {
       children: [
         {
@@ -86,8 +112,9 @@ export class UrlbarProviderActionsSearchMode extends UrlbarProvider {
           attributes: {
             "data-action": result.payload.key,
             "data-input-length": result.payload.inputLength,
-            role: inActive ? "" : "button",
-            disabled: inActive,
+            role: "button",
+            "aria-disabled": isInactive ? "true" : null,
+            disabled: isInactive,
           },
           children: [
             {
@@ -110,9 +137,9 @@ export class UrlbarProviderActionsSearchMode extends UrlbarProvider {
     let action = lazy.ActionsProviderQuickActions.getAction(result.payload.key);
 
     return {
-      label: {
-        l10n: { id: action.label },
-      },
+      label: action.label
+        ? { l10n: { id: action.label } }
+        : { textContent: action.labelText ?? "" },
     };
   }
 }

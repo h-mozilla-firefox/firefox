@@ -12,6 +12,8 @@
 [DEFAULT]
 # browser tests
 
+["include:../../../../../browser/components/aiwindow/ui/test/marionette/manifest.toml"]
+
 ["include:../../../../../browser/components/backup/tests/marionette/manifest.toml"]
 
 ["include:../../../../../browser/components/customizableui/test/marionette/manifest.toml"]
@@ -34,6 +36,8 @@
 
 ["include:../../../../../dom/cache/test/marionette/manifest.toml"]
 
+["include:../../../../../dom/fs/test/marionette/manifest.toml"]
+
 ["include:../../../../../dom/indexedDB/test/marionette/manifest.toml"]
 
 ["include:../../../../../dom/notification/test/marionette/manifest.toml"]
@@ -45,6 +49,10 @@
 # extensions tests
 
 ["include:../../../../../extensions/pref/autoconfig/test/marionette/manifest.toml"]
+
+# ipc tests
+
+["include:../../../../../ipc/glue/test/marionette/manifest.toml"]
 
 # js tests
 
@@ -63,6 +71,8 @@
 ["include:../../../../../toolkit/components/antitracking/bouncetrackingprotection/test/marionette/manifest.toml"]
 
 ["include:../../../../../toolkit/components/cleardata/tests/marionette/manifest.toml"]
+
+["include:../../../../../toolkit/components/downloads/test/marionette/manifest.toml"]
 
 ["include:../../../../../toolkit/components/extensions/test/marionette/manifest-serviceworker.toml"]
 

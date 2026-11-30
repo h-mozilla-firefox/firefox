@@ -5,10 +5,11 @@
 #ifndef ConnectionEntry_h_
 #define ConnectionEntry_h_
 
+#include "ConnectionAttemptPool.h"
 #include "PendingTransactionInfo.h"
 #include "PendingTransactionQueue.h"
-#include "ConnectionAttemptPool.h"
 #include "mozilla/WeakPtr.h"
+#include "nsHttpConnectionInfo.h"
 #include "nsTHashSet.h"
 
 namespace mozilla {
@@ -86,6 +87,11 @@ class ConnectionEntry : public SupportsWeakPtr {
 
   uint32_t PruneDeadConnections();
   void MakeConnectionPendingAndDontReuse(HttpConnectionBase* conn);
+  // Move any active HTTP/3 connection that can no longer take new transactions
+  // (e.g. DontReuse'd) out of mActiveConns and into mPendingConns, so it stops
+  // holding the single-H3-per-entry slot and is closed once its current
+  // transaction (if any) finishes.
+  void MoveUnusableH3ConnsToPending();
   void VerifyTraffic();
   void PruneNoTraffic();
   uint32_t TimeoutTick();
@@ -106,17 +112,26 @@ class ConnectionEntry : public SupportsWeakPtr {
   Http3ConnectionStatsParams GetHttp3ConnectionStatsData();
   void LogConnections();
 
-  const RefPtr<nsHttpConnectionInfo> mConnInfo;
+  // Describes the origin, not necessarily the entry's current connections.
+  // Under Happy Eyeballs an Alt-Svc alternate shares the origin's entry, so an
+  // h2-origin entry can hold an h3 connection while this still reports
+  // IsHttp3()==false. Don't infer protocol/route from it; query the live
+  // connections (HasActiveH3Connection(), GetH2orH3ActiveConn()). Replaced
+  // wholesale when a property changes, since the conn info is immutable.
+  RefPtr<nsHttpConnectionInfo> mConnInfo;
 
   bool AvailableForDispatchNow();
 
   bool MaybeProcessCoalescingKeys(nsIDNSAddrRecord* dnsRecord,
                                   bool aIsHttp3 = false);
+  bool MaybeProcessCoalescingKeys(const nsTArray<NetAddr>& aAddresses,
+                                  bool aIsHttp3 = false);
 
   nsresult CreateDnsAndConnectSocket(nsAHttpTransaction* trans, uint32_t caps,
                                      bool speculative, bool urgentStart,
                                      bool allow1918,
-                                     PendingTransactionInfo* pendingTransInfo);
+                                     PendingTransactionInfo* pendingTransInfo,
+                                     bool retryWithoutTRR = false);
 
   // Spdy sometimes resolves the address in the socket manager in order
   // to re-coalesce sharded HTTP hosts. The dotted decimal address is
@@ -124,7 +139,7 @@ class ConnectionEntry : public SupportsWeakPtr {
   // to build the hash key for hosts in the same ip pool.
   //
 
-  nsTArray<HashNumber> mCoalescingKeys;
+  nsTArray<CoalescingKey> mCoalescingKeys;
 
   // This is a list of addresses matching the coalescing keys.
   // This is necessary to check if the origin's DNS entries
@@ -217,6 +232,10 @@ class ConnectionEntry : public SupportsWeakPtr {
   // active connections and unconnected half open connections.
   uint32_t TotalActiveConnections() const;
 
+  // An h3 connection in mActiveConns that can still serve transactions.
+  bool HasUsableH3Connection() const;
+
+  // HasUsableH3Connection(), or an h3 connection attempt still in flight.
   bool HasActiveH3Connection() const;
 
   bool RemoveTransFromPendingQ(nsHttpTransaction* aTrans);
@@ -236,7 +255,7 @@ class ConnectionEntry : public SupportsWeakPtr {
 
   const nsTArray<RefPtr<nsIWebTransportHash>>& GetServerCertHashes();
 
-  const HashNumber& OriginFrameHashKey();
+  const CoalescingKey& OriginFrameHashKey();
 
  private:
   void MaybeRemoveFromPendingSet();
@@ -265,7 +284,7 @@ class ConnectionEntry : public SupportsWeakPtr {
   PendingTransactionQueue mPendingQ;
   ~ConnectionEntry();
 
-  Maybe<HashNumber> mOriginFrameHashKey;
+  Maybe<CoalescingKey> mOriginFrameHashKey;
 
   bool mRetriedDifferentIPFamilyForHttp3 = false;
 };

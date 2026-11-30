@@ -18,6 +18,7 @@
 #include "mozilla/CheckedInt.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/TaskQueue.h"
+#include "nsXULAppAPI.h"
 #include "prsystem.h"
 
 #if defined(MOZ_WIDGET_ANDROID) && defined(FFVPX_VERSION)
@@ -27,6 +28,11 @@
 namespace mozilla {
 
 StaticMutex FFmpegDataDecoder<LIBAV_VER>::sMutex;
+
+#ifdef MOZ_WIDGET_ANDROID
+static constexpr uint32_t kDrainIntervalMs = 20;
+static constexpr uint32_t kMaxDrainAttempts = 25;
+#endif
 
 FFmpegDataDecoder<LIBAV_VER>::FFmpegDataDecoder(const FFmpegLibWrapper* aLib,
                                                 AVCodecID aCodecID,
@@ -111,9 +117,24 @@ MediaResult FFmpegDataDecoder<LIBAV_VER>::InitSWDecoder(
     AVDictionary** aOptions) {
   FFMPEG_LOG("Initialising FFmpeg decoder");
 
+  if (XRE_IsGPUProcess()) {
+    FFMPEG_LOG("  cannot use software decoder in GPU process");
+    return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
+                       RESULT_DETAIL("SW decoder not allowed in GPU process"));
+  }
+
+#if defined(MOZ_WIDGET_ANDROID) && defined(USING_MOZFFVPX)
+  if (mCDM) {
+    FFMPEG_LOG("  cannot use software decoder with CDM");
+    return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
+                       RESULT_DETAIL("CDM requires HW decoder"));
+  }
+#endif
+
   AVCodec* codec = FindSoftwareAVCodec(mLib, mCodecID);
   if (!codec) {
-    FFMPEG_LOG("  couldn't find ffmpeg decoder for codec id %d", mCodecID);
+    FFMPEG_LOG("  couldn't find ffmpeg decoder for codec id {}",
+               static_cast<int>(mCodecID));
     return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                        RESULT_DETAIL("unable to find codec"));
   }
@@ -161,8 +182,8 @@ MediaResult FFmpegDataDecoder<LIBAV_VER>::MaybeAttachCryptoInfo(
   aPacket->moz_crypto_info_addref = CryptoInfoAddRef;
   aPacket->moz_crypto_info_release = CryptoInfoRelease;
 
-  FFMPEG_LOG("  encrypted packet, ndk_crypto_info=%p",
-             aPacket->moz_ndk_crypto_info);
+  FFMPEG_LOG("  encrypted packet, ndk_crypto_info={}",
+             fmt::ptr(aPacket->moz_ndk_crypto_info));
   return NS_OK;
 }
 
@@ -190,7 +211,8 @@ MediaResult FFmpegDataDecoder<LIBAV_VER>::MaybeAttachCDM() {
                        RESULT_DETAIL("missing AMediaCrypto from CDM"));
   }
 
-  FFMPEG_LOG("  attached CDM, ndk_crypto=%p", mCodecContext->moz_ndk_crypto);
+  FFMPEG_LOG("  attached CDM, ndk_crypto={}",
+             fmt::ptr(mCodecContext->moz_ndk_crypto));
   return NS_OK;
 }
 
@@ -207,12 +229,12 @@ void FFmpegDataDecoder<LIBAV_VER>::MaybeDetachCDM() {
 
 MediaResult FFmpegDataDecoder<LIBAV_VER>::InitDecoder(AVCodec* aCodec,
                                                       AVDictionary** aOptions) {
-  FFMPEG_LOG("  codec %s : %s", aCodec->name, aCodec->long_name);
+  FFMPEG_LOG("  codec {} : {}", aCodec->name, aCodec->long_name);
 
   StaticMutexAutoLock mon(sMutex);
 
   if (!(mCodecContext = mLib->avcodec_alloc_context3(aCodec))) {
-    FFMPEG_LOG("  couldn't allocate ffmpeg context for codec %s", aCodec->name);
+    FFMPEG_LOG("  couldn't allocate ffmpeg context for codec {}", aCodec->name);
     return MediaResult(NS_ERROR_OUT_OF_MEMORY,
                        RESULT_DETAIL("Couldn't init ffmpeg context"));
   }
@@ -239,7 +261,7 @@ MediaResult FFmpegDataDecoder<LIBAV_VER>::InitDecoder(AVCodec* aCodec,
 #endif
   MediaResult ret = AllocateExtraData();
   if (NS_FAILED(ret)) {
-    FFMPEG_LOG("  couldn't allocate ffmpeg extra data for codec %s",
+    FFMPEG_LOG("  couldn't allocate ffmpeg extra data for codec {}",
                aCodec->name);
     ReleaseCodecContext();
     return ret;
@@ -261,7 +283,7 @@ MediaResult FFmpegDataDecoder<LIBAV_VER>::InitDecoder(AVCodec* aCodec,
 
   if (mLib->avcodec_open2(mCodecContext, aCodec, aOptions) < 0) {
     ReleaseCodecContext();
-    FFMPEG_LOG("  Couldn't open avcodec for %s", aCodec->name);
+    FFMPEG_LOG("  Couldn't open avcodec for {}", aCodec->name);
     return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                        RESULT_DETAIL("Couldn't open avcodec"));
   }
@@ -395,18 +417,91 @@ FFmpegDataDecoder<LIBAV_VER>::ProcessDrain() {
         }
         break;
       }
+#ifdef MOZ_WIDGET_ANDROID
+      CancelDrainTimer();
+#endif
       mDrainPromise.Reject(r, __func__);
       return p;
     }
   } while (gotFrame);
+#ifdef MOZ_WIDGET_ANDROID
+  CancelDrainTimer();
+#endif
   mDrainPromise.Resolve(std::move(results), __func__);
   return p;
 }
+
+#ifdef MOZ_WIDGET_ANDROID
+bool FFmpegDataDecoder<LIBAV_VER>::MaybeDeferDrain(
+    const DecodedData& aResults) {
+  MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
+
+  if (!aResults.IsEmpty() || mDrainTimedOut) {
+    return false;
+  }
+
+  if (!mDrainTimer) {
+    nsresult rv = NS_NewTimerWithCallback(
+        getter_AddRefs(mDrainTimer),
+        [self = RefPtr{this}](nsITimer*) { self->OnDrainTimer(); },
+        kDrainIntervalMs, nsITimer::TYPE_ONE_SHOT,
+        "FFmpegDataDecoder::OnDrainTimer"_ns, mTaskQueue);
+    if (NS_FAILED(rv)) {
+      mDrainTimer = nullptr;
+      return false;
+    }
+    FFMPEG_LOGV("Polling drain in {} ms, attempt {} of {}", kDrainIntervalMs,
+                mDrainAttempts + 1, kMaxDrainAttempts);
+  }
+  return true;
+}
+
+void FFmpegDataDecoder<LIBAV_VER>::ResumeDrain() {
+  MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
+
+  if (mDrainPromise.IsEmpty()) {
+    FFMPEG_LOGV("Resume drain but promise already fulfilled");
+    return;
+  }
+
+  FFMPEG_LOGV("Resume drain");
+  ProcessDrain();
+}
+
+void FFmpegDataDecoder<LIBAV_VER>::OnDrainTimer() {
+  MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
+
+  mDrainTimer = nullptr;
+  if (++mDrainAttempts >= kMaxDrainAttempts) {
+    FFMPEG_LOG("Drain expired after {} attempts, completing with what we have",
+               mDrainAttempts);
+    mDrainTimedOut = true;
+  }
+
+  ResumeDrain();
+}
+
+void FFmpegDataDecoder<LIBAV_VER>::CancelDrainTimer() {
+  MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
+
+  mDrainAttempts = 0;
+  mDrainTimedOut = false;
+
+  if (mDrainTimer) {
+    mDrainTimer->Cancel();
+    mDrainTimer = nullptr;
+  }
+}
+#endif
 
 RefPtr<MediaDataDecoder::FlushPromise>
 FFmpegDataDecoder<LIBAV_VER>::ProcessFlush() {
   AUTO_PROFILER_LABEL("FFmpegDataDecoder::ProcessFlush", MEDIA_PLAYBACK);
   MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
+  mDrainPromise.RejectIfExists(NS_ERROR_DOM_MEDIA_CANCELED, __func__);
+#ifdef MOZ_WIDGET_ANDROID
+  CancelDrainTimer();
+#endif
   if (mCodecContext) {
     FFMPEG_LOG("FFmpegDataDecoder: flushing buffers");
     ReleaseFrame();
@@ -423,6 +518,10 @@ FFmpegDataDecoder<LIBAV_VER>::ProcessFlush() {
 void FFmpegDataDecoder<LIBAV_VER>::ProcessShutdown() {
   AUTO_PROFILER_LABEL("FFmpegDataDecoder::ProcessShutdown", MEDIA_PLAYBACK);
   MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
+  mDrainPromise.RejectIfExists(NS_ERROR_DOM_MEDIA_CANCELED, __func__);
+#ifdef MOZ_WIDGET_ANDROID
+  CancelDrainTimer();
+#endif
   StaticMutexAutoLock mon(sMutex);
 
   if (mCodecContext) {
@@ -502,12 +601,12 @@ void FFmpegDataDecoder<LIBAV_VER>::ReleaseFrame() {
       continue;
     }
 
-    FFMPEGV_LOG("Using preferred software codec %s", codec->name);
+    FFMPEGV_LOG("Using preferred software codec {}", codec->name);
     return codec;
   }
 
   if (fallbackCodec) {
-    FFMPEGV_LOG("Using fallback software codec %s", fallbackCodec->name);
+    FFMPEGV_LOG("Using fallback software codec {}", fallbackCodec->name);
   }
   return fallbackCodec;
 #else
@@ -523,7 +622,7 @@ void FFmpegDataDecoder<LIBAV_VER>::ReleaseFrame() {
       return nullptr;
     }
 
-    FFMPEGV_LOG("Using preferred software codec %s", codec->name);
+    FFMPEGV_LOG("Using preferred software codec {}", codec->name);
   }
   return codec;
 #endif
@@ -566,12 +665,12 @@ void FFmpegDataDecoder<LIBAV_VER>::ReleaseFrame() {
       continue;
     }
 
-    FFMPEGV_LOG("Using preferred hardware codec %s", codec->name);
+    FFMPEGV_LOG("Using preferred hardware codec {}", codec->name);
     return codec;
   }
 
   if (fallbackCodec) {
-    FFMPEGV_LOG("Using fallback hardware codec %s", fallbackCodec->name);
+    FFMPEGV_LOG("Using fallback hardware codec {}", fallbackCodec->name);
   }
   return nullptr;
 }

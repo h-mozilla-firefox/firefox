@@ -2,10 +2,10 @@
 
 set -euvx
 
-NSS="nss-3.123"
-NSS_ARCHIVE="nss-3.123-with-nspr-4.38.2.tar.gz"
-NSS_URL="https://ftp.mozilla.org/pub/security/nss/releases/NSS_3_123_RTM/src/${NSS_ARCHIVE}"
-NSS_SHA256="4108c1467923b0dfbcc373da986792439a3c12cb1c294b646c31c55424717bfe"
+NSS="nss-3.125"
+NSS_ARCHIVE="nss-3.125-with-nspr-4.39.tar.gz"
+NSS_URL="https://ftp.mozilla.org/pub/security/nss/releases/NSS_3_125_RTM/src/${NSS_ARCHIVE}"
+NSS_SHA256="fa3e7dcd151a7f3331a2dbf4cc57bcf4444e4c9c2b67ac00363409a7c4ecfa9d"
 
 # End of configuration.
 
@@ -28,7 +28,7 @@ abspath () { case "${1}" in /*)printf "%s\\n" "${1}";; *)printf "%s\\n" "${PWD}/
 export -f abspath
 
 if ! [[ -x "$(command -v gyp)" ]]; then
-  echo 'Error: gyp needs to be installed and executable. See https://github.com/mogemimi/pomdog/wiki/How-to-Install-GYP for install instructions.' >&2
+  echo 'Error: gyp needs to be installed and executable. Install gyp-next (https://github.com/nodejs/gyp-next); see docs/building.md for instructions.' >&2
   exit 1
 fi
 

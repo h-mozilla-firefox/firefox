@@ -25,18 +25,19 @@ const lazy = XPCOMUtils.declareLazy({
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
   ChatStore:
     "moz-src:///browser/components/aiwindow/ui/modules/ChatStore.sys.mjs",
-  GenAI: "resource:///modules/GenAI.sys.mjs",
+  GenAI: "moz-src:///browser/components/genai/GenAI.sys.mjs",
   MemoryStore:
     "moz-src:///browser/components/aiwindow/services/MemoryStore.sys.mjs",
   getCachedModelsData:
-    "moz-src:///browser/components/aiwindow/ui/modules/AIWindowConstants.sys.mjs",
+    "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
+  getModelDisplayOrder:
+    "moz-src:///browser/components/aiwindow/models/Utils.sys.mjs",
 });
 
 let previousAssistantModel = "No model";
 
 Preferences.addAll([
-  // browser.ai.control.* prefs defined in main.js
-  { id: "browser.ml.chat.provider", type: "string" },
+  // browser.ai.control.* and browser.ml.chat.provider prefs defined in main.js
   { id: "browser.ml.chat.shortcuts.smartwindow", type: "bool" },
   { id: "browser.smartwindow.apiKey", type: "string" },
   { id: "browser.smartwindow.enabled", type: "bool" },
@@ -45,7 +46,7 @@ Preferences.addAll([
   { id: "browser.smartwindow.memories.generateFromConversation", type: "bool" },
   { id: "browser.smartwindow.memories.generateFromHistory", type: "bool" },
   { id: "browser.smartwindow.model", type: "string" },
-  { id: "browser.smartwindow.preferences.endpoint", type: "string" },
+  { id: "browser.smartwindow.customEndpoint", type: "string" },
   { id: "browser.smartwindow.isDefaultWindow", type: "bool" },
   { id: "browser.smartwindow.sidebar.openByDefault", type: "bool" },
   { id: "browser.smartwindow.tos.consentTime", type: "int" },
@@ -198,6 +199,9 @@ class BlockAiConfirmationDialog extends MozLitElement {
           data-l10n-id="preferences-ai-controls-block-confirmation-translations"
         ></li>
         <li
+          data-l10n-id="preferences-ai-controls-block-confirmation-speech-recognition"
+        ></li>
+        <li
           data-l10n-id="preferences-ai-controls-block-confirmation-pdfjs"
         ></li>
         <li
@@ -304,10 +308,52 @@ const AI_CONTROL_OPTIONS = [
   },
 ];
 
+/**
+ * @param {string} key - Model choice ID (e.g., "1", "2", "3")
+ */
 const modelL10nArgs = key => ({
+  shortName: lazy.getCachedModelsData()[key].shortName,
   model: lazy.getCachedModelsData()[key].model,
   ownerName: lazy.getCachedModelsData()[key].ownerName,
 });
+
+/**
+ * Keyed by choice ID; entry order here does not matter. Radio display order is
+ * controlled by getModelDisplayOrder().
+ */
+/** @type {Record<string, {l10nId: string}>} */
+const MODEL_CHOICE_STRINGS = {
+  1: {
+    l10nId: "smart-window-model-fast-v2",
+  },
+  2: {
+    l10nId: "smart-window-model-flexible-v2",
+  },
+  3: {
+    l10nId: "smart-window-model-personal-v2",
+  },
+};
+
+/**
+ * Builds the preset (non-custom) model radio options. Ordering comes from
+ * getModelDisplayOrder(); string IDs come from MODEL_CHOICE_STRINGS; l10n args
+ * (display values) come from the cached model data.
+ *
+ * @returns {object[]}
+ */
+const buildPresetModelOptions = () => {
+  return lazy.getModelDisplayOrder().map(choiceId => {
+    const { l10nId } = MODEL_CHOICE_STRINGS[choiceId];
+    const option = /** @type {Record<string, any>} */ ({
+      value: choiceId,
+      l10nId,
+      get l10nArgs() {
+        return modelL10nArgs(choiceId);
+      },
+    });
+    return option;
+  });
+};
 
 /**
  * Validates that a URL is trustworthy (HTTPS or localhost).
@@ -376,6 +422,8 @@ function makeAiControlSetting({
   feature,
   getControlConfig,
   onBeforeBlock,
+  setup,
+  visible,
 }) {
   function recordTelemetry(selection) {
     Glean.browser.aiControlChanged.record({ feature, selection });
@@ -397,11 +445,14 @@ function makeAiControlSetting({
         }
       };
       Services.obs.addObserver(featureChange, "OnDeviceModelManagerChange");
-      return () =>
+      const teardownSetup = setup?.(emitChange);
+      return () => {
         Services.obs.removeObserver(
           featureChange,
           "OnDeviceModelManagerChange"
         );
+        teardownSetup?.();
+      };
     },
     get(prefVal, deps) {
       const aiControlState = OnDeviceModelManager.getAiControlState(feature);
@@ -451,6 +502,9 @@ function makeAiControlSetting({
       return OnDeviceModelManager.isManagedByPolicy(feature);
     },
     visible(deps) {
+      if (visible && !visible(deps)) {
+        return false;
+      }
       return (
         OnDeviceModelManager.isAllowed(feature) ||
         deps.aiControlsShowUnavailable.value
@@ -497,19 +551,39 @@ makeAiControlSetting({
   id: "aiControlSmartTabGroupsSelect",
   pref: "browser.ai.control.smartTabGroups",
   feature: OnDeviceModelManager.features.TabGroups,
+  setup(emitChange) {
+    const onTabGroupsEnabledChange = (_, __, changedPref) => {
+      if (changedPref == "browser.tabs.groups.enabled") {
+        emitChange();
+      }
+    };
+    Services.prefs.addObserver(
+      "browser.tabs.groups.enabled",
+      onTabGroupsEnabledChange
+    );
+    return () =>
+      Services.prefs.removeObserver(
+        "browser.tabs.groups.enabled",
+        onTabGroupsEnabledChange
+      );
+  },
+  visible() {
+    return Services.prefs.getBoolPref("browser.tabs.groups.enabled", true);
+  },
 });
 makeAiControlSetting({
   id: "aiControlLinkPreviewKeyPointsSelect",
   pref: "browser.ai.control.linkPreviewKeyPoints",
   feature: OnDeviceModelManager.features.KeyPoints,
 });
+makeAiControlSetting({
+  id: "aiControlSpeechRecognitionSelect",
+  pref: "browser.ai.control.speechRecognition",
+  feature: OnDeviceModelManager.features.SpeechRecognition,
+});
 
 // sidebar chatbot
 Preferences.addSetting({ id: "chatbotProviderItem" });
-Preferences.addSetting({
-  id: "chatbotProvider",
-  pref: "browser.ml.chat.provider",
-});
 Preferences.addSetting(
   /** @type {{ feature: OnDeviceModelFeaturesEnum } & SettingConfig } */ ({
     id: "aiControlSidebarChatbotSelect",
@@ -690,7 +764,7 @@ Preferences.addSetting({
   onUserClick(e) {
     e.preventDefault();
     const browser = window.browsingContext.embedderElement;
-    lazy.AIWindow.launchWindow(browser, true);
+    lazy.AIWindow.launchWindow(browser, true, "settings");
   },
 });
 
@@ -721,11 +795,6 @@ Preferences.addSetting({
 });
 
 Preferences.addSetting({
-  id: "smartWindowEndpoint",
-  pref: "browser.smartwindow.endpoint",
-});
-
-Preferences.addSetting({
   id: "smartWindowModel",
   pref: "browser.smartwindow.model",
 });
@@ -736,8 +805,8 @@ Preferences.addSetting({
 });
 
 Preferences.addSetting({
-  id: "smartWindowPreferencesEndpoint",
-  pref: "browser.smartwindow.preferences.endpoint",
+  id: "smartWindowCustomEndpoint",
+  pref: "browser.smartwindow.customEndpoint",
 });
 
 Preferences.addSetting({
@@ -754,9 +823,15 @@ Preferences.addSetting({
     deps: [
       "smartWindowModel",
       "smartWindowFirstRunModelChoice",
-      "smartWindowEndpoint",
-      "smartWindowPreferencesEndpoint",
+      "smartWindowCustomEndpoint",
     ],
+    getControlConfig(config) {
+      const customOption = config.options.find(option => option.value === "0");
+      return {
+        ...config,
+        options: [...buildPresetModelOptions(), customOption],
+      };
+    },
     get(_, deps) {
       if (customRadioSelected) {
         return "0";
@@ -781,21 +856,13 @@ Preferences.addSetting({
         // If the user has previously saved a custom model, switching back to
         // the custom radio re-activates that saved configuration so the form
         // reflects the active state and Save stays disabled until edited.
-        const savedEndpoint = deps.smartWindowPreferencesEndpoint.value;
-        if (savedEndpoint && prev !== "0") {
-          deps.smartWindowEndpoint.value = savedEndpoint;
+        if (deps.smartWindowCustomEndpoint.value && prev !== "0") {
           deps.smartWindowFirstRunModelChoice.value = "0";
         }
         setting.onChange();
         return;
       }
       // Switching to preset
-      const endpointEl = document.getElementById("customModelEndpoint");
-      const currentEndpoint = endpointEl?.value?.trim();
-      if (currentEndpoint) {
-        deps.smartWindowPreferencesEndpoint.value = currentEndpoint;
-      }
-      Services.prefs.clearUserPref("browser.smartwindow.endpoint");
       deps.smartWindowFirstRunModelChoice.value = value;
     },
     onUserChange(value, _) {
@@ -832,24 +899,6 @@ function getCustomModelFieldValue(id, fallback = "") {
   return field.value?.trim() ?? "";
 }
 
-function getCustomModelEndpointValue(deps) {
-  const defaultEndpoint = Services.prefs
-    .getDefaultBranch("")
-    .getStringPref("browser.smartwindow.endpoint", "");
-
-  if (
-    deps.smartWindowEndpoint.value &&
-    deps.smartWindowEndpoint.value !== defaultEndpoint
-  ) {
-    return deps.smartWindowEndpoint.value;
-  }
-
-  if (deps.smartWindowPreferencesEndpoint.value) {
-    return deps.smartWindowPreferencesEndpoint.value;
-  }
-  return "";
-}
-
 function getCustomModelFormValues(deps) {
   return {
     modelName: getCustomModelFieldValue(
@@ -858,7 +907,7 @@ function getCustomModelFormValues(deps) {
     ),
     endpoint: getCustomModelFieldValue(
       "customModelEndpoint",
-      getCustomModelEndpointValue(deps)
+      deps.smartWindowCustomEndpoint.value || ""
     ),
     authToken: getCustomModelFieldValue(
       "customModelAuthToken",
@@ -868,14 +917,11 @@ function getCustomModelFormValues(deps) {
 }
 
 function hasUnsavedCustomModelChanges(deps) {
-  // Compare each form value to what is actually saved. The endpoint reference
-  // uses getCustomModelEndpointValue because smartWindowEndpoint is cleared
-  // when the user temporarily switches to a preset radio - in that state, the
-  // last saved custom endpoint lives in smartWindowPreferencesEndpoint.
+  // Compare each form value to what is actually saved.
   const { modelName, endpoint, authToken } = getCustomModelFormValues(deps);
   return (
     modelName !== (deps.smartWindowModel.value || "") ||
-    endpoint !== getCustomModelEndpointValue(deps) ||
+    endpoint !== (deps.smartWindowCustomEndpoint.value || "") ||
     authToken !== (deps.smartWindowApiKey.value || "")
   );
 }
@@ -914,14 +960,10 @@ Preferences.addSetting({
 
 Preferences.addSetting({
   id: "customModelEndpoint",
-  deps: [
-    "smartWindowEndpoint",
-    "smartWindowPreferencesEndpoint",
-    "modelSelection",
-  ],
+  deps: ["smartWindowCustomEndpoint", "modelSelection"],
   visible: deps => deps.modelSelection.value === "0",
   get(_, deps) {
-    return getCustomModelEndpointValue(deps);
+    return deps.smartWindowCustomEndpoint.value || "";
   },
 });
 
@@ -955,9 +997,8 @@ Preferences.addSetting({
   deps: [
     "smartWindowFirstRunModelChoice",
     "smartWindowModel",
-    "smartWindowEndpoint",
     "smartWindowApiKey",
-    "smartWindowPreferencesEndpoint",
+    "smartWindowCustomEndpoint",
     "modelSelection",
     "customModelSaveRow",
   ],
@@ -972,9 +1013,8 @@ Preferences.addSetting({
   deps: [
     "smartWindowFirstRunModelChoice",
     "smartWindowModel",
-    "smartWindowEndpoint",
     "smartWindowApiKey",
-    "smartWindowPreferencesEndpoint",
+    "smartWindowCustomEndpoint",
     "modelSelection",
     "customModelSaveRow",
   ],
@@ -1004,9 +1044,8 @@ Preferences.addSetting({
     // Save custom selection pref
     deps.smartWindowFirstRunModelChoice.value = "0";
     deps.smartWindowModel.value = modelName;
-    deps.smartWindowEndpoint.value = modelEndpoint;
     deps.smartWindowApiKey.value = modelAuthToken;
-    deps.smartWindowPreferencesEndpoint.value = modelEndpoint;
+    deps.smartWindowCustomEndpoint.value = modelEndpoint;
   },
 });
 
@@ -1301,8 +1340,8 @@ SettingGroupManager.registerGroups({
             id: "aiControlDefaultToggle",
             l10nId: "preferences-ai-controls-block-ai",
             control: "moz-toggle",
+            headingLevel: 3,
             controlAttrs: {
-              headinglevel: 3,
               inputlayout: "inline-end",
             },
             options: [
@@ -1338,8 +1377,8 @@ SettingGroupManager.registerGroups({
         l10nId: "preferences-ai-controls-on-device-group",
         supportPage: "on-device-models",
         control: "moz-fieldset",
+        headingLevel: 2,
         controlAttrs: {
-          headinglevel: 2,
           iconsrc: "chrome://browser/skin/device-desktop.svg",
         },
         items: [
@@ -1371,6 +1410,22 @@ SettingGroupManager.registerGroups({
                         },
                       },
                     ],
+                  },
+                ],
+              },
+              {
+                control: "moz-box-item",
+                items: [
+                  {
+                    id: "aiControlSpeechRecognitionSelect",
+                    l10nId:
+                      "preferences-ai-controls-speech-recognition-control",
+                    control: "moz-select",
+                    controlAttrs: {
+                      inputlayout: "inline-end",
+                    },
+                    supportPage: "speech-recognition-firefox",
+                    options: [...AI_CONTROL_OPTIONS],
                   },
                 ],
               },
@@ -1429,9 +1484,9 @@ SettingGroupManager.registerGroups({
         l10nId: "ai-window-features-group",
         control: "moz-fieldset",
         supportPage: "smart-window",
+        headingLevel: 2,
         controlAttrs: {
-          headinglevel: 2,
-          iconsrc: "chrome://browser/skin/smart-window-mono.svg",
+          iconsrc: "chrome://browser/skin/smart-window-mono-32.svg",
           badge: "beta",
         },
         items: [
@@ -1472,10 +1527,10 @@ SettingGroupManager.registerGroups({
       {
         id: "sidebarChatbotFieldset",
         control: "moz-fieldset",
-        l10nId: "preferences-ai-controls-sidebar-chatbot-group",
+        l10nId: "preferences-ai-controls-sidebar-chatbot-group-3",
         supportPage: "ai-chatbot",
+        headingLevel: 2,
         controlAttrs: {
-          headinglevel: 2,
           iconsrc: "chrome://browser/skin/sidebar-collapsed.svg",
         },
         items: [
@@ -1537,28 +1592,9 @@ SettingGroupManager.registerGroups({
       {
         id: "modelSelection",
         control: "moz-radio-group",
+        l10nId: "smart-window-model-radio-group",
         options: [
-          {
-            value: "1",
-            l10nId: "smart-window-model-fast",
-            get l10nArgs() {
-              return modelL10nArgs("1");
-            },
-          },
-          {
-            value: "2",
-            l10nId: "smart-window-model-flexible",
-            get l10nArgs() {
-              return modelL10nArgs("2");
-            },
-          },
-          {
-            value: "3",
-            l10nId: "smart-window-model-personal",
-            get l10nArgs() {
-              return modelL10nArgs("3");
-            },
-          },
+          ...buildPresetModelOptions(),
           {
             value: "0",
             l10nId: "smart-window-model-custom",

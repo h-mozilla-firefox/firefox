@@ -16,10 +16,7 @@ distribution.test.mozillaonline=true
 async function setupDistributionDir(iniContent) {
   Services.prefs.setBoolPref("distribution.testing.loadFromProfile", true);
 
-  let distroDir = gProfD.clone();
-  distroDir.leafName = "distribution";
-  await IOUtils.makeDirectory(distroDir.path, { ignoreExisting: true });
-
+  let distroDir = ensureDistributionDir();
   let iniFile = distroDir.clone();
   iniFile.append("distribution.ini");
   await IOUtils.writeUTF8(iniFile.path, iniContent);
@@ -42,8 +39,16 @@ add_setup(async function () {
 add_task(async function test_mozillaonline_distribution_ignored() {
   Services.prefs.setBoolPref("distribution.mozillaonline.ignore", true);
 
+  // Simulate a distribution that was set in a previous session.
+  Services.fog.updateDistribution("MozillaOnline");
+  Assert.deepEqual(
+    Services.fog.testGetDistribution(),
+    { name: "MozillaOnline" },
+    "distribution should be set before customizations are applied"
+  );
+
   let { DistributionManagement } = ChromeUtils.importESModule(
-    "resource:///modules/distribution.sys.mjs"
+    "moz-src:///browser/components/distribution.sys.mjs"
   );
 
   DistributionManagement.applyCustomizations();
@@ -64,5 +69,11 @@ add_task(async function test_mozillaonline_distribution_ignored() {
   Assert.ok(
     Glean.distribution.mozillaonlineIgnored.testGetValue(),
     "mozillaonline_ignored should be set to true"
+  );
+
+  Assert.deepEqual(
+    Services.fog.testGetDistribution(),
+    { name: null },
+    "distribution should be cleared when mozillaonline is ignored"
   );
 });

@@ -4,11 +4,14 @@
 
 import { actionCreators as ac, actionTypes as at } from "common/Actions.mjs";
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { useSelector, batch } from "react-redux";
-import { useIntersectionObserver } from "../../../lib/utils";
+import { useSelector } from "react-redux";
 import { WIDGET_REGISTRY, resolveWidgetSize } from "common/WidgetsRegistry.mjs";
 import { WidgetCelebration } from "../WidgetCelebration";
 import { useWidgetCelebration } from "../useWidgetCelebration";
+import { SizeSubmenu } from "../SizeSubmenu";
+import { WidgetMenuButton } from "../WidgetMenuButton";
+import { WidgetMenuFooter } from "../WidgetMenuFooter";
+import { useWidgetTelemetry } from "../useWidgetTelemetry";
 
 const FOCUS_TIMER_CELEBRATION_GRADIENT_STOPS = [
   { offset: "0%", color: "var(--timer-celebration-leading)" },
@@ -78,7 +81,7 @@ export const isAtMaxLength = currentValue => {
   return currentValue.length >= 2;
 };
 
-// @nova-cleanup(remove): Drop after Nova ships
+// Drop this if the spinbutton is ever replaced with a native control.
 /**
  * Validates whether the next state of the Nova spinbutton is acceptable.
  * Allows up to 2 digits, an optional single colon, and up to 2 more digits.
@@ -141,6 +144,7 @@ export const FocusTimer = ({
   handleUserInteraction,
   isMaximized,
   widgetsMayBeMaximized,
+  widgetEnabledMap,
 }) => {
   const [timeLeft, setTimeLeft] = useState(0);
   // calculated value for the progress circle; 1 = 100%
@@ -149,7 +153,6 @@ export const FocusTimer = ({
   const activeMinutesRef = useRef(null);
   const activeSecondsRef = useRef(null);
   const arcRef = useRef(null);
-  const impressionFired = useRef(false);
 
   const timerType = useSelector(state => state.TimerWidget.timerType);
   const timerData = useSelector(state => state.TimerWidget);
@@ -186,33 +189,14 @@ export const FocusTimer = ({
     [handleUserInteraction]
   );
 
-  const handleIntersection = useCallback(() => {
-    if (impressionFired.current) {
-      return;
-    }
-    impressionFired.current = true;
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WIDGETS_TIMER_USER_IMPRESSION,
-        })
-      );
+  const { impressionRef, recordUserAction } = useWidgetTelemetry({
+    dispatch,
+    widget: timerWidget,
+    widgetSize,
+    legacyImpressionTypes: [at.WIDGETS_TIMER_USER_IMPRESSION],
+    legacyUserEventType: at.WIDGETS_TIMER_USER_EVENT,
+  });
 
-      const telemetryData = {
-        widget_name: "focus_timer",
-        widget_size: widgetSize,
-      };
-
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WIDGETS_IMPRESSION,
-          data: telemetryData,
-        })
-      );
-    });
-  }, [dispatch, widgetSize]);
-
-  const timerRef = useIntersectionObserver(handleIntersection);
   const widgetCelebrationRef = useRef(null);
   const {
     celebrationFrame,
@@ -223,6 +207,10 @@ export const FocusTimer = ({
   } = useWidgetCelebration(widgetCelebrationRef);
   // Guards against a double-fire that would re-toggle SET_TYPE.
   const celebrationCompletedRef = useRef(false);
+  // The timer is shared across open newtab/home pages, but each page fires its
+  // own end-of-session switch. Set the next type directly rather than toggling
+  // the shared value, so two pages don't toggle it and cancel out.
+  const completingTypeRef = useRef(timerType);
 
   useEffect(() => {
     if (isCelebrating) {
@@ -246,47 +234,24 @@ export const FocusTimer = ({
     celebrationCompletedRef.current = true;
     resetProgressCircle();
 
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WIDGETS_TIMER_SET_TYPE,
-          data: { timerType: timerType === "focus" ? "break" : "focus" },
-        })
-      );
+    const completedType = completingTypeRef.current;
+    const nextType = completedType === "focus" ? "break" : "focus";
+    const userAction =
+      completedType === "focus"
+        ? USER_ACTION_TYPES.TIMER_TOGGLE_BREAK
+        : USER_ACTION_TYPES.TIMER_TOGGLE_FOCUS;
 
-      const userAction =
-        timerType === "focus"
-          ? USER_ACTION_TYPES.TIMER_TOGGLE_BREAK
-          : USER_ACTION_TYPES.TIMER_TOGGLE_FOCUS;
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WIDGETS_TIMER_SET_TYPE,
+        data: { timerType: nextType },
+      })
+    );
 
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_TIMER_USER_EVENT,
-          data: { userAction },
-        })
-      );
-
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "focus_timer",
-            widget_source: "widget",
-            user_action: userAction,
-            widget_size: widgetSize,
-          },
-        })
-      );
-    });
+    recordUserAction(userAction, { source: "widget", legacy: true });
 
     completeCelebration();
-  }, [
-    completeCelebration,
-    dispatch,
-    resetProgressCircle,
-    timerType,
-    widgetSize,
-  ]);
+  }, [completeCelebration, dispatch, resetProgressCircle, recordUserAction]);
 
   const showSystemNotifications =
     prefs["widgets.focusTimer.showSystemNotifications"];
@@ -296,38 +261,23 @@ export const FocusTimer = ({
   // each render so the closure captures the latest values at fire time.
   const handleTimerEndRef = useRef(null);
   handleTimerEndRef.current = () => {
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WIDGETS_TIMER_END,
-          data: {
-            timerType,
-            duration: initialTimerDuration,
-            initialDuration: initialTimerDuration,
-          },
-        })
-      );
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WIDGETS_TIMER_END,
+        data: {
+          timerType,
+          duration: initialTimerDuration,
+          initialDuration: initialTimerDuration,
+        },
+      })
+    );
 
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_TIMER_USER_EVENT,
-          data: { userAction: USER_ACTION_TYPES.TIMER_END },
-        })
-      );
-
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "focus_timer",
-            widget_source: "widget",
-            user_action: USER_ACTION_TYPES.TIMER_END,
-            widget_size: widgetSize,
-          },
-        })
-      );
+    recordUserAction(USER_ACTION_TYPES.TIMER_END, {
+      source: "widget",
+      legacy: true,
     });
 
+    completingTypeRef.current = timerType;
     celebrationCompletedRef.current = false;
 
     // animate the progress circle to turn solid green
@@ -417,34 +367,16 @@ export const FocusTimer = ({
       totalSeconds > 0 &&
       totalSeconds !== duration
     ) {
-      batch(() => {
-        dispatch(
-          ac.AlsoToMain({
-            type: at.WIDGETS_TIMER_SET_DURATION,
-            data: { timerType, duration: totalSeconds },
-          })
-        );
+      dispatch(
+        ac.AlsoToMain({
+          type: at.WIDGETS_TIMER_SET_DURATION,
+          data: { timerType, duration: totalSeconds },
+        })
+      );
 
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_TIMER_USER_EVENT,
-            data: { userAction: USER_ACTION_TYPES.TIMER_SET },
-          })
-        );
-
-        const telemetryData = {
-          widget_name: "focus_timer",
-          widget_source: "widget",
-          user_action: USER_ACTION_TYPES.TIMER_SET,
-          widget_size: widgetSize,
-        };
-
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_USER_EVENT,
-            data: telemetryData,
-          })
-        );
+      recordUserAction(USER_ACTION_TYPES.TIMER_SET, {
+        source: "widget",
+        legacy: true,
       });
     }
     handleTimerInteraction();
@@ -458,69 +390,33 @@ export const FocusTimer = ({
       return;
     }
     if (!isRunning && duration > 0) {
-      batch(() => {
-        dispatch(
-          ac.AlsoToMain({
-            type: at.WIDGETS_TIMER_PLAY,
-            data: { timerType },
-          })
-        );
+      dispatch(
+        ac.AlsoToMain({
+          type: at.WIDGETS_TIMER_PLAY,
+          data: { timerType },
+        })
+      );
 
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_TIMER_USER_EVENT,
-            data: { userAction: USER_ACTION_TYPES.TIMER_PLAY },
-          })
-        );
-
-        const telemetryData = {
-          widget_name: "focus_timer",
-          widget_source: "widget",
-          user_action: USER_ACTION_TYPES.TIMER_PLAY,
-          widget_size: widgetSize,
-        };
-
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_USER_EVENT,
-            data: telemetryData,
-          })
-        );
+      recordUserAction(USER_ACTION_TYPES.TIMER_PLAY, {
+        source: "widget",
+        legacy: true,
       });
     } else if (isRunning) {
       // calculated to get the new baseline of the timer when it starts or resumes
       const remaining = calculateTimeRemaining(duration, startTime);
-      batch(() => {
-        dispatch(
-          ac.AlsoToMain({
-            type: at.WIDGETS_TIMER_PAUSE,
-            data: {
-              timerType,
-              duration: remaining,
-            },
-          })
-        );
+      dispatch(
+        ac.AlsoToMain({
+          type: at.WIDGETS_TIMER_PAUSE,
+          data: {
+            timerType,
+            duration: remaining,
+          },
+        })
+      );
 
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_TIMER_USER_EVENT,
-            data: { userAction: USER_ACTION_TYPES.TIMER_PAUSE },
-          })
-        );
-
-        const telemetryData = {
-          widget_name: "focus_timer",
-          widget_source: "widget",
-          user_action: USER_ACTION_TYPES.TIMER_PAUSE,
-          widget_size: widgetSize,
-        };
-
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_USER_EVENT,
-            data: telemetryData,
-          })
-        );
+      recordUserAction(USER_ACTION_TYPES.TIMER_PAUSE, {
+        source: "widget",
+        legacy: true,
       });
     }
     handleTimerInteraction();
@@ -533,38 +429,20 @@ export const FocusTimer = ({
     if (isCelebrating) {
       return;
     }
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WIDGETS_TIMER_RESET,
-          data: {
-            timerType,
-            duration: initialTimerDuration,
-            initialDuration: initialTimerDuration,
-          },
-        })
-      );
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WIDGETS_TIMER_RESET,
+        data: {
+          timerType,
+          duration: initialTimerDuration,
+          initialDuration: initialTimerDuration,
+        },
+      })
+    );
 
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_TIMER_USER_EVENT,
-          data: { userAction: USER_ACTION_TYPES.TIMER_RESET },
-        })
-      );
-
-      const telemetryData = {
-        widget_name: "focus_timer",
-        widget_source: "widget",
-        user_action: USER_ACTION_TYPES.TIMER_RESET,
-        widget_size: widgetSize,
-      };
-
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: telemetryData,
-        })
-      );
+    recordUserAction(USER_ACTION_TYPES.TIMER_RESET, {
+      source: "widget",
+      legacy: true,
     });
 
     // Reset progress value and gradient arc on the progress circle
@@ -574,10 +452,10 @@ export const FocusTimer = ({
   };
 
   // Toggles between "focus" and "break" timer types
-  const toggleType = type => {
-    const oldTypeRemaining = calculateTimeRemaining(duration, startTime);
+  const toggleType = useCallback(
+    type => {
+      const oldTypeRemaining = calculateTimeRemaining(duration, startTime);
 
-    batch(() => {
       // The type we are toggling away from automatically pauses
       dispatch(
         ac.AlsoToMain({
@@ -589,26 +467,10 @@ export const FocusTimer = ({
         })
       );
 
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_TIMER_USER_EVENT,
-          data: { userAction: USER_ACTION_TYPES.TIMER_PAUSE },
-        })
-      );
-
-      const pauseTelemetryData = {
-        widget_name: "focus_timer",
-        widget_source: "widget",
-        user_action: USER_ACTION_TYPES.TIMER_PAUSE,
-        widget_size: widgetSize,
-      };
-
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: pauseTelemetryData,
-        })
-      );
+      recordUserAction(USER_ACTION_TYPES.TIMER_PAUSE, {
+        source: "widget",
+        legacy: true,
+      });
 
       // Sets the current timer type so it persists when opening a new tab
       dispatch(
@@ -625,29 +487,21 @@ export const FocusTimer = ({
           ? USER_ACTION_TYPES.TIMER_TOGGLE_FOCUS
           : USER_ACTION_TYPES.TIMER_TOGGLE_BREAK;
 
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_TIMER_USER_EVENT,
-          data: { userAction: toggleUserAction },
-        })
-      );
-
-      const toggleTelemetryData = {
-        widget_name: "focus_timer",
-        widget_source: "widget",
-        user_action: toggleUserAction,
-        widget_size: widgetSize,
-      };
-
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: toggleTelemetryData,
-        })
-      );
-    });
-    handleTimerInteraction();
-  };
+      recordUserAction(toggleUserAction, {
+        source: "widget",
+        legacy: true,
+      });
+      handleTimerInteraction();
+    },
+    [
+      duration,
+      startTime,
+      timerType,
+      dispatch,
+      recordUserAction,
+      handleTimerInteraction,
+    ]
+  );
 
   const handleKeyDown = e => {
     if (e.key === "Enter") {
@@ -702,37 +556,19 @@ export const FocusTimer = ({
       // calculated to get the new baseline of the timer when it starts or resumes
       const remaining = calculateTimeRemaining(duration, startTime);
 
-      batch(() => {
-        dispatch(
-          ac.AlsoToMain({
-            type: at.WIDGETS_TIMER_PAUSE,
-            data: {
-              timerType,
-              duration: remaining,
-            },
-          })
-        );
+      dispatch(
+        ac.AlsoToMain({
+          type: at.WIDGETS_TIMER_PAUSE,
+          data: {
+            timerType,
+            duration: remaining,
+          },
+        })
+      );
 
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_TIMER_USER_EVENT,
-            data: { userAction: USER_ACTION_TYPES.TIMER_PAUSE },
-          })
-        );
-
-        const telemetryData = {
-          widget_name: "focus_timer",
-          widget_source: "widget",
-          user_action: USER_ACTION_TYPES.TIMER_PAUSE,
-          widget_size: widgetSize,
-        };
-
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_USER_EVENT,
-            data: telemetryData,
-          })
-        );
+      recordUserAction(USER_ACTION_TYPES.TIMER_PAUSE, {
+        source: "widget",
+        legacy: true,
       });
     }
 
@@ -747,18 +583,6 @@ export const FocusTimer = ({
       sel.addRange(range);
     }
   };
-
-  function handleLearnMore() {
-    dispatch(
-      ac.OnlyToMain({
-        type: at.OPEN_LINK,
-        data: {
-          url: "https://support.mozilla.org/kb/firefox-new-tab-widgets",
-        },
-      })
-    );
-    handleTimerInteraction();
-  }
 
   function handlePrefUpdate(prefName, prefValue) {
     dispatch(
@@ -775,31 +599,23 @@ export const FocusTimer = ({
 
   const handleChangeSize = useCallback(
     size => {
-      batch(() => {
-        dispatch(
-          ac.OnlyToMain({
-            type: at.SET_PREF,
-            data: { name: PREF_FOCUS_TIMER_SIZE, value: size },
-          })
-        );
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_USER_EVENT,
-            data: {
-              widget_name: "focus_timer",
-              widget_source: "context_menu",
-              user_action: USER_ACTION_TYPES.CHANGE_SIZE,
-              action_value: size,
-              widget_size: size,
-            },
-          })
-        );
+      dispatch(
+        ac.OnlyToMain({
+          type: at.SET_PREF,
+          data: { name: PREF_FOCUS_TIMER_SIZE, value: size },
+        })
+      );
+      recordUserAction(USER_ACTION_TYPES.CHANGE_SIZE, {
+        source: "context_menu",
+        value: size,
+        size,
       });
     },
-    [dispatch]
+    [dispatch, recordUserAction]
   );
 
-  // @nova-cleanup(remove-conditional): Drop the legacy callers and inline this for Nova
+  // @nova-cleanup(remove-conditional): Keep this function. Its only classic
+  // caller is the legacy body removed below; no change needed here.
   const setTimerMinutes = useCallback(
     nextMinutes => {
       const clamped = Math.max(1, Math.min(99, nextMinutes));
@@ -807,39 +623,24 @@ export const FocusTimer = ({
       if (totalSeconds === duration) {
         return;
       }
-      batch(() => {
-        dispatch(
-          ac.AlsoToMain({
-            type: at.WIDGETS_TIMER_SET_DURATION,
-            data: { timerType, duration: totalSeconds },
-          })
-        );
+      dispatch(
+        ac.AlsoToMain({
+          type: at.WIDGETS_TIMER_SET_DURATION,
+          data: { timerType, duration: totalSeconds },
+        })
+      );
 
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_TIMER_USER_EVENT,
-            data: { userAction: USER_ACTION_TYPES.TIMER_SET },
-          })
-        );
-
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_USER_EVENT,
-            data: {
-              widget_name: "focus_timer",
-              widget_source: "widget",
-              user_action: USER_ACTION_TYPES.TIMER_SET,
-              widget_size: widgetSize,
-            },
-          })
-        );
+      recordUserAction(USER_ACTION_TYPES.TIMER_SET, {
+        source: "widget",
+        legacy: true,
       });
       handleTimerInteraction();
     },
-    [dispatch, duration, timerType, widgetSize, handleTimerInteraction]
+    [dispatch, duration, timerType, recordUserAction, handleTimerInteraction]
   );
 
-  // @nova-cleanup(remove-conditional): Inline this once the Nova spinbutton is the only path
+  // @nova-cleanup(remove-conditional): Keep this function; it drives the Nova
+  // spinbutton. No change needed here.
   const commitSpinbuttonDuration = useCallback(() => {
     const el = activeMinutesRef.current;
     if (!el) {
@@ -862,44 +663,28 @@ export const FocusTimer = ({
       el.innerText = formatTime(totalSeconds);
       return;
     }
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WIDGETS_TIMER_SET_DURATION,
-          data: { timerType, duration: totalSeconds },
-        })
-      );
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WIDGETS_TIMER_SET_DURATION,
+        data: { timerType, duration: totalSeconds },
+      })
+    );
 
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_TIMER_USER_EVENT,
-          data: { userAction: USER_ACTION_TYPES.TIMER_SET },
-        })
-      );
-
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "focus_timer",
-            widget_source: "widget",
-            user_action: USER_ACTION_TYPES.TIMER_SET,
-            widget_size: widgetSize,
-          },
-        })
-      );
+    recordUserAction(USER_ACTION_TYPES.TIMER_SET, {
+      source: "widget",
+      legacy: true,
     });
     handleTimerInteraction();
   }, [
     dispatch,
     duration,
     timerType,
-    widgetSize,
+    recordUserAction,
     handleTimerInteraction,
     timeLeft,
   ]);
 
-  // @nova-cleanup(remove-conditional): Remove if the Nova spinbutton is replaced
+  // Drop this if the spinbutton is ever replaced with a native control.
   const handleSpinBeforeInput = e => {
     const input = e.data;
     if (input === null || input === undefined) {
@@ -918,7 +703,7 @@ export const FocusTimer = ({
     }
   };
 
-  // @nova-cleanup(remove-conditional): Remove if the Nova spinbutton is replaced
+  // Drop this if the spinbutton is ever replaced with a native control.
   const handleSpinKeyDown = e => {
     let next = minutesValue;
     switch (e.key) {
@@ -952,45 +737,50 @@ export const FocusTimer = ({
     setTimerMinutes(next);
   };
 
-  // @nova-cleanup(remove-conditional): Remove with the Nova radiogroup
-  const handleRadiogroupKeyDown = e => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") {
-      return;
-    }
-    e.preventDefault();
-    toggleType(timerType === "focus" ? "break" : "focus");
-  };
-
-  const sizeSubmenuRef = useRef(null);
-  useEffect(() => {
-    const el = sizeSubmenuRef.current;
-    if (!el) {
-      return undefined;
-    }
-    // The size submenu panel-list is moved into the panel-item's shadow DOM by
-    // the panel-list custom element, so React's synthetic onClick doesn't reach
-    // inner items. We use composedPath() to find the clicked item across the
-    // shadow boundary via its data-size attribute.
-    const listener = e => {
-      const item = e.composedPath().find(node => node.dataset?.size);
-      if (item) {
-        handleChangeSize(item.dataset.size);
+  // The item assigns the group's value before firing change, so reading it
+  // here is safe. Change fires on re-selecting the active mode too, hence the
+  // comparison below.
+  const modeGroupRef = useCallback(
+    modeGroup => {
+      if (!modeGroup) {
+        return undefined;
       }
-    };
-    el.addEventListener("click", listener);
-    return () => el.removeEventListener("click", listener);
-  }, [handleChangeSize]);
+      const handleModeChange = () => {
+        const selectedTimerType = modeGroup.value;
+        if (selectedTimerType && selectedTimerType !== timerType) {
+          toggleType(selectedTimerType);
+        }
+      };
+      modeGroup.addEventListener("change", handleModeChange);
+      return () => modeGroup.removeEventListener("change", handleModeChange);
+    },
+    [timerType, toggleType]
+  );
 
   // Keep the running-state body layout through the celebration so the ring
   // doesn't shift to a third position during the animation.
   const bodyShowsRunningLayout = hasProgressed || isCelebrating || isComplete;
+
+  // Small has no manual Focus/Break toggle; medium and large show it when idle.
+  const showModeGroup =
+    !bodyShowsRunningLayout &&
+    (widgetSize === "medium" || widgetSize === "large");
+
+  // Small shows the celebration headline only; other sizes add a subhead.
+  let celebrationSubheadL10nId;
+  if (widgetSize !== "small") {
+    celebrationSubheadL10nId =
+      timerType === "focus"
+        ? "newtab-widget-timer-celebration-message-focus"
+        : "newtab-widget-timer-celebration-message-break";
+  }
 
   return timerData ? (
     <article
       // @nova-cleanup(remove-conditional): Remove novaEnabled check; always apply col-4 and size class after Nova ships
       className={`focus-timer widget ${novaEnabled ? `col-4 ${widgetSize}-widget` : ""} ${isSmallSize ? "is-small" : ""} ${isMaximized ? "is-maximized" : ""}${isComplete ? " is-complete" : ""}${isCelebrating ? " is-celebrating" : ""}${hasProgressed && !isComplete ? " is-active" : ""}`}
       ref={el => {
-        timerRef.current = [el];
+        impressionRef(el);
         widgetCelebrationRef.current = el;
       }}
     >
@@ -1009,24 +799,22 @@ export const FocusTimer = ({
             }
             illustrationSrc={null}
             onComplete={handleCelebrationComplete}
-            subheadL10nId={
-              timerType === "focus"
-                ? "newtab-widget-timer-celebration-message-focus"
-                : "newtab-widget-timer-celebration-message-break"
-            }
+            subheadL10nId={celebrationSubheadL10nId}
           />
         ) : null
       }
       <div className="newtab-widget-timer-notification-title-wrapper">
         <h2 data-l10n-id="newtab-widget-timer-notification-title"></h2>
         <div className="focus-timer-context-menu-wrapper">
-          <moz-button
+          <WidgetMenuButton
             className="focus-timer-context-menu-button"
-            iconSrc="chrome://global/skin/icons/more.svg"
             menuId="focus-timer-context-menu"
-            type="ghost"
+            l10nId="newtab-widget-timer-open-menu-button"
           />
-          <panel-list id="focus-timer-context-menu">
+          <panel-list
+            className="panel-list-no-icons"
+            id="focus-timer-context-menu"
+          >
             <panel-item
               data-l10n-id={
                 showSystemNotifications
@@ -1040,65 +828,27 @@ export const FocusTimer = ({
                 );
               }}
             />
-            <panel-item
-              // @nova-cleanup(remove-conditional): Drop the ternary and keep
-              // newtab-widget-timer-menu-hide once Nova ships.
-              data-l10n-id={
-                novaEnabled
-                  ? "newtab-widget-timer-menu-hide"
-                  : "newtab-widget-menu-hide"
+            <WidgetMenuFooter
+              dispatch={dispatch}
+              widgetId="focusTimer"
+              widgetEnabledMap={widgetEnabledMap}
+              widgetName="focus_timer"
+              enabledPref="widgets.focusTimer.enabled"
+              widgetSize={widgetSize}
+              learnMoreL10nId="newtab-widget-timer-menu-learn-more"
+              onLearnMore={handleTimerInteraction}
+              sizeSubmenu={
+                // @nova-cleanup(remove-conditional): Remove the `novaEnabled &&` check; keep widgetsMayBeMaximized
+                novaEnabled &&
+                widgetsMayBeMaximized && (
+                  <SizeSubmenu
+                    submenuId="focus-timer-size-submenu"
+                    sizes={["small", "medium", "large"]}
+                    checkedSize={widgetSize}
+                    onChangeSize={handleChangeSize}
+                  />
+                )
               }
-              onClick={() => {
-                batch(() => {
-                  handlePrefUpdate("widgets.focusTimer.enabled", false);
-
-                  const telemetryData = {
-                    widget_name: "focus_timer",
-                    widget_source: "context_menu",
-                    enabled: false,
-                    widget_size: widgetSize,
-                  };
-
-                  dispatch(
-                    ac.OnlyToMain({
-                      type: at.WIDGETS_ENABLED,
-                      data: telemetryData,
-                    })
-                  );
-                });
-              }}
-            />
-            {
-              // @nova-cleanup(remove-conditional): Remove the `novaEnabled &&` check; keep widgetsMayBeMaximized
-              novaEnabled && widgetsMayBeMaximized && (
-                <panel-item submenu="focus-timer-size-submenu">
-                  <span data-l10n-id="newtab-widget-menu-change-size"></span>
-                  <panel-list
-                    ref={sizeSubmenuRef}
-                    slot="submenu"
-                    id="focus-timer-size-submenu"
-                  >
-                    {["small", "medium", "large"].map(size => (
-                      <panel-item
-                        key={size}
-                        type="checkbox"
-                        checked={widgetSize === size || undefined}
-                        data-size={size}
-                        data-l10n-id={`newtab-widget-size-${size}`}
-                        {...(size === "small" ? { disabled: true } : {})}
-                      />
-                    ))}
-                  </panel-list>
-                </panel-item>
-              )
-            }
-            {
-              // @nova-cleanup(remove-conditional): Remove the `novaEnabled &&` check; always render the divider.
-              novaEnabled && <hr />
-            }
-            <panel-item
-              data-l10n-id="newtab-widget-timer-menu-learn-more"
-              onClick={handleLearnMore}
             />
           </panel-list>
         </div>
@@ -1231,30 +981,21 @@ export const FocusTimer = ({
                     onClick={resetTimer}
                   />
                 )}
-                {!bodyShowsRunningLayout && (
-                  <div
-                    className="focus-timer-mode-group"
-                    role="radiogroup"
+                {showModeGroup && (
+                  <moz-segmented-control
                     data-l10n-id="newtab-widget-timer-mode-group"
-                    onKeyDown={handleRadiogroupKeyDown}
+                    value={timerType}
+                    ref={modeGroupRef}
                   >
-                    <moz-button
-                      role="radio"
-                      aria-checked={timerType === "focus" ? "true" : "false"}
-                      tabindex={timerType === "focus" ? "0" : "-1"}
-                      type={timerType === "focus" ? "default" : "ghost"}
+                    <moz-segmented-control-item
+                      value="focus"
                       data-l10n-id="newtab-widget-timer-mode-focus"
-                      onClick={() => toggleType("focus")}
                     />
-                    <moz-button
-                      role="radio"
-                      aria-checked={timerType === "break" ? "true" : "false"}
-                      tabindex={timerType === "break" ? "0" : "-1"}
-                      type={timerType === "break" ? "default" : "ghost"}
+                    <moz-segmented-control-item
+                      value="break"
                       data-l10n-id="newtab-widget-timer-mode-break"
-                      onClick={() => toggleType("break")}
                     />
-                  </div>
+                  </moz-segmented-control>
                 )}
               </div>
             </div>

@@ -84,7 +84,7 @@ void MIRGenerator::spewBeginFunction(JSScript* function) {
     graphSpewer_->beginFunction(function);
   }
 #endif
-  perfSpewer().startRecording();
+  perfSpewer().startRecording(runtime);
 }
 
 void MIRGenerator::spewBeginWasmFunction(unsigned funcIndex) {
@@ -95,7 +95,7 @@ void MIRGenerator::spewBeginWasmFunction(unsigned funcIndex) {
     graphSpewer_->beginWasmFunction(funcIndex);
   }
 #endif
-  perfSpewer().startRecording(wasmCodeMeta_);
+  perfSpewer().startRecording(/* runtime = */ nullptr, wasmCodeMeta_);
 }
 
 void MIRGenerator::spewPass(const char* name, BacktrackingAllocator* ra) {
@@ -1631,6 +1631,24 @@ void jit::AssertBasicGraphCoherency(MIRGraph& graph, bool force) {
           CheckPredecessorImpliesSuccessor(*block, block->getPredecessor(i)));
     }
 
+    if (block->isLoopHeader() && block->hasGeneratorResumeEntry()) {
+      // For loops with a generator resume entry, we currently don't allow
+      // hoisting instructions into the preheader. See bug 2073268.
+      MBasicBlock* preheader = block->loopPredecessor();
+      for (MInstructionIterator ins(preheader->begin());
+           ins != preheader->end(); ins++) {
+        MOZ_ASSERT(ins->isGoto() || ins->isBox() || ins->isConstant() ||
+                   ins->isBeta() || ins->isAssertRange());
+      }
+      // Similarly, the loop header itself must only branch to the resume
+      // dispatch block. See WarpBuilder::startResumePath.
+      for (MInstructionIterator ins(block->begin()); ins != block->end();
+           ins++) {
+        MOZ_ASSERT(ins->isIsResumingGenerator() || ins->isTest() ||
+                   ins->isGoto() || ins->isConstant() || ins->isAssertRange());
+      }
+    }
+
     if (MResumePoint* resume = block->entryResumePoint()) {
       MOZ_ASSERT(!resume->instruction());
       MOZ_ASSERT(resume->block() == *block);
@@ -1654,6 +1672,7 @@ void jit::AssertBasicGraphCoherency(MIRGraph& graph, bool force) {
     for (MPhiIterator phi(block->phisBegin()); phi != block->phisEnd(); phi++) {
       MOZ_ASSERT(phi->numOperands() == block->numPredecessors());
       MOZ_ASSERT(!phi->isRecoveredOnBailout());
+      MOZ_ASSERT(!phi->isInWorklist());
       MOZ_ASSERT(phi->type() != MIRType::None);
       MOZ_ASSERT(phi->dependency() == nullptr);
     }
@@ -1661,6 +1680,7 @@ void jit::AssertBasicGraphCoherency(MIRGraph& graph, bool force) {
       MOZ_ASSERT(iter->block() == *block);
       MOZ_ASSERT_IF(iter->hasUses(), iter->type() != MIRType::None);
       MOZ_ASSERT(!iter->isDiscarded());
+      MOZ_ASSERT(!iter->isInWorklist());
       MOZ_ASSERT_IF(iter->isStart(),
                     *block == graph.entryBlock() || *block == graph.osrBlock());
       MOZ_ASSERT_IF(iter->isParameter(),

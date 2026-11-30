@@ -6,17 +6,18 @@
 #include "GPUProcessHost.h"
 #include "GPUProcessManager.h"
 #include "GfxInfoBase.h"
+#include "ProfilerParent.h"
 #include "TelemetryProbesReporter.h"
-#include "VideoUtils.h"
 #include "VRProcessManager.h"
+#include "VideoUtils.h"
 #include "gfxConfig.h"
 #include "gfxPlatform.h"
 #include "mozilla/Components.h"
 #include "mozilla/FOGIPC.h"
+#include "mozilla/HangDetails.h"
+#include "mozilla/RemoteMediaManagerChild.h"  // For RemoteMediaIn
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_media.h"
-#include "mozilla/glean/GfxMetrics.h"
-#include "mozilla/glean/IpcMetrics.h"
 #include "mozilla/Telemetry.h"
 #include "mozilla/TelemetryIPC.h"
 #include "mozilla/dom/CheckerboardReportService.h"
@@ -24,16 +25,15 @@
 #include "mozilla/dom/MemoryReportRequest.h"
 #include "mozilla/gfx/Logging.h"
 #include "mozilla/gfx/gfxVars.h"
-#include "mozilla/HangDetails.h"
-#include "mozilla/RemoteMediaManagerChild.h"  // For RemoteMediaIn
+#include "mozilla/glean/GfxMetrics.h"
+#include "mozilla/glean/IpcMetrics.h"
 #include "mozilla/ipc/Endpoint.h"
-#include "mozilla/layers/APZInputBridgeChild.h"
+#include "mozilla/layers/APZBridgeChild.h"
 #include "mozilla/layers/LayerTreeOwnerTracker.h"
 #include "nsHashPropertyBag.h"
 #include "nsIGfxInfo.h"
 #include "nsIObserverService.h"
 #include "nsIPropertyBag2.h"
-#include "ProfilerParent.h"
 
 namespace mozilla {
 namespace gfx {
@@ -290,7 +290,7 @@ bool GPUChild::SendRequestMemoryReport(const uint32_t& aGeneration,
                                        const bool& aAnonymize,
                                        const bool& aMinimizeMemoryUsage,
                                        const Maybe<FileDescriptor>& aDMDFile) {
-  mMemoryReportRequest = MakeUnique<MemoryReportRequestHost>(aGeneration);
+  mMemoryReportRequest = std::make_unique<MemoryReportRequestHost>(aGeneration);
 
   PGPUChild::SendRequestMemoryReport(aGeneration, aAnonymize,
                                      aMinimizeMemoryUsage, aDMDFile)
@@ -326,7 +326,8 @@ mozilla::ipc::IPCResult GPUChild::RecvAddMemoryReport(
 }
 
 void GPUChild::ActorDestroy(ActorDestroyReason aWhy) {
-  if (aWhy == AbnormalShutdown || mUnexpectedShutdown) {
+  if ((aWhy == AbnormalShutdown || mUnexpectedShutdown) &&
+      !mHost->WasKilledForTesting()) {
     nsAutoCString processType(
         XRE_GeckoProcessTypeToString(GeckoProcessType_GPU));
     glean::subprocess::abnormal_abort.Get(processType).Add(1);
@@ -352,6 +353,7 @@ void GPUChild::ActorDestroy(ActorDestroyReason aWhy) {
 
   gfxVars::RemoveReceiver(this);
   mHost->OnChannelClosed();
+  mHost = nullptr;
 }
 
 mozilla::ipc::IPCResult GPUChild::RecvUpdateFeature(

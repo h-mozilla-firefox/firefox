@@ -5,7 +5,7 @@
 loader: taskgraph.loader.transform:loader
 
 transforms:
-    - gecko_taskgraph.transforms.test_apk:transforms
+    - taskgraph.transforms.task_context
     # While not a build, the build optimization works well for these tasks.
     - gecko_taskgraph.transforms.build_schedules:transforms
     - gecko_taskgraph.transforms.job:transforms
@@ -13,15 +13,15 @@ transforms:
 
 kind-dependencies:
     - toolchain
-    - build-fat-aar
+    - build
 
 task-defaults:
-    run-on-repo-type: [hg]
+    use-gradle-cache: true
     attributes:
         build_platform: android
         retrigger: true
     dependencies:
-        build-fat-aar: build-fat-aar-android-geckoview-fat-aar/opt
+        geckoview: build-android-x86_64/opt
     fetches:
         toolchain:
             - android-sdk-linux
@@ -29,7 +29,8 @@ task-defaults:
             - linux64-nimbus-fml
             - android-gradle-dependencies
             - linux64-jdk
-        build-fat-aar:
+            - android-robolectric-jars
+        geckoview:
             - target.maven.zip
     run:
         using: gradlew
@@ -45,7 +46,6 @@ tasks:
         description: Focus unit tests
         attributes:
             build-type: focus-debug
-            shipping-product: focus
         run:
             pre-gradlew:
                 - ["cd", "mobile/android/focus-android"]
@@ -67,21 +67,28 @@ tasks:
         description: Fenix unit tests
         attributes:
             build-type: fenix-debug
-            shipping-product: fenix
         run:
             pre-gradlew:
                 - ["cd", "mobile/android/fenix"]
                 - ['java', '-version']
-            gradlew: ['clean', 'testDebugUnitTest']
+            gradlew: ['clean', 'testDebugUnitTest', '-PtestForks=3']
         treeherder:
             platform: 'fenix-android-all/opt'
             symbol: fenix-debug(T)
             tier: 1
+        worker-type: b-linux
         worker:
             artifacts:
                 - name: public/reports/test-reports.zip
                   path: /builds/worker/workspace/obj-build/gradle/build/mobile/android/fenix/app/reports/test-reports.zip
                   type: file
+        task-context:
+            from-parameters:
+                level: level
+            substitution-fields:
+                - routes
+                - scopes
+                - extra.notify
         routes:
             by-level:
                 '3':
@@ -99,55 +106,55 @@ tasks:
                     '3':
                         slackBlocks: |
                             [
-                              {
+                              {{
                                 "type": "header",
-                                "text": {
+                                "text": {{
                                   "type": "plain_text",
-                                  "text": "firefox-android :firefox: ${task.metadata.name} :x:\n "
-                                }
-                              },
-                              {
+                                  "text": "firefox-android :firefox: ${{task.metadata.name}} :x:\n "
+                                }}
+                              }},
+                              {{
                                 "type": "divider"
-                              },
-                              {
+                              }},
+                              {{
                                  "type": "section",
-                                 "text": {
+                                 "text": {{
                                      "type": "mrkdwn",
-                                     "text": "*Task*: <https://firefox-ci-tc.services.mozilla.com/tasks/${status.taskId}|Taskcluster>"
-                                }
-                              },
-                              {
+                                     "text": "*Task*: <https://firefox-ci-tc.services.mozilla.com/tasks/${{status.taskId}}|Taskcluster>"
+                                }}
+                              }},
+                              {{
                                 "type": "section",
-                                "text": {
+                                "text": {{
                                   "type": "mrkdwn",
-                                  "text": "*Owner*: ${task.metadata.owner}"
-                                }
-                              },
-                              {
+                                  "text": "*Owner*: ${{task.metadata.owner}}"
+                                }}
+                              }},
+                              {{
                                 "type": "section",
-                                "text": {
+                                "text": {{
                                   "type": "mrkdwn",
-                                  "text": "*Source*: <${task.payload.env.GECKO_HEAD_REPOSITORY}/rev/${task.payload.env.GECKO_HEAD_REV}|Commit> :hg:"
-                                }
-                              },
-                              {
+                                  "text": "*Source*: <${{task.payload.env.GECKO_HEAD_REPOSITORY}}/rev/${{task.payload.env.GECKO_HEAD_REV}}|Commit> :hg:"
+                                }}
+                              }},
+                              {{
                                 "type": "section",
-                                "text": {
+                                "text": {{
                                   "type": "mrkdwn",
-                                  "text": "*Test Log*: <https://firefox-ci-tc.services.mozilla.com/tasks/${status.taskId}/runs/0/logs/public/logs/live_backing.log|Build Log> :debug:"
-                                }
-                              },
-                              {
+                                  "text": "*Test Log*: <https://firefox-ci-tc.services.mozilla.com/tasks/${{status.taskId}}/runs/0/logs/public/logs/live_backing.log|Build Log> :debug:"
+                                }}
+                              }},
+                              {{
                                 "type": "divider"
-                              },
-                              {
+                              }},
+                              {{
                                 "type": "context",
                                 "elements": [
-                                    {
+                                    {{
                                         "type": "mrkdwn",
                                         "text": ":testops-notify: created by <https://mozilla-hub.atlassian.net/wiki/spaces/MTE/overview|Mobile Test Engineering>"
-                                    }
+                                    }}
                                 ]
-                              }
+                              }}
                             ]
                     'default': {}

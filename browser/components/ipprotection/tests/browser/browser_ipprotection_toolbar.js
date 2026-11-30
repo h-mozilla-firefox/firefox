@@ -119,6 +119,32 @@ add_task(async function toolbar_icon_status() {
     button.classList.contains("ipprotection-on"),
     "Toolbar icon should now show connected status"
   );
+  // Regression guard for bug 2034698: state changes must not swap the toolbar
+  // icon's image (which triggered a one-frame blank). Instead every state's
+  // artwork is an always-painted overlay layer toggled via opacity, so the
+  // "on" layer is revealed while the base (off) icon is hidden.
+  let onLayer = button.querySelector(
+    ".ipprotection-icon-layer[data-state='on']"
+  );
+  let baseIcon = button.querySelector(
+    ".ipprotection-icon-stack > .toolbarbutton-icon"
+  );
+  let iconStack = button.querySelector(".ipprotection-icon-stack");
+  Assert.ok(
+    iconStack.classList.contains("toolbarbutton-badge-stack"),
+    "Icon stack should have the toolbarbutton-badge-stack class for positioning and hover state"
+  );
+  Assert.ok(onLayer, "On-state overlay layer should exist");
+  Assert.equal(
+    getComputedStyle(onLayer).opacity,
+    "1",
+    "On layer should be revealed when connected"
+  );
+  Assert.equal(
+    getComputedStyle(baseIcon).opacity,
+    "0",
+    "Base (off) icon should be hidden when connected"
+  );
   let vpnOffPromise = BrowserTestUtils.waitForEvent(
     lazy.IPPProxyManager,
     "IPPProxyManager:StateChanged",
@@ -133,6 +159,16 @@ add_task(async function toolbar_icon_status() {
     !button.classList.contains("ipprotection-on"),
     "Toolbar icon should now show disconnected status"
   );
+  Assert.equal(
+    getComputedStyle(onLayer).opacity,
+    "0",
+    "On layer should be hidden when disconnected"
+  );
+  Assert.equal(
+    getComputedStyle(baseIcon).opacity,
+    "1",
+    "Base (off) icon should be shown when disconnected"
+  );
 
   cleanupService();
 
@@ -140,6 +176,192 @@ add_task(async function toolbar_icon_status() {
   let panelHiddenPromise = waitForPanelEvent(document, "popuphidden");
   EventUtils.synthesizeKey("KEY_Escape");
   await panelHiddenPromise;
+});
+
+/**
+ * Tests that the panel opens when the toolbar button is activated via the
+ * Enter or Space keys. Bug 2027922 — on macOS, native XUL toolbarbutton key
+ * handling does not fire `command` for Enter, so we rely on the explicit
+ * keypress handler in navigator-toolbox.js.
+ */
+add_task(async function toolbar_keyboard_activation() {
+  for (let key of ["KEY_Enter", " "]) {
+    let button = document.getElementById(IPProtectionWidget.WIDGET_ID);
+    Assert.ok(
+      BrowserTestUtils.isVisible(button),
+      "IP Protection widget should be visible"
+    );
+
+    button.setAttribute("tabindex", "-1");
+    button.focus();
+
+    let panelShownPromise = waitForPanelEvent(document, "popupshown");
+    let panelInitPromise = BrowserTestUtils.waitForEvent(
+      document,
+      "IPProtection:Init"
+    );
+    EventUtils.synthesizeKey(key, {}, window);
+    await Promise.all([panelShownPromise, panelInitPromise]);
+
+    Assert.equal(
+      button.getAttribute("open"),
+      "true",
+      `Panel should be open after pressing ${key}`
+    );
+
+    let panelHiddenPromise = waitForPanelEvent(document, "popuphidden");
+    EventUtils.synthesizeKey("KEY_Escape");
+    await panelHiddenPromise;
+
+    button.removeAttribute("tabindex");
+  }
+});
+
+/**
+ * Tests that a connection kept up for the sites that always use the VPN does
+ * not show the icon as on for a site without an inclusion.
+ */
+add_task(async function toolbar_icon_status_inclusion_mode() {
+  setupService({
+    isReady: true,
+  });
+  IPProtectionService.updateState();
+  await putServerInRemoteSettings();
+
+  let button = document.getElementById(IPProtectionWidget.WIDGET_ID);
+  let { started } = await IPPProxyManager.start(
+    false,
+    false,
+    undefined,
+    IPPMode.MODE_INCLUSION
+  );
+  Assert.ok(started, "Proxy should start in inclusion mode");
+  Assert.ok(
+    !button.classList.contains("ipprotection-on"),
+    "Toolbar icon should not show connected status in inclusion mode"
+  );
+
+  IPPProxyManager.setMode(IPPMode.MODE_FULL);
+  Assert.ok(
+    button.classList.contains("ipprotection-on"),
+    "Toolbar icon should show connected status once widened to full mode"
+  );
+
+  await IPPProxyManager.stop(false);
+  cleanupService();
+});
+
+/**
+ * Tests that a failed connection kept up for the sites that always use the VPN
+ * only shows the error on tabs with an included site, while a failed full
+ * connection shows it everywhere.
+ */
+add_task(async function toolbar_icon_error_inclusion_mode() {
+  const INCLUDED_SITE = "https://example.org";
+  const sandbox = sinon.createSandbox();
+  sandbox.stub(IPPProxyManager, "state").value(IPPProxyStates.ERROR);
+  sandbox.stub(IPPProxyManager, "mode").value(IPPMode.MODE_INCLUSION);
+  sandbox
+    .stub(IPPSiteRuleManager, "getRule")
+    .callsFake(principal =>
+      principal?.origin === INCLUDED_SITE
+        ? IPPPrincipalRules.INCLUDED
+        : IPPPrincipalRules.DEFAULT
+    );
+
+  let button = document.getElementById(IPProtectionWidget.WIDGET_ID);
+  let otherTab = await BrowserTestUtils.openNewForegroundTab(
+    gBrowser,
+    "https://example.com"
+  );
+  Assert.ok(
+    !button.classList.contains("ipprotection-error"),
+    "No error on a site the connection does not carry"
+  );
+
+  let includedTab = await BrowserTestUtils.openNewForegroundTab(
+    gBrowser,
+    INCLUDED_SITE
+  );
+  Assert.ok(
+    button.classList.contains("ipprotection-error"),
+    "Error on an included site"
+  );
+
+  sandbox.stub(IPPProxyManager, "mode").value(IPPMode.MODE_FULL);
+  await BrowserTestUtils.switchTab(gBrowser, otherTab);
+  Assert.ok(
+    button.classList.contains("ipprotection-error"),
+    "Error on every site in full mode"
+  );
+
+  BrowserTestUtils.removeTab(includedTab);
+  BrowserTestUtils.removeTab(otherTab);
+  sandbox.restore();
+  IPPProxyManager.dispatchEvent(
+    new CustomEvent("IPPProxyManager:StateChanged")
+  );
+});
+
+/**
+ * Tests that an included site only shows as included while a connection
+ * carries it, and not in a tab excluded on its own.
+ */
+add_task(async function toolbar_icon_included_only_while_carried() {
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.ipProtection.features.siteInclusions", true]],
+  });
+  const INCLUDED_SITE = "https://example.org";
+  const excludedTabs = new Set();
+  const sandbox = sinon.createSandbox();
+  sandbox.stub(IPPProxyManager, "state").value(IPPProxyStates.READY);
+  sandbox.stub(IPPProxyManager, "mode").value(IPPMode.MODE_INCLUSION);
+  sandbox.stub(IPPSiteRuleManager, "canManage").returns(true);
+  sandbox
+    .stub(IPPSiteRuleManager, "getRule")
+    .callsFake((principal, browserId) => {
+      if (excludedTabs.has(browserId)) {
+        return IPPPrincipalRules.EXCLUDED;
+      }
+      return principal?.origin === INCLUDED_SITE
+        ? IPPPrincipalRules.INCLUDED
+        : IPPPrincipalRules.DEFAULT;
+    });
+
+  let button = document.getElementById(IPProtectionWidget.WIDGET_ID);
+  let tab = await BrowserTestUtils.openNewForegroundTab(
+    gBrowser,
+    INCLUDED_SITE
+  );
+  Assert.ok(
+    !button.classList.contains("ipprotection-included"),
+    "Not included while no connection carries the site"
+  );
+
+  sandbox.stub(IPPProxyManager, "state").value(IPPProxyStates.ACTIVE);
+  IPPProxyManager.dispatchEvent(
+    new CustomEvent("IPPProxyManager:StateChanged")
+  );
+  Assert.ok(
+    button.classList.contains("ipprotection-included"),
+    "Included while the connection carries the site"
+  );
+
+  excludedTabs.add(tab.linkedBrowser.browserId);
+  IPPSiteRuleManager.dispatchEvent(
+    new CustomEvent("SiteRuleManager:RuleChanged")
+  );
+  Assert.ok(
+    !button.classList.contains("ipprotection-included"),
+    "Not included in a tab excluded on its own"
+  );
+
+  BrowserTestUtils.removeTab(tab);
+  sandbox.restore();
+  IPPProxyManager.dispatchEvent(
+    new CustomEvent("IPPProxyManager:StateChanged")
+  );
+  await SpecialPowers.popPrefEnv();
 });
 
 /**
@@ -284,34 +506,6 @@ add_task(async function toolbar_placement_customized() {
     start.area,
     start.position
   );
-});
-
-/**
- * Tests that the toolbar button badge reflects the openedPanelWithLocation pref.
- */
-add_task(async function toolbar_badge_opened_with_location() {
-  const OPENED_WITH_LOCATION_PREF =
-    "browser.ipProtection.openedPanelWithLocation";
-  let button = document.getElementById(IPProtectionWidget.WIDGET_ID);
-
-  await SpecialPowers.pushPrefEnv({
-    set: [[OPENED_WITH_LOCATION_PREF, false]],
-  });
-  Assert.ok(
-    button.hasAttribute("badged"),
-    "Toolbar button should be badged when user has not yet opened the panel with location"
-  );
-
-  await SpecialPowers.pushPrefEnv({ set: [[OPENED_WITH_LOCATION_PREF, true]] });
-  Assert.ok(
-    !button.hasAttribute("badged"),
-    "Toolbar button badge should be removed once the user has opened the panel with location"
-  );
-
-  // Each popPrefEnv unwraps one layer from the stack, restoring the
-  // pref to the value it had before that push
-  await SpecialPowers.popPrefEnv();
-  await SpecialPowers.popPrefEnv();
 });
 
 /**

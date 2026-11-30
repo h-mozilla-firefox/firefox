@@ -211,6 +211,9 @@ enum CheckedState {
 - (NSNumber*)moxSelected;
 
 // override
+- (NSNumber*)moxGrabbed;
+
+// override
 - (NSNumber*)moxExpanded;
 
 // override
@@ -259,7 +262,7 @@ enum CheckedState {
 - (NSArray*)moxLinkedUIElements;
 
 // override
-- (NSArray*)moxARIAControls;
+- (NSArray*)moxDetailsElements;
 
 // override
 - (id)moxEditableAncestor;

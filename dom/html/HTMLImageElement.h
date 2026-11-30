@@ -22,8 +22,7 @@ class HTMLImageElement final : public nsGenericHTMLElement,
   friend class HTMLPictureElement;
 
  public:
-  explicit HTMLImageElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+  explicit HTMLImageElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
 
   static already_AddRefed<HTMLImageElement> Image(
       const GlobalObject& aGlobal, const Optional<uint32_t>& aWidth,
@@ -62,7 +61,7 @@ class HTMLImageElement final : public nsGenericHTMLElement,
                       nsAttrValue& aResult) override;
   nsChangeHint GetAttributeChangeHint(const nsAtom* aAttribute,
                                       AttrModType aModType) const override;
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* aAttribute) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const override;
   nsMapRuleToAttributesFunc GetAttributeMappingFunction() const override;
 
   void GetEventTargetParent(EventChainPreVisitor& aVisitor) override;
@@ -95,7 +94,7 @@ class HTMLImageElement final : public nsGenericHTMLElement,
   uint32_t NaturalHeight() { return NaturalSize().height; }
   uint32_t NaturalWidth() { return NaturalSize().width; }
 
-  bool Complete();
+  bool Complete() const;
   uint32_t Hspace() {
     return GetDimensionAttrAsUnsignedInt(nsGkAtoms::hspace, 0);
   }
@@ -184,7 +183,8 @@ class HTMLImageElement final : public nsGenericHTMLElement,
   }
 
   bool IsAwaitingLoadOrLazyLoading() const {
-    return mLazyLoading || mPendingImageLoadTask;
+    return mLazyLoading ||
+           (mImageLoadData && mImageLoadData->mPendingImageLoadTask);
   }
 
   bool IsLazyLoading() const { return mLazyLoading; }
@@ -200,9 +200,7 @@ class HTMLImageElement final : public nsGenericHTMLElement,
     SetHTMLAttr(nsGkAtoms::lowsrc, aLowsrc, aError);
   }
 
-#ifdef DEBUG
-  HTMLFormElement* GetFormInternal() const;
-#endif
+  HTMLFormElement* GetFormInternal() const { return mForm; }
   void SetForm(HTMLFormElement* aForm);
   void ClearForm(bool aRemoveFromForm);
 
@@ -357,9 +355,9 @@ class HTMLImageElement final : public nsGenericHTMLElement,
   // Created when we're tracking responsive image state
   RefPtr<ResponsiveImageSelector> mResponsiveSelector;
 
-  // This is a weak reference that this element and the HTMLFormElement
+  // This is a strong reference that this element and the HTMLFormElement
   // cooperate in maintaining.
-  HTMLFormElement* mForm = nullptr;
+  RefPtr<HTMLFormElement> mForm;
 
  private:
   bool SourceElementMatches(Element* aSourceElement);
@@ -392,8 +390,7 @@ class HTMLImageElement final : public nsGenericHTMLElement,
   void SetLazyLoading();
 
   bool IsInPicture() const {
-    return GetParentElement() &&
-           GetParentElement()->IsHTMLElement(nsGkAtoms::picture);
+    return mParent && mParent->IsHTMLElement(nsGkAtoms::picture);
   }
 
   void InvalidateAttributeMapping();

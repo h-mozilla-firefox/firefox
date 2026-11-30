@@ -9,7 +9,6 @@
 #include "GLSLANG/ShaderLang.h"
 #include "WebGLBuffer.h"
 #include "WebGLContext.h"
-#include "WebGLContextUtils.h"
 #include "WebGLFormats.h"
 #include "WebGLFramebuffer.h"
 #include "WebGLProgram.h"
@@ -286,8 +285,6 @@ bool WebGLContext::InitAndValidateGL(FailureReason* const out_failReason) {
 
   mLoseContextOnMemoryPressure =
       StaticPrefs::webgl_lose_context_on_memory_pressure();
-  mCanLoseContextInForeground =
-      StaticPrefs::webgl_can_lose_context_in_foreground();
 
   /*
   // Technically, we should be setting mStencil[...] values to
@@ -491,6 +488,13 @@ bool WebGLContext::InitAndValidateGL(FailureReason* const out_failReason) {
 
   if (gl->IsSupported(gl::GLFeature::seamless_cube_map_opt_in)) {
     gl->fEnable(LOCAL_GL_TEXTURE_CUBE_MAP_SEAMLESS);
+  }
+
+  if (!gl->IsGLES() && gl->ShadingLanguageVersion() < 150) {
+    const nsPrintfCString reason("GL_SHADING_LANGUAGE_VERSION: %u < 150!",
+                                 gl->ShadingLanguageVersion());
+    *out_failReason = {"FEATURE_FAILURE_WEBGL_GLSL_VERSION", reason};
+    return false;
   }
 
   // initialize shader translator

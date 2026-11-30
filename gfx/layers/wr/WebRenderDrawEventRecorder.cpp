@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "WebRenderDrawEventRecorder.h"
+
 #include "mozilla/layers/SharedSurfacesChild.h"
 #include "mozilla/layers/SharedSurfacesParent.h"
 
@@ -25,7 +26,8 @@ void WebRenderDrawEventRecorder::StoreSourceSurfaceRecording(
 
 already_AddRefed<SourceSurface> WebRenderTranslator::LookupExternalSurface(
     uint64_t aKey) {
-  return SharedSurfacesParent::Get(wr::ToExternalImageId(aKey));
+  return SharedSurfacesParent::GetForIdNamespace(mIdNamespace,
+                                                 wr::ToExternalImageId(aKey));
 }
 
 }  // namespace layers

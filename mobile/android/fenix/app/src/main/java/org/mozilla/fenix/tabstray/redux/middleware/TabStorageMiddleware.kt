@@ -4,32 +4,21 @@
 
 package org.mozilla.fenix.tabstray.redux.middleware
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharingStarted.Companion.Eagerly
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import mozilla.components.browser.state.state.TabSessionState
-import mozilla.components.feature.tabs.TabsUseCases.MoveTabsUseCase
-import mozilla.components.feature.tabs.TabsUseCases.RemoveTabsUseCase
+import mozilla.components.feature.tabdata.coordinator.TabDataCoordinator
+import mozilla.components.feature.tabdata.coordinator.data.findTab
+import mozilla.components.feature.tabdata.coordinator.data.findTabGroup
 import mozilla.components.lib.state.Middleware
 import mozilla.components.lib.state.Store
 import mozilla.components.support.base.log.logger.Logger
-import mozilla.components.support.utils.DateTimeProvider
-import mozilla.components.support.utils.DefaultDateTimeProvider
-import org.mozilla.fenix.tabgroups.storage.data.TabGroup
-import org.mozilla.fenix.tabgroups.storage.data.TabGroupData
-import org.mozilla.fenix.tabgroups.storage.repository.TabGroupRepository
-import org.mozilla.fenix.tabstray.data.TabData
+import org.mozilla.fenix.components.usecases.FenixBrowserUseCases
 import org.mozilla.fenix.tabstray.data.TabGroupTheme
-import org.mozilla.fenix.tabstray.data.TabStorageUpdate
 import org.mozilla.fenix.tabstray.data.TabsTrayItem
+import org.mozilla.fenix.tabstray.data.toTabStorageUpdate
 import org.mozilla.fenix.tabstray.redux.action.TabGroupAction
 import org.mozilla.fenix.tabstray.redux.action.TabsTrayAction
 import org.mozilla.fenix.tabstray.redux.action.TabsTrayAction.InitAction
@@ -38,68 +27,27 @@ import org.mozilla.fenix.tabstray.redux.action.TabsTrayAction.TabsStorageAction
 import org.mozilla.fenix.tabstray.redux.state.TabGroupFormState
 import org.mozilla.fenix.tabstray.redux.state.TabsTrayState
 
-private typealias TabItemId = String
-private typealias TabGroupMap = HashMap<TabItemId, TabsTrayItem.TabGroup>
-
-/**
- * Value class representing the combined data model of all data inputs before being transformed.
- **/
-@JvmInline
-private value class CombinedTabData(
-    private val combinedData: Pair<TabData, TabGroupData>,
-) {
-    val tabs: List<TabSessionState>
-        get() = combinedData.first.tabs
-
-    val selectedTabId: String?
-        get() = combinedData.first.selectedTabId
-
-    val tabGroups: List<TabGroup>
-        get() = combinedData.second.tabGroups
-
-    val tabGroupAssignments: Map<String, String> // tab ID -> tab group ID
-        get() = combinedData.second.tabGroupAssignments
+/** The kinds of item a drag and drop gesture can start from or land on. */
+private enum class GestureItem {
+    Tab,
+    TabGroup,
+    Unknown,
 }
 
 /**
- * [Middleware] that reacts to [TabsTrayAction] and performs storage side effects.
+ * [Middleware] that reacts to [TabsTrayAction] and performs tab data side effects.
  *
- * @param inactiveTabsEnabled Whether the inactive tabs feature is enabled.
- * @param tabGroupsEnabled Whether the inactive tabs feature is enabled.
- * @param tabDataFlow [Flow] used to observe tab data.
- * @param tabGroupRepository The [TabGroupRepository] used to read/write tab group data.
- * @param removeTabsUseCase The [RemoveTabsUseCase] used to delete the tabs in a tab group.
- * @param moveTabsUseCase The [MoveTabsUseCase] used to sequence tabs next to each other in the underlying tab storage.
- * @param dateTimeProvider The [DateTimeProvider] that will be used to get the current date.
- * @param scope The [CoroutineScope] for running the tab data transformation off of the main thread.
+ * @param tabDataCoordinator The [TabDataCoordinator] used to observe and update tab data.
+ * @param fenixBrowserUseCases The [FenixBrowserUseCases] used to add a homepage tab for starter tab groups.
+ * @param scope The [CoroutineScope] for running the tab data updates off of the main thread.
  * @param mainScope The [CoroutineScope] used for returning to the main thread.
  */
 class TabStorageMiddleware(
-    private val inactiveTabsEnabled: Boolean,
-    private val tabGroupsEnabled: Boolean,
-    private val tabDataFlow: Flow<TabData>,
-    private val tabGroupRepository: TabGroupRepository,
-    private val removeTabsUseCase: RemoveTabsUseCase,
-    private val moveTabsUseCase: MoveTabsUseCase,
-    private val dateTimeProvider: DateTimeProvider = DefaultDateTimeProvider(),
+    private val tabDataCoordinator: TabDataCoordinator,
+    private val fenixBrowserUseCases: FenixBrowserUseCases,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
     private val mainScope: CoroutineScope = CoroutineScope(Dispatchers.Main),
 ) : Middleware<TabsTrayState, TabsTrayAction> {
-
-    private val combinedDataFlow: StateFlow<CombinedTabData?> =
-        if (tabGroupsEnabled) {
-            combine(
-                flow = tabDataFlow.distinctUntilChanged(),
-                flow2 = tabGroupRepository.tabGroupDataFlow.distinctUntilChanged(),
-            ) { tabData, tabGroupData ->
-                CombinedTabData(combinedData = Pair(tabData, tabGroupData))
-            }.toCombinedDataStateFlow()
-        } else {
-            tabDataFlow
-                .map { CombinedTabData(combinedData = Pair(it, TabGroupData())) }
-                .distinctUntilChanged()
-                .toCombinedDataStateFlow()
-        }
 
     private val logger = Logger(tag = "TabStorageMiddleware")
 
@@ -109,10 +57,11 @@ class TabStorageMiddleware(
         action: TabsTrayAction,
     ) {
         when (action) {
-            is TabsStorageAction -> processAction(
-                action = action,
-                store = store,
-            )
+            is TabsStorageAction ->
+                processAction(
+                    action = action,
+                    store = store,
+                )
 
             else -> {}
         }
@@ -128,21 +77,14 @@ class TabStorageMiddleware(
             InitAction -> {
                 // Set up the tab data observer and set the Flow collection to the lifetime of main scope
                 mainScope.launch {
-                    combinedDataFlow
-                        .filterNotNull()
-                        .collect { data ->
-                            scope.launch {
-                                val transformedTabData = transformTabData(
-                                    tabs = data.tabs,
-                                    selectedTabId = data.selectedTabId,
-                                    tabGroups = data.tabGroups,
-                                    tabGroupAssignments = data.tabGroupAssignments,
-                                )
+                    tabDataCoordinator.tabsSnapshot.filterNotNull().collect { snapshot ->
+                        scope.launch {
+                            val tabStorageUpdate = snapshot.toTabStorageUpdate()
 
-                                mainScope.launch {
-                                    store.dispatch(TabDataUpdateReceived(tabStorageUpdate = transformedTabData))
-                                }
+                            mainScope.launch {
+                                store.dispatch(TabDataUpdateReceived(tabStorageUpdate = tabStorageUpdate))
                             }
+                        }
                     }
                 }
             }
@@ -150,615 +92,244 @@ class TabStorageMiddleware(
             TabGroupAction.SaveClicked -> handleSaveClicked(store)
 
             is TabGroupAction.SelectedTabsAddedToGroup -> {
-                val selectedTabIds = store.state.mode.selectedTabIds
-                val selectedTabGroupIds = store.state.mode.selectedTabGroupIds - action.groupId
+                val selectedTabIds = store.state.mode.selectedTabs.map { it.id }
+                val selectedTabGroupIds = store.state.mode.selectedTabGroups.map { it.id } - action.groupId
 
                 scope.launch {
-                    addTabItemsToTabGroup(
-                        groupId = action.groupId,
-                        tabIds = selectedTabIds,
-                        store = store,
-                    )
+                    tabDataCoordinator.addTabsToTabGroup(tabGroupId = action.groupId, tabIds = selectedTabIds)
 
                     // If group(s) were merged, delete them, but do NOT delete the destination group if it was also
                     // selected.
                     if (selectedTabGroupIds.isNotEmpty()) {
-                        tabGroupRepository.deleteTabGroupsById(ids = selectedTabGroupIds)
+                        tabDataCoordinator.deleteTabGroupsById(tabGroupIds = selectedTabGroupIds)
                     }
                 }
             }
 
-            is TabGroupAction.TabAddedToGroup -> {
-                handleTabAddedToGroup(groupId = action.groupId, tabId = action.tabId, store = store)
-            }
+            is TabGroupAction.DeleteConfirmed ->
+                scope.launch { tabDataCoordinator.deleteTabGroupAndTabs(tabGroupId = action.group.id) }
 
-            is TabGroupAction.DeleteConfirmed -> handleDeleteClicked(action.group)
+            is TabGroupAction.CloseTabAndDeleteGroupConfirmed ->
+                scope.launch { tabDataCoordinator.deleteTabGroupAndTabs(tabGroupId = action.group.id) }
 
-            is TabGroupAction.DragAndDropCompleted -> {
-                handleDragAndDrop(action = action, store = store)
-            }
+            is TabGroupAction.UngroupConfirmed ->
+                scope.launch { tabDataCoordinator.ungroupTabGroup(tabGroupId = action.group.id) }
 
-            is TabGroupAction.OpenTabGroupClicked -> {
-                scope.launch {
-                    tabGroupRepository.openTabGroup(tabGroupId = action.group.id)
-                }
-            }
+            is TabGroupAction.DragAndDropInitiated -> handleDragAndDrop(action = action, store = store)
 
-            is TabGroupAction.CloseTabGroupClicked -> {
-                scope.launch {
-                    tabGroupRepository.closeTabGroup(tabGroupId = action.group.id)
-                }
-            }
+            is TabGroupAction.OpenTabGroupClicked ->
+                scope.launch { tabDataCoordinator.openTabGroup(tabGroupId = action.group.id) }
+
+            is TabGroupAction.CloseTabGroupClicked ->
+                scope.launch { tabDataCoordinator.closeTabGroup(tabGroupId = action.group.id) }
 
             is TabsTrayAction.ReorderTabsTrayItem -> {
-                handleReorderTabsTrayItems(
-                    action = action,
-                    store = store,
-                )
-            }
-
-            is TabGroupAction.CloseTabAndDeleteGroupConfirmed -> {
-                handleDeleteClicked(action.group)
+                scope.launch {
+                    tabDataCoordinator.reorderItem(
+                        sourceId = action.sourceId,
+                        destinationId = action.destinationId,
+                        placeAfter = action.placeAfter,
+                    )
+                }
             }
 
             is TabGroupAction.TabClosed -> {
-                if (action.group.tabs.size > 1) {
-                    scope.launch {
-                        removeTabsUseCase.invoke(ids = listOf(action.tab.id))
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * This method returns the appropriate target tab id for a group destination.
-     * When a [TabsTrayItem.TabGroup] is the destination of a reorder, the object being placed will either be placed
-     * (1) before the first tab in the group
-     * OR
-     * (2) after the last tab in the group
-     *
-     * @param groupId The group's id
-     * @param placeAfter Whether the reordered item should be placed before or after the target
-     * @param store The store holding [TabsTrayState] and the relevant Action
-     *
-     */
-    private fun targetTabIdForDestinationGroup(
-        groupId: String,
-        placeAfter: Boolean,
-        store: Store<TabsTrayState, TabsTrayAction>,
-    ): String? {
-        return if (placeAfter) {
-            store.state.lastTabInGroupId(groupId = groupId)
-        } else {
-            store.state.firstTabInGroupId(groupId = groupId)
-        }
-    }
-
-    /**
-     * Handles reordering tabs tray items triggered by a gesture.
-     *
-     * If the source is a tab group, the set of tab ids is invoked to the [MoveTabsUseCase].
-     * If the destination is a tab group, the correct destination id is derived from place after and the first or last
-     * tab id in a group.
-     * If both source and destination are tabs, the [MoveTabsUseCase] is invoked directly.
-     *
-     * @param action The reorder action containing source, destination, and placement info.
-     * @param store The store holding [TabsTrayState].
-     */
-    private fun handleReorderTabsTrayItems(
-        action: TabsTrayAction.ReorderTabsTrayItem,
-        store: Store<TabsTrayState, TabsTrayAction>,
-    ) {
-        // Return early if the destination is null, or the destination and source match
-        if (action.destinationId == null || action.destinationId == action.sourceId) return
-        val reorderItems =
-            lookupGestureItems(sourceId = action.sourceId, destinationId = action.destinationId, store = store)
-        when {
-            reorderItems.source is TabsTrayItem.TabGroup && reorderItems.target is TabsTrayItem.TabGroup -> {
-                // Find the appropriate anchor tab for a group destination, or return if the group is empty
-                val targetTabId = targetTabIdForDestinationGroup(
-                    groupId = action.destinationId,
-                    placeAfter = action.placeAfter,
-                    store = store,
-                )
-                if (targetTabId != null) {
-                    moveTabsUseCase.invoke(
-                        tabIds = store.state.tabIdsForGroup(action.sourceId),
-                        targetTabId = targetTabId,
-                        placeAfter = action.placeAfter,
-                    )
-                } else {
-                    logger.warn(
-                        "ReorderTabTrayItem:  Empty target group.  No action taken.",
-                    )
+                scope.launch {
+                    tabDataCoordinator.removeTabFromTabGroup(tabGroupId = action.group.id, tabId = action.tab.id)
                 }
             }
 
-            reorderItems.source is TabsTrayItem.TabGroup && reorderItems.target is TabsTrayItem.Tab -> {
-                moveTabsUseCase.invoke(
-                    tabIds = store.state.tabIdsForGroup(action.sourceId),
-                    targetTabId = action.destinationId,
-                    placeAfter = action.placeAfter,
-                )
-            }
-
-            reorderItems.source is TabsTrayItem.Tab && reorderItems.target is TabsTrayItem.TabGroup -> {
-                // Find the appropriate anchor tab for a group destination, or return if the group is empty
-                val targetTabId = targetTabIdForDestinationGroup(
-                    groupId = action.destinationId,
-                    placeAfter = action.placeAfter,
-                    store = store,
-                )
-                if (targetTabId != null) {
-                    moveTabsUseCase.invoke(
-                        targetTabId = targetTabId,
-                        sourceTabId = action.sourceId,
-                        placeAfter = action.placeAfter,
-                    )
-                } else {
-                    logger.warn(
-                        "ReorderTabTrayItem:  Empty target group.  No action taken.",
-                    )
+            // todo-bug-2069535: Hook up to the coordinator storage layer when it is ready
+            is TabGroupAction.TabAddedToNewTabGroup -> {}
+            is TabGroupAction.TabAddedToExistingTabGroup -> {
+                scope.launch {
+                    tabDataCoordinator.addTabsToTabGroup(tabGroupId = action.groupId, tabIds = listOf(action.tabId))
                 }
-            }
-
-            /*
-             * We should invoke reorder directly if either (1) both items are tabs or (2) the lookup returned null.
-             * For reordering two private tabs, for example, the lookup will always fail, because tab groups
-             * exist only inside the normal tabs state.
-             * In this case, the original destination id should be used from the action, not the lookup.
-             */
-            else -> {
-                moveTabsUseCase.invoke(
-                    sourceTabId = action.sourceId,
-                    targetTabId = action.destinationId,
-                    placeAfter = action.placeAfter,
-                )
             }
         }
     }
 
     /**
      * Handles the drag and drop action based on the source and target types.
-     * @param action: The DragAndDropCompleted action
-     * @param store: The TabsTraySTore
+     *
+     * @param action: The DragAndDropInitiated action
+     * @param store: The TabsTrayStore
      */
     private fun handleDragAndDrop(
-        action: TabGroupAction.DragAndDropCompleted,
-        store: Store<TabsTrayState, TabsTrayAction>,
-    ) {
-        val dragAndDropItems =
-            lookupGestureItems(sourceId = action.sourceId, destinationId = action.destinationId, store = store)
-        when {
-            // Source and target are tabs
-            dragAndDropItems.source is TabsTrayItem.Tab && dragAndDropItems.target is TabsTrayItem.Tab -> {
-                mainScope.launch {
-                    store.dispatch(
-                        TabGroupAction.DragAndDropTwoTabs(
-                            sourceTabId = action.sourceId,
-                            destinationTabId = action.destinationId,
-                        ),
-                    )
-                }
-            }
-            // Source and target are groups
-            dragAndDropItems.source is TabsTrayItem.TabGroup && dragAndDropItems.target is TabsTrayItem.TabGroup -> {
-                handleTabGroupMerge(
-                    sourceGroupId = action.sourceId,
-                    targetGroupId = action.destinationId,
-                    store = store,
-                )
-            }
-            // Source is tab, target is group
-            dragAndDropItems.source is TabsTrayItem.Tab && dragAndDropItems.target is TabsTrayItem.TabGroup -> {
-                handleTabAddedToGroup(groupId = action.destinationId, tabId = action.sourceId, store = store)
-            }
-            // Source is group, target is tab
-            dragAndDropItems.source is TabsTrayItem.TabGroup && dragAndDropItems.target is TabsTrayItem.Tab -> {
-                handleGroupAddedToTab(groupId = action.sourceId, tabId = action.destinationId, store = store)
-            }
-
-            else -> {
-                logger.warn(
-                    "DragAndDropCompleted:  Source or target not found or unsupported.  No action taken.",
-                )
-            }
-        }
-    }
-
-    @JvmInline
-    private value class TabsTrayGestureItems(private val items: Pair<TabsTrayItem?, TabsTrayItem?>) {
-        constructor(source: TabsTrayItem?, target: TabsTrayItem?) : this(
-            source to target,
-        )
-
-        val source: TabsTrayItem?
-            get() = this.items.first
-        val target: TabsTrayItem?
-            get() = this.items.second
-    }
-
-    /**
-     * Performs the lookup from id -> TabsTrayItem for source and target in a single linear scan
-     */
-    private fun lookupGestureItems(
-        sourceId: String,
-        destinationId: String,
-        store: Store<TabsTrayState, TabsTrayAction>,
-    ): TabsTrayGestureItems {
-        var source: TabsTrayItem? = null
-        var target: TabsTrayItem? = null
-        for (item in store.state.normalTabsState.items) {
-            if (item.id == sourceId) source = item
-            if (item.id == destinationId) target = item
-            if (source != null && target != null) break
-        }
-        return TabsTrayGestureItems(
-            source = source,
-            target = target,
-        )
-    }
-
-    private fun handleTabGroupMerge(
-        sourceGroupId: String,
-        targetGroupId: String,
+        action: TabGroupAction.DragAndDropInitiated,
         store: Store<TabsTrayState, TabsTrayAction>,
     ) {
         scope.launch {
-            val groupedTabs =
-                store.state.tabIdsForGroup(groupId = sourceGroupId)
-            if (groupedTabs.isNotEmpty()) {
-                addTabItemsToTabGroup(
-                    groupId = targetGroupId,
-                    tabIds = groupedTabs,
-                    store = store,
-                )
-            }
-            tabGroupRepository.deleteTabGroupById(sourceGroupId)
-        }
-    }
-
-    private suspend fun addTabItemsToTabGroup(
-        groupId: String,
-        tabIds: List<String>,
-        store: Store<TabsTrayState, TabsTrayAction>,
-    ) {
-        val lastTabInGroupId = store.state.lastTabInGroupId(groupId = groupId)
-        // Sequence the selected tabs after the group's other tabs, if it has any.
-        lastTabInGroupId?.let {
-            sequenceGroupedTabsTogether(
-                tabIds = tabIds,
-                targetTabId = lastTabInGroupId,
-            )
-        }
-
-        tabGroupRepository.addTabsToTabGroup(
-            tabGroupId = groupId,
-            tabIds = tabIds,
-        )
-    }
-
-    private fun handleGroupAddedToTab(groupId: String, tabId: String, store: Store<TabsTrayState, TabsTrayAction>) {
-        val groupedTabs = store.state.tabIdsForGroup(groupId)
-        scope.launch {
-            // Sequence the group's tabs in front of the target tab.
-            if (groupedTabs.isNotEmpty()) {
-                moveTabsUseCase.invoke(
-                    tabIds = groupedTabs,
-                    targetTabId = tabId,
-                    placeAfter = false,
-                )
-            }
-
-            tabGroupRepository.addTabGroupAssignment(
-                tabId = tabId,
-                tabGroupId = groupId,
-            )
-        }
-    }
-
-    private fun handleTabAddedToGroup(groupId: String, tabId: String, store: Store<TabsTrayState, TabsTrayAction>) {
-        val lastTabInGroupId = store.state.lastTabInGroupId(groupId = groupId)
-
-        scope.launch {
-            // Sequence this tab next to the group's other tabs, if it has any.
-            lastTabInGroupId?.let {
-                sequenceGroupedTabsTogether(
-                    tabIds = listOf(tabId),
-                    targetTabId = it,
-                )
-            }
-
-            tabGroupRepository.addTabGroupAssignment(
-                tabId = tabId,
-                tabGroupId = groupId,
-            )
-        }
-    }
-
-    private fun transformTabData(
-        tabs: List<TabSessionState>,
-        selectedTabId: String?,
-        tabGroups: List<TabGroup>,
-        tabGroupAssignments: Map<TabItemId, String>, // tab ID -> tab group ID
-    ): TabStorageUpdate {
-        val normalItems: MutableList<TabsTrayItem> = mutableListOf()
-        val inactiveTabs: MutableList<TabsTrayItem.Tab> = mutableListOf()
-        val privateTabs: MutableList<TabsTrayItem> = mutableListOf()
-        val transformedTabGroups = constructTabGroupMaps(tabGroups = tabGroups)
-        val groupsIncludedInNormalTabs = hashSetOf<TabItemId>()
-        var normalTabCount = 0
-        var selectedNormalTabIndex = 0
-        var selectedPrivateTabIndex = 0
-
-        tabs.forEach { tab ->
-            val displayTab = TabsTrayItem.Tab(
-                tab = tab,
-                isFocused = tab.id == selectedTabId,
-            )
-            val assignedGroupId = tabGroupAssignments[displayTab.id]
-            val assignedGroup = transformedTabGroups[assignedGroupId]
-
-            when {
-                assignedGroup != null -> {
-                    if (!assignedGroup.closed) {
-                        normalTabCount++
+            val source = gestureItemFor(id = action.sourceId)
+            val target = gestureItemFor(id = action.destinationId)
+            val areSourceAndTargetTabs = source == GestureItem.Tab && target == GestureItem.Tab
+            try {
+                when {
+                    // Source and target are tabs
+                    areSourceAndTargetTabs -> {
+                        mainScope.launch {
+                            store.dispatch(
+                                TabGroupAction.DragAndDropTwoTabs(
+                                    sourceTabId = action.sourceId,
+                                    destinationTabId = action.destinationId,
+                                )
+                            )
+                        }
                     }
-                    addToTabGroup(
-                        tab = displayTab,
-                        assignedGroup = assignedGroup,
-                        groupsIncludedInNormalTabs = groupsIncludedInNormalTabs,
-                        normalTabs = normalItems,
-                        updateSelectedTabIndex = { selectedNormalTabIndex = it },
-                    )
+                    // Source and target are groups
+                    source == GestureItem.TabGroup && target == GestureItem.TabGroup -> {
+                        tabDataCoordinator.mergeTabGroups(
+                            sourceTabGroupId = action.sourceId,
+                            destinationTabGroupId = action.destinationId,
+                        )
+                    }
+                    // Source is tab, target is group
+                    source == GestureItem.Tab && target == GestureItem.TabGroup -> {
+                        tabDataCoordinator.addTabsToTabGroup(
+                            tabGroupId = action.destinationId,
+                            tabIds = listOf(action.sourceId),
+                        )
+                    }
+                    // Source is group, target is tab
+                    source == GestureItem.TabGroup && target == GestureItem.Tab -> {
+                        tabDataCoordinator.mergeTabGroupIntoTab(
+                            tabGroupId = action.sourceId,
+                            tabId = action.destinationId,
+                        )
+                    }
+
+                    else -> {
+                        logger.warn(
+                            "DragAndDropInitiated:  Source or target not found or unsupported.  No action taken."
+                        )
+                    }
                 }
-
-                displayTab.private -> addToPrivateTabs(
-                    tab = displayTab,
-                    privateTabs = privateTabs,
-                    updateSelectedTabIndex = { selectedPrivateTabIndex = it },
-                )
-
-                inactiveTabsEnabled && displayTab.inactive -> {
-                    normalTabCount++
-                    inactiveTabs.add(displayTab)
-                }
-
-                else -> {
-                    normalTabCount++
-                    addToNormalTabs(
-                        tab = displayTab,
-                        normalTabs = normalItems,
-                        updateSelectedTabIndex = { selectedNormalTabIndex = it },
-                    )
+            } catch (e: CancellationException) {
+                // Don't swallow cancellation exceptions
+                throw e
+            } catch (@Suppress("TooGenericExceptionCaught") e: Exception) {
+                // There are a broad variety of exceptions that Room could throw here
+                logger.error(message = "DragAndDropInitiated:  Storage layer failure.", throwable = e)
+            } finally {
+                // Signal that drop handling is finished except for the tab->tab case, which goes into edit flow
+                // The drag should be released even if the storage layer encounters an exception
+                if (!areSourceAndTargetTabs) {
+                    mainScope.launch {
+                        store.dispatch(TabGroupAction.DragAndDropProcessed)
+                    }
                 }
             }
         }
-
-        return TabStorageUpdate(
-            selectedTabId = selectedTabId,
-            normalItems = normalItems,
-            normalTabCount = normalTabCount,
-            selectedNormalItemIndex = selectedNormalTabIndex,
-            inactiveTabs = inactiveTabs,
-            privateTabs = privateTabs,
-            selectedPrivateItemIndex = selectedPrivateTabIndex,
-            tabGroups = transformedTabGroups.values.toList().sortedByDescending { it.lastModified },
-        )
     }
 
-    private fun addToTabGroup(
-        tab: TabsTrayItem.Tab,
-        assignedGroup: TabsTrayItem.TabGroup,
-        groupsIncludedInNormalTabs: HashSet<TabItemId>,
-        normalTabs: MutableList<TabsTrayItem>,
-        updateSelectedTabIndex: (Int) -> Unit,
-    ) {
-        assignedGroup.tabs.add(tab)
+    private fun gestureItemFor(id: String): GestureItem {
+        val snapshot = tabDataCoordinator.tabsSnapshot.value ?: return GestureItem.Unknown
 
-        // We need to separately check & track if the group has already been added to the
-        // collection of Normal tab items because normalTabs does not maintain a sort key
-        // and cannot be backed by a Map/Set.
-        if (!assignedGroup.closed && assignedGroup.id !in groupsIncludedInNormalTabs) {
-            normalTabs.add(assignedGroup)
-            groupsIncludedInNormalTabs.add(assignedGroup.id)
-        }
-
-        if (tab.isFocused) {
-            updateSelectedTabIndex(normalTabs.size - 1)
-            assignedGroup.isFocused = true
-            assignedGroup.initialScrollIndex = assignedGroup.tabs.lastIndex
+        return when {
+            snapshot.findTabGroup(id = id) != null -> GestureItem.TabGroup
+            snapshot.findTab(id = id) != null -> GestureItem.Tab
+            else -> GestureItem.Unknown
         }
     }
 
-    private fun addToNormalTabs(
-        tab: TabsTrayItem.Tab,
-        normalTabs: MutableList<TabsTrayItem>,
-        updateSelectedTabIndex: (Int) -> Unit,
-    ) {
-        normalTabs.add(tab)
-        if (tab.isFocused) {
-            updateSelectedTabIndex(normalTabs.size - 1)
-        }
-    }
-
-    private fun addToPrivateTabs(
-        tab: TabsTrayItem.Tab,
-        privateTabs: MutableList<TabsTrayItem>,
-        updateSelectedTabIndex: (Int) -> Unit,
-    ) {
-        privateTabs.add(tab)
-        if (tab.isFocused) {
-            updateSelectedTabIndex(privateTabs.size - 1)
-        }
-    }
-
-    private fun constructTabGroupMaps(
-        tabGroups: List<TabGroup>,
-    ): TabGroupMap {
-        val transformedTabGroups: TabGroupMap = hashMapOf()
-
-        tabGroups.forEach { tabGroup ->
-            val safeTheme = tabGroup.theme.toTabGroupTheme()
-
-            transformedTabGroups[tabGroup.id] = TabsTrayItem.TabGroup(
-                id = tabGroup.id,
-                theme = safeTheme,
-                title = tabGroup.title,
-                tabs = mutableListOf(),
-                closed = tabGroup.closed,
-                lastModified = tabGroup.lastModified,
-            )
-        }
-
-        return transformedTabGroups
-    }
-
-    private fun handleSaveClicked(
-        store: Store<TabsTrayState, TabsTrayAction>,
-    ) {
+    private fun handleSaveClicked(store: Store<TabsTrayState, TabsTrayAction>) {
         val formState = store.state.tabGroupState.formState ?: return
         val mode = store.state.mode
-        when (mode) {
-            is TabsTrayState.Mode.DragAndDrop -> {
-                handleSaveFromDragAndDrop(formState = formState, mode = mode)
-            }
 
-            is TabsTrayState.Mode.Normal, is TabsTrayState.Mode.Select -> {
-                handleSaveFromMultiSelection(formState = formState, selectedTabIds = store.state.mode.selectedTabIds)
-            }
+        if (formState.isStarterTabGroup) {
+            createStarterTabGroup(name = formState.name, theme = formState.theme, store = store)
+            return
         }
-    }
 
-    private fun handleSaveFromDragAndDrop(formState: TabGroupFormState, mode: TabsTrayState.Mode.DragAndDrop) {
+        // Capture the selection synchronously to prevent selection loss by the Reducer
+        val selectedTabIds = mode.selectedTabs.map { it.id }
         scope.launch {
-            val sourceId = mode.sourceId
-            val destinationId = mode.destinationId ?: return@launch
-            // Sequence from the destination
-            sequenceGroupedTabsTogether(
-                tabIds = listOf(sourceId),
-                targetTabId = destinationId,
-            )
-            tabGroupRepository.createTabGroupWithTabs(
-                tabGroup = TabGroup(
-                    title = formState.name,
-                    theme = formState.theme.toStorageValue(),
-                    lastModified = dateTimeProvider.currentTimeMillis(),
-                ),
-                tabIds = listOf(sourceId, destinationId),
-            )
-        }
-    }
+            val newGroupId =
+                when (mode) {
+                    is TabsTrayState.Mode.DragAndDrop -> {
+                        handleSaveFromDragAndDrop(formState = formState, mode = mode)
+                    }
 
-    private fun handleSaveFromMultiSelection(formState: TabGroupFormState, selectedTabIds: List<String>) {
-        scope.launch {
-            if (formState.tabGroupId == null) {
-                val newTabGroup = TabGroup(
-                    title = formState.name,
-                    theme = formState.theme.toStorageValue(),
-                    lastModified = dateTimeProvider.currentTimeMillis(),
-                )
-                if (selectedTabIds.isNotEmpty()) {
-                    // Obtain the ID of the selected tab that appears sequentially first in the tab data to sequence
-                    // the rest of the selected tabs against it.
-                    // If the data is in a weird state, fallback to the first selected tab ID.
-                    // This is necessary until we can guarantee we always have tab data after the tab data refactor
-                    // to hoist tab data more globally.
-                    val sequentiallyFirstTabId = combinedDataFlow
-                        .value
-                        ?.tabs
-                        ?.first { it.id in selectedTabIds }?.id ?: selectedTabIds.first()
-
-                    sequenceGroupedTabsTogether(
-                        tabIds = selectedTabIds - sequentiallyFirstTabId,
-                        targetTabId = sequentiallyFirstTabId,
-                    )
-
-                    tabGroupRepository.createTabGroupWithTabs(
-                        tabGroup = newTabGroup,
-                        tabIds = selectedTabIds,
-                    )
-                } else {
-                    tabGroupRepository.addNewTabGroup(newTabGroup)
+                    is TabsTrayState.Mode.Normal,
+                    is TabsTrayState.Mode.Select -> {
+                        handleSaveFromMultiSelection(
+                            formState = formState,
+                            selectedTabIds = selectedTabIds,
+                        )
+                    }
                 }
-            } else {
-                tabGroupRepository.updateTabGroup(
-                    tabGroup = TabGroup(
-                        id = formState.tabGroupId,
-                        title = formState.name,
-                        theme = formState.theme.toStorageValue(),
-                        lastModified = dateTimeProvider.currentTimeMillis(),
-                    ),
-                )
+            if (newGroupId != null) {
+                mainScope.launch {
+                    store.dispatch(TabGroupAction.NewGroupCreated(newGroupId))
+                }
             }
         }
     }
 
-    private fun handleDeleteClicked(group: TabsTrayItem.TabGroup) {
-        scope.launch {
-            removeTabsUseCase.invoke(ids = group.tabs.map { it.id })
-            tabGroupRepository.deleteTabGroupById(group.id)
+    private fun createStarterTabGroup(
+        name: String,
+        theme: TabGroupTheme,
+        store: Store<TabsTrayState, TabsTrayAction>,
+    ) = scope.launch {
+        val newTabId =
+            fenixBrowserUseCases.addNewHomepageTab(
+                private = false,
+                startLoading = false,
+                selectTab = false,
+            )
+        val tabGroupId =
+            tabDataCoordinator.createTabGroup(
+                title = name,
+                theme = theme.toStorageValue(),
+                tabIds = listOf(newTabId),
+            )
+        mainScope.launch {
+            store.dispatch(
+                TabGroupAction.OpenCreatedTabGroup(
+                    group =
+                        TabsTrayItem.TabGroup(
+                            id = tabGroupId,
+                            title = name,
+                            theme = theme,
+                            tabs = emptyList(),
+                        )
+                )
+            )
         }
     }
 
-    internal fun TabGroupTheme.toStorageValue(): String = name
+    private suspend fun handleSaveFromDragAndDrop(
+        formState: TabGroupFormState,
+        mode: TabsTrayState.Mode.DragAndDrop,
+    ): String? {
+        val destinationId = mode.destinationId ?: return null
 
-    internal fun String.toTabGroupTheme() = try {
-        TabGroupTheme.valueOf(this)
-    } catch (_: IllegalArgumentException) {
-        logger.info(message = "Failed to parse TabGroupTheme: $this")
-        TabGroupTheme.default
-    }
-
-    // Because the sort order is defined by the underlying JSON file, we need to arrange all the group's tabs
-    // next to each other in BrowserState so they are correctly sorted/grouped together. This is
-    // necessary to ensure the downstream tab group is indexed at the correct spot when displayed
-    // in the grid/list.
-    private fun sequenceGroupedTabsTogether(
-        tabIds: List<String>,
-        targetTabId: String,
-    ) {
-        moveTabsUseCase.invoke(
-            tabIds = tabIds,
-            targetTabId = targetTabId,
-            placeAfter = true,
+        // The dragged tab is sequenced from the tab it was dropped on.
+        return tabDataCoordinator.createTabGroup(
+            title = formState.name,
+            theme = formState.theme.toStorageValue(),
+            tabIds = listOf(mode.sourceId, destinationId),
+            anchorTabId = destinationId,
         )
     }
 
-    private fun Flow<CombinedTabData>.toCombinedDataStateFlow(): StateFlow<CombinedTabData?> = stateIn(
-        scope = mainScope,
-        started = Eagerly,
-        initialValue = null,
-    )
+    private suspend fun handleSaveFromMultiSelection(
+        formState: TabGroupFormState,
+        selectedTabIds: List<String>,
+    ): String? {
+        if (formState.tabGroupId != null) {
+            tabDataCoordinator.updateTabGroup(
+                tabGroupId = formState.tabGroupId,
+                title = formState.name,
+                theme = formState.theme.toStorageValue(),
+            )
+            return null
+        }
+
+        return tabDataCoordinator.createTabGroup(
+            title = formState.name,
+            theme = formState.theme.toStorageValue(),
+            tabIds = selectedTabIds,
+        )
+    }
 }
-
-/**
- * Fetches a list of tab IDs in the group with [groupId].
- * Returns an empty list if the group is empty or not found.
- */
-private fun TabsTrayState.tabIdsForGroup(groupId: String): List<String> =
-    tabGroupState.groups
-        .find { it.id == groupId }
-        ?.tabs
-        ?.map { it.id } ?: emptyList()
-
-/**
- * Fetches the ID of the last tab in the group with [groupId], or null if the group is empty.
- */
-private fun TabsTrayState.lastTabInGroupId(groupId: String): String? =
-    tabGroupState.groups
-        .find { it.id == groupId }
-        ?.tabs
-        ?.lastOrNull()
-        ?.id
-
-/**
- * Fetches the ID of the first tab in the group with [groupId], or null if the group is empty.
- */
-private fun TabsTrayState.firstTabInGroupId(groupId: String): String? =
-    tabGroupState.groups
-        .find { it.id == groupId }
-        ?.tabs
-        ?.firstOrNull()
-        ?.id

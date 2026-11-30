@@ -37,6 +37,9 @@ public final class GeckoRuntimeSettings extends RuntimeSettings {
   /** Settings builder used to construct the settings object. */
   @AnyThread
   public static final class Builder extends RuntimeSettings.Builder<GeckoRuntimeSettings> {
+    /** Public constructor for Builder. */
+    public Builder() {}
+
     @Override
     protected @NonNull GeckoRuntimeSettings newSettings(
         final @Nullable GeckoRuntimeSettings settings) {
@@ -372,18 +375,6 @@ public final class GeckoRuntimeSettings extends RuntimeSettings {
      */
     public @NonNull Builder crashPullNeverShowAgain(final boolean enabled) {
       getSettings().mRemoteSettingCrashPullNeverShowAgain.set(enabled);
-      return this;
-    }
-
-    /**
-     * Sets whether Session History in Parent (SHIP) should be disabled or not. As SHIP can no
-     * longer be disabled this is a no-op.
-     *
-     * @param value A flag determining whether SHIP should be disabled or not.
-     * @return The builder instance.
-     */
-    public @Deprecated @DeprecationSchedule(id = "disable-ship-removal", version = 153) @NonNull
-    Builder disableShip(final boolean value) {
       return this;
     }
 
@@ -776,6 +767,8 @@ public final class GeckoRuntimeSettings extends RuntimeSettings {
       new Pref<Boolean>("signon.autofillForms", true);
   /* package */ final PrefWithoutDefault<String> mFirefoxRelay =
       new PrefWithoutDefault<>("signon.firefoxRelay.feature");
+  /* package */ final PrefWithoutDefault<String> mIpProtectionAuthProvider =
+      new PrefWithoutDefault<>("toolkit.ipProtection.android.authProvider");
   /* package */ final Pref<Boolean> mAutomaticallyOfferPopup =
       new Pref<Boolean>("browser.translations.automaticallyPopup", true);
   /* package */ final Pref<Boolean> mHttpsOnly =
@@ -812,8 +805,6 @@ public final class GeckoRuntimeSettings extends RuntimeSettings {
       new Pref<Boolean>("privacy.globalprivacycontrol.enabled", false);
   /* package */ final Pref<Boolean> mGlobalPrivacyControlEnabledPrivateMode =
       new Pref<Boolean>("privacy.globalprivacycontrol.pbmode.enabled", true);
-  /* package */ final Pref<Boolean> mGlobalPrivacyControlFunctionalityEnabled =
-      new Pref<Boolean>("privacy.globalprivacycontrol.functionality.enabled", true);
   /* package */ final PrefWithoutDefault<Boolean> mFingerprintingProtection =
       new PrefWithoutDefault<Boolean>("privacy.fingerprintingProtection");
   /* package */ final PrefWithoutDefault<Boolean> mFingerprintingProtectionPrivateMode =
@@ -994,7 +985,6 @@ public final class GeckoRuntimeSettings extends RuntimeSettings {
     mGlobalPrivacyControlEnabled.commit(enabled);
     // Global Privacy Control Feature is enabled by default in private browsing.
     mGlobalPrivacyControlEnabledPrivateMode.commit(true);
-    mGlobalPrivacyControlFunctionalityEnabled.commit(true);
     return this;
   }
 
@@ -2080,6 +2070,46 @@ public final class GeckoRuntimeSettings extends RuntimeSettings {
     return this;
   }
 
+  /** IP Protection auth provider definitions. */
+  @Retention(RetentionPolicy.SOURCE)
+  @StringDef(value = {IP_PROTECTION_AUTH_PROVIDER_FXA, IP_PROTECTION_AUTH_PROVIDER_GPI})
+  public @interface IpProtectionAuthProvider {}
+
+  /** IP Protection authenticates via a Mozilla account (Firefox Accounts). */
+  public static final String IP_PROTECTION_AUTH_PROVIDER_FXA = "fxa";
+
+  /** IP Protection authenticates via Google Play Integrity (GPI). */
+  public static final String IP_PROTECTION_AUTH_PROVIDER_GPI = "gpi";
+
+  /**
+   * Get the IP Protection auth provider.
+   *
+   * <p>This API is experimental because it relies on an exposed pref and will be removed once IP
+   * Protection auth selection no longer depends on it.
+   *
+   * @return The IP Protection auth provider, or null if undefined.
+   */
+  @ExperimentalGeckoViewApi
+  public @Nullable @IpProtectionAuthProvider String getIpProtectionAuthProvider() {
+    return mIpProtectionAuthProvider.get();
+  }
+
+  /**
+   * Set the IP Protection auth provider.
+   *
+   * <p>This API is experimental because it relies on an exposed pref and will be removed once IP
+   * Protection auth selection no longer depends on it.
+   *
+   * @param provider The IP Protection auth provider.
+   * @return This GeckoRuntimeSettings instance.
+   */
+  @ExperimentalGeckoViewApi
+  public @NonNull GeckoRuntimeSettings setIpProtectionAuthProvider(
+      @NonNull final @IpProtectionAuthProvider String provider) {
+    mIpProtectionAuthProvider.commit(provider);
+    return this;
+  }
+
   /**
    * Sets whether or not the request blocking feature of Local Network / Device Access is enabled
    *
@@ -2389,22 +2419,6 @@ public final class GeckoRuntimeSettings extends RuntimeSettings {
   public @NonNull GeckoRuntimeSettings setUserCharacteristicPingCurrentVersion(final int version) {
     mUserCharacteristicPingCurrentVersion.commit(version);
     return this;
-  }
-
-  /**
-   * Retrieve the status of the disable session history in parent (SHIP) preference. Since SHIP can
-   * no longer be disabled this is always false.
-   *
-   * <p>Note, there is no conventional setter because this may only be set before Gecko is
-   * initialized.
-   *
-   * <p>Set before initialization using {@link Builder#disableShip(boolean)}.
-   *
-   * @return True if SHIP is disabled, false if SHIP is enabled.
-   */
-  public @Deprecated @DeprecationSchedule(id = "disable-ship-removal", version = 153) @Nullable
-  Boolean getDisableShip() {
-    return false;
   }
 
   /**

@@ -3,15 +3,15 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 // HttpLog.h should generally be included first
-#include "HttpLog.h"
-
 #include "Http3ConnectUDPStream.h"
-#include "HttpConnectionUDP.h"
+
 #include "Http3Session.h"
+#include "HttpConnectionUDP.h"
+#include "HttpLog.h"
 #include "mozilla/net/UriTemplate.h"
-#include "nsIPipe.h"
-#include "nsIOService.h"
 #include "nsHttpHandler.h"
+#include "nsIOService.h"
+#include "nsIPipe.h"
 #include "nsNetAddr.h"
 #include "nsProxyInfo.h"
 
@@ -66,7 +66,7 @@ void Http3ConnectUDPStream::OnDatagramReceived(nsTArray<uint8_t>&& aData) {
   LOG(("Http3ConnectUDPStream::OnDatagramReceived %p", this));
 
   mByteReadCount += aData.Length();
-  mReceivedData.Push(MakeUnique<UDPPayload>(std::move(aData)));
+  mReceivedData.Push(std::make_unique<UDPPayload>(std::move(aData)));
   if (mSyncListener) {
     mSyncListener->OnPacketReceived(this);
   }
@@ -224,7 +224,7 @@ NS_IMETHODIMP Http3ConnectUDPStream::SendWithAddress(
 
   nsTArray<uint8_t> datagram;
   datagram.AppendElements(data, length);
-  mOutputData.Push(MakeUnique<UDPPayload>(std::move(datagram)));
+  mOutputData.Push(std::make_unique<UDPPayload>(std::move(datagram)));
   mByteWriteCount += length;
   mSession->StreamHasDataToWrite(this);
   return NS_OK;
@@ -335,6 +335,11 @@ void Http3ConnectUDPStream::MarkAsTRRServiceChannel() {
 
 bool Http3ConnectUDPStream::IsTRRServiceChannel() {
   return mIsTRRServiceChannel;
+}
+
+void Http3ConnectUDPStream::SetOriginAttributes(
+    const mozilla::OriginAttributes& aOriginAttributes) {
+  mOriginAttributes = aOriginAttributes;
 }
 
 }  // namespace mozilla::net

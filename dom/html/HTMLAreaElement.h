@@ -10,6 +10,8 @@
 #include "nsGenericHTMLElement.h"
 #include "nsGkAtoms.h"
 
+class nsIFrame;
+
 namespace mozilla {
 class EventChainPostVisitor;
 class EventChainPreVisitor;
@@ -17,8 +19,7 @@ namespace dom {
 
 class HTMLAreaElement final : public nsGenericHTMLElement, public Link {
  public:
-  explicit HTMLAreaElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+  explicit HTMLAreaElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
 
   // nsISupports
   NS_DECL_ISUPPORTS_INHERITED
@@ -81,6 +82,19 @@ class HTMLAreaElement final : public nsGenericHTMLElement, public Link {
     SetHTMLAttr(nsGkAtoms::download, aDownload, aError);
   }
 
+  void GetHreflang(DOMString& aValue) const {
+    GetHTMLAttr(nsGkAtoms::hreflang, aValue);
+  }
+  void SetHreflang(const nsAString& aValue, mozilla::ErrorResult& rv) {
+    SetHTMLAttr(nsGkAtoms::hreflang, aValue, rv);
+  }
+  void GetType(DOMString& aValue) const {
+    GetHTMLAttr(nsGkAtoms::type, aValue);
+  }
+  void SetType(const nsAString& aValue, mozilla::ErrorResult& rv) {
+    SetHTMLAttr(nsGkAtoms::type, aValue, rv);
+  }
+
   void GetPing(DOMString& aValue) { GetHTMLAttr(nsGkAtoms::ping, aValue); }
   void SetPing(const nsAString& aPing, ErrorResult& aError) {
     SetHTMLAttr(nsGkAtoms::ping, aPing, aError);
@@ -141,11 +155,21 @@ class HTMLAreaElement final : public nsGenericHTMLElement, public Link {
     nsGenericHTMLElement::NodeInfoChanged(aOldDoc);
   }
 
+  // The frame of the image using the map this <area> is in.  If multiple
+  // images share a map, this is the one that last set up the map.
+  nsIFrame* GetImageFrame() const { return mImageFrame; }
+  void SetImageFrame(nsIFrame* aFrame) { mImageFrame = aFrame; }
+
  protected:
   virtual ~HTMLAreaElement();
 
   virtual JSObject* WrapNode(JSContext* aCx,
                              JS::Handle<JSObject*> aGivenProto) override;
+
+  bool ParseAttribute(int32_t aNamespaceID, nsAtom* aAttribute,
+                      const nsAString& aValue,
+                      nsIPrincipal* aMaybeScriptedPrincipal,
+                      nsAttrValue& aResult) override;
 
   virtual void AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,
                             const nsAttrValue* aValue,
@@ -154,6 +178,7 @@ class HTMLAreaElement final : public nsGenericHTMLElement, public Link {
                             bool aNotify) override;
 
   RefPtr<nsDOMTokenList> mRelList;
+  nsIFrame* mImageFrame = nullptr;
 };
 
 }  // namespace dom

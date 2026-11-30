@@ -37,7 +37,7 @@ class ScalarIDHashKey : public PLDHashEntryHdr {
 
   static KeyTypePointer KeyToPointer(KeyType aKey) { return &aKey; }
   static PLDHashNumber HashKey(KeyTypePointer aKey) {
-    return static_cast<std::underlying_type<ScalarID>::type>(*aKey);
+    return static_cast<std::underlying_type_t<ScalarID>>(*aKey);
   }
   enum { ALLOW_MEMMOVE = true };
   static_assert(std::is_trivially_copyable_v<ScalarID>);
@@ -57,7 +57,7 @@ static Maybe<TimesToStartsMutex::AutoLock> GetTimesToStartsLock() {
     return Nothing();
   }
   if (!*lock) {
-    *lock = MakeUnique<nsTHashMap<ScalarIDHashKey, TimeStamp>>();
+    *lock = std::make_unique<nsTHashMap<ScalarIDHashKey, TimeStamp>>();
     RefPtr<nsIRunnable> cleanupFn = NS_NewRunnableFunction(__func__, [&] {
       if (AppShutdown::IsInOrBeyond(ShutdownPhase::XPCOMWillShutdown)) {
         auto lock = sTimespanStarts.Lock();

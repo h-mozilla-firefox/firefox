@@ -4,7 +4,7 @@
 
 do_get_profile();
 
-const { closeTabsAction } = ChromeUtils.importESModule(
+const { manageTabsAction, CLOSE_TABS, GROUP_TABS } = ChromeUtils.importESModule(
   "moz-src:///browser/components/aiwindow/models/ManageTabs.sys.mjs"
 );
 
@@ -61,7 +61,7 @@ function setupBrowserWindowTracker(sandbox, windows) {
   sandbox.stub(BrowserWindowTracker, "orderedWindows").get(() => list);
 }
 
-add_task(async function test_closeTabsAction_confirmation_path_matches_tabs() {
+add_task(async function test_manageTabsAction_confirmation_path_matches_tabs() {
   const sb = sinon.createSandbox();
   try {
     const url1 = "https://example.com/a";
@@ -80,8 +80,9 @@ add_task(async function test_closeTabsAction_confirmation_path_matches_tabs() {
 
     const conversation = makeConversation();
 
-    const { toolResult: result, uiData } = await closeTabsAction(
+    const { toolResult: result, uiData } = await manageTabsAction(
       {
+        action: CLOSE_TABS,
         validUrls: new Set([url1, url2]),
         ask_confirmation: true,
         toolCallId: "tool-call-1",
@@ -107,6 +108,7 @@ add_task(async function test_closeTabsAction_confirmation_path_matches_tabs() {
         title: sanitizeUntrustedContent("Example"),
         userContextId: undefined,
         pinned: false,
+        inGroup: false,
         selected: false,
         iconSrc: `page-icon:${url1}`,
         checked: true,
@@ -121,6 +123,7 @@ add_task(async function test_closeTabsAction_confirmation_path_matches_tabs() {
         title: sanitizeUntrustedContent("Mozilla"),
         userContextId: undefined,
         pinned: false,
+        inGroup: false,
         selected: false,
         iconSrc: `page-icon:${url2}`,
         checked: true,
@@ -174,7 +177,7 @@ add_task(async function test_closeTabsAction_confirmation_path_matches_tabs() {
   }
 });
 
-add_task(async function test_closeTabsAction_direct_close_path() {
+add_task(async function test_manageTabsAction_direct_close_path() {
   const sb = sinon.createSandbox();
   try {
     const url = "https://example.com/a";
@@ -191,15 +194,16 @@ add_task(async function test_closeTabsAction_direct_close_path() {
     );
 
     sb.stub(ToolUI, "closeSelectedTabs").resolves({
-      operationId: "op-1",
+      operationIds: ["op-1"],
       closedTabs: [],
       failedTabs: [],
     });
 
     const conversation = makeConversation();
 
-    const { toolResult: result, uiData } = await closeTabsAction(
+    const { toolResult: result, uiData } = await manageTabsAction(
       {
+        action: CLOSE_TABS,
         validUrls: new Set([url]),
         ask_confirmation: false,
       },
@@ -212,7 +216,7 @@ add_task(async function test_closeTabsAction_direct_close_path() {
       "uiData uiType is ai-action-result"
     );
 
-    const { selectedTabs: uiTabs, operationId } =
+    const { selectedTabs: uiTabs, operationIds } =
       uiData.properties.confirmedData;
     Assert.equal(uiTabs.length, 1, "1 tab is returned to the UI");
     Assert.ok(uiTabs[0].token, "UI tab carries a resolution token");
@@ -224,13 +228,18 @@ add_task(async function test_closeTabsAction_direct_close_path() {
         title: sanitizeUntrustedContent("Example"),
         userContextId: undefined,
         pinned: false,
+        inGroup: false,
         selected: false,
         iconSrc: `page-icon:${url}`,
         checked: true,
       },
       "single UI tab should be correct"
     );
-    Assert.equal(operationId, "op-1", "operationId is propagated from ToolUI");
+    Assert.deepEqual(
+      operationIds,
+      ["op-1"],
+      "operationIds are propagated from ToolUI"
+    );
 
     Assert.deepEqual(
       result.selectedTabs,
@@ -248,7 +257,286 @@ add_task(async function test_closeTabsAction_direct_close_path() {
   }
 });
 
-add_task(async function test_closeTabsAction_marks_failed_tabs() {
+// Regression: the ask_confirmation=false group_tabs path must forward
+// `tabKeyByToken` to `createTabGroup`, otherwise `#verifyAndCollectTabs`
+// bails on the missing map and the tool returns "group_tabs action failed".
+add_task(async function test_manageTabsAction_direct_group_path() {
+  const sb = sinon.createSandbox();
+  try {
+    const url1 = "https://example.com/a";
+    const url2 = "https://example.com/b";
+    const targetTab1 = createFakeTab(url1, "Example A", {
+      linkedPanel: "panel-1",
+    });
+    const targetTab2 = createFakeTab(url2, "Example B", {
+      linkedPanel: "panel-2",
+    });
+    const otherTab = createFakeTab("https://example.com/c", "Other");
+    // Selected tab is unrelated so no override triggers a confirmation.
+    setupBrowserWindowTracker(
+      sb,
+      createFakeWindow([targetTab1, targetTab2, otherTab], {
+        selectedTab: otherTab,
+      })
+    );
+
+    const createTabGroup = sb.stub(ToolUI, "createTabGroup").resolves({
+      operationId: "op-1",
+      failedTabs: [],
+      group: { id: "op-1", label: "Bears", color: "blue", tabCount: 2 },
+    });
+
+    const { toolResult: result, uiData } = await manageTabsAction(
+      {
+        action: GROUP_TABS,
+        validUrls: new Set([url1, url2]),
+        ask_confirmation: false,
+        label: "Bears",
+      },
+      makeConversation()
+    );
+
+    Assert.ok(
+      createTabGroup.calledOnce,
+      "createTabGroup is invoked in the direct-execute path"
+    );
+    const args = createTabGroup.firstCall.args[0];
+    Assert.ok(
+      args.tokenToKey?.size,
+      "tokenToKey is forwarded so #verifyAndCollectTabs can resolve tokens"
+    );
+    Assert.equal(args.tokenToKey.size, 2, "One entry per matched tab");
+    for (const t of args.tabs) {
+      Assert.equal(
+        args.tokenToKey.get(t.token),
+        t.url === url1 ? targetTab1.permanentKey : targetTab2.permanentKey,
+        `Token for ${t.url} maps to the matching tab's permanentKey`
+      );
+    }
+    Assert.equal(args.label, "Bears", "Model-supplied label is passed through");
+
+    Assert.equal(
+      uiData.uiType,
+      "ai-action-result",
+      "uiData uiType is ai-action-result"
+    );
+    Assert.deepEqual(
+      uiData.properties.confirmedData.operationIds,
+      ["op-1"],
+      "operationIds are propagated from ToolUI"
+    );
+    Assert.equal(
+      uiData.properties.confirmedData.actionType,
+      GROUP_TABS,
+      "actionType is group_tabs"
+    );
+
+    Assert.deepEqual(
+      result.selectedTabs.map(t => t.grouped),
+      [true, true],
+      "Every matched tab is marked grouped when nothing failed"
+    );
+  } finally {
+    sb.restore();
+  }
+});
+
+// When you type a grouping command in a fullpage chat, the chat tab is offered
+// as one of the tabs in the confirmation card.
+add_task(async function test_manageTabsAction_offers_the_chat_tab() {
+  const sb = sinon.createSandbox();
+  try {
+    const url1 = "https://example.com/a";
+    const targetTab1 = createFakeTab(url1, "Example A", {
+      linkedPanel: "panel-1",
+    });
+    const chatTab = createFakeTab(
+      "chrome://browser/content/aiwindow/aiWindow.html",
+      "Smart Window"
+    );
+    const win = createFakeWindow([chatTab, targetTab1], {
+      selectedTab: chatTab,
+    });
+    chatTab.documentGlobal = win;
+    setupBrowserWindowTracker(sb, win);
+    sb.stub(ToolUI, "findChatTab").returns(chatTab);
+    const registerTabKeys = sb.stub(ToolUI, "registerTabKeys");
+
+    const { uiData } = await manageTabsAction(
+      {
+        action: GROUP_TABS,
+        validUrls: new Set([url1]),
+        ask_confirmation: true,
+        label: "Bears",
+        toolCallId: "tool-call-1",
+      },
+      makeConversation()
+    );
+
+    Assert.equal(
+      uiData.properties.tabs.length,
+      2,
+      "The card offers the matched tab and the chat tab"
+    );
+    const chatRow = uiData.properties.tabs.at(-1);
+    Assert.equal(
+      chatRow.title,
+      sanitizeUntrustedContent("Smart Window"),
+      "The chat tab is the row that was added"
+    );
+    Assert.ok(!chatRow.checked, "The chat tab starts unticked");
+
+    const [, tokenToKey] = registerTabKeys.firstCall.args;
+    Assert.equal(
+      tokenToKey.get(chatRow.token),
+      chatTab.permanentKey,
+      "The chat tab's token resolves back to it when the user confirms"
+    );
+
+    chatTab.documentGlobal = createFakeWindow([]);
+    const { uiData: otherWindowUIData } = await manageTabsAction(
+      {
+        action: GROUP_TABS,
+        validUrls: new Set([url1]),
+        ask_confirmation: true,
+        label: "Bears",
+        toolCallId: "tool-call-2",
+      },
+      makeConversation()
+    );
+    Assert.equal(
+      otherWindowUIData.properties.tabs.length,
+      1,
+      "The chat tab is not offered when it is in another window"
+    );
+  } finally {
+    sb.restore();
+  }
+});
+
+// Without a card, nobody can choose to add the chat tab.
+add_task(async function test_manageTabsAction_direct_group_skips_chat_tab() {
+  const sb = sinon.createSandbox();
+  try {
+    const url1 = "https://example.com/a";
+    const targetTab1 = createFakeTab(url1, "Example A", {
+      linkedPanel: "panel-1",
+    });
+    const chatTab = createFakeTab(
+      "chrome://browser/content/aiwindow/aiWindow.html",
+      "Smart Window"
+    );
+    // An unrelated active tab, so none of the confirmation overrides fire.
+    const otherTab = createFakeTab("https://example.com/c", "Other");
+    setupBrowserWindowTracker(
+      sb,
+      createFakeWindow([chatTab, targetTab1, otherTab], {
+        selectedTab: otherTab,
+      })
+    );
+    sb.stub(ToolUI, "findChatTab").returns(chatTab);
+
+    const createTabGroup = sb.stub(ToolUI, "createTabGroup").resolves({
+      operationId: "op-1",
+      failedTabs: [],
+      group: { id: "op-1", label: "Bears", color: "blue", tabCount: 1 },
+    });
+
+    await manageTabsAction(
+      {
+        action: GROUP_TABS,
+        validUrls: new Set([url1]),
+        ask_confirmation: false,
+        label: "Bears",
+      },
+      makeConversation()
+    );
+
+    const args = createTabGroup.firstCall.args[0];
+    Assert.deepEqual(
+      args.tabs.map(tab => tab.url),
+      [url1],
+      "Only the matched tab is grouped"
+    );
+    Assert.ok(
+      ![...args.tokenToKey.values()].includes(chatTab.permanentKey),
+      "The chat tab is not resolvable by any token"
+    );
+  } finally {
+    sb.restore();
+  }
+});
+
+function setupWindowWithChatTab(sandbox, url, chatTabState) {
+  const targetTab = createFakeTab(url, "Example A");
+  const chatTab = createFakeTab(
+    "chrome://browser/content/aiwindow/aiWindow.html",
+    "Smart Window"
+  );
+  const win = createFakeWindow([chatTab, targetTab], { selectedTab: chatTab });
+  Object.assign(chatTab, chatTabState, { documentGlobal: win });
+  setupBrowserWindowTracker(sandbox, win);
+  sandbox.stub(ToolUI, "findChatTab").returns(chatTab);
+  sandbox.stub(ToolUI, "registerTabKeys");
+}
+
+function requestGroupTabs(url, options = {}) {
+  return manageTabsAction(
+    {
+      action: GROUP_TABS,
+      validUrls: new Set([url]),
+      ask_confirmation: false,
+      label: "L",
+      toolCallId: "tool-call-1",
+      ...options,
+    },
+    makeConversation()
+  );
+}
+
+add_task(
+  async function test_manageTabsAction_requires_confirmation_for_pinned_chat_tab() {
+    const url = "https://example.com/a";
+    const sb = sinon.createSandbox();
+    try {
+      setupWindowWithChatTab(sb, url, { pinned: true });
+
+      const { uiData } = await requestGroupTabs(url, {
+        include_chat_tab: true,
+      });
+      Assert.equal(
+        uiData.uiType,
+        "tab-group-confirmation",
+        "Including a pinned chat tab requires confirmation"
+      );
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
+add_task(
+  async function test_manageTabsAction_requires_confirmation_for_grouped_chat_tab() {
+    const url = "https://example.com/a";
+    const sb = sinon.createSandbox();
+    try {
+      setupWindowWithChatTab(sb, url, { group: {} });
+
+      const { uiData } = await requestGroupTabs(url, {
+        include_chat_tab: true,
+      });
+      Assert.equal(
+        uiData.uiType,
+        "tab-group-confirmation",
+        "Including a grouped chat tab requires confirmation"
+      );
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
+add_task(async function test_manageTabsAction_marks_failed_tabs() {
   const sb = sinon.createSandbox();
   try {
     const closedUrl = "https://example.com/a";
@@ -264,13 +552,14 @@ add_task(async function test_closeTabsAction_marks_failed_tabs() {
     );
 
     sb.stub(ToolUI, "closeSelectedTabs").resolves({
-      operationId: "op-1",
+      operationIds: ["op-1"],
       closedTabs: [],
       failedTabs: [{ tab: failedTab, reason: "already-closing" }],
     });
 
-    const { toolResult: result } = await closeTabsAction(
+    const { toolResult: result } = await manageTabsAction(
       {
+        action: CLOSE_TABS,
         validUrls: new Set([closedUrl, failedUrl]),
         ask_confirmation: false,
       },
@@ -307,7 +596,7 @@ add_task(async function test_closeTabsAction_marks_failed_tabs() {
  * are silently skipped), and the matched tab's label flows through
  * sanitizeUntrustedContent.
  */
-add_task(async function test_closeTabsAction_matches_and_sanitizes() {
+add_task(async function test_manageTabsAction_matches_and_sanitizes() {
   const sb = sinon.createSandbox();
   try {
     const url = "https://untrusted.example/";
@@ -321,8 +610,9 @@ add_task(async function test_closeTabsAction_matches_and_sanitizes() {
 
     const conversation = makeConversation();
 
-    const { toolResult: result } = await closeTabsAction(
+    const { toolResult: result } = await manageTabsAction(
       {
+        action: CLOSE_TABS,
         validUrls: new Set([url, "https://not-open.example/"]),
         ask_confirmation: true,
       },
@@ -345,7 +635,7 @@ add_task(async function test_closeTabsAction_matches_and_sanitizes() {
   }
 });
 
-add_task(async function test_closeTabsAction_no_matches_returns_failure() {
+add_task(async function test_manageTabsAction_no_matches_returns_failure() {
   const sb = sinon.createSandbox();
   try {
     setupBrowserWindowTracker(
@@ -355,8 +645,9 @@ add_task(async function test_closeTabsAction_no_matches_returns_failure() {
 
     const conversation = makeConversation();
 
-    const { toolResult: result, uiData } = await closeTabsAction(
+    const { toolResult: result, uiData } = await manageTabsAction(
       {
+        action: CLOSE_TABS,
         validUrls: new Set(["https://nope.example/"]),
         ask_confirmation: true,
       },
@@ -374,7 +665,7 @@ add_task(async function test_closeTabsAction_no_matches_returns_failure() {
   }
 });
 
-add_task(async function test_closeTabsAction_skips_non_ai_windows() {
+add_task(async function test_manageTabsAction_skips_non_ai_windows() {
   const sb = sinon.createSandbox();
   try {
     const url = "https://example.com/classic";
@@ -386,8 +677,9 @@ add_task(async function test_closeTabsAction_skips_non_ai_windows() {
 
     const conversation = makeConversation();
 
-    const { toolResult: result } = await closeTabsAction(
+    const { toolResult: result } = await manageTabsAction(
       {
+        action: CLOSE_TABS,
         validUrls: new Set([url]),
         ask_confirmation: true,
       },
@@ -403,7 +695,98 @@ add_task(async function test_closeTabsAction_skips_non_ai_windows() {
   }
 });
 
-add_task(async function test_closeTabsAction_forces_confirmation_overrides() {
+add_task(
+  async function test_manageTabsAction_requires_confirmation_for_grouped_tab() {
+    const url = "https://example.com/a";
+    const sb = sinon.createSandbox();
+    try {
+      const grouped = createFakeTab(url, "Grouped");
+      grouped.group = {};
+      const other = createFakeTab("https://example.com/keep", "Keep");
+      setupBrowserWindowTracker(
+        sb,
+        createFakeWindow([grouped, other], { selectedTab: other })
+      );
+      sb.stub(ToolUI, "findChatTab").returns(null);
+      sb.stub(ToolUI, "registerTabKeys");
+
+      const { uiData } = await requestGroupTabs(url);
+      Assert.equal(
+        uiData.uiType,
+        "tab-group-confirmation",
+        "Grouping an already grouped tab requires confirmation"
+      );
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
+add_task(
+  async function test_manageTabsAction_closes_grouped_tab_without_confirmation() {
+    const url = "https://example.com/a";
+    const sb = sinon.createSandbox();
+    try {
+      const grouped = createFakeTab(url, "Grouped");
+      grouped.group = {};
+      const other = createFakeTab("https://example.com/keep", "Keep");
+      setupBrowserWindowTracker(
+        sb,
+        createFakeWindow([grouped, other], { selectedTab: other })
+      );
+      sb.stub(ToolUI, "closeSelectedTabs").resolves({
+        operationIds: ["op-1"],
+        failedTabs: [],
+      });
+
+      const { uiData } = await manageTabsAction(
+        {
+          action: CLOSE_TABS,
+          validUrls: new Set([url]),
+          ask_confirmation: false,
+        },
+        makeConversation()
+      );
+      Assert.equal(
+        uiData.uiType,
+        "ai-action-result",
+        "Closing a grouped tab does not require confirmation"
+      );
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
+add_task(
+  async function test_manageTabsAction_requires_confirmation_for_grouped_tab_in_other_window() {
+    const url = "https://example.com/a";
+    const sb = sinon.createSandbox();
+    try {
+      const topTab = createFakeTab("https://example.com/top", "Top");
+      const grouped = createFakeTab(url, "Grouped");
+      grouped.group = {};
+      const other = createFakeTab("https://example.com/keep", "Keep");
+      setupBrowserWindowTracker(sb, [
+        createFakeWindow([topTab], { selectedTab: topTab }),
+        createFakeWindow([grouped, other], { selectedTab: other }),
+      ]);
+      sb.stub(ToolUI, "findChatTab").returns(null);
+      sb.stub(ToolUI, "registerTabKeys");
+
+      const { uiData } = await requestGroupTabs(url);
+      Assert.equal(
+        uiData.uiType,
+        "tab-group-confirmation",
+        "Grouping a grouped tab of another window requires confirmation"
+      );
+    } finally {
+      sb.restore();
+    }
+  }
+);
+
+add_task(async function test_manageTabsAction_forces_confirmation_overrides() {
   const url1 = "https://example.com/a";
   const url2 = "https://example.com/b";
 
@@ -448,8 +831,12 @@ add_task(async function test_closeTabsAction_forces_confirmation_overrides() {
     const sb = sinon.createSandbox();
     try {
       setupBrowserWindowTracker(sb, makeWindow());
-      const { uiData } = await closeTabsAction(
-        { validUrls: new Set(validUrls), ask_confirmation: false },
+      const { uiData } = await manageTabsAction(
+        {
+          action: CLOSE_TABS,
+          validUrls: new Set(validUrls),
+          ask_confirmation: false,
+        },
         makeConversation(conversationOpts)
       );
       Assert.equal(

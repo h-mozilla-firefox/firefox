@@ -412,6 +412,26 @@ export var PlacesDBUtils = {
         },
       },
 
+      // D.1.1 remove tag entries for urls that are not bookmarked
+      // A bookmark with a missing parent still counts as a bookmark, D.3 will
+      // move it to the unfiled folder.
+      {
+        query: `DELETE FROM moz_bookmarks WHERE id IN (
+          SELECT b.id FROM moz_bookmarks b
+          JOIN moz_bookmarks t ON t.id = b.parent
+          WHERE t.parent = :tags_folder
+            AND NOT EXISTS (
+              SELECT 1 FROM moz_bookmarks b2
+              LEFT JOIN moz_bookmarks p2 ON p2.id = b2.parent
+              WHERE b2.fk = b.fk
+                AND p2.parent IS NOT :tags_folder
+            )
+        )`,
+        params: {
+          tags_folder: lazy.PlacesUtils.tagsFolderId,
+        },
+      },
+
       // D.2 remove empty tags
       {
         query: `DELETE FROM moz_bookmarks WHERE guid NOT IN (
@@ -1224,28 +1244,30 @@ export var PlacesDBUtils = {
     );
     let re = /places\.sqlite(-\d)?\.corrupt$/;
     let currentTime = Date.now();
-    let children = await IOUtils.getChildren(PathUtils.profileDir);
-    try {
-      for (let entry of children) {
-        let fileInfo = await IOUtils.stat(entry);
-        let lastModificationDate;
-        if (fileInfo.type == "regular" && re.test(entry)) {
-          lastModificationDate = fileInfo.lastModified;
-          try {
-            // Convert milliseconds to days.
-            let days = Math.ceil(
-              (currentTime - lastModificationDate) / MS_PER_DAY
-            );
-            if (days >= CORRUPT_DB_RETAIN_DAYS || days < 0) {
-              await IOUtils.remove(entry);
-            }
-          } catch (error) {
-            logs.push("Could not remove file: " + entry, error);
+    let children = (await IOUtils.getChildren(PathUtils.profileDir)).filter(
+      entry => re.test(entry)
+    );
+    for (let entry of children) {
+      let fileInfo;
+      try {
+        fileInfo = await IOUtils.stat(entry);
+      } catch (error) {
+        logs.push("Could not stat file: " + entry, error);
+        continue;
+      }
+      if (fileInfo.type == "regular") {
+        try {
+          // Convert milliseconds to days.
+          let days = Math.ceil(
+            (currentTime - fileInfo.lastModified) / MS_PER_DAY
+          );
+          if (days >= CORRUPT_DB_RETAIN_DAYS || days < 0) {
+            await IOUtils.remove(entry);
           }
+        } catch (error) {
+          logs.push("Could not remove file: " + entry, error);
         }
       }
-    } catch (error) {
-      logs.push("removeOldCorruptDBs failed", error);
     }
     return logs;
   },

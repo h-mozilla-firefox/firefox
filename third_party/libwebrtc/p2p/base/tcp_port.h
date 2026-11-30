@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <span>
 
 #include "absl/memory/memory.h"
 #include "absl/strings/string_view.h"
@@ -23,6 +24,7 @@
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/transport/stun.h"
+#include "api/units/time_delta.h"
 #include "p2p/base/connection.h"
 #include "p2p/base/port.h"
 #include "p2p/base/port_interface.h"
@@ -81,13 +83,12 @@ class TCPPort : public Port {
           bool allow_listen);
 
   // Handles sending using the local TCP socket.
-  int SendTo(const void* data,
-             size_t size,
+  int SendTo(std::span<const uint8_t> data,
              const SocketAddress& addr,
              const AsyncSocketPacketOptions& options,
              bool payload) override;
-
   // Accepts incoming TCP connection.
+
   void OnNewConnection(AsyncListenSocket* socket,
                        AsyncPacketSocket* new_socket);
 
@@ -133,17 +134,15 @@ class TCPConnection : public Connection {
                 AsyncPacketSocket* socket = nullptr);
   ~TCPConnection() override;
 
-  int Send(const void* data,
-           size_t size,
+  int Send(std::span<const uint8_t> data,
            const AsyncSocketPacketOptions& options) override;
   int GetError() override;
 
   AsyncPacketSocket* socket() { return socket_.get(); }
 
-  // Allow test cases to overwrite the default timeout period.
-  int reconnection_timeout() const { return reconnection_timeout_; }
-  void set_reconnection_timeout(int timeout_in_ms) {
-    reconnection_timeout_ = timeout_in_ms;
+  TimeDelta reconnection_timeout() const { return reconnection_timeout_; }
+  void SetReconnectionTimeoutForTesting(TimeDelta timeout) {
+    reconnection_timeout_ = timeout;
   }
 
  protected:
@@ -195,8 +194,7 @@ class TCPConnection : public Connection {
   // will terminate the newly created connection.
   bool pretending_to_be_writable_;
 
-  // Allow test case to overwrite the default timeout period.
-  int reconnection_timeout_;
+  TimeDelta reconnection_timeout_;
 
   ScopedTaskSafety network_safety_;
 };

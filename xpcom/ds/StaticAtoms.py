@@ -9,7 +9,7 @@ import sys
 from Atom import Atom
 from HTMLAtoms import HTML_PARSER_ATOMS
 
-# Static atom definitions, used to generate nsGkAtomList.h.
+# Static atom definitions, used to generate various files below.
 #
 # Each atom is defined by a call to Atom
 #
@@ -53,6 +53,8 @@ STATIC_ATOMS = [
     Atom("mozgeneratedcontentmarker", "_moz_generated_content_marker"),
     Atom("mozgeneratedcontentimage", "_moz_generated_content_image"),
     Atom("mozgeneratedcontentbackdrop", "_moz_generated_content_backdrop"),
+    Atom("mozgeneratedcontentcheckmark", "_moz_generated_content_checkmark"),
+    Atom("mozgeneratedcontentpickericon", "_moz_generated_content_picker_icon"),
     Atom("mozquote", "_moz_quote"),
     Atom("mozsignature", "moz-signature"),  # Used by MailNews.
     Atom("_moz_bullet_font", "-moz-bullet-font"),
@@ -237,6 +239,7 @@ STATIC_ATOMS = [
     Atom("checkbox", "checkbox"),
     Atom("checkboxLabel", "checkbox-label"),
     Atom("checked", "checked"),
+    Atom("checkmark", "checkmark"),
     Atom("child", "child"),
     Atom("children", "children"),
     Atom("childList", "childList"),
@@ -281,9 +284,13 @@ STATIC_ATOMS = [
     Atom("comment", "comment"),
     Atom("compact", "compact"),
     Atom("concat", "concat"),
+    Atom("connection_allowlist", "connection-allowlist"),
     Atom("constructor", "constructor"),
     Atom("consumeoutsideclicks", "consumeoutsideclicks"),
     Atom("container", "container"),
+    Atom("containertiming", "containertiming"),
+    Atom("containerTimingIgnore", "containertimingignore"),
+    Atom("containerTimingRoot", "containertiming-root"),
     Atom("contains", "contains"),
     Atom("content", "content"),
     Atom("contenteditable", "contenteditable"),
@@ -313,12 +320,17 @@ STATIC_ATOMS = [
     Atom("dashed", "dashed"),
     Atom("data", "data"),
     Atom("dataAtShortcutkeys", "data-at-shortcutkeys"),
+    Atom("databuiltinkey", "data-builtin-key"),
+    Atom("databuiltinkeycode", "data-builtin-keycode"),
+    Atom("databuiltinl10nid", "data-builtin-l10n-id"),
+    Atom("databuiltinmodifiers", "data-builtin-modifiers"),
     Atom("datalist", "datalist"),
     Atom("datal10nid", "data-l10n-id"),
     Atom("datal10nargs", "data-l10n-args"),
     Atom("datal10nattrs", "data-l10n-attrs"),
     Atom("datal10nname", "data-l10n-name"),
     Atom("datal10nsync", "data-l10n-sync"),
+    Atom("datahassystemshortcut", "data-has-system-shortcut"),
     Atom("dataType", "data-type"),
     Atom("dateTime", "date-time"),
     Atom("date", "date"),
@@ -365,6 +377,8 @@ STATIC_ATOMS = [
     Atom("disablehistory", "disablehistory"),
     Atom("disablefullscreen", "disablefullscreen"),
     Atom("disablepictureinpicture", "disablepictureinpicture"),
+    Atom("onenterpictureinpicture", "onenterpictureinpicture"),
+    Atom("onleavepictureinpicture", "onleavepictureinpicture"),
     Atom("disclosure_closed", "disclosure-closed"),
     Atom("disclosure_open", "disclosure-open"),
     Atom("display", "display"),
@@ -457,7 +471,7 @@ STATIC_ATOMS = [
     Atom("fallback", "fallback"),
     Atom("_false", "false"),
     Atom("farthest", "farthest"),
-    Atom("featurePolicyViolation", "feature-policy-violation"),
+    Atom("permissionsPolicyViolation", "permissions-policy-violation"),
     Atom("fetchpriority", "fetchpriority"),
     Atom("field", "field"),
     Atom("fieldset", "fieldset"),
@@ -531,6 +545,8 @@ STATIC_ATOMS = [
     Atom("head", "head"),
     Atom("header", "header"),
     Atom("headers", "headers"),
+    Atom("headingoffset", "headingoffset"),
+    Atom("headingreset", "headingreset"),
     Atom("hebrew", "hebrew"),
     Atom("height", "height"),
     Atom("hgroup", "hgroup"),
@@ -593,6 +609,7 @@ STATIC_ATOMS = [
     Atom("integrity_violation", "integrity-violation"),
     Atom("interactive_widget", "interactive-widget"),
     Atom("internal", "internal"),
+    Atom("internalSelectButton", "internal-select-button"),
     Atom("internals", "internals"),
     Atom("intersection", "intersection"),
     Atom("is", "is"),
@@ -888,7 +905,6 @@ STATIC_ATOMS = [
     Atom("onmouseout", "onmouseout"),
     Atom("onmouseover", "onmouseover"),
     Atom("onMozMouseHittest", "onMozMouseHittest"),
-    Atom("onMozMouseExploreByTouch", "onMozMouseExploreByTouch"),
     Atom("onmouseup", "onmouseup"),
     Atom("onMozAfterPaint", "onMozAfterPaint"),
     Atom("onmozfullscreenchange", "onmozfullscreenchange"),
@@ -913,6 +929,7 @@ STATIC_ATOMS = [
     Atom("onpagehide", "onpagehide"),
     Atom("onpagereveal", "onpagereveal"),
     Atom("onpageshow", "onpageshow"),
+    Atom("onpageswap", "onpageswap"),
     Atom("onpaste", "onpaste"),
     Atom("onpayerdetailchange", "onpayerdetailchange"),
     Atom("onpaymentmethodchange", "onpaymentmethodchange"),
@@ -939,6 +956,7 @@ STATIC_ATOMS = [
     Atom("onscroll", "onscroll"),
     Atom("onsecuritypolicyviolation", "onsecuritypolicyviolation"),
     Atom("onselect", "onselect"),
+    Atom("onselectedcandidatepairchange", "onselectedcandidatepairchange"),
     Atom("onselectionchange", "onselectionchange"),
     Atom("onselectend", "onselectend"),
     Atom("onselectstart", "onselectstart"),
@@ -1009,6 +1027,7 @@ STATIC_ATOMS = [
     Atom("otherwise", "otherwise"),
     Atom("outerHTML", "outerHTML"),
     Atom("output", "output"),
+    Atom("outside", "outside"),
     Atom("overflow", "overflow"),
     Atom("overflowBlock", "overflow-block"),
     Atom("overflowInline", "overflow-inline"),
@@ -1071,6 +1090,7 @@ STATIC_ATOMS = [
     Atom("preload", "preload"),
     Atom("preserve", "preserve"),
     Atom("preserveSpace", "preserve-space"),
+    Atom("preserveundohistory", "preserveundohistory"),
     Atom("preventdefault", "preventdefault"),
     Atom("previewDiv", "preview-div"),
     Atom("primary", "primary"),
@@ -1233,6 +1253,7 @@ STATIC_ATOMS = [
     Atom("start", "start"),
     Atom("startsWith", "starts-with"),
     Atom("state", "state"),
+    Atom("staticclonecssrandomseed", "staticclonecssrandomseed"),
     Atom("statusbar", "statusbar"),
     Atom("step", "step"),
     Atom("stop", "stop"),
@@ -1359,6 +1380,7 @@ STATIC_ATOMS = [
     Atom("viewport_minimum_scale", "viewport-minimum-scale"),
     Atom("viewport_user_scalable", "viewport-user-scalable"),
     Atom("viewport_width", "viewport-width"),
+    Atom("viewsource", "viewsource"),
     Atom("visibility", "visibility"),
     Atom("visuallyselected", "visuallyselected"),
     Atom("vlink", "vlink"),
@@ -1505,7 +1527,6 @@ STATIC_ATOMS = [
     Atom("grad", "grad"),
     Atom("gradientTransform", "gradientTransform"),
     Atom("gradientUnits", "gradientUnits"),
-    Atom("gtktiledwindow", "gtktiledwindow"),
     Atom("hardLight", "hard-light"),
     Atom("hue", "hue"),
     Atom("hueRotate", "hueRotate"),
@@ -1634,6 +1655,8 @@ STATIC_ATOMS = [
     Atom("targetX", "targetX"),
     Atom("targetY", "targetY"),
     Atom("text_anchor", "text-anchor"),
+    Atom("text_css", "text/css"),
+    Atom("text_javascript", "text/javascript"),
     Atom("text_overflow", "text-overflow"),
     Atom("text_rendering", "text-rendering"),
     Atom("textLength", "textLength"),
@@ -1763,7 +1786,6 @@ STATIC_ATOMS = [
     Atom("displaystyle", "displaystyle"),
     Atom("divergence", "divergence"),
     Atom("divide", "divide"),
-    Atom("dom_viewTransitions_enabled", "dom.viewTransitions.enabled"),
     Atom("domain", "domain"),
     Atom("domainofapplication", "domainofapplication"),
     Atom("edge", "edge"),
@@ -1941,6 +1963,7 @@ STATIC_ATOMS = [
     Atom("tanh", "tanh"),
     Atom("tan", "tan"),
     Atom("tendsto", "tendsto"),
+    Atom("tiled", "tiled"),
     Atom("times", "times"),
     Atom("transpose", "transpose"),
     Atom("union_", "union"),
@@ -2066,6 +2089,7 @@ STATIC_ATOMS = [
     Atom("moz", "moz"),
     Atom("moz_icon", "moz-icon"),
     Atom("proxy", "proxy"),
+    Atom("fileSchemeAllowedPermission", "internal:fileSchemeAllowed"),
     Atom("privateBrowsingAllowedPermission", "internal:privateBrowsingAllowed"),
     Atom("svgContextPropertiesAllowedPermission", "internal:svgContextPropertiesAllowed"),
     Atom("theme", "theme"),
@@ -2106,6 +2130,7 @@ STATIC_ATOMS = [
     Atom("lower_greek", "lower-greek"),
     Atom("hiragana", "hiragana"),
     Atom("hiragana_iroha", "hiragana-iroha"),
+    Atom("fake_counter_name", "fake-counter-name"),
     Atom("katakana", "katakana"),
     Atom("katakana_iroha", "katakana-iroha"),
     Atom("cjk_ideographic", "cjk-ideographic"),
@@ -2137,6 +2162,7 @@ STATIC_ATOMS = [
     Atom("_moz_trad_chinese_formal", "-moz-trad-chinese-formal"),
     Atom("_moz_simp_chinese_informal", "-moz-simp-chinese-informal"),
     Atom("_moz_simp_chinese_formal", "-moz-simp-chinese-formal"),
+    Atom("_moz_submit_string", "-moz-submit-string"),
     Atom("_moz_japanese_informal", "-moz-japanese-informal"),
     Atom("_moz_japanese_formal", "-moz-japanese-formal"),
     Atom("_moz_ethiopic_numeric", "-moz-ethiopic-numeric"),
@@ -2229,6 +2255,8 @@ STATIC_ATOMS = [
     Atom("manualNACProperty", "ManualNACProperty"),  # ManualNAC*
     Atom("markerPseudoProperty", "markerPseudoProperty"),  # nsXMLElement*
     Atom("backdropPseudoProperty", "backdropPseudoProperty"),  # nsXMLElement*
+    Atom("checkmarkPseudoProperty", "checkmarkPseudoProperty"),  # nsXMLElement*
+    Atom("pickerIconPseudoProperty", "pickerIconPseudoProperty"),  # nsXMLElement*
     # Languages for lang-specific transforms
     Atom("Japanese", "ja"),
     Atom("Chinese", "zh-CN"),
@@ -2331,7 +2359,6 @@ STATIC_ATOMS = [
     Atom("_moz_gtk_csd_close_button", "-moz-gtk-csd-close-button"),
     Atom("_moz_gtk_csd_close_button_position", "-moz-gtk-csd-close-button-position"),
     Atom("_moz_gtk_csd_reversed_placement", "-moz-gtk-csd-reversed-placement"),
-    Atom("_moz_gtk_csd_rounded_bottom_corners", "-moz-gtk-csd-rounded-bottom-corners"),
     Atom("_moz_content_prefers_color_scheme", "-moz-content-prefers-color-scheme"),
     Atom("_moz_content_preferred_color_scheme", "-moz-content-preferred-color-scheme"),
     Atom("_moz_system_dark_theme", "-moz-system-dark-theme"),
@@ -2466,16 +2493,16 @@ STATIC_ATOMS = [
     Atom("onmetadatachange", "onmetadatachange"),
     Atom("onplaybackstatechange", "onplaybackstatechange"),
     Atom("onpositionstatechange", "onpositionstatechange"),
+    Atom("oneffectiveaudiosessiontypechange", "oneffectiveaudiosessiontypechange"),
     Atom("onsupportedkeyschange", "onsupportedkeyschange"),
     # Media query prefs for UA sheets.
     Atom("dom_image_sizes_auto_enabled", "dom.image.sizes_auto.enabled"),
     Atom("mathml_legacy_mathvariant_attribute_disabled", "mathml.legacy_mathvariant_attribute.disabled"),
-    Atom("mathml_font_family_math_enabled", "mathml.font_family_math.enabled"),
-    Atom("layout_css_always_underline_links", "layout.css.always_underline_links"),
     Atom("layout_css_android_pip_enabled", "layout.css.android-pip.enabled"),
     Atom("layout_css_appearance_base_enabled", "layout.css.appearance-base.enabled"),
     Atom("layout_css_cached_scrollbar_styles_enabled", "layout.css.cached-scrollbar-styles.enabled"),
     Atom("layout_testing_scrollbars_always_hidden", "layout.testing.scrollbars.always-hidden"),
+    Atom("dom_headingoffset_enabled", "dom.headingoffset.enabled"),
     # Contextual Identity / Containers
     Atom("usercontextid", "usercontextid"),
     Atom("geckoViewSessionContextId", "geckoViewSessionContextId"),
@@ -2557,6 +2584,7 @@ STATIC_ATOMS = [
     Atom("PseudoStyle_FirstLine", ":first-line"),
     Atom("PseudoStyle_Highlight", ":highlight"),
     Atom("PseudoStyle_Picker", ":picker"),
+    Atom("PseudoStyle_Checkmark", ":checkmark"),
     Atom("PseudoStyle_Selection", ":selection"),
     Atom("PseudoStyle_TargetText", ":target-text"),
     Atom("PseudoStyle_ViewTransition", ":view-transition"),
@@ -2664,21 +2692,71 @@ def verify():
         sys.exit(1)
 
 
-def generate_nsgkatomlist_h(output, *ignore):
+def generate_staticatomlist_h(output, *ignore):
     verify()
-    output.write(
-        "/* THIS FILE IS AUTOGENERATED BY StaticAtoms.py.  DO NOT EDIT */\n\n"
-        "#ifdef small\n"
-        "#undef small\n"
-        "#endif\n\n"
-        "// GK_ATOM(identifier, string, hash, is_ascii_lower)\n"
-        + "".join([
-            'GK_ATOM(%s, "%s", 0x%08x, %s)\n'
-            % (a.ident, a.string, a.hash, str(a.is_ascii_lowercase).lower())
-            for a in STATIC_ATOMS
-        ])
+    output.write("/* THIS FILE IS AUTOGENERATED BY StaticAtoms.py.  DO NOT EDIT */\n\n")
+    char_offset = 0
+    for i, a in enumerate(STATIC_ATOMS):
+        output.write(f'STATIC_ATOM({a.ident}, "{a.string}", {i}, {char_offset})\n')
+        # +1 for the null terminator
+        char_offset += len(a.string) + 1
+
+
+def generate_staticatoms_h(output, *ignore):
+    verify()
+    atoms = "\n".join([
+        f"static inline constexpr nsStaticAtom* {a.ident} = const_cast<nsStaticAtom*>(&detail::gGkAtoms.mAtoms[{i}]);"
+        for i, a in enumerate(STATIC_ATOMS)
+    ])
+
+    # +1 for the null terminator.
+    char_count = sum(len(a.string) + 1 for a in STATIC_ATOMS)
+
+    # This extra character is not technically needed, but simplifies the macro usage in
+    # nsGkAtoms.cpp
+    char_count += 1
+
+    output.write(f"""
+/* THIS FILE IS AUTOGENERATED BY StaticAtoms.py.  DO NOT EDIT */
+
+#include "nsAtom.h"
+
+#ifdef small
+#undef small
+#endif
+
+namespace nsGkAtoms {{
+
+static inline constexpr size_t kStaticAtomCount = {len(STATIC_ATOMS)};
+
+namespace detail {{
+struct GkAtoms {{
+  char16_t mStrings[{char_count}];
+  nsStaticAtom mAtoms[nsGkAtoms::kStaticAtomCount];
+}};
+extern const GkAtoms gGkAtoms;
+}} // namespace detail
+
+{atoms}
+
+}} // namespace nsGkAtoms
+""")
+
+
+def generate_static_atoms_rs(output, *ignore):
+    verify()
+    body = "".join(
+        f'    ("{a.string}") => {{ {i} }};\n' for i, a in enumerate(STATIC_ATOMS)
     )
+    output.write(f"""
+/* THIS FILE IS AUTOGENERATED BY StaticAtoms.py.  DO NOT EDIT */
+#[doc(hidden)]
+#[macro_export]
+macro_rules! static_atom_index {{
+{body}
+}}
+""")
 
 
 if __name__ == "__main__":
-    generate_nsgkatomlist_h(sys.stdout)
+    generate_staticatomlist_h(sys.stdout)

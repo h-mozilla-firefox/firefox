@@ -93,7 +93,7 @@ class nsCSSBorderRenderer final {
                       const Rect& aDirtyRect, Rect& aOuterRect,
                       const mozilla::StyleBorderStyle* aBorderStyles,
                       const Margin& aBorderWidths,
-                      RectCornerRadii& aBorderRadii,
+                      RectCornerRadii& aBorderRadii, const Margin& aBorderInset,
                       const nscolor* aBorderColors, bool aBackfaceIsVisible,
                       const mozilla::Maybe<Rect>& aClipRect);
 
@@ -104,6 +104,9 @@ class nsCSSBorderRenderer final {
       mozilla::nsDisplayItem* aItem, mozilla::wr::DisplayListBuilder& aBuilder,
       mozilla::wr::IpcResourceUpdateQueue& aResources,
       const mozilla::layers::StackingContextHelper& aSc);
+
+  mozilla::wr::WrClipId CreateWebRenderClip(
+      mozilla::wr::DisplayListBuilder& aBuilder);
 
   // utility function used for background painting as well as borders
   static void ComputeInnerRadii(const RectCornerRadii& aRadii,
@@ -137,6 +140,7 @@ class nsCSSBorderRenderer final {
   mozilla::StyleBorderStyle mBorderStyles[4];
   Margin mBorderWidths;
   RectCornerRadii mBorderRadii;
+  Margin mBorderInset;
 
   // the colors for 'border-top-color' et. al.
   nscolor mBorderColors[4];

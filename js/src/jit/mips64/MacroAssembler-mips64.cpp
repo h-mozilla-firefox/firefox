@@ -791,13 +791,13 @@ void MacroAssemblerMIPS64::ma_mulPtrTestOverflow(Register rd, Register rs,
 }
 
 // Memory.
-FaultingCodeOffset MacroAssemblerMIPS64::ma_load(Register dest, Address address,
-                                                 LoadStoreSize size,
-                                                 LoadStoreExtension extension) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_load(Register dest, Address address,
+                                                LoadStoreSize size,
+                                                LoadStoreExtension extension) {
   UseScratchRegisterScope temps(*this);
   int16_t encodedOffset;
   Register base;
-  FaultingCodeOffset fco;
+  FaultingCodeRange fcr;
 
   if (isLoongson() && ZeroExtend != extension &&
       !Imm16::IsInSignedRange(address.offset)) {
@@ -806,7 +806,7 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_load(Register dest, Address address,
     ma_li(scratch, Imm32(address.offset));
     base = address.base;
 
-    fco = FaultingCodeOffset(currentOffset());
+    fcr = FaultingCodeRange(currentOffset());
     switch (size) {
       case SizeByte:
         as_gslbx(dest, base, scratch, 0);
@@ -823,7 +823,7 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_load(Register dest, Address address,
       default:
         MOZ_CRASH("Invalid argument for ma_load");
     }
-    return fco;
+    return fcr;
   }
 
   if (!Imm16::IsInSignedRange(address.offset)) {
@@ -837,7 +837,7 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_load(Register dest, Address address,
     base = address.base;
   }
 
-  fco = FaultingCodeOffset(currentOffset());
+  fcr = FaultingCodeRange(currentOffset());
   switch (size) {
     case SizeByte:
       if (ZeroExtend == extension) {
@@ -866,12 +866,13 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_load(Register dest, Address address,
     default:
       MOZ_CRASH("Invalid argument for ma_load");
   }
-  return fco;
+  return fcr;
 }
 
-void MacroAssemblerMIPS64::ma_store(ImmWord imm, const BaseIndex& dest,
-                                    LoadStoreSize size,
-                                    LoadStoreExtension extension) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_store(ImmWord imm,
+                                                 const BaseIndex& dest,
+                                                 LoadStoreSize size,
+                                                 LoadStoreExtension extension) {
   UseScratchRegisterScope temps(*this);
   Register scratch2 = temps.Acquire();
 
@@ -884,25 +885,25 @@ void MacroAssemblerMIPS64::ma_store(ImmWord imm, const BaseIndex& dest,
 
   // with offset=0 scratch will not be used in ma_store()
   // so we can use it as a parameter here
-  ma_store(scratch, Address(scratch2, 0), size, extension);
+  return ma_store(scratch, Address(scratch2, 0), size, extension);
 }
 
-void MacroAssemblerMIPS64::ma_store(ImmWord imm, Address address,
-                                    LoadStoreSize size,
-                                    LoadStoreExtension extension) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_store(ImmWord imm, Address address,
+                                                 LoadStoreSize size,
+                                                 LoadStoreExtension extension) {
   UseScratchRegisterScope temps(*this);
   Register scratch2 = temps.Acquire();
   ma_li(scratch2, imm);
-  ma_store(scratch2, address, size, extension);
+  return ma_store(scratch2, address, size, extension);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
-    Register data, Address address, LoadStoreSize size,
-    LoadStoreExtension extension) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_store(Register data, Address address,
+                                                 LoadStoreSize size,
+                                                 LoadStoreExtension extension) {
   UseScratchRegisterScope temps(*this);
   int16_t encodedOffset;
   Register base;
-  FaultingCodeOffset fco;
+  FaultingCodeRange fcr;
 
   if (isLoongson() && !Imm16::IsInSignedRange(address.offset)) {
     UseScratchRegisterScope temps(*this);
@@ -910,7 +911,7 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
     ma_li(scratch, Imm32(address.offset));
     base = address.base;
 
-    fco = FaultingCodeOffset(currentOffset());
+    fcr = FaultingCodeRange(currentOffset());
     switch (size) {
       case SizeByte:
         as_gssbx(data, base, scratch, 0);
@@ -927,7 +928,7 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
       default:
         MOZ_CRASH("Invalid argument for ma_store");
     }
-    return fco;
+    return fcr;
   }
 
   if (!Imm16::IsInSignedRange(address.offset)) {
@@ -942,7 +943,7 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
     base = address.base;
   }
 
-  fco = FaultingCodeOffset(currentOffset());
+  fcr = FaultingCodeRange(currentOffset());
   switch (size) {
     case SizeByte:
       as_sb(data, base, encodedOffset);
@@ -959,7 +960,7 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
     default:
       MOZ_CRASH("Invalid argument for ma_store");
   }
-  return fco;
+  return fcr;
 }
 
 void MacroAssemblerMIPS64Compat::computeScaledAddress32(
@@ -1282,96 +1283,96 @@ void MacroAssemblerMIPS64::ma_mv(ValueOperand src, FloatRegister dest) {
   as_dmtc1(src.valueReg(), dest);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64::ma_ls(FloatRegister ft,
-                                               Address address) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_ls(FloatRegister ft,
+                                              Address address) {
   UseScratchRegisterScope temps(*this);
-  FaultingCodeOffset fco;
+  FaultingCodeRange fcr;
   if (Imm16::IsInSignedRange(address.offset)) {
-    fco = FaultingCodeOffset(currentOffset());
+    fcr = FaultingCodeRange(currentOffset());
     as_lwc1(ft, address.base, address.offset);
   } else {
     Register scratch = temps.Acquire();
     MOZ_ASSERT(address.base != scratch);
     ma_li(scratch, Imm32(address.offset));
     if (isLoongson()) {
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_gslsx(ft, address.base, scratch, 0);
     } else {
       as_daddu(scratch, address.base, scratch);
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_lwc1(ft, scratch, 0);
     }
   }
-  return fco;
+  return fcr;
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64::ma_ld(FloatRegister ft,
-                                               Address address) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_ld(FloatRegister ft,
+                                              Address address) {
   UseScratchRegisterScope temps(*this);
-  FaultingCodeOffset fco;
+  FaultingCodeRange fcr;
   if (Imm16::IsInSignedRange(address.offset)) {
-    fco = FaultingCodeOffset(currentOffset());
+    fcr = FaultingCodeRange(currentOffset());
     as_ldc1(ft, address.base, address.offset);
   } else {
     Register scratch = temps.Acquire();
     MOZ_ASSERT(address.base != scratch);
     ma_li(scratch, Imm32(address.offset));
     if (isLoongson()) {
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_gsldx(ft, address.base, scratch, 0);
     } else {
       as_daddu(scratch, address.base, scratch);
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_ldc1(ft, scratch, 0);
     }
   }
-  return fco;
+  return fcr;
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64::ma_sd(FloatRegister ft,
-                                               Address address) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_sd(FloatRegister ft,
+                                              Address address) {
   UseScratchRegisterScope temps(*this);
-  FaultingCodeOffset fco;
+  FaultingCodeRange fcr;
   if (Imm16::IsInSignedRange(address.offset)) {
-    fco = FaultingCodeOffset(currentOffset());
+    fcr = FaultingCodeRange(currentOffset());
     as_sdc1(ft, address.base, address.offset);
   } else {
     Register scratch = temps.Acquire();
     MOZ_ASSERT(address.base != scratch);
     ma_li(scratch, Imm32(address.offset));
     if (isLoongson()) {
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_gssdx(ft, address.base, scratch, 0);
     } else {
       as_daddu(scratch, address.base, scratch);
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_sdc1(ft, scratch, 0);
     }
   }
-  return fco;
+  return fcr;
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64::ma_ss(FloatRegister ft,
-                                               Address address) {
+FaultingCodeRange MacroAssemblerMIPS64::ma_ss(FloatRegister ft,
+                                              Address address) {
   UseScratchRegisterScope temps(*this);
-  FaultingCodeOffset fco;
+  FaultingCodeRange fcr;
   if (Imm16::IsInSignedRange(address.offset)) {
-    fco = FaultingCodeOffset(currentOffset());
+    fcr = FaultingCodeRange(currentOffset());
     as_swc1(ft, address.base, address.offset);
   } else {
     Register scratch = temps.Acquire();
     MOZ_ASSERT(address.base != scratch);
     ma_li(scratch, Imm32(address.offset));
     if (isLoongson()) {
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_gsssx(ft, address.base, scratch, 0);
     } else {
       as_daddu(scratch, address.base, scratch);
-      fco = FaultingCodeOffset(currentOffset());
+      fcr = FaultingCodeRange(currentOffset());
       as_swc1(ft, scratch, 0);
     }
   }
-  return fco;
+  return fcr;
 }
 
 void MacroAssemblerMIPS64::ma_pop(FloatRegister f) {
@@ -1429,53 +1430,53 @@ void MacroAssemblerMIPS64Compat::movePtr(wasm::SymbolicAddress imm,
   ma_liPatchable(dest, ImmWord(-1));
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load8ZeroExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load8ZeroExtend(
     const Address& address, Register dest) {
   return ma_load(dest, address, SizeByte, ZeroExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load8ZeroExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load8ZeroExtend(
     const BaseIndex& src, Register dest) {
   return ma_load(dest, src, SizeByte, ZeroExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load8SignExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load8SignExtend(
     const Address& address, Register dest) {
   return ma_load(dest, address, SizeByte, SignExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load8SignExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load8SignExtend(
     const BaseIndex& src, Register dest) {
   return ma_load(dest, src, SizeByte, SignExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load16ZeroExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load16ZeroExtend(
     const Address& address, Register dest) {
   return ma_load(dest, address, SizeHalfWord, ZeroExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load16ZeroExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load16ZeroExtend(
     const BaseIndex& src, Register dest) {
   return ma_load(dest, src, SizeHalfWord, ZeroExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load16SignExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load16SignExtend(
     const Address& address, Register dest) {
   return ma_load(dest, address, SizeHalfWord, SignExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load16SignExtend(
+FaultingCodeRange MacroAssemblerMIPS64Compat::load16SignExtend(
     const BaseIndex& src, Register dest) {
   return ma_load(dest, src, SizeHalfWord, SignExtend);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load32(const Address& address,
-                                                      Register dest) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::load32(const Address& address,
+                                                     Register dest) {
   return ma_load(dest, address, SizeWord);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::load32(const BaseIndex& address,
-                                                      Register dest) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::load32(const BaseIndex& address,
+                                                     Register dest) {
   return ma_load(dest, address, SizeWord);
 }
 
@@ -1495,13 +1496,13 @@ void MacroAssemblerMIPS64Compat::load32(wasm::SymbolicAddress address,
   load32(Address(scratch, 0), dest);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::loadPtr(const Address& address,
-                                                       Register dest) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::loadPtr(const Address& address,
+                                                      Register dest) {
   return ma_load(dest, address, SizeDouble);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::loadPtr(const BaseIndex& src,
-                                                       Register dest) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::loadPtr(const BaseIndex& src,
+                                                      Register dest) {
   return ma_load(dest, src, SizeDouble);
 }
 
@@ -1526,7 +1527,7 @@ void MacroAssemblerMIPS64Compat::loadPrivate(const Address& address,
   loadPtr(address, dest);
 }
 
-void MacroAssemblerMIPS64Compat::loadUnalignedDouble(
+FaultingCodeRange MacroAssemblerMIPS64Compat::loadUnalignedDouble(
     const wasm::MemoryAccessDesc& access, const BaseIndex& src, Register temp,
     FloatRegister dest) {
   UseScratchRegisterScope temps(*this);
@@ -1544,12 +1545,15 @@ void MacroAssemblerMIPS64Compat::loadUnalignedDouble(
     load = as_ldl(temp, scratch, 7);
     as_ldr(temp, scratch, 0);
   }
-  append(access, wasm::TrapMachineInsnForLoad(Scalar::byteSize(access.type())),
-         FaultingCodeOffset(load.getOffset()));
+  FaultingCodeRange fcr(load.getOffset());
+  asMasm().appendAndVerify(
+      access, wasm::TrapMachineInsnForLoad(Scalar::byteSize(access.type())),
+      fcr);
   moveToDouble(temp, dest);
+  return fcr;
 }
 
-void MacroAssemblerMIPS64Compat::loadUnalignedFloat32(
+FaultingCodeRange MacroAssemblerMIPS64Compat::loadUnalignedFloat32(
     const wasm::MemoryAccessDesc& access, const BaseIndex& src, Register temp,
     FloatRegister dest) {
   UseScratchRegisterScope temps(*this);
@@ -1567,20 +1571,24 @@ void MacroAssemblerMIPS64Compat::loadUnalignedFloat32(
     load = as_lwl(temp, scratch, 3);
     as_lwr(temp, scratch, 0);
   }
-  append(access, wasm::TrapMachineInsnForLoad(Scalar::byteSize(access.type())),
-         FaultingCodeOffset(load.getOffset()));
+  FaultingCodeRange fcr(load.getOffset());
+  asMasm().appendAndVerify(
+      access, wasm::TrapMachineInsnForLoad(Scalar::byteSize(access.type())),
+      fcr);
   moveToFloat32(temp, dest);
+  return fcr;
 }
 
-void MacroAssemblerMIPS64Compat::store8(Imm32 imm, const Address& address) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store8(Imm32 imm,
+                                                     const Address& address) {
   UseScratchRegisterScope temps(*this);
   Register scratch2 = temps.Acquire();
   ma_li(scratch2, imm);
-  ma_store(scratch2, address, SizeByte);
+  return ma_store(scratch2, address, SizeByte);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::store8(Register src,
-                                                      const Address& address) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store8(Register src,
+                                                     const Address& address) {
   return ma_store(src, address, SizeByte);
 }
 
@@ -1588,20 +1596,21 @@ void MacroAssemblerMIPS64Compat::store8(Imm32 imm, const BaseIndex& dest) {
   ma_store(imm, dest, SizeByte);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::store8(Register src,
-                                                      const BaseIndex& dest) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store8(Register src,
+                                                     const BaseIndex& dest) {
   return ma_store(src, dest, SizeByte);
 }
 
-void MacroAssemblerMIPS64Compat::store16(Imm32 imm, const Address& address) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store16(Imm32 imm,
+                                                      const Address& address) {
   UseScratchRegisterScope temps(*this);
   Register scratch2 = temps.Acquire();
   ma_li(scratch2, imm);
-  ma_store(scratch2, address, SizeHalfWord);
+  return ma_store(scratch2, address, SizeHalfWord);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::store16(Register src,
-                                                       const Address& address) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store16(Register src,
+                                                      const Address& address) {
   return ma_store(src, address, SizeHalfWord);
 }
 
@@ -1609,7 +1618,7 @@ void MacroAssemblerMIPS64Compat::store16(Imm32 imm, const BaseIndex& dest) {
   ma_store(imm, dest, SizeHalfWord);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::store16(
+FaultingCodeRange MacroAssemblerMIPS64Compat::store16(
     Register src, const BaseIndex& address) {
   return ma_store(src, address, SizeHalfWord);
 }
@@ -1622,35 +1631,36 @@ void MacroAssemblerMIPS64Compat::store32(Register src,
   store32(src, Address(scratch, 0));
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::store32(Register src,
-                                                       const Address& address) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store32(Register src,
+                                                      const Address& address) {
   return ma_store(src, address, SizeWord);
 }
 
-void MacroAssemblerMIPS64Compat::store32(Imm32 src, const Address& address) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store32(Imm32 src,
+                                                      const Address& address) {
   UseScratchRegisterScope temps(*this);
   Register scratch2 = temps.Acquire();
   move32(src, scratch2);
-  ma_store(scratch2, address, SizeWord);
+  return ma_store(scratch2, address, SizeWord);
 }
 
 void MacroAssemblerMIPS64Compat::store32(Imm32 imm, const BaseIndex& dest) {
   ma_store(imm, dest, SizeWord);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::store32(Register src,
-                                                       const BaseIndex& dest) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::store32(Register src,
+                                                      const BaseIndex& dest) {
   return ma_store(src, dest, SizeWord);
 }
 
 template <typename T>
-void MacroAssemblerMIPS64Compat::storePtr(ImmWord imm, T address) {
-  ma_store(imm, address, SizeDouble);
+FaultingCodeRange MacroAssemblerMIPS64Compat::storePtr(ImmWord imm, T address) {
+  return ma_store(imm, address, SizeDouble);
 }
 
-template void MacroAssemblerMIPS64Compat::storePtr<Address>(ImmWord imm,
-                                                            Address address);
-template void MacroAssemblerMIPS64Compat::storePtr<BaseIndex>(
+template FaultingCodeRange MacroAssemblerMIPS64Compat::storePtr<Address>(
+    ImmWord imm, Address address);
+template FaultingCodeRange MacroAssemblerMIPS64Compat::storePtr<BaseIndex>(
     ImmWord imm, BaseIndex address);
 
 template <typename T>
@@ -1676,12 +1686,12 @@ template void MacroAssemblerMIPS64Compat::storePtr<Address>(ImmGCPtr imm,
 template void MacroAssemblerMIPS64Compat::storePtr<BaseIndex>(
     ImmGCPtr imm, BaseIndex address);
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::storePtr(
-    Register src, const Address& address) {
+FaultingCodeRange MacroAssemblerMIPS64Compat::storePtr(Register src,
+                                                       const Address& address) {
   return ma_store(src, address, SizeDouble);
 }
 
-FaultingCodeOffset MacroAssemblerMIPS64Compat::storePtr(
+FaultingCodeRange MacroAssemblerMIPS64Compat::storePtr(
     Register src, const BaseIndex& address) {
   return ma_store(src, address, SizeDouble);
 }
@@ -1693,7 +1703,7 @@ void MacroAssemblerMIPS64Compat::storePtr(Register src, AbsoluteAddress dest) {
   storePtr(src, Address(scratch, 0));
 }
 
-void MacroAssemblerMIPS64Compat::storeUnalignedFloat32(
+FaultingCodeRange MacroAssemblerMIPS64Compat::storeUnalignedFloat32(
     const wasm::MemoryAccessDesc& access, FloatRegister src, Register temp,
     const BaseIndex& dest) {
   UseScratchRegisterScope temps(*this);
@@ -1712,11 +1722,14 @@ void MacroAssemblerMIPS64Compat::storeUnalignedFloat32(
     store = as_swl(temp, scratch, 3);
     as_swr(temp, scratch, 0);
   }
-  append(access, wasm::TrapMachineInsnForStore(Scalar::byteSize(access.type())),
-         FaultingCodeOffset(store.getOffset()));
+  FaultingCodeRange fcr(store.getOffset());
+  asMasm().appendAndVerify(
+      access, wasm::TrapMachineInsnForStore(Scalar::byteSize(access.type())),
+      fcr);
+  return fcr;
 }
 
-void MacroAssemblerMIPS64Compat::storeUnalignedDouble(
+FaultingCodeRange MacroAssemblerMIPS64Compat::storeUnalignedDouble(
     const wasm::MemoryAccessDesc& access, FloatRegister src, Register temp,
     const BaseIndex& dest) {
   UseScratchRegisterScope temps(*this);
@@ -1736,8 +1749,11 @@ void MacroAssemblerMIPS64Compat::storeUnalignedDouble(
     store = as_sdl(temp, scratch, 7);
     as_sdr(temp, scratch, 0);
   }
-  append(access, wasm::TrapMachineInsnForStore(Scalar::byteSize(access.type())),
-         FaultingCodeOffset(store.getOffset()));
+  FaultingCodeRange fcr(store.getOffset());
+  asMasm().appendAndVerify(
+      access, wasm::TrapMachineInsnForStore(Scalar::byteSize(access.type())),
+      fcr);
+  return fcr;
 }
 
 void MacroAssembler::clampDoubleToUint8(FloatRegister input, Register output) {
@@ -2523,7 +2539,7 @@ void MacroAssembler::PushRegsInMask(LiveRegisterSet set) {
     storePtr(*iter, Address(StackPointer, diff));
   }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 #  error "Needs more careful logic if SIMD is enabled"
 #endif
 
@@ -2548,7 +2564,7 @@ void MacroAssembler::PopRegsInMaskIgnore(LiveRegisterSet set,
     }
   }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 #  error "Needs more careful logic if SIMD is enabled"
 #endif
 
@@ -2579,7 +2595,7 @@ void MacroAssembler::storeRegsInMask(LiveRegisterSet set, Address dest,
   }
   MOZ_ASSERT(diffG == 0);
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 #  error "Needs more careful logic if SIMD is enabled"
 #endif
 
@@ -2796,6 +2812,22 @@ void MacroAssembler::branchTestNaNValue(Condition cond, const ValueOperand& val,
   ma_b(temp, scratch, label, cond);
 }
 
+void MacroAssembler::testValueSet(Condition cond, const ValueOperand& lhs,
+                                  const Value& rhs, Register dest) {
+  MOZ_ASSERT(cond == Equal || cond == NotEqual);
+  MOZ_ASSERT(!rhs.isNaN());
+
+  if (!rhs.isGCThing()) {
+    cmpPtrSet(cond, lhs.valueReg(), ImmWord(rhs.asRawBits()), dest);
+  } else {
+    UseScratchRegisterScope temps(asMasm());
+    Register scratch = temps.Acquire();
+    MOZ_ASSERT(lhs.valueReg() != scratch);
+    moveValue(rhs, ValueOperand(scratch));
+    cmpPtrSet(cond, lhs.valueReg(), scratch, dest);
+  }
+}
+
 // ========================================================================
 // Memory access primitives.
 template <typename T>
@@ -2890,30 +2922,30 @@ void MacroAssembler::wasmTruncateFloat32ToUInt32(FloatRegister input,
   ma_b(scratch, Imm32(0), oolEntry, Assembler::NotEqual);
 }
 
-void MacroAssembler::wasmLoadI64(const wasm::MemoryAccessDesc& access,
-                                 Register memoryBase, Register ptr,
-                                 Register ptrScratch, Register64 output) {
-  wasmLoadI64Impl(access, memoryBase, ptr, ptrScratch, output, InvalidReg);
+FaultingCodeRange MacroAssembler::wasmLoadI64(
+    const wasm::MemoryAccessDesc& access, Register memoryBase, Register ptr,
+    Register ptrScratch, Register64 output) {
+  return wasmLoadI64Impl(access, memoryBase, ptr, ptrScratch, output,
+                         InvalidReg);
 }
 
-void MacroAssembler::wasmUnalignedLoadI64(const wasm::MemoryAccessDesc& access,
-                                          Register memoryBase, Register ptr,
-                                          Register ptrScratch,
-                                          Register64 output, Register tmp) {
-  wasmLoadI64Impl(access, memoryBase, ptr, ptrScratch, output, tmp);
+FaultingCodeRange MacroAssembler::wasmUnalignedLoadI64(
+    const wasm::MemoryAccessDesc& access, Register memoryBase, Register ptr,
+    Register ptrScratch, Register64 output, Register tmp) {
+  return wasmLoadI64Impl(access, memoryBase, ptr, ptrScratch, output, tmp);
 }
 
-void MacroAssembler::wasmStoreI64(const wasm::MemoryAccessDesc& access,
-                                  Register64 value, Register memoryBase,
-                                  Register ptr, Register ptrScratch) {
-  wasmStoreI64Impl(access, value, memoryBase, ptr, ptrScratch, InvalidReg);
+FaultingCodeRange MacroAssembler::wasmStoreI64(
+    const wasm::MemoryAccessDesc& access, Register64 value, Register memoryBase,
+    Register ptr, Register ptrScratch) {
+  return wasmStoreI64Impl(access, value, memoryBase, ptr, ptrScratch,
+                          InvalidReg);
 }
 
-void MacroAssembler::wasmUnalignedStoreI64(const wasm::MemoryAccessDesc& access,
-                                           Register64 value,
-                                           Register memoryBase, Register ptr,
-                                           Register ptrScratch, Register tmp) {
-  wasmStoreI64Impl(access, value, memoryBase, ptr, ptrScratch, tmp);
+FaultingCodeRange MacroAssembler::wasmUnalignedStoreI64(
+    const wasm::MemoryAccessDesc& access, Register64 value, Register memoryBase,
+    Register ptr, Register ptrScratch, Register tmp) {
+  return wasmStoreI64Impl(access, value, memoryBase, ptr, ptrScratch, tmp);
 }
 
 void MacroAssembler::wasmTruncateDoubleToInt64(
@@ -3048,7 +3080,7 @@ void MacroAssembler::wasmTruncateFloat32ToUInt64(
   }
 }
 
-void MacroAssemblerMIPS64Compat::wasmLoadI64Impl(
+FaultingCodeRange MacroAssemblerMIPS64Compat::wasmLoadI64Impl(
     const wasm::MemoryAccessDesc& access, Register memoryBase, Register ptr,
     Register ptrScratch, Register64 output, Register tmp) {
   access.assertOffsetInGuardPages();
@@ -3071,23 +3103,23 @@ void MacroAssemblerMIPS64Compat::wasmLoadI64Impl(
   BaseIndex address(memoryBase, ptr, TimesOne);
   if (IsUnaligned(access)) {
     MOZ_ASSERT(tmp != InvalidReg);
-    asMasm().ma_load_unaligned(access, output.reg, address, tmp,
-                               static_cast<LoadStoreSize>(8 * byteSize),
-                               isSigned ? SignExtend : ZeroExtend);
-    return;
+    return asMasm().ma_load_unaligned(access, output.reg, address, tmp,
+                                      static_cast<LoadStoreSize>(8 * byteSize),
+                                      isSigned ? SignExtend : ZeroExtend);
   }
 
   asMasm().memoryBarrierBefore(access.sync());
-  FaultingCodeOffset fco = asMasm().ma_load(
+  FaultingCodeRange fcr = asMasm().ma_load(
       output.reg, address, static_cast<LoadStoreSize>(8 * byteSize),
       isSigned ? SignExtend : ZeroExtend);
-  asMasm().append(access,
-                  wasm::TrapMachineInsnForLoad(Scalar::byteSize(access.type())),
-                  fco);
+  asMasm().appendAndVerify(
+      access, wasm::TrapMachineInsnForLoad(Scalar::byteSize(access.type())),
+      fcr);
   asMasm().memoryBarrierAfter(access.sync());
+  return fcr;
 }
 
-void MacroAssemblerMIPS64Compat::wasmStoreI64Impl(
+FaultingCodeRange MacroAssemblerMIPS64Compat::wasmStoreI64Impl(
     const wasm::MemoryAccessDesc& access, Register64 value, Register memoryBase,
     Register ptr, Register ptrScratch, Register tmp) {
   access.assertOffsetInGuardPages();
@@ -3107,28 +3139,29 @@ void MacroAssemblerMIPS64Compat::wasmStoreI64Impl(
 
   if (IsUnaligned(access)) {
     MOZ_ASSERT(tmp != InvalidReg);
-    asMasm().ma_store_unaligned(access, value.reg, address, tmp,
-                                static_cast<LoadStoreSize>(8 * byteSize),
-                                isSigned ? SignExtend : ZeroExtend);
-    return;
+    return asMasm().ma_store_unaligned(access, value.reg, address, tmp,
+                                       static_cast<LoadStoreSize>(8 * byteSize),
+                                       isSigned ? SignExtend : ZeroExtend);
   }
 
   asMasm().memoryBarrierBefore(access.sync());
-  FaultingCodeOffset fco = asMasm().ma_store(
+  FaultingCodeRange fcr = asMasm().ma_store(
       value.reg, address, static_cast<LoadStoreSize>(8 * byteSize),
       isSigned ? SignExtend : ZeroExtend);
-  asMasm().append(
+  asMasm().appendAndVerify(
       access, wasm::TrapMachineInsnForStore(Scalar::byteSize(access.type())),
-      fco);
+      fcr);
   asMasm().memoryBarrierAfter(access.sync());
+  return fcr;
 }
 
 template <typename T>
-static void CompareExchange64(MacroAssembler& masm,
-                              const wasm::MemoryAccessDesc* access,
-                              Synchronization sync, const T& mem,
-                              Register64 expect, Register64 replace,
-                              Register64 output) {
+static FaultingCodeRange CompareExchange64(MacroAssembler& masm,
+                                           const wasm::MemoryAccessDesc* access,
+                                           Synchronization sync, const T& mem,
+                                           Register64 expect,
+                                           Register64 replace,
+                                           Register64 output) {
   MOZ_ASSERT(expect != output && replace != output);
 
   UseScratchRegisterScope temps(masm);
@@ -3143,11 +3176,7 @@ static void CompareExchange64(MacroAssembler& masm,
 
   masm.bind(&tryAgain);
 
-  if (access) {
-    masm.append(*access, wasm::TrapMachineInsn::Load64,
-                FaultingCodeOffset(masm.currentOffset()));
-  }
-
+  FaultingCodeRange fcr(masm.currentOffset());
   Register scratch = temps.Acquire();
   masm.as_lld(output.reg, scratch2, 0);
   masm.ma_b(output.reg, expect.reg, &exit, Assembler::NotEqual, ShortJump);
@@ -3155,27 +3184,28 @@ static void CompareExchange64(MacroAssembler& masm,
   masm.as_scd(scratch, scratch2, 0);
   masm.ma_b(scratch, scratch, &tryAgain, Assembler::Zero, ShortJump);
 
+  if (access) {
+    masm.appendAndVerify(*access, wasm::TrapMachineInsn::Load64, fcr);
+  }
   masm.memoryBarrierAfter(sync);
 
   masm.bind(&exit);
+
+  return fcr;
 }
 
-void MacroAssembler::wasmCompareExchange64(const wasm::MemoryAccessDesc& access,
-                                           const Address& mem,
-                                           Register64 expect,
-                                           Register64 replace,
-                                           Register64 output) {
-  CompareExchange64(*this, &access, access.sync(), mem, expect, replace,
-                    output);
+FaultingCodeRange MacroAssembler::wasmCompareExchange64(
+    const wasm::MemoryAccessDesc& access, const Address& mem, Register64 expect,
+    Register64 replace, Register64 output) {
+  return CompareExchange64(*this, &access, access.sync(), mem, expect, replace,
+                           output);
 }
 
-void MacroAssembler::wasmCompareExchange64(const wasm::MemoryAccessDesc& access,
-                                           const BaseIndex& mem,
-                                           Register64 expect,
-                                           Register64 replace,
-                                           Register64 output) {
-  CompareExchange64(*this, &access, access.sync(), mem, expect, replace,
-                    output);
+FaultingCodeRange MacroAssembler::wasmCompareExchange64(
+    const wasm::MemoryAccessDesc& access, const BaseIndex& mem,
+    Register64 expect, Register64 replace, Register64 output) {
+  return CompareExchange64(*this, &access, access.sync(), mem, expect, replace,
+                           output);
 }
 
 void MacroAssembler::compareExchange64(Synchronization sync, const Address& mem,
@@ -3191,10 +3221,10 @@ void MacroAssembler::compareExchange64(Synchronization sync,
 }
 
 template <typename T>
-static void AtomicExchange64(MacroAssembler& masm,
-                             const wasm::MemoryAccessDesc* access,
-                             Synchronization sync, const T& mem,
-                             Register64 value, Register64 output) {
+static FaultingCodeRange AtomicExchange64(MacroAssembler& masm,
+                                          const wasm::MemoryAccessDesc* access,
+                                          Synchronization sync, const T& mem,
+                                          Register64 value, Register64 output) {
   MOZ_ASSERT(value != output);
 
   UseScratchRegisterScope temps(masm);
@@ -3208,38 +3238,39 @@ static void AtomicExchange64(MacroAssembler& masm,
 
   masm.bind(&tryAgain);
 
-  if (access) {
-    masm.append(*access, wasm::TrapMachineInsn::Load64,
-                FaultingCodeOffset(masm.currentOffset()));
-  }
-
+  FaultingCodeRange fcr(masm.currentOffset());
   Register scratch = temps.Acquire();
   masm.as_lld(output.reg, scratch2, 0);
   masm.movePtr(value.reg, scratch);
   masm.as_scd(scratch, scratch2, 0);
   masm.ma_b(scratch, scratch, &tryAgain, Assembler::Zero, ShortJump);
 
+  if (access) {
+    masm.appendAndVerify(*access, wasm::TrapMachineInsn::Load64, fcr);
+  }
+
   masm.memoryBarrierAfter(sync);
+
+  return fcr;
 }
 
 template <typename T>
-static void WasmAtomicExchange64(MacroAssembler& masm,
-                                 const wasm::MemoryAccessDesc& access,
-                                 const T& mem, Register64 value,
-                                 Register64 output) {
-  AtomicExchange64(masm, &access, access.sync(), mem, value, output);
+static FaultingCodeRange WasmAtomicExchange64(
+    MacroAssembler& masm, const wasm::MemoryAccessDesc& access, const T& mem,
+    Register64 value, Register64 output) {
+  return AtomicExchange64(masm, &access, access.sync(), mem, value, output);
 }
 
-void MacroAssembler::wasmAtomicExchange64(const wasm::MemoryAccessDesc& access,
-                                          const Address& mem, Register64 src,
-                                          Register64 output) {
-  WasmAtomicExchange64(*this, access, mem, src, output);
+FaultingCodeRange MacroAssembler::wasmAtomicExchange64(
+    const wasm::MemoryAccessDesc& access, const Address& mem, Register64 src,
+    Register64 output) {
+  return WasmAtomicExchange64(*this, access, mem, src, output);
 }
 
-void MacroAssembler::wasmAtomicExchange64(const wasm::MemoryAccessDesc& access,
-                                          const BaseIndex& mem, Register64 src,
-                                          Register64 output) {
-  WasmAtomicExchange64(*this, access, mem, src, output);
+FaultingCodeRange MacroAssembler::wasmAtomicExchange64(
+    const wasm::MemoryAccessDesc& access, const BaseIndex& mem, Register64 src,
+    Register64 output) {
+  return WasmAtomicExchange64(*this, access, mem, src, output);
 }
 
 void MacroAssembler::atomicExchange64(Synchronization sync, const Address& mem,
@@ -3254,10 +3285,11 @@ void MacroAssembler::atomicExchange64(Synchronization sync,
 }
 
 template <typename T>
-static void AtomicFetchOp64(MacroAssembler& masm,
-                            const wasm::MemoryAccessDesc* access,
-                            Synchronization sync, AtomicOp op, Register64 value,
-                            const T& mem, Register64 temp, Register64 output) {
+static FaultingCodeRange AtomicFetchOp64(MacroAssembler& masm,
+                                         const wasm::MemoryAccessDesc* access,
+                                         Synchronization sync, AtomicOp op,
+                                         Register64 value, const T& mem,
+                                         Register64 temp, Register64 output) {
   MOZ_ASSERT(value != output);
   MOZ_ASSERT(value != temp);
 
@@ -3271,12 +3303,13 @@ static void AtomicFetchOp64(MacroAssembler& masm,
   masm.memoryBarrierBefore(sync);
 
   masm.bind(&tryAgain);
-  if (access) {
-    masm.append(*access, wasm::TrapMachineInsn::Load64,
-                FaultingCodeOffset(masm.currentOffset()));
-  }
 
+  FaultingCodeRange fcr(masm.currentOffset());
   masm.as_lld(output.reg, scratch2, 0);
+
+  if (access) {
+    masm.appendAndVerify(*access, wasm::TrapMachineInsn::Load64, fcr);
+  }
 
   switch (op) {
     case AtomicOp::Add:
@@ -3302,20 +3335,22 @@ static void AtomicFetchOp64(MacroAssembler& masm,
   masm.ma_b(temp.reg, temp.reg, &tryAgain, Assembler::Zero, ShortJump);
 
   masm.memoryBarrierAfter(sync);
+
+  return fcr;
 }
 
-void MacroAssembler::wasmAtomicFetchOp64(const wasm::MemoryAccessDesc& access,
-                                         AtomicOp op, Register64 value,
-                                         const Address& mem, Register64 temp,
-                                         Register64 output) {
-  AtomicFetchOp64(*this, &access, access.sync(), op, value, mem, temp, output);
+FaultingCodeRange MacroAssembler::wasmAtomicFetchOp64(
+    const wasm::MemoryAccessDesc& access, AtomicOp op, Register64 value,
+    const Address& mem, Register64 temp, Register64 output) {
+  return AtomicFetchOp64(*this, &access, access.sync(), op, value, mem, temp,
+                         output);
 }
 
-void MacroAssembler::wasmAtomicFetchOp64(const wasm::MemoryAccessDesc& access,
-                                         AtomicOp op, Register64 value,
-                                         const BaseIndex& mem, Register64 temp,
-                                         Register64 output) {
-  AtomicFetchOp64(*this, &access, access.sync(), op, value, mem, temp, output);
+FaultingCodeRange MacroAssembler::wasmAtomicFetchOp64(
+    const wasm::MemoryAccessDesc& access, AtomicOp op, Register64 value,
+    const BaseIndex& mem, Register64 temp, Register64 output) {
+  return AtomicFetchOp64(*this, &access, access.sync(), op, value, mem, temp,
+                         output);
 }
 
 void MacroAssembler::atomicFetchOp64(Synchronization sync, AtomicOp op,

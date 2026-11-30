@@ -15,23 +15,23 @@
 #include "mozilla/dom/WindowBinding.h"  // for mozilla::dom::ScrollBehavior
 #include "mozilla/layout/ScrollAnchorContainer.h"
 #include "nsContainerFrame.h"
-#include "nsExpirationTracker.h"
+#include "nsExpirationState.h"
 #include "nsIAnonymousContentCreator.h"
 #include "nsIReflowCallback.h"
 #include "nsIScrollbarMediator.h"
-#include "nsIStatefulFrame.h"
 #include "nsQueryFrame.h"
 #include "nsThreadUtils.h"
 
 class nsPresContext;
 class nsIContent;
+class nsILayoutHistoryState;
 class nsAtom;
 class AutoContainsBlendModeCapturer;
 
 namespace mozilla {
 struct nsDisplayListCollection;
 class PresShell;
-class PresState;
+struct ScrollState;
 enum class PhysicalAxis : uint8_t;
 enum class StyleScrollbarWidth : uint8_t;
 class ScrollContainerFrame;
@@ -47,7 +47,8 @@ class WebRenderLayerManager;
 namespace layout {
 class ScrollbarActivity;
 }  // namespace layout
-
+enum class CaptureStateFlag : uint8_t;
+using CaptureStateFlags = EnumSet<CaptureStateFlag>;
 }  // namespace mozilla
 
 mozilla::ScrollContainerFrame* NS_NewScrollContainerFrame(
@@ -68,8 +69,7 @@ namespace mozilla {
 class ScrollContainerFrame : public nsContainerFrame,
                              public nsIScrollbarMediator,
                              public nsIAnonymousContentCreator,
-                             public nsIReflowCallback,
-                             public nsIStatefulFrame {
+                             public nsIReflowCallback {
  public:
   using CSSPoint = mozilla::CSSPoint;
   using Element = dom::Element;
@@ -110,6 +110,8 @@ class ScrollContainerFrame : public nsContainerFrame,
   bool GetBorderRadii(const nsSize& aFrameSize, const nsSize& aBorderArea,
                       nsIFrame::Sides aSkipSides,
                       nsRectCornerRadii&) const final;
+
+  nsMargin ScrollbarInsets() const;
 
   nscoord IntrinsicISize(const IntrinsicSizeInput& aInput,
                          IntrinsicISizeType aType) override;
@@ -152,6 +154,8 @@ class ScrollContainerFrame : public nsContainerFrame,
   void DidSetComputedStyle(ComputedStyle* aOldComputedStyle) override;
 
   void Destroy(DestroyContext&) override;
+  void Init(nsIContent*, nsContainerFrame* aParent,
+            nsIFrame* aPrevInFlow) override;
 
   ScrollContainerFrame* GetScrollTargetFrame() const final {
     return const_cast<ScrollContainerFrame*>(this);
@@ -162,11 +166,10 @@ class ScrollContainerFrame : public nsContainerFrame,
   }
 
   nsPoint GetPositionOfChildIgnoringScrolling(const nsIFrame* aChild) final {
-    nsPoint pt = aChild->GetPosition();
-    if (aChild == GetScrolledFrame()) {
-      pt += GetScrollPosition();
-    }
-    return pt;
+    MOZ_ASSERT(aChild->GetParent() == this,
+               "aChild should be our direct child!");
+    return aChild == mScrolledFrame ? mScrollPort.TopLeft()
+                                    : aChild->GetPosition();
   }
 
   // nsIAnonymousContentCreator
@@ -251,6 +254,13 @@ class ScrollContainerFrame : public nsContainerFrame,
       const;
 
   /**
+   * Returns the set of physical sides toward which the current scroll position
+   * can still move, i.e. those with at least roughly half a screen pixel of
+   * scroll range remaining.
+   */
+  Sides SidesToScrollForUserInputEvents() const;
+
+  /**
    * Return the actual sizes of all possible scrollbars. Returns 0 for scrollbar
    * positions that don't have a scrollbar or where the scrollbar is not
    * visible. Do not call this while this frame's descendants are being
@@ -306,6 +316,47 @@ class ScrollContainerFrame : public nsContainerFrame,
    * and to the left for ScrollContainerFrames with RTL directionality.
    */
   nsRect GetScrolledRect() const;
+
+  /**
+   * While an instance of this class is alive, GetScrolledRect() caches its
+   * result so that repeated calls don't recompute the (relatively expensive)
+   * snapped rect. This is meant to wrap an operation during which
+   * GetScrolledRect() may be called many times and the scrolled rect is known
+   * not to change, such as building a display list or finishing reflow.
+   *
+   * The cache and the cached value both live in this stack object, so the only
+   * per-frame cost is the stack space and a single pointer, set while an
+   * instance is alive. The value is computed lazily, on the first
+   * GetScrolledRect() call, so using this class when GetScrolledRect() is never
+   * called costs nothing.
+   *
+   * Passing aReferenceFrame is optional but saves time computing it if the
+   * caller has easy access to it.
+   *
+   * In debug builds, the cached value is recomputed (against that same
+   * reference frame) on every subsequent GetScrolledRect() call and asserted to
+   * be unchanged, catching cases where the scrolled rect changes unexpectedly
+   * during the operation.
+   */
+  class MOZ_RAII AutoScrolledRectCache {
+   public:
+    AutoScrolledRectCache(ScrollContainerFrame* aFrame,
+                          const nsIFrame* aReferenceFrame);
+    ~AutoScrolledRectCache();
+
+   private:
+    friend class ScrollContainerFrame;
+    const nsRect& GetOrCompute();
+    // Drop any cached value so the next GetScrolledRect() recomputes it. Used
+    // when an operation legitimately changes the scrolled rect while the cache
+    // is alive.
+    void Invalidate() { mComputed = false; }
+
+    ScrollContainerFrame* const mFrame;
+    const nsIFrame* const mReferenceFrame;
+    nsRect mScrolledRect;
+    bool mComputed = false;
+  };
 
   /**
    * Get the area of the scrollport relative to the origin of this frame's
@@ -458,9 +509,11 @@ class ScrollContainerFrame : public nsContainerFrame,
    * aScrollPosition afterward. It tries to scroll as close to
    * aScrollPosition as possible while scrolling by an integer
    * number of layer pixels (so the operation is fast and looks clean).
+   * Returns false if the frame was destroyed.
    */
-  void ScrollToCSSPixelsForApz(const CSSPoint& aScrollPosition,
-                               ScrollSnapTargetIds&& aLastSnapTargetIds);
+  [[nodiscard]] bool ScrollToCSSPixelsForApz(
+      const CSSPoint& aScrollPosition, ScrollSnapTargetIds&& aLastSnapTargetIds,
+      const APZScrollGeneration& aGenerationOnApz);
 
   /**
    * Returns the scroll position in integer CSS pixels, rounded to the nearest
@@ -573,7 +626,7 @@ class ScrollContainerFrame : public nsContainerFrame,
   /**
    * Clear the flag so that DidHistoryRestore() returns false until the next
    * RestoreState call.
-   * @see nsIStatefulFrame::RestoreState
+   * @see RestoreState
    */
   void ClearDidHistoryRestore() { mDidHistoryRestore = false; }
 
@@ -670,7 +723,6 @@ class ScrollContainerFrame : public nsContainerFrame,
    */
   enum class InScrollingGesture : bool { No, Yes };
   void ResetScrollInfoIfNeeded(const MainThreadScrollGeneration& aGeneration,
-                               const APZScrollGeneration& aGenerationOnApz,
                                APZScrollAnimationType aAPZScrollAnimationType,
                                InScrollingGesture aInScrollingGesture);
 
@@ -867,10 +919,9 @@ class ScrollContainerFrame : public nsContainerFrame,
   const ScrollAnchorContainer* Anchor() const { return &mAnchor; }
   ScrollAnchorContainer* Anchor() { return &mAnchor; }
 
-  bool SmoothScrollVisual(
-      const nsPoint& aVisualViewportOffset,
-      layers::FrameMetrics::ScrollOffsetUpdateType aUpdateType,
-      ScrollMode aMode);
+  bool SmoothScrollVisual(const nsPoint& aVisualViewportOffset,
+                          layers::ScrollOffsetUpdateType aUpdateType,
+                          ScrollMode aMode);
 
   /**
    * Returns true if this scroll frame should perform smooth scroll with the
@@ -902,9 +953,11 @@ class ScrollContainerFrame : public nsContainerFrame,
   bool ReflowFinished() override;
   void ReflowCallbackCanceled() final;
 
-  // nsIStatefulFrame
-  UniquePtr<PresState> SaveState() final;
-  NS_IMETHOD RestoreState(PresState* aState) final;
+  // State save / restoration.
+  Maybe<ScrollState> SaveState();
+  void RestoreState(const ScrollState& aState);
+  void SaveState(nsILayoutHistoryState*);
+  void RestoreState(nsILayoutHistoryState*);
 
   // nsIScrollbarMediator
   void ScrollByPage(
@@ -1006,6 +1059,15 @@ class ScrollContainerFrame : public nsContainerFrame,
    */
   nsRect GetUnsnappedScrolledRectInternal(const nsRect& aScrolledOverflowArea,
                                           const nsSize& aScrollPortSize) const;
+
+  /**
+   * Computes the scrolled rect (for GetScrolledRect), snapping to layer pixels
+   * relative to aReferenceFrame, or relative to
+   * nsLayoutUtils::GetReferenceFrame(this) if aReferenceFrame is null. This is
+   * the uncached implementation backing GetScrolledRect() and
+   * AutoScrolledRectCache.
+   */
+  nsRect ComputeScrolledRect(const nsIFrame* aReferenceFrame) const;
 
   bool IsPhysicalLTR() const { return GetWritingMode().IsPhysicalLTR(); }
   bool IsBidiLTR() const { return GetWritingMode().IsBidiLTR(); }
@@ -1142,7 +1204,7 @@ class ScrollContainerFrame : public nsContainerFrame,
                            const nsDisplayListSet& aLists, bool aCreateLayer,
                            bool aPositioned);
 
-  void PostScrollEvent();
+  void PostScrollEvent(const nsPoint& aOldScrollPosition);
   MOZ_CAN_RUN_SCRIPT void FireScrollEvent();
   void PostScrolledAreaEvent();
   MOZ_CAN_RUN_SCRIPT void FireScrolledAreaEvent();
@@ -1196,8 +1258,6 @@ class ScrollContainerFrame : public nsContainerFrame,
   bool HasPendingScrollRestoration() const {
     return mRestorePos != nsPoint(-1, -1);
   }
-
-  bool IsProcessingScrollEvent() const { return mProcessingScrollEvent; }
 
   class AutoScrollbarRepaintSuppression;
   friend class AutoScrollbarRepaintSuppression;
@@ -1343,13 +1403,11 @@ class ScrollContainerFrame : public nsContainerFrame,
   nsCOMPtr<Element> mScrollCornerContent;
   nsCOMPtr<Element> mResizerContent;
 
-  class ScrollEvent;
-  class ScrollEndEvent;
   class AsyncScrollPortEvent;
   class ScrolledAreaEvent;
 
-  RefPtr<ScrollEvent> mScrollEvent;
-  RefPtr<ScrollEndEvent> mScrollEndEvent;
+  uint32_t mScrollEventGeneration = 0;
+  uint32_t mScrollEndEventGeneration = 0;
   nsRevocableEventPtr<AsyncScrollPortEvent> mAsyncScrollPortEvent;
   nsRevocableEventPtr<ScrolledAreaEvent> mScrolledAreaEvent;
   nsScrollbarFrame* mHScrollbarBox;
@@ -1357,11 +1415,15 @@ class ScrollContainerFrame : public nsContainerFrame,
   nsIFrame* mScrolledFrame;
   nsIFrame* mScrollCornerBox;
   nsIFrame* mResizerBox;
-  const nsIFrame* mReferenceFrameDuringPainting;
+  // Non-null while an AutoScrolledRectCache is active for this frame; the cache
+  // itself lives in that stack object. See AutoScrolledRectCache.
+  AutoScrolledRectCache* mScrolledRectCache;
   RefPtr<AsyncScroll> mAsyncScroll;
   RefPtr<AsyncSmoothMSDScroll> mAsyncSmoothMSDScroll;
   RefPtr<layout::ScrollbarActivity> mScrollbarActivity;
-  ScrollOrigin mLastScrollOrigin;
+  // Placed immediately before the 12-byte mApzSmoothScrollDestination so this
+  // 4-byte field fills what would otherwise be alignment padding.
+  nsExpirationState mActivityExpirationState;
   Maybe<nsPoint> mApzSmoothScrollDestination;
   MainThreadScrollGeneration mScrollGeneration;
   APZScrollGeneration mScrollGenerationOnApz;
@@ -1405,8 +1467,6 @@ class ScrollContainerFrame : public nsContainerFrame,
   // and is used to calculate relative scroll offset updates.
   nsPoint mApzScrollPos;
 
-  nsExpirationState mActivityExpirationState;
-
   nsCOMPtr<nsITimer> mScrollActivityTimer;
 
   // The scroll position where we last updated frame visibility.
@@ -1429,6 +1489,18 @@ class ScrollContainerFrame : public nsContainerFrame,
   // re-snapping.
   SnapTargetSet mSnapTargets;
 
+  // The paint sequence number if the scroll frame is the first scrollable frame
+  // encountered.
+  Maybe<uint32_t> mIsFirstScrollableFrameSequenceNumber;
+
+  // Computed style of ::webkit-scrollbar pseudo element for this scroll
+  // container.
+  RefPtr<ComputedStyle> mWebKitScrollbarStyle;
+
+  // mCurrentAPZScrollAnimationType and mLastScrollOrigin are grouped here, just
+  // before the bitfields, so these small fields pack together rather than
+  // leaving padding between larger 8-byte-aligned members.
+
   // Representing there's an APZ animation is in progress and what caused the
   // animation. Note that this is only set when repainted via APZ, which means
   // that there may be a request for an APZ animation in flight for example,
@@ -1437,13 +1509,7 @@ class ScrollContainerFrame : public nsContainerFrame,
   // mApzAnimationRequested, and this type.
   APZScrollAnimationType mCurrentAPZScrollAnimationType;
 
-  // The paint sequence number if the scroll frame is the first scrollable frame
-  // encountered.
-  Maybe<uint32_t> mIsFirstScrollableFrameSequenceNumber;
-
-  // Computed style of ::webkit-scrollbar pseudo element for this scroll
-  // container.
-  RefPtr<ComputedStyle> mWebKitScrollbarStyle;
+  ScrollOrigin mLastScrollOrigin;
 
   // Representing whether the APZC corresponding to this frame is now in the
   // middle of handling a gesture (e.g. a pan gesture).
@@ -1496,6 +1562,14 @@ class ScrollContainerFrame : public nsContainerFrame,
   // a scrollable layer. Used for asynchronous scrolling.
   bool mWillBuildScrollableLayer : 1;
 
+  // True if, as of the previous paint, this scroll frame was async-inactive
+  // (ie no displayport) but had descendant async-active scroll frames.
+  bool mInactiveWithActiveDescendantScrollFrames : 1;
+
+  // True if this reflow changed our scroll port or scrolled area bounds (the
+  // amount of scrollable space). Set in Reflow and used in ReflowFinished.
+  bool mScrollPortOrScrolledAreaBoundsChanged : 1;
+
   // If true, the scroll frame is an ancestor of other "active" scrolling
   // frames, where "active" means has a non-minimal display port if
   // ShouldActivateAllScrollFrames is true, or has a display port if
@@ -1536,9 +1610,6 @@ class ScrollContainerFrame : public nsContainerFrame,
 
   // True if the minimum scale size has been changed since the last reflow.
   bool mMinimumScaleSizeChanged : 1;
-
-  // True if we're processing an scroll event.
-  bool mProcessingScrollEvent : 1;
 
   // This is true from the time a scroll animation is requested of APZ to the
   // time that APZ responds with an up-to-date repaint request. More precisely,

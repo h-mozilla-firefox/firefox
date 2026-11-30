@@ -24,8 +24,8 @@ static bool Contains(const std::string& str, const std::string& part) {
  */
 static std::optional<std::string> ChooseDeviceReplacement(
     const std::string& str) {
-  if (str.find("llvmpipe") == 0) return "llvmpipe";
-  if (str.find("Apple") == 0) return "Apple M1";
+  if (str.starts_with("llvmpipe")) return "llvmpipe";
+  if (str.starts_with("Apple")) return "Apple M1";
 
   std::smatch m;
 
@@ -177,7 +177,7 @@ static std::optional<std::string> ChooseDeviceReplacement(
     });
     // On ANGLE: NVIDIA GeForce RTX 3070...
     // On WGL: GeForce RTX 3070...
-    if (str.find("NVIDIA") == 0) {
+    if (str.starts_with("NVIDIA")) {
       ret = "NVIDIA " + ret;
     }
     return ret;
@@ -307,6 +307,10 @@ std::string SanitizeRenderer(const std::string& raw_renderer) {
     // e.g. "ANGLE (Samsung Xclipse 940) on Vulkan 1.3.264"
     static const std::regex kReAngleVulkan(
         "ANGLE [(]+(.*)[)]( on Vulkan) [0-9\\.]*[)]*");
+    // e.g. "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Version 15.3 (Build
+    // 24D60))"
+    static const std::regex kReAngleMetal(
+        "ANGLE [(]([^,]*), ANGLE Metal Renderer: ([^,]*), Version .*[)]");
 
     if (std::regex_match(raw_renderer, m, kReAngleDirect3D)) {
       const auto& vendor = m.str(1);
@@ -332,6 +336,18 @@ std::string SanitizeRenderer(const std::string& raw_renderer) {
         renderer2 = GENERIC_RENDERER;
       }
       return std::string("ANGLE (") + *renderer2 + ")" + vulkan_suffix;
+    } else if (std::regex_match(raw_renderer, m, kReAngleMetal)) {
+      const auto& vendor = m.str(1);
+      const auto& renderer = m.str(2);
+
+      auto renderer2 = ChooseDeviceReplacement(renderer);
+      if (!renderer2) {
+        gfxCriticalNote << "Couldn't sanitize Metal ANGLE renderer \""
+                        << renderer << "\" from GL_RENDERER \"" << raw_renderer;
+        renderer2 = GENERIC_RENDERER;
+      }
+      return std::string("ANGLE (") + vendor +
+             ", ANGLE Metal Renderer: " + *renderer2 + ")";
     } else if (Contains(raw_renderer, "ANGLE")) {
       gfxCriticalError() << "Failed to parse ANGLE renderer: " << raw_renderer;
       return {};
@@ -369,8 +385,14 @@ std::string SanitizeRenderer(const std::string& raw_renderer) {
 // -
 
 /**
- * Sanitize vendor string to standardized buckets.
- * E.g. "NVIDIA Corporation" => "NVIDIA Corporation"
+ * Sanitize vendor string to a coarse GPU-family bucket.
+ *
+ * The buckets are deliberately limited to the four desktop families that
+ * shader libraries branch on when selecting driver workarounds
+ * (see bug 2055176); everything else collapses to "Other" so that
+ * low-population vendors are not individually identifiable.
+ *
+ * E.g. "NVIDIA Corporation" => "NVIDIA Corporation", "ARM" => "Other"
  */
 std::string SanitizeVendor(const std::string& raw_vendor) {
   if (Contains(raw_vendor, "NVIDIA")) {
@@ -383,31 +405,9 @@ std::string SanitizeVendor(const std::string& raw_vendor) {
       Contains(raw_vendor, "Advanced Micro Devices")) {
     return "AMD";
   }
-  if (Contains(raw_vendor, "Qualcomm")) {
-    return "Qualcomm";
-  }
-  if (Contains(raw_vendor, "ARM")) {
-    return "ARM";
-  }
   if (Contains(raw_vendor, "Apple")) {
     return "Apple";
   }
-  if (Contains(raw_vendor, "Samsung")) {
-    return "Samsung";
-  }
-  if (Contains(raw_vendor, "Mesa") || Contains(raw_vendor, "X.Org")) {
-    return "Mesa";
-  }
-  if (Contains(raw_vendor, "Microsoft")) {
-    return "Microsoft";
-  }
-  if (Contains(raw_vendor, "VMware")) {
-    return "VMware";
-  }
-  if (Contains(raw_vendor, "Google")) {
-    return "Google";
-  }
-
   return "Other";
 }
 

@@ -4,7 +4,7 @@
 
 "use strict";
 
-const { IPPChannelFilter, IPPMode } = ChromeUtils.importESModule(
+const { IPPChannelFilter } = ChromeUtils.importESModule(
   "moz-src:///toolkit/components/ipprotection/IPPChannelFilter.sys.mjs"
 );
 
@@ -378,7 +378,7 @@ add_task(async function test_serverToProxyInfo_isolation_key_uniqueness() {
 });
 
 add_task(async function test_suspend_clears_proxyInfo() {
-  const authToken = "Bearer test-token";
+  const pass = new ProxyPass(createProxyPassToken());
 
   const server = new Server({
     hostname: "test.example.com",
@@ -394,7 +394,7 @@ add_task(async function test_suspend_clears_proxyInfo() {
   });
 
   const filter = new IPPChannelFilter();
-  filter.initialize(authToken, server);
+  filter.initialize(pass, server);
 
   Assert.notEqual(
     filter.proxyInfo,
@@ -413,8 +413,8 @@ add_task(async function test_suspend_clears_proxyInfo() {
 
 add_task(
   async function test_replaceAuthTokenAndResume_preserves_connect_protocol() {
-    const authToken = "Bearer original-token";
-    const newToken = "Bearer new-token";
+    const pass = new ProxyPass(createProxyPassToken());
+    const newPass = new ProxyPass(createProxyPassToken());
 
     const server = new Server({
       hostname: "connect.example.com",
@@ -430,12 +430,12 @@ add_task(
     });
 
     const filter = new IPPChannelFilter();
-    filter.initialize(authToken, server);
+    filter.initialize(pass, server);
 
     Assert.equal(filter.proxyInfo.type, "https", "Should start as https");
     const originalIsolationKey = filter.proxyInfo.connectionIsolationKey;
 
-    filter.replaceAuthTokenAndResume(newToken);
+    filter.replaceAuthTokenAndResume(newPass);
 
     Assert.equal(
       filter.proxyInfo.type,
@@ -452,8 +452,8 @@ add_task(
 
 add_task(
   async function test_replaceAuthTokenAndResume_preserves_masque_protocol() {
-    const authToken = "Bearer original-token";
-    const newToken = "Bearer new-token";
+    const pass = new ProxyPass(createProxyPassToken());
+    const newPass = new ProxyPass(createProxyPassToken());
 
     const server = new Server({
       hostname: "masque.example.com",
@@ -469,11 +469,11 @@ add_task(
     });
 
     const filter = new IPPChannelFilter();
-    filter.initialize(authToken, server);
+    filter.initialize(pass, server);
 
     Assert.equal(filter.proxyInfo.type, "masque", "Should start as masque");
 
-    filter.replaceAuthTokenAndResume(newToken);
+    filter.replaceAuthTokenAndResume(newPass);
 
     Assert.equal(
       filter.proxyInfo.type,
@@ -491,8 +491,8 @@ add_task(
 
 add_task(
   async function test_replaceAuthTokenAndResume_preserves_masque_with_connect_fallback() {
-    const authToken = "Bearer original-token";
-    const newToken = "Bearer new-token";
+    const pass = new ProxyPass(createProxyPassToken());
+    const newPass = new ProxyPass(createProxyPassToken());
 
     const server = new Server({
       hostname: "multi.example.com",
@@ -514,7 +514,7 @@ add_task(
     });
 
     const filter = new IPPChannelFilter();
-    filter.initialize(authToken, server);
+    filter.initialize(pass, server);
 
     Assert.equal(filter.proxyInfo.type, "masque", "Primary should be masque");
     Assert.equal(
@@ -523,7 +523,7 @@ add_task(
       "Fallback should be https"
     );
 
-    filter.replaceAuthTokenAndResume(newToken);
+    filter.replaceAuthTokenAndResume(newPass);
 
     Assert.equal(
       filter.proxyInfo.type,
@@ -573,7 +573,7 @@ add_task(async function test_suspend_clears_proxyInfo() {
   });
 
   const filter = new IPPChannelFilter();
-  filter.initialize("Bearer original-token", server);
+  filter.initialize(new ProxyPass(createProxyPassToken()), server);
 
   Assert.notEqual(
     filter.proxyInfo,
@@ -605,7 +605,7 @@ add_task(async function test_replaceAuthTokenAndResume_after_suspend() {
   });
 
   const filter = new IPPChannelFilter();
-  filter.initialize("Bearer original-token", server);
+  filter.initialize(new ProxyPass(createProxyPassToken()), server);
 
   const isolationKeyBefore = filter.proxyInfo.connectionIsolationKey;
 
@@ -616,7 +616,7 @@ add_task(async function test_replaceAuthTokenAndResume_after_suspend() {
     "proxyInfo should be null after suspend"
   );
 
-  filter.replaceAuthTokenAndResume("Bearer new-token");
+  filter.replaceAuthTokenAndResume(new ProxyPass(createProxyPassToken()));
 
   Assert.notEqual(
     filter.proxyInfo,
@@ -652,18 +652,25 @@ add_task(async function test_suspend_queues_channels_until_resume() {
   });
 
   const filter = new IPPChannelFilter();
-  filter.initialize("Bearer original-token", server);
+  filter.initialize(new ProxyPass(createProxyPassToken()), server);
   filter.suspend();
 
   Assert.equal(filter.hasPendingChannels, false, "No pending channels yet");
 
   // isDocument:true bypasses the system-channel guard in shouldProxy when
-  // proxyInfo is null; the inclusion pattern ensures shouldInclude returns true
-  // without needing a fully-formed nsIChannel for shouldExclude.
+  // proxyInfo is null. A real content loadingPrincipal is required so the
+  // filter resolves the rule from the principal (MODE_FULL proxies it) without
+  // falling back to getChannelURIPrincipal on this non-nsIChannel stub.
   const fakeChannel = {
     isDocument: true,
     URI: Services.io.newURI("https://example.com/test"),
-    loadInfo: { triggeringPrincipal: { isSystemPrincipal: true } },
+    loadInfo: {
+      loadingPrincipal: Services.scriptSecurityManager.createContentPrincipal(
+        Services.io.newURI("https://example.com/test"),
+        {}
+      ),
+      triggeringPrincipal: { isSystemPrincipal: true },
+    },
   };
   let resolvedProxyInfo;
   const fakeProxyFilter = {
@@ -684,7 +691,7 @@ add_task(async function test_suspend_queues_channels_until_resume() {
     "Channel should not be resolved yet"
   );
 
-  filter.replaceAuthTokenAndResume("Bearer new-token");
+  filter.replaceAuthTokenAndResume(new ProxyPass(createProxyPassToken()));
 
   Assert.equal(
     filter.hasPendingChannels,
@@ -705,110 +712,215 @@ add_task(async function test_suspend_queues_channels_until_resume() {
   Services.prefs.clearUserPref(INCLUSION_PREF);
 });
 
-add_task(async function test_local_connections() {
-  const makePrincipal = url =>
-    Services.scriptSecurityManager.createContentPrincipal(
-      Services.io.newURI(url),
-      {}
-    );
+add_task(async function test_tab_exclusion_follows_the_channel_tab() {
+  const INCLUSION_PREF = "browser.ipProtection.inclusion.match_patterns";
+  Services.prefs.setStringPref(
+    INCLUSION_PREF,
+    JSON.stringify(["*://example.com/*"])
+  );
+  const filter = IPPChannelFilter.create();
+  filter.proxyInfo = {};
+  filter.mode = IPPMode.MODE_INCLUSION;
 
-  const tests = [
-    // True either LAN or Loopback
-    ["http://[::]", true],
-    ["http://[::1]", true],
-    ["http://[::1]:1234", true],
-    ["http://[::ffff:0:0]", true],
-    ["http://127.0.0.1", true],
-    ["http://127.1.2.3", true],
-    ["http://10.1.2.3", true],
-    ["http://192.168.0.1", true],
-    ["http://169.254.0.1", true],
-    ["http://localhost", true],
-    ["http://something.localhost", true],
-    // False, anything else
-    ["http://something.test", false],
-    ["http://looocalhost", false],
-    ["http://localhost.something", false],
-    ["http://localhost6", false],
-    ["http://looocalhost6", false],
-    ["http://something.localhost6", false],
-    ["http://localhost6.something", false],
-    ["http://something.example", false],
-    ["http://example.com", false],
-    ["http://something.invalid", false],
-    ["http://invalid.com", false],
-    ["http://test.com", false],
-    ["http://128.1.2.3", false],
-    ["http://169.253.0.1", false],
-    ["http://193.168.0.1", false],
-    ["http://11.1.2.3", false],
-  ];
+  const uri = Services.io.newURI("https://example.com/");
+  const inTab = browserId => ({
+    isDocument: true,
+    URI: uri,
+    loadInfo: {
+      loadingPrincipal: Services.scriptSecurityManager.createContentPrincipal(
+        uri,
+        {}
+      ),
+      targetBrowsingContext: { top: { browserId } },
+    },
+  });
+  IPPTabRules.setTabRule(IPPPrincipalRules.EXCLUDED, 1);
 
-  for (const [url, isLocal] of tests) {
-    Assert.equal(IPPChannelFilter.isLocal(makePrincipal(url)), isLocal, url);
-  }
+  Assert.ok(
+    !filter.shouldProxy(inTab(1)),
+    "The tab that skips the VPN should load the site directly"
+  );
+  Assert.ok(
+    filter.shouldProxy(inTab(2)),
+    "Another tab should still proxy the included site"
+  );
+
+  IPPTabRules.observe(
+    { parent: null, browserId: 1 },
+    "browsing-context-discarded",
+    "discard"
+  );
+  Services.prefs.clearUserPref(INCLUSION_PREF);
 });
 
-add_task(async function test_shouldInclude() {
-  const INCLUSION_PREF = "browser.ipProtection.inclusion.match_patterns";
+function makeConnectServer() {
+  return new Server({
+    hostname: "test.example.com",
+    port: 443,
+    protocols: [
+      {
+        name: "connect",
+        host: "test.example.com",
+        port: 443,
+        scheme: "https",
+      },
+    ],
+  });
+}
 
+add_task(async function test_fail_cancels_pending_channels() {
+  const filter = new IPPChannelFilter();
+  filter.initialize(new ProxyPass(createProxyPassToken()), makeConnectServer());
+  filter.suspend();
+
+  const channel = makeDocumentChannel("https://example.com/");
+  applyFilter(filter, channel);
+  Assert.ok(filter.hasPendingChannels, "The channel should be queued");
+
+  filter.fail();
+
+  Assert.ok(!filter.hasPendingChannels, "The queue should be emptied");
+  Assert.equal(
+    channel.cancelStatus,
+    Cr.NS_ERROR_PROXY_CONNECTION_REFUSED,
+    "The queued channel should be cancelled with a proxy error"
+  );
+});
+
+add_task(async function test_failed_filter_cancels_proxied_channels() {
+  const INCLUSION_PREF = "browser.ipProtection.inclusion.match_patterns";
   Services.prefs.setStringPref(
     INCLUSION_PREF,
     JSON.stringify(["*://example.com/*"])
   );
 
-  const filter = IPPChannelFilter.create();
+  const filter = new IPPChannelFilter();
+  filter.mode = IPPMode.MODE_INCLUSION;
+  filter.fail();
 
-  const makeChannel = uri =>
-    NetUtil.newChannel({ uri, loadUsingSystemPrincipal: true });
-
-  Assert.ok(
-    filter.shouldInclude(makeChannel("http://example.com/some/path")),
-    "URL matching the inclusion pattern should be included"
+  const included = makeDocumentChannel("https://example.com/");
+  Assert.strictEqual(
+    applyFilter(filter, included),
+    null,
+    "A proxied channel should not get a connection"
+  );
+  Assert.equal(
+    included.cancelStatus,
+    Cr.NS_ERROR_PROXY_CONNECTION_REFUSED,
+    "A proxied channel should be cancelled with a proxy error"
   );
 
-  Assert.ok(
-    filter.shouldInclude(makeChannel("http://example.com/other/path")),
-    "Different path on the same host should also match (ignorePath: true)"
+  const other = makeDocumentChannel("https://other.example.org/");
+  Assert.equal(
+    applyFilter(filter, other),
+    "default",
+    "A channel that is not proxied should keep its default"
   );
-
-  Assert.ok(
-    !filter.shouldInclude(makeChannel("http://other.com/")),
-    "URL not matching the pattern should not be included"
+  Assert.strictEqual(
+    other.cancelStatus,
+    null,
+    "A channel that is not proxied should not be cancelled"
   );
 
   Services.prefs.clearUserPref(INCLUSION_PREF);
+});
 
-  const emptyFilter = IPPChannelFilter.create();
-  Assert.ok(
-    !emptyFilter.shouldInclude(makeChannel("http://example.com/")),
-    "Empty inclusion list should not include any URL"
+add_task(async function test_initialize_clears_failure() {
+  const filter = new IPPChannelFilter();
+  filter.fail();
+  filter.initialize(new ProxyPass(createProxyPassToken()), makeConnectServer());
+
+  const channel = makeDocumentChannel("https://example.com/");
+  Assert.equal(
+    applyFilter(filter, channel),
+    filter.proxyInfo,
+    "The channel should be proxied again"
+  );
+  Assert.strictEqual(channel.cancelStatus, null, "Nothing should be cancelled");
+});
+
+add_task(async function test_resume_restores_same_connection() {
+  const server = new Server({
+    hostname: "test.example.com",
+    port: 443,
+    protocols: [
+      { name: "connect", host: "test.example.com", port: 443, scheme: "https" },
+    ],
+  });
+
+  const filter = new IPPChannelFilter();
+  filter.initialize(new ProxyPass(createProxyPassToken()), server);
+
+  const isolationKeyBefore = filter.isolationKey;
+
+  filter.suspend();
+  Assert.equal(filter.proxyInfo, null, "suspend() clears proxyInfo");
+
+  filter.resume();
+
+  Assert.notEqual(filter.proxyInfo, null, "resume() restores proxyInfo");
+  Assert.equal(
+    filter.isolationKey,
+    isolationKeyBefore,
+    "resume() rebuilds the connection with the same isolation key"
   );
 });
 
-add_task(async function test_shouldExclude_system_principal() {
+add_task(async function test_canResume_reflects_pass_state() {
+  const server = new Server({
+    hostname: "test.example.com",
+    port: 443,
+    protocols: [
+      { name: "connect", host: "test.example.com", port: 443, scheme: "https" },
+    ],
+  });
+
+  const validFilter = new IPPChannelFilter();
+  validFilter.initialize(new ProxyPass(createProxyPassToken()), server);
+  Assert.ok(validFilter.canResume, "A fresh valid pass can be resumed");
+
+  const expiredFilter = new IPPChannelFilter();
+  expiredFilter.initialize(
+    new ProxyPass(createExpiredProxyPassToken()),
+    server
+  );
+  Assert.ok(!expiredFilter.canResume, "An expired pass cannot be resumed");
+
+  const now = Temporal.Now.instant();
+  const soonToExpire = new ProxyPass(
+    createProxyPassToken(now, now.add({ seconds: 30 }))
+  );
+  const rotatingFilter = new IPPChannelFilter();
+  rotatingFilter.initialize(soonToExpire, server);
+  Assert.ok(
+    !rotatingFilter.canResume,
+    "A pass within its rotation window cannot be resumed"
+  );
+});
+
+add_task(async function test_shouldProxy_system_principal() {
   const filter = IPPChannelFilter.create();
   filter.proxyInfo = {};
 
   // A channel loaded with the system principal (like downloads) to a remote
-  // URL should NOT be excluded - the URI principal should be used instead.
+  // URL should be proxied - the URI principal should be used instead.
   const systemChannel = NetUtil.newChannel({
     uri: "http://example.com/download.bin",
     loadUsingSystemPrincipal: true,
   });
   Assert.ok(
-    !filter.shouldExclude(systemChannel),
-    "System-principal channel to remote URL should not be excluded"
+    filter.shouldProxy(systemChannel),
+    "System-principal channel to remote URL should be proxied"
   );
 
-  // A channel with system principal to a local URL should still be excluded.
+  // A channel with system principal to a local URL should not be proxied.
   const localChannel = NetUtil.newChannel({
     uri: "http://localhost/download.bin",
     loadUsingSystemPrincipal: true,
   });
   Assert.ok(
-    filter.shouldExclude(localChannel),
-    "System-principal channel to localhost should be excluded"
+    !filter.shouldProxy(localChannel),
+    "System-principal channel to localhost should not be proxied"
   );
 
   // A channel with a content loadingPrincipal should use that principal.
@@ -824,15 +936,13 @@ add_task(async function test_shouldExclude_system_principal() {
     contentPolicyType: Ci.nsIContentPolicy.TYPE_OTHER,
   });
   Assert.ok(
-    !filter.shouldExclude(contentChannel),
-    "Content-principal channel to remote URL should not be excluded"
+    filter.shouldProxy(contentChannel),
+    "Content-principal channel to remote URL should be proxied"
   );
 });
 
-add_task(async function test_shouldExclude_ipp_exception() {
-  const { IPPExceptionsManager } = ChromeUtils.importESModule(
-    "moz-src:///toolkit/components/ipprotection/IPPExceptionsManager.sys.mjs"
-  );
+add_task(async function test_shouldProxy_ipp_exception() {
+  IPPSiteRuleManager.init();
 
   const filter = IPPChannelFilter.create();
   filter.proxyInfo = {};
@@ -848,9 +958,9 @@ add_task(async function test_shouldExclude_ipp_exception() {
       {}
     );
 
-  IPPExceptionsManager.addExclusion(excludedPrincipal);
+  IPPPermissionRules.setRule(excludedPrincipal, IPPPrincipalRules.EXCLUDED);
 
-  // Channel with an excluded loadingPrincipal should be excluded.
+  // Channel with an excluded loadingPrincipal should not be proxied.
   const excludedChannel = NetUtil.newChannel({
     uri: "http://cdn.example.com/file.bin",
     loadingPrincipal: excludedPrincipal,
@@ -858,11 +968,11 @@ add_task(async function test_shouldExclude_ipp_exception() {
     contentPolicyType: Ci.nsIContentPolicy.TYPE_OTHER,
   });
   Assert.ok(
-    filter.shouldExclude(excludedChannel),
-    "Channel with excluded principal should be excluded"
+    !filter.shouldProxy(excludedChannel),
+    "Channel with excluded principal should not be proxied"
   );
 
-  // Channel with a non-excluded loadingPrincipal should not be excluded.
+  // Channel with a non-excluded loadingPrincipal should be proxied.
   const allowedChannel = NetUtil.newChannel({
     uri: "http://cdn.example.com/file.bin",
     loadingPrincipal: allowedPrincipal,
@@ -870,19 +980,19 @@ add_task(async function test_shouldExclude_ipp_exception() {
     contentPolicyType: Ci.nsIContentPolicy.TYPE_OTHER,
   });
   Assert.ok(
-    !filter.shouldExclude(allowedChannel),
-    "Channel with non-excluded principal should not be excluded"
+    filter.shouldProxy(allowedChannel),
+    "Channel with non-excluded principal should be proxied"
   );
 
-  // System-principal channel to an excluded origin should also be excluded
+  // System-principal channel to an excluded origin should also not be proxied
   // (URI principal is used as fallback).
   const systemExcludedChannel = NetUtil.newChannel({
     uri: "http://excluded.example.com/download.bin",
     loadUsingSystemPrincipal: true,
   });
   Assert.ok(
-    filter.shouldExclude(systemExcludedChannel),
-    "System-principal channel to excluded origin should be excluded"
+    !filter.shouldProxy(systemExcludedChannel),
+    "System-principal channel to excluded origin should not be proxied"
   );
 
   const downloadChannel = NetUtil.newChannel({
@@ -890,13 +1000,24 @@ add_task(async function test_shouldExclude_ipp_exception() {
     loadUsingSystemPrincipal: true,
     triggeringPrincipal: excludedPrincipal,
   });
+  downloadChannel.loadInfo.isUserTriggeredSave = true;
   Assert.ok(
-    filter.shouldExclude(downloadChannel),
-    "System-principal channel with excluded triggeringPrincipal should be excluded"
+    !filter.shouldProxy(downloadChannel),
+    "Download with excluded triggeringPrincipal should not be proxied"
   );
 
-  // After removing the exclusion, the channel should no longer be excluded.
-  IPPExceptionsManager.removeExclusion(excludedPrincipal);
+  const nonDownloadChannel = NetUtil.newChannel({
+    uri: "http://cdn.example.com/file.bin",
+    loadUsingSystemPrincipal: true,
+    triggeringPrincipal: excludedPrincipal,
+  });
+  Assert.ok(
+    filter.shouldProxy(nonDownloadChannel),
+    "Non-download channel with excluded triggeringPrincipal should be proxied"
+  );
+
+  // After removing the exclusion, the channel should be proxied again.
+  IPPPermissionRules.setRule(excludedPrincipal, IPPPrincipalRules.DEFAULT);
 
   const afterRemovalChannel = NetUtil.newChannel({
     uri: "http://cdn.example.com/file.bin",
@@ -905,25 +1026,30 @@ add_task(async function test_shouldExclude_ipp_exception() {
     contentPolicyType: Ci.nsIContentPolicy.TYPE_OTHER,
   });
   Assert.ok(
-    !filter.shouldExclude(afterRemovalChannel),
-    "Channel should not be excluded after removing the exclusion"
+    filter.shouldProxy(afterRemovalChannel),
+    "Channel should be proxied after removing the exclusion"
   );
-
+  IPPSiteRuleManager.uninit();
   Services.perms.removeByType("ipp-vpn");
 });
 
 add_task(async function test_shouldProxy() {
   const INCLUSION_PREF = "browser.ipProtection.inclusion.match_patterns";
-  const MODE_PREF = "browser.ipProtection.mode";
+  const GUARDIAN_PREF = "browser.ipProtection.guardian.endpoint";
+
+  // Excluded origins are derived from the excluded-URL prefs; point one at
+  // excluded.com before init() so the excluded-origins set picks it up.
+  Services.prefs.setStringPref(GUARDIAN_PREF, "http://excluded.com/");
 
   const makeChannel = uri =>
     NetUtil.newChannel({ uri, loadUsingSystemPrincipal: true });
 
   // For cases 1-4 we want to test mode/inclusion/exclusion logic, not the
   // pre-init bypass, so give every filter a truthy proxyInfo.
-  const makeFilter = (excludedPages = []) => {
-    const f = IPPChannelFilter.create(excludedPages);
+  const makeFilter = (mode = IPPMode.MODE_FULL) => {
+    const f = IPPChannelFilter.create();
     f.proxyInfo = {};
+    f.mode = mode;
     return f;
   };
 
@@ -935,41 +1061,109 @@ add_task(async function test_shouldProxy() {
 
   // 2. MODE_FULL: excluded origin is not proxied
   Assert.ok(
-    !makeFilter(["http://excluded.com"]).shouldProxy(
-      makeChannel("http://excluded.com/path")
-    ),
+    !makeFilter().shouldProxy(makeChannel("http://excluded.com/path")),
     "MODE_FULL: excluded origin should not be proxied"
   );
 
-  // 3. Inclusion rule overrides exclusion
+  // 3. An excluded-origin pref overrides an inclusion rule. These origins cover
+  //    infrastructure the VPN depends on (guardian endpoint, captive
+  //    detection); proxying them can deadlock the VPN, so they must win even
+  //    against an all-URLs inclusion pattern.
   Services.prefs.setStringPref(
     INCLUSION_PREF,
     JSON.stringify(["*://excluded.com/*"])
   );
   Assert.ok(
-    makeFilter(["http://excluded.com"]).shouldProxy(
-      makeChannel("http://excluded.com/")
-    ),
-    "Inclusion rule should override exclusion rule"
+    !makeFilter().shouldProxy(makeChannel("http://excluded.com/")),
+    "Excluded-origin pref should override an inclusion rule"
   );
   Services.prefs.clearUserPref(INCLUSION_PREF);
 
   // 4. MODE_INCLUSION: non-included URL is not proxied
-  Services.prefs.setIntPref(MODE_PREF, IPPMode.MODE_INCLUSION);
   Assert.ok(
-    !makeFilter().shouldProxy(makeChannel("http://example.com/")),
+    !makeFilter(IPPMode.MODE_INCLUSION).shouldProxy(
+      makeChannel("http://example.com/")
+    ),
     "MODE_INCLUSION: non-included URL should not be proxied"
   );
-  Services.prefs.clearUserPref(MODE_PREF);
 
   // 5. Uninitialized filter + system-principal channel → not proxied
   Assert.ok(
     !IPPChannelFilter.create().shouldProxy(makeChannel("http://example.com/")),
     "System-principal channel should not be proxied before the proxy is initialized"
   );
+
+  Services.prefs.clearUserPref(GUARDIAN_PREF);
 });
 
-add_task(async function test_shouldExclude_trr_service_channel() {
+/**
+ * Tests that the rule_applied counters count top-level loads decided by an
+ * inclusion or by one of the user's exclusions, but not subresources or the
+ * built-in exclusions.
+ */
+add_task(async function test_shouldProxy_records_rule_applied() {
+  do_get_profile();
+  Services.fog.initializeFOG();
+  Services.fog.testResetFOG();
+  IPPSiteRuleManager.init();
+
+  const filter = IPPChannelFilter.create();
+  filter.proxyInfo = {};
+
+  const included = Services.scriptSecurityManager.createContentPrincipal(
+    Services.io.newURI("https://included.example.com"),
+    {}
+  );
+  const excluded = Services.scriptSecurityManager.createContentPrincipal(
+    Services.io.newURI("https://excluded.example.com"),
+    {}
+  );
+  IPPPermissionRules.setRule(included, IPPPrincipalRules.INCLUDED);
+  IPPPermissionRules.setRule(excluded, IPPPrincipalRules.EXCLUDED);
+
+  const makeTopLevelChannel = uri =>
+    NetUtil.newChannel({
+      uri,
+      loadUsingSystemPrincipal: true,
+      contentPolicyType: Ci.nsIContentPolicy.TYPE_DOCUMENT,
+    });
+  const makeSubresourceChannel = loadingPrincipal =>
+    NetUtil.newChannel({
+      uri: "https://cdn.example.com/file.bin",
+      loadingPrincipal,
+      securityFlags: Ci.nsILoadInfo.SEC_ALLOW_CROSS_ORIGIN_SEC_CONTEXT_IS_NULL,
+      contentPolicyType: Ci.nsIContentPolicy.TYPE_OTHER,
+    });
+
+  Assert.ok(
+    filter.shouldProxy(makeTopLevelChannel("https://included.example.com/")),
+    "An included top-level load is proxied"
+  );
+  Assert.ok(
+    !filter.shouldProxy(makeTopLevelChannel("https://excluded.example.com/")),
+    "An excluded top-level load is not proxied"
+  );
+  filter.shouldProxy(makeSubresourceChannel(included));
+  filter.shouldProxy(makeSubresourceChannel(excluded));
+  filter.shouldProxy(makeTopLevelChannel("http://localhost/"));
+  filter.shouldProxy(makeTopLevelChannel("https://other.example.com/"));
+
+  Assert.equal(
+    Glean.ipprotectionInclusions.ruleApplied.testGetValue(),
+    1,
+    "Only the top-level inclusion is counted"
+  );
+  Assert.equal(
+    Glean.ipprotectionExclusions.ruleApplied.testGetValue(),
+    1,
+    "Only the top-level user exclusion is counted"
+  );
+
+  IPPSiteRuleManager.uninit();
+  Services.perms.removeByType("ipp-vpn");
+});
+
+add_task(async function test_shouldProxy_trr_service_channel() {
   const filter = IPPChannelFilter.create();
   filter.proxyInfo = {};
 
@@ -978,15 +1172,15 @@ add_task(async function test_shouldExclude_trr_service_channel() {
 
   const plain = makeChannel("https://doh.example.com/dns-query");
   Assert.ok(
-    !filter.shouldExclude(plain),
-    "A regular HTTPS channel should not be excluded by the TRR rule"
+    filter.shouldProxy(plain),
+    "A regular HTTPS channel should be proxied"
   );
 
   const trrChannel = makeChannel("https://doh.example.com/dns-query");
   trrChannel.QueryInterface(Ci.nsIHttpChannelInternal).isTRRServiceChannel =
     true;
   Assert.ok(
-    filter.shouldExclude(trrChannel),
-    "A channel marked as TRR service channel should be excluded"
+    !filter.shouldProxy(trrChannel),
+    "A channel marked as TRR service channel should not be proxied"
   );
 });

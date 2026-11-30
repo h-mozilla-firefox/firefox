@@ -38,21 +38,23 @@ class ContentCompositorBridgeParent final : public CompositorBridgeParentBase {
   }
   mozilla::ipc::IPCResult RecvWillClose() override { return IPC_OK(); }
   mozilla::ipc::IPCResult RecvPause() override { return IPC_OK(); }
-  mozilla::ipc::IPCResult RecvRequestFxrOutput() override {
-    return IPC_FAIL_NO_REASON(this);
-  }
   mozilla::ipc::IPCResult RecvResume() override { return IPC_OK(); }
   mozilla::ipc::IPCResult RecvResumeAsync() override { return IPC_OK(); }
   mozilla::ipc::IPCResult RecvNotifyChildCreated(
-      const LayersId& child, CompositorOptions* aOptions) override;
-  mozilla::ipc::IPCResult RecvMapAndNotifyChildCreated(
-      const LayersId& child, const base::ProcessId& pid,
-      CompositorOptions* aOptions) override;
-  mozilla::ipc::IPCResult RecvNotifyChildRecreated(
-      const LayersId& child, CompositorOptions* aOptions) override {
+      const LayersId& child, const LayersId& embedderId,
+      CompositorOptions* aOptions) override {
     return IPC_FAIL_NO_REASON(this);
   }
-  mozilla::ipc::IPCResult RecvAdoptChild(const LayersId& child) override {
+  mozilla::ipc::IPCResult RecvMapAndNotifyChildCreated(
+      const LayersId& child, const LayersId& embedderId,
+      const base::ProcessId& pid, CompositorOptions* aOptions) override;
+  mozilla::ipc::IPCResult RecvNotifyChildRecreated(
+      const LayersId& child, const LayersId& embedderId,
+      CompositorOptions* aOptions) override {
+    return IPC_FAIL_NO_REASON(this);
+  }
+  mozilla::ipc::IPCResult RecvAdoptChild(const LayersId& child,
+                                         const LayersId& embedderId) override {
     return IPC_FAIL_NO_REASON(this);
   }
   mozilla::ipc::IPCResult RecvFlushRendering(
@@ -70,7 +72,7 @@ class ContentCompositorBridgeParent final : public CompositorBridgeParentBase {
     return IPC_OK();
   }
   mozilla::ipc::IPCResult RecvStartFrameTimeRecording(
-      const int32_t& aBufferSize, uint32_t* aOutStartIndex) override {
+      const uint32_t& aBufferSize, uint32_t* aOutStartIndex) override {
     return IPC_OK();
   }
   mozilla::ipc::IPCResult RecvStopFrameTimeRecording(
@@ -125,10 +127,11 @@ class ContentCompositorBridgeParent final : public CompositorBridgeParentBase {
       PWebRenderBridgeParent::EndWheelTransactionResolver&& aResolve) override;
 
   // Use DidCompositeLocked if you already hold a lock on
-  // sIndirectLayerTreesLock; Otherwise use DidComposite, which would request
-  // the lock automatically.
+  // sIndirectLayerTreesLock (pass the proof token); otherwise use DidComposite,
+  // which would request the lock automatically.
   void DidCompositeLocked(LayersId aId, const VsyncId& aVsyncId,
-                          TimeStamp& aCompositeStart, TimeStamp& aCompositeEnd);
+                          TimeStamp& aCompositeStart, TimeStamp& aCompositeEnd,
+                          const StaticMonitorAutoLock& aProofOfLock);
 
   already_AddRefed<PTextureParent> AllocPTextureParent(
       const SurfaceDescriptor& aSharedData, ReadLockDescriptor& aReadLock,

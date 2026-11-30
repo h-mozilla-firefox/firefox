@@ -31,9 +31,9 @@
 #include "api/crypto/frame_encryptor_interface.h"
 #include "api/frame_transformer_interface.h"
 #include "api/function_view.h"
+#include "api/rtp_header_extension_id.h"
 #include "api/rtp_headers.h"
 #include "api/scoped_refptr.h"
-#include "api/transport/rtp/rtp_source.h"
 #include "api/units/data_rate.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
@@ -55,11 +55,6 @@ class MockChannelReceive : public voe::ChannelReceiveInterface {
   MOCK_METHOD(void, SetNACKStatus, (bool enable, int max_packets), (override));
   MOCK_METHOD(void, SetRtcpMode, (RtcpMode mode), (override));
   MOCK_METHOD(void, SetNonSenderRttMeasurement, (bool enabled), (override));
-  MOCK_METHOD(void,
-              RegisterReceiverCongestionControlObjects,
-              (PacketRouter*),
-              (override));
-  MOCK_METHOD(void, ResetReceiverCongestionControlObjects, (), (override));
   MOCK_METHOD(ChannelReceiveStatistics,
               GetRTCPStatistics,
               (),
@@ -88,7 +83,6 @@ class MockChannelReceive : public voe::ChannelReceiveInterface {
               (int sample_rate_hz, AudioFrame*),
               (override));
   MOCK_METHOD(int, PreferredSampleRate, (), (const, override));
-  MOCK_METHOD(std::vector<RtpSource>, GetSources, (), (const, override));
   MOCK_METHOD(std::optional<Syncable::PlayoutInfo>,
               GetPlayoutRtpTimestamp,
               (),
@@ -130,6 +124,7 @@ class MockChannelReceive : public voe::ChannelReceiveInterface {
       (override));
   MOCK_METHOD(void, SetMaximumBufferPackets, (size_t max_packets), (override));
   MOCK_METHOD(void, SetFastAccelerate, (bool enable), (override));
+  MOCK_METHOD(uint32_t, remote_ssrc, (), (const, override));
 };
 
 class MockChannelSend : public voe::ChannelSendInterface {
@@ -152,7 +147,7 @@ class MockChannelSend : public voe::ChannelSendInterface {
   MOCK_METHOD(void, SetRTCP_CNAME, (absl::string_view c_name), (override));
   MOCK_METHOD(void,
               SetSendAudioLevelIndicationStatus,
-              (bool enable, int id),
+              (RtpHeaderExtensionId id),
               (override));
   MOCK_METHOD(void,
               RegisterSenderCongestionControlObjects,

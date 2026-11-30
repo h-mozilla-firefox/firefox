@@ -20,7 +20,6 @@
 
 #include "api/candidate.h"
 #include "api/environment/environment.h"
-#include "api/environment/environment_factory.h"
 #include "api/make_ref_counted.h"
 #include "api/scoped_refptr.h"
 #include "api/test/mock_datagram_connection_observer.h"
@@ -35,9 +34,11 @@
 #include "pc/datagram_connection_internal.h"
 #include "pc/test/fake_rtc_certificate_generator.h"
 #include "rtc_base/copy_on_write_buffer.h"
+#include "rtc_base/network/sent_packet.h"
 #include "rtc_base/rtc_certificate.h"
 #include "rtc_base/socket_address.h"
 #include "rtc_base/ssl_fingerprint.h"
+#include "test/create_test_environment.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 #include "test/run_loop.h"
@@ -49,7 +50,6 @@ namespace {
 using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
-using ::testing::Invoke;
 using ::testing::NiceMock;
 using ::testing::Return;
 
@@ -63,7 +63,7 @@ bool IsRtpOrRtcpPacket(uint8_t first_byte) {
 
 class DatagramConnectionTest : public ::testing::Test {
  public:
-  DatagramConnectionTest() : env_(CreateEnvironment()) {}
+  DatagramConnectionTest() : env_(CreateTestEnvironment()) {}
 
   ~DatagramConnectionTest() override {
     conn1_->Terminate([] {});
@@ -84,10 +84,10 @@ class DatagramConnectionTest : public ::testing::Test {
     std::string transport_name2 = "FakeTransport2";
 
     auto ice1 = std::make_unique<FakeIceTransportInternal>(
-        transport_name1, ICE_CANDIDATE_COMPONENT_RTP);
+        env_, transport_name1, ICE_CANDIDATE_COMPONENT_RTP);
     ice1->SetAsync(true);
     auto ice2 = std::make_unique<FakeIceTransportInternal>(
-        transport_name2, ICE_CANDIDATE_COMPONENT_RTP);
+        env_, transport_name2, ICE_CANDIDATE_COMPONENT_RTP);
     ice2->SetAsync(true);
     ice1_ = ice1.get();
     ice2_ = ice2.get();
@@ -540,6 +540,87 @@ TEST_F(DatagramConnectionTest, SingleBytePacketsAreSent) {
   // DTLS overhead.
   EXPECT_GT(ice1_->last_sent_packet().size(), data.size());
   loop_.Run();
+  EXPECT_TRUE(callback_called);
+}
+
+TEST_F(DatagramConnectionTest, DtlsWithFeedbackPacketsAreReceived) {
+  CreateConnections(WireProtocol::kDtlsWithFeedback);
+  Connect();
+
+  ASSERT_TRUE(
+      WaitUntil([&]() { return conn1_->Writable() && conn2_->Writable(); }));
+
+  std::vector<uint8_t> data = {1, 2, 3, 4, 5};
+  struct Callbacks {
+    bool packet_received = false;
+    bool send_outcome = false;
+  } callbacks;
+
+  auto check_done = [&] {
+    if (callbacks.packet_received && callbacks.send_outcome)
+      loop_.Quit();
+  };
+
+  // The app payload must be delivered intact, i.e. with the transport header
+  // stripped off by the DtlsPacketProcessor.
+  EXPECT_CALL(*observer2_ptr_, OnPacketReceived(_, _))
+      .WillOnce(
+          [&](std::span<const uint8_t> received_data,
+              const DatagramConnection::Observer::PacketMetadata& metadata) {
+            ASSERT_EQ(received_data.size(), data.size());
+            EXPECT_EQ(memcmp(received_data.data(), data.data(), data.size()),
+                      0);
+            callbacks.packet_received = true;
+            check_done();
+          });
+
+  EXPECT_CALL(*observer1_ptr_, OnSendOutcome(_))
+      .WillOnce([&](const SendOutcome& outcome) {
+        EXPECT_EQ(outcome.id, 1u);
+        EXPECT_EQ(outcome.status, SendOutcome::Status::kSuccess);
+        callbacks.send_outcome = true;
+        check_done();
+      });
+
+  std::vector<PacketSendParameters> packets = {
+      PacketSendParameters{.id = 1, .payload = data}};
+  conn1_->SendPackets(packets);
+  // The framed packet carries a transport header, so more than the payload is
+  // put on the wire (plus DTLS overhead).
+  EXPECT_GT(ice1_->last_sent_packet().size(), data.size());
+  loop_.Run();
+  EXPECT_TRUE(callbacks.packet_received);
+  EXPECT_TRUE(callbacks.send_outcome);
+}
+
+TEST_F(DatagramConnectionTest, InternalSentPacketsAreIgnored) {
+  CreateConnections();
+  EXPECT_CALL(*observer1_ptr_, OnSendOutcome(_)).Times(0);
+
+  SentPacketInfo internal_packet;
+  internal_packet.packet_id = -1;
+
+  conn1_->OnSentPacket(internal_packet);
+}
+
+TEST_F(DatagramConnectionTest, UserSentPacketsTriggerOnSendOutcome) {
+  CreateConnections();
+  bool callback_called = false;
+  EXPECT_CALL(*observer1_ptr_, OnSendOutcome(_))
+      .WillOnce([&](const SendOutcome& outcome) {
+        EXPECT_EQ(outcome.id, 123u);
+        EXPECT_EQ(outcome.status, SendOutcome::Status::kSuccess);
+        EXPECT_EQ(outcome.send_time, Timestamp::Millis(456));
+        EXPECT_EQ(outcome.bytes_sent, 100u);
+        callback_called = true;
+      });
+
+  SentPacketInfo user_packet;
+  user_packet.packet_id = 123;
+  user_packet.send_time_ms = 456;
+  user_packet.info.packet_size_bytes = 100;
+
+  conn1_->OnSentPacket(user_packet);
   EXPECT_TRUE(callback_called);
 }
 

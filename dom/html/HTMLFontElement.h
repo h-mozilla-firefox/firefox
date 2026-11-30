@@ -10,7 +10,7 @@ namespace mozilla::dom {
 
 class HTMLFontElement final : public nsGenericHTMLElement {
  public:
-  explicit HTMLFontElement(already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+  explicit HTMLFontElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
       : nsGenericHTMLElement(std::move(aNodeInfo)) {}
 
   void GetColor(DOMString& aColor) { GetHTMLAttr(nsGkAtoms::color, aColor); }
@@ -30,7 +30,7 @@ class HTMLFontElement final : public nsGenericHTMLElement {
                       const nsAString& aValue,
                       nsIPrincipal* aMaybeScriptedPrincipal,
                       nsAttrValue& aResult) override;
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* aAttribute) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const override;
   nsMapRuleToAttributesFunc GetAttributeMappingFunction() const override;
   nsresult Clone(dom::NodeInfo*, nsINode** aResult) const override;
 

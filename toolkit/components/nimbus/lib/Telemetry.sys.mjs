@@ -2,9 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-const lazy = {};
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
+  FirstStartup: "resource://gre/modules/FirstStartup.sys.mjs",
   TelemetryEnvironment: "resource://gre/modules/TelemetryEnvironment.sys.mjs",
 });
 
@@ -54,6 +55,7 @@ const RemoteSettingsSyncErrorReason = Object.freeze({
   LAST_MODIFIED_EXCEPTION: "last-modified-exception",
   NOT_YET_SYNCED: "not-yet-synced",
   NULL_LAST_MODIFIED: "null-last-modified",
+  MISSING_SIGNATURE: "missing-signature",
 });
 
 /**
@@ -105,6 +107,33 @@ const UnenrollReason = Object.freeze({
 const EXPERIMENT_TYPE_ROLLOUT = "rollout";
 const EXPERIMENT_TYPE_NIMBUS = "nimbus";
 
+/**
+ * @typedef {object} EnrollmentStatus
+ * An enrollment status event without the slug.
+ *
+ * @property {keyof typeof EnrollmentStatus} status
+ * The kind of enrollment status event.
+ *
+ * @property {keyof typeof EnrollmentStatusReason | undefined} reason
+ * The reason this enrollment status occurred, if applicable.
+ *
+ * @property {string | undefined} branch
+ * The branch that was enrolled, if applicable.
+ *
+ * @property {string | undefined} error
+ * What error triggered this enrollment status, if applicable.
+ *
+ * This corresponds to the `error_string` field on the enrollment status metric.
+ *
+ * @property {string[] | undefined} conflictSlugs
+ *
+ * This corresponds to the `conflict_slug` field on the enrollment status
+ * metric.
+ *
+ * @property {string | undefined} migration
+ * A migration that caused the enrollment status event to occur.
+ */
+
 export const NimbusTelemetry = {
   EnrollmentFailureReason,
   EnrollmentSource,
@@ -115,6 +144,15 @@ export const NimbusTelemetry = {
   UnenrollmentFailureReason,
   ValidationFailureReason,
 
+  /**
+   * Record an enrollment event.
+   *
+   * @property {object} enrollment
+   * The enrollment that enrolled.
+   *
+   * @returns {EnrollmentStatus}
+   * An enrollment status event to also be submitted.
+   */
   recordEnrollment(enrollment) {
     this.setExperimentActive(enrollment);
 
@@ -133,8 +171,7 @@ export const NimbusTelemetry = {
       experiment_type: experimentType,
     });
 
-    this.recordEnrollmentStatus({
-      slug: enrollment.slug,
+    return {
       branch: enrollment.branch.slug,
       status: EnrollmentStatus.ENROLLED,
       reason:
@@ -142,7 +179,7 @@ export const NimbusTelemetry = {
         enrollment.source === EnrollmentSource.FORCE_ENROLLMENT
           ? EnrollmentStatusReason.OPT_IN
           : EnrollmentStatusReason.QUALIFIED,
-    });
+    };
   },
 
   recordEnrollmentFailure(slug, reason) {
@@ -153,26 +190,6 @@ export const NimbusTelemetry = {
     Glean.nimbusEvents.enrollFailed.record({
       experiment: slug,
       reason,
-    });
-  },
-
-  recordEnrollmentStatus({
-    slug,
-    status,
-    reason,
-    branch,
-    error_string,
-    conflict_slug,
-    migration,
-  }) {
-    Glean.nimbusEvents.enrollmentStatus.record({
-      slug,
-      status,
-      reason,
-      branch,
-      error_string,
-      conflict_slug,
-      migration,
     });
   },
 
@@ -189,14 +206,24 @@ export const NimbusTelemetry = {
     });
   },
 
-  recordMigration(migration, error) {
+  /**
+   * Record the result of a migration.
+   *
+   * @param {string} migration The name of the migration.
+   * @param {number} duration The duration of the migration.
+   * @param {string | undefined} The reason the migration failed, if any.
+   */
+  recordMigration(migration, duration, errorReason) {
     Glean.nimbusEvents.migration.record(
       Object.assign(
         {
           migration_id: migration,
-          success: typeof error === "undefined",
+          success: typeof errorReason === "undefined",
+          duration,
+          is_first_startup:
+            lazy.FirstStartup.state === lazy.FirstStartup.IN_PROGRESS,
         },
-        typeof error !== "undefined" ? { error_reason: error } : {}
+        typeof errorReason !== "undefined" ? { error_reason: errorReason } : {}
       )
     );
   },
@@ -228,6 +255,18 @@ export const NimbusTelemetry = {
     Glean.nimbusEvents.remoteSettingsSyncError.record(event);
   },
 
+  /**
+   * Record an unenrollment event.
+   *
+   * @property {object} enrollment
+   * The enrollment that unenrolled.
+   *
+   * @property {object} cause
+   * The cause for unenrollment.
+   *
+   * @returns {EnrollmentStatus}
+   * An enrollment status event to also be submitted.
+   */
   recordUnenrollment(enrollment, cause) {
     lazy.TelemetryEnvironment.setExperimentInactive(enrollment.slug);
     Services.fog.setExperimentInactive(enrollment.slug);
@@ -279,8 +318,8 @@ export const NimbusTelemetry = {
     Glean.normandy.unenrollNimbusExperiment.record(legacyEvent);
     Glean.nimbusEvents.unenrollment.record(gleanEvent);
 
+    /** @type {EnrollmentStatus} */
     const enrollmentStatus = {
-      slug: enrollment.slug,
       branch: enrollment.branch.slug,
     };
 
@@ -320,7 +359,7 @@ export const NimbusTelemetry = {
       case UnenrollReason.PREF_FLIPS_CONFLICT:
         enrollmentStatus.status = EnrollmentStatus.DISQUALIFIED;
         enrollmentStatus.reason = EnrollmentStatusReason.PREF_FLIPS_CONFLICT;
-        enrollmentStatus.conflict_slug = cause.conflictingSlug;
+        enrollmentStatus.conflictSlugs = [cause.conflictingSlug];
         break;
 
       case UnenrollReason.UNENROLLED_IN_ANOTHER_PROFILE:
@@ -338,10 +377,10 @@ export const NimbusTelemetry = {
       default:
         enrollmentStatus.status = EnrollmentStatus.DISQUALIFIED;
         enrollmentStatus.reason = EnrollmentStatusReason.ERROR;
-        enrollmentStatus.error_string = cause.reason;
+        enrollmentStatus.error = cause.reason;
     }
 
-    this.recordEnrollmentStatus(enrollmentStatus);
+    return enrollmentStatus;
   },
 
   recordUnenrollmentFailure(slug, reason) {

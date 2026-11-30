@@ -9,6 +9,8 @@
  */
 #include "p2p/base/turn_port.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -23,8 +25,10 @@
 #include "absl/strings/string_view.h"
 #include "api/candidate.h"
 #include "api/environment/environment.h"
+#include "api/local_network_access_permission.h"
 #include "api/packet_socket_factory.h"
 #include "api/test/mock_async_dns_resolver.h"
+#include "api/test/mock_local_network_access_permission.h"
 #include "api/test/rtc_error_matchers.h"
 #include "api/transport/ecn_marking.h"
 #include "api/transport/stun.h"
@@ -73,13 +77,12 @@ namespace webrtc {
 
 namespace {
 using ::testing::_;
-using ::testing::DoAll;
 using ::testing::Eq;
 using ::testing::IsTrue;
 using ::testing::Ne;
+using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::ReturnPointee;
-using ::testing::SetArgPointee;
 
 const SocketAddress kLocalAddr1("11.11.11.11", 0);
 const SocketAddress kLocalAddr2("22.22.22.22", 0);
@@ -290,6 +293,8 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     args.server_address = &server_address;
     args.config = &config;
     args.turn_customizer = turn_customizer_.get();
+    args.ice_tiebreaker = kTiebreakerDefault;
+    args.lna_permission_factory = lna_permission_factory_.get();
 
     turn_port_ = TurnPort::Create(args, 0, 0);
     if (!turn_port_) {
@@ -297,7 +302,6 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     }
     // This TURN port will be the controlling.
     turn_port_->SetIceRole(ICEROLE_CONTROLLING);
-    turn_port_->SetIceTiebreaker(kTiebreakerDefault);
     turn_port_->SetOption(Socket::OPT_RECV_ECN, 1);
     ConnectSignals();
 
@@ -337,10 +341,10 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     args.server_address = &server_address;
     args.config = &config;
     args.turn_customizer = turn_customizer_.get();
+    args.ice_tiebreaker = kTiebreakerDefault;
     turn_port_ = TurnPort::Create(args, socket_.get());
     // This TURN port will be the controlling.
     turn_port_->SetIceRole(ICEROLE_CONTROLLING);
-    turn_port_->SetIceTiebreaker(kTiebreakerDefault);
     ConnectSignals();
   }
 
@@ -372,11 +376,11 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
                                  .socket_factory = socket_factory(),
                                  .network = MakeNetwork(address),
                                  .ice_username_fragment = kIceUfrag2,
-                                 .ice_password = kIcePwd2},
+                                 .ice_password = kIcePwd2,
+                                 .ice_tiebreaker = kTiebreakerDefault},
                                 0, 0, false, std::nullopt);
     // UDP port will be controlled.
     udp_port_->SetIceRole(ICEROLE_CONTROLLED);
-    udp_port_->SetIceTiebreaker(kTiebreakerDefault);
     udp_port_->SubscribePortComplete(
         this, [this](Port* port) { OnUdpPortComplete(port); });
     udp_port_->SetOption(Socket::OPT_RECV_ECN, 1);
@@ -386,17 +390,15 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     // turn_port_ should have been created.
     ASSERT_TRUE(turn_port_ != nullptr);
     turn_port_->PrepareAddress();
-    ASSERT_THAT(WaitUntil([&] { return turn_ready_; }, IsTrue(),
+    ASSERT_TRUE(WaitUntil([&] { return turn_ready_; },
                           {.timeout = TimeToGetTurnCandidate(protocol_type),
-                           .clock = &time_controller_}),
-                IsRtcOk());
+                           .clock = &time_controller_}));
 
     CreateUdpPort();
     udp_port_->PrepareAddress();
-    ASSERT_THAT(
-        WaitUntil([&] { return udp_ready_; }, IsTrue(),
-                  {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-        IsRtcOk());
+    ASSERT_TRUE(
+        WaitUntil([&] { return udp_ready_; },
+                  {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   }
 
   // Returns the fake clock time to establish a connection over the given
@@ -450,7 +452,7 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
       return false;
     }
     for (const auto& kv : connections) {
-      if (!CheckConnectionFailedAndPruned(kv.second)) {
+      if (!CheckConnectionFailedAndPruned(kv.second.get())) {
         return false;
       }
     }
@@ -460,9 +462,8 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
   void TestTurnAllocateSucceeds(TimeDelta timeout) {
     ASSERT_TRUE(turn_port_);
     turn_port_->PrepareAddress();
-    EXPECT_THAT(WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                          {.timeout = timeout, .clock = &time_controller_}),
-                IsRtcOk());
+    EXPECT_TRUE(WaitUntil([&] { return turn_ready_; },
+                          {.timeout = timeout, .clock = &time_controller_}));
     ASSERT_EQ(1U, turn_port_->Candidates().size());
     EXPECT_EQ(kTurnUdpExtAddr.ipaddr(),
               turn_port_->Candidates()[0].address().ipaddr());
@@ -473,10 +474,9 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
                                   absl::string_view expected_url) {
     ASSERT_TRUE(turn_port_);
     turn_port_->PrepareAddress();
-    ASSERT_THAT(WaitUntil([&] { return turn_ready_; }, IsTrue(),
+    ASSERT_TRUE(WaitUntil([&] { return turn_ready_; },
                           {.timeout = TimeToGetTurnCandidate(protocol_type),
-                           .clock = &time_controller_}),
-                IsRtcOk());
+                           .clock = &time_controller_}));
     ASSERT_EQ(1U, turn_port_->Candidates().size());
     EXPECT_EQ(turn_port_->Candidates()[0].url(), expected_url);
   }
@@ -497,11 +497,10 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     const SocketAddress old_addr = turn_port_->server_address().address;
 
     turn_port_->PrepareAddress();
-    EXPECT_THAT(
-        WaitUntil([&] { return turn_ready_; }, IsTrue(),
+    EXPECT_TRUE(
+        WaitUntil([&] { return turn_ready_; },
                   {.timeout = TimeToGetAlternateTurnCandidate(protocol_type),
-                   .clock = &time_controller_}),
-        IsRtcOk());
+                   .clock = &time_controller_}));
     // Retrieve the address again, the turn port's address should be
     // changed.
     const SocketAddress new_addr = turn_port_->server_address().address;
@@ -524,11 +523,10 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     turn_port_->PrepareAddress();
     // Need time to connect to TURN server, send Allocate request and receive
     // redirect notice.
-    EXPECT_THAT(
-        WaitUntil([&] { return turn_error_; }, IsTrue(),
+    EXPECT_TRUE(
+        WaitUntil([&] { return turn_error_; },
                   {.timeout = kSimulatedRtt + TimeToConnect(protocol_type),
-                   .clock = &time_controller_}),
-        IsRtcOk());
+                   .clock = &time_controller_}));
   }
 
   void TestTurnAlternateServerPingPong(ProtocolType protocol_type) {
@@ -545,11 +543,10 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
                    ProtocolAddress(kTurnIntAddr, protocol_type));
 
     turn_port_->PrepareAddress();
-    EXPECT_THAT(
-        WaitUntil([&] { return turn_error_; }, IsTrue(),
+    EXPECT_TRUE(
+        WaitUntil([&] { return turn_error_; },
                   {.timeout = TimeToGetAlternateTurnCandidate(protocol_type),
-                   .clock = &time_controller_}),
-        IsRtcOk());
+                   .clock = &time_controller_}));
     ASSERT_EQ(0U, turn_port_->Candidates().size());
     SocketAddress address;
     // Verify that we have exhausted all alternate servers instead of
@@ -571,38 +568,34 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
                    ProtocolAddress(kTurnIntAddr, protocol_type));
 
     turn_port_->PrepareAddress();
-    EXPECT_THAT(
-        WaitUntil([&] { return turn_error_; }, IsTrue(),
+    EXPECT_TRUE(
+        WaitUntil([&] { return turn_error_; },
                   {.timeout = TimeToGetAlternateTurnCandidate(protocol_type),
-                   .clock = &time_controller_}),
-        IsRtcOk());
+                   .clock = &time_controller_}));
     ASSERT_EQ(0U, turn_port_->Candidates().size());
   }
 
-  // A certain security exploit works by redirecting to a loopback address,
-  // which doesn't ever actually make sense. So redirects to loopback should
-  // be treated as errors.
-  // See: https://bugs.chromium.org/p/chromium/issues/detail?id=649118
-  void TestTurnAlternateServerLoopback(ProtocolType protocol_type, bool ipv6) {
+  // Redirects the allocation to `redirect_address` and verifies that the
+  // redirect is treated as an error, i.e. that the allocation fails and that
+  // nothing is sent to `redirect_address`.
+  void TestTurnAlternateServerBlocked(ProtocolType protocol_type,
+                                      bool ipv6,
+                                      const SocketAddress& redirect_address) {
     const SocketAddress& local_address = ipv6 ? kLocalIPv6Addr : kLocalAddr1;
     const SocketAddress& server_address =
         ipv6 ? kTurnIPv6IntAddr : kTurnIntAddr;
 
     std::vector<SocketAddress> redirect_addresses;
-    // Pick an unusual address in the 127.0.0.0/8 range to make sure more than
-    // 127.0.0.1 is covered.
-    SocketAddress loopback_address(ipv6 ? "::1" : "127.1.2.3",
-                                   TURN_SERVER_PORT);
-    redirect_addresses.push_back(loopback_address);
+    redirect_addresses.push_back(redirect_address);
 
-    // Make a socket and bind it to the local port, to make extra sure no
+    // Make a socket and bind it to the redirect address, to make extra sure no
     // packet is sent to this address.
-    std::unique_ptr<Socket> loopback_socket(ss_->CreateSocket(
+    std::unique_ptr<Socket> redirect_socket(ss_->CreateSocket(
         AF_INET, protocol_type == PROTO_UDP ? SOCK_DGRAM : SOCK_STREAM));
-    ASSERT_NE(nullptr, loopback_socket.get());
-    ASSERT_EQ(0, loopback_socket->Bind(loopback_address));
-    if (protocol_type == PROTO_TCP) {
-      ASSERT_EQ(0, loopback_socket->Listen(1));
+    ASSERT_NE(nullptr, redirect_socket.get());
+    ASSERT_EQ(0, redirect_socket->Bind(redirect_address));
+    if (protocol_type != PROTO_UDP) {
+      ASSERT_EQ(0, redirect_socket->Listen(1));
     }
 
     TestTurnRedirector redirector(redirect_addresses);
@@ -613,22 +606,94 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
                    ProtocolAddress(server_address, protocol_type));
 
     turn_port_->PrepareAddress();
-    EXPECT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
+    EXPECT_TRUE(WaitUntil([&] { return turn_error_; },
                           {.timeout = TimeToGetTurnCandidate(protocol_type),
-                           .clock = &time_controller_}),
-                IsRtcOk());
+                           .clock = &time_controller_}));
+    EXPECT_EQ(server_address, turn_port_->server_address().address);
 
     // Wait for some extra time, and make sure no packets were received on the
-    // loopback port we created (or in the case of TCP, no connection attempt
-    // occurred).
+    // redirect port we created (or in the case of TCP and TLS, no connection
+    // attempt occurred).
     time_controller_.AdvanceTime(kSimulatedRtt);
     if (protocol_type == PROTO_UDP) {
       char buf[1];
-      EXPECT_EQ(-1, loopback_socket->Recv(&buf, 1, nullptr));
+      EXPECT_EQ(-1, redirect_socket->Recv(&buf, 1, nullptr));
     } else {
-      std::unique_ptr<Socket> accepted_socket(loopback_socket->Accept(nullptr));
+      std::unique_ptr<Socket> accepted_socket(redirect_socket->Accept(nullptr));
       EXPECT_EQ(nullptr, accepted_socket.get());
     }
+  }
+
+  // A certain security exploit works by redirecting to a loopback address,
+  // which doesn't ever actually make sense. So redirects to loopback should
+  // be treated as errors.
+  // See: https://bugs.chromium.org/p/chromium/issues/detail?id=649118
+  void TestTurnAlternateServerLoopback(ProtocolType protocol_type, bool ipv6) {
+    // Pick an unusual address in the 127.0.0.0/8 range to make sure more than
+    // 127.0.0.1 is covered.
+    TestTurnAlternateServerBlocked(
+        protocol_type, ipv6,
+        SocketAddress(ipv6 ? "::1" : "127.1.2.3", TURN_SERVER_PORT));
+  }
+
+  // Sending to the unspecified address (0.0.0.0 or ::) reaches the local host
+  // on some platforms, so redirects to it must be treated as errors, just like
+  // redirects to loopback.
+  // See: https://crbug.com/502821327
+  void TestTurnAlternateServerAnyAddress(ProtocolType protocol_type,
+                                         bool ipv6) {
+    TestTurnAlternateServerBlocked(
+        protocol_type, ipv6,
+        SocketAddress(ipv6 ? "::" : "0.0.0.0", TURN_SERVER_PORT));
+  }
+
+  // Redirects the allocation to `kTurnAlternateIntAddr`. Unlike connecting to
+  // the original server, connecting to the alternate server requires Local
+  // Network Access permission, and the permission request is responded to
+  // with `status`. Verifies that the allocation only succeeds if the
+  // permission is granted.
+  void TestTurnAlternateServerLocalNetworkAccess(
+      ProtocolType protocol_type,
+      LocalNetworkAccessPermissionStatus status) {
+    auto lna_permission_factory =
+        std::make_unique<MockLocalNetworkAccessPermissionFactory>();
+    EXPECT_CALL(*lna_permission_factory, Create()).WillRepeatedly([status] {
+      auto permission =
+          std::make_unique<NiceMock<MockLocalNetworkAccessPermission>>();
+      ON_CALL(*permission, ShouldRequestPermission(kTurnAlternateIntAddr))
+          .WillByDefault(Return(true));
+      ON_CALL(*permission, RequestPermission(_, _))
+          .WillByDefault(
+              [status](
+                  const SocketAddress& /* addr */,
+                  absl::AnyInvocable<void(LocalNetworkAccessPermissionStatus)>
+                      callback) {
+                Thread::Current()->PostTask(
+                    [callback = std::move(callback), status]() mutable {
+                      std::move(callback)(status);
+                    });
+              });
+      return permission;
+    });
+    lna_permission_factory_ = std::move(lna_permission_factory);
+
+    std::vector<SocketAddress> redirect_addresses;
+    redirect_addresses.push_back(kTurnAlternateIntAddr);
+    TestTurnRedirector redirector(redirect_addresses);
+
+    turn_server_.AddInternalSocket(kTurnIntAddr, protocol_type);
+    turn_server_.AddInternalSocket(kTurnAlternateIntAddr, protocol_type);
+    turn_server_.set_redirect_hook(&redirector);
+    CreateTurnPort(kTurnUsername, kTurnPassword,
+                   ProtocolAddress(kTurnIntAddr, protocol_type));
+
+    turn_port_->PrepareAddress();
+    const bool granted = status == LocalNetworkAccessPermissionStatus::kGranted;
+    EXPECT_TRUE(
+        WaitUntil([&] { return granted ? turn_ready_ : turn_error_; },
+                  {.timeout = TimeToGetAlternateTurnCandidate(protocol_type),
+                   .clock = &time_controller_}));
+    EXPECT_EQ(granted ? 1U : 0U, turn_port_->Candidates().size());
   }
 
   void TestTurnConnection(ProtocolType protocol_type) {
@@ -652,10 +717,9 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     Connection* conn2 = turn_port_->CreateConnection(udp_port_->Candidates()[0],
                                                      Port::ORIGIN_MESSAGE);
     ASSERT_TRUE(conn2 != nullptr);
-    ASSERT_THAT(
-        WaitUntil([&] { return turn_create_permission_success_; }, IsTrue(),
-                  {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-        IsRtcOk());
+    ASSERT_TRUE(
+        WaitUntil([&] { return turn_create_permission_success_; },
+                  {.timeout = kSimulatedRtt, .clock = &time_controller_}));
     conn2->Ping();
 
     // Two hops from TURN port to UDP port through TURN server, thus two RTTs.
@@ -692,10 +756,9 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     turn_port_->set_timeout_delay(10 * 60 * 1000);
 
     ASSERT_TRUE(conn2 != nullptr);
-    ASSERT_THAT(
-        WaitUntil([&] { return turn_create_permission_success_; }, IsTrue(),
-                  {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-        IsRtcOk());
+    ASSERT_TRUE(
+        WaitUntil([&] { return turn_create_permission_success_; },
+                  {.timeout = kSimulatedRtt, .clock = &time_controller_}));
     // Make sure turn connection can receive.
     conn1->Ping();
     EXPECT_THAT(
@@ -710,10 +773,9 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     turn_port_->DestroyConnection(conn2);
 
     conn1->Ping();
-    EXPECT_THAT(
-        WaitUntil([&] { return turn_unknown_address_; }, IsTrue(),
-                  {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-        IsRtcOk());
+    EXPECT_TRUE(
+        WaitUntil([&] { return turn_unknown_address_; },
+                  {.timeout = kSimulatedRtt, .clock = &time_controller_}));
 
     // Wait for TurnEntry to expire. Timeout is 5 minutes.
     // Expect that it still processes an incoming ping and signals the
@@ -739,25 +801,23 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
 
     ByteBufferWriter buf;
     msg->Write(&buf);
-    conn1->Send(buf.Data(), buf.Length(), options);
+    conn1->Send(buf.DataView(), options);
 
     // Now restore the password before continuing.
     conn1->set_remote_password_for_test(pwd);
 
     conn1->Ping();
-    EXPECT_THAT(
-        WaitUntil([&] { return turn_unknown_address_; }, IsTrue(),
-                  {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-        IsRtcOk());
+    EXPECT_TRUE(
+        WaitUntil([&] { return turn_unknown_address_; },
+                  {.timeout = kSimulatedRtt, .clock = &time_controller_}));
 
     // If the connection is created again, it will start to receive pings.
     conn2 = turn_port_->CreateConnection(udp_port_->Candidates()[0],
                                          Port::ORIGIN_MESSAGE);
     conn1->Ping();
-    EXPECT_THAT(
-        WaitUntil([&] { return conn2->receiving(); }, IsTrue(),
-                  {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-        IsRtcOk());
+    EXPECT_TRUE(
+        WaitUntil([&] { return conn2->receiving(); },
+                  {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   }
 
   void TestTurnSendData(ProtocolType protocol_type, bool expect_ecn_propagate) {
@@ -801,13 +861,12 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
     // Send some data.
     size_t num_packets = 256;
     for (size_t i = 0; i < num_packets; ++i) {
-      unsigned char buf[256] = {0};
-      for (size_t j = 0; j < i + 1; ++j) {
-        buf[j] = 0xFF - static_cast<unsigned char>(j);
-      }
+      std::array<uint8_t, 256> buf;
+      uint8_t val = 0xFF;
+      std::generate(buf.begin(), buf.begin() + i + 1, [&val] { return val--; });
       options.ect_1 = (i % 2 == 0);
-      conn1->Send(buf, i + 1, options);
-      conn2->Send(buf, i + 1, options);
+      conn1->Send(std::span(buf).first(i + 1), options);
+      conn2->Send(std::span(buf).first(i + 1), options);
       time_controller_.AdvanceTime(kSimulatedRtt);
     }
 
@@ -878,18 +937,18 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
         IsRtcOk());
 
     // Send some data from Udp to TurnPort.
-    unsigned char buf[256] = {0};
-    conn2->Send(buf, sizeof(buf), options);
+    std::array<uint8_t, 256> buf;
+    buf.fill(0);
+    conn2->Send(buf, options);
 
     // Now release the TurnPort allocation.
     // This will send a REFRESH with lifetime 0 to server.
     turn_port_->Release();
 
     // Wait for the TurnPort to signal closed.
-    ASSERT_THAT(
-        WaitUntil([&] { return turn_port_closed_; }, IsTrue(),
-                  {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-        IsRtcOk());
+    ASSERT_TRUE(
+        WaitUntil([&] { return turn_port_closed_; },
+                  {.timeout = kSimulatedRtt, .clock = &time_controller_}));
 
     // But the data should have arrived first.
     ASSERT_EQ(1ul, turn_packets_.size());
@@ -917,9 +976,12 @@ class TurnPortTest : public ::testing::Test, public TurnPort::CallbacksForTest {
   std::unique_ptr<TurnPortTestVirtualSocketServer> ss_;
   GlobalSimulatedTimeController time_controller_;
   const Environment env_;
-  webrtc::Thread* main_;
+  Thread* main_;
   std::unique_ptr<AsyncPacketSocket> socket_;
   TestTurnServer turn_server_;
+  // Passed to the TURN port if set, so it must outlive `turn_port_`.
+  std::unique_ptr<LocalNetworkAccessPermissionFactoryInterface>
+      lna_permission_factory_;
   std::unique_ptr<TurnPort> turn_port_;
   std::unique_ptr<UDPPort> udp_port_;
   bool turn_ready_ = false;
@@ -982,9 +1044,8 @@ TEST_F(TurnPortTest, TestReconstructedServerUrlForHostname) {
   // As VSS doesn't provide DNS resolution, name resolve will fail,
   // the error will be set and contain the url.
   turn_port_->PrepareAddress();
-  EXPECT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
-                        {.timeout = kResolverTimeout}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; }, {.timeout = kResolverTimeout}));
   std::string server_url =
       "turn:" + kTurnInvalidAddr.ToString() + "?transport=udp";
   ASSERT_EQ(error_event_.url, server_url);
@@ -1039,10 +1100,9 @@ TEST_F(TurnPortTest, TestTurnAllocateWithoutLoggingId) {
 TEST_F(TurnPortTest, TestTurnBadCredentials) {
   CreateTurnPort(kTurnUsername, "bad", kTurnUdpProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_error_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; },
+                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}));
   ASSERT_EQ(0U, turn_port_->Candidates().size());
   EXPECT_THAT(
       WaitUntil([&] { return error_event_.error_code; },
@@ -1057,10 +1117,9 @@ TEST_F(TurnPortTest, TestTurnBadCredentials) {
 TEST_F(TurnPortTest, TestServerAddressFamilyMismatch) {
   CreateTurnPort(kTurnUsername, kTurnPassword, kTurnUdpIPv6ProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_error_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; },
+                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}));
   ASSERT_EQ(0U, turn_port_->Candidates().size());
   EXPECT_EQ(0, error_event_.error_code);
 }
@@ -1071,10 +1130,9 @@ TEST_F(TurnPortTest, TestServerAddressFamilyMismatch6) {
   CreateTurnPort(kLocalIPv6Addr, kTurnUsername, kTurnPassword,
                  kTurnUdpProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_error_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; },
+                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}));
   ASSERT_EQ(0U, turn_port_->Candidates().size());
   EXPECT_EQ(0, error_event_.error_code);
 }
@@ -1127,9 +1185,9 @@ TEST_F(TurnPortTest,
 
   // Shouldn't take more than 1 RTT to realize the bound address isn't the one
   // expected.
-  EXPECT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
-                        {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   EXPECT_THAT(WaitUntil([&] { return error_event_.error_code; },
                         Eq(STUN_ERROR_SERVER_NOT_REACHABLE),
                         {.timeout = kSimulatedRtt, .clock = &time_controller_}),
@@ -1165,10 +1223,9 @@ TEST_F(TurnPortTest, TurnTcpAllocationNotDiscardedIfNotBoundToBestIP) {
   turn_port_->PrepareAddress();
 
   // Candidate should be gathered as normally.
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}));
   ASSERT_EQ(1U, turn_port_->Candidates().size());
 
   // Verify that the socket actually used the alternate address, otherwise this
@@ -1194,10 +1251,9 @@ TEST_F(TurnPortTest, TCPPortNotDiscardedIfBoundToTemporaryIP) {
   turn_port_->PrepareAddress();
 
   // Candidate should be gathered as normally.
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}));
   ASSERT_EQ(1U, turn_port_->Candidates().size());
 }
 
@@ -1208,9 +1264,8 @@ TEST_F(TurnPortTest, TestTurnTcpOnAddressResolveFailure) {
   CreateTurnPort(kTurnUsername, kTurnPassword,
                  ProtocolAddress(kTurnInvalidAddr, PROTO_TCP));
   turn_port_->PrepareAddress();
-  EXPECT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
-                        {.timeout = kResolverTimeout}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; }, {.timeout = kResolverTimeout}));
   // As VSS doesn't provide DNS resolution, name resolve will fail. TurnPort
   // will proceed in creating a TCP socket which will fail as there is no
   // server on the above domain and error will be set to SOCKET_ERROR.
@@ -1231,9 +1286,8 @@ TEST_F(TurnPortTest, TestTurnTlsOnAddressResolveFailure) {
   CreateTurnPort(kTurnUsername, kTurnPassword,
                  ProtocolAddress(kTurnInvalidAddr, PROTO_TLS));
   turn_port_->PrepareAddress();
-  EXPECT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
-                        {.timeout = kResolverTimeout}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; }, {.timeout = kResolverTimeout}));
   EXPECT_EQ(SOCKET_ERROR, turn_port_->error());
 }
 
@@ -1243,9 +1297,8 @@ TEST_F(TurnPortTest, TestTurnUdpOnAddressResolveFailure) {
   CreateTurnPort(kTurnUsername, kTurnPassword,
                  ProtocolAddress(kTurnInvalidAddr, PROTO_UDP));
   turn_port_->PrepareAddress();
-  EXPECT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
-                        {.timeout = kResolverTimeout}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; }, {.timeout = kResolverTimeout}));
   // Error from turn port will not be socket error.
   EXPECT_NE(SOCKET_ERROR, turn_port_->error());
 }
@@ -1254,10 +1307,9 @@ TEST_F(TurnPortTest, TestTurnUdpOnAddressResolveFailure) {
 TEST_F(TurnPortTest, TestTurnAllocateBadPassword) {
   CreateTurnPort(kTurnUsername, "bad", kTurnUdpProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_error_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_error_; },
+                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}));
   ASSERT_EQ(0U, turn_port_->Candidates().size());
 }
 
@@ -1267,10 +1319,9 @@ TEST_F(TurnPortTest, TestTurnAllocateNonceResetAfterAllocateMismatch) {
   // Do a normal allocation first.
   CreateTurnPort(kTurnUsername, kTurnPassword, kTurnUdpProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}));
   SocketAddress first_addr(turn_port_->socket()->GetLocalAddress());
   // Destroy the turnport while keeping the drop probability to 1 to
   // suppress the release of the allocation at the server.
@@ -1296,10 +1347,9 @@ TEST_F(TurnPortTest, TestTurnAllocateNonceResetAfterAllocateMismatch) {
   // Four round trips; first we'll get "stale nonce", then
   // "allocate mismatch", then "stale nonce" again, then finally it will
   // succeed.
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 4, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 4, .clock = &time_controller_}));
   EXPECT_NE(first_nonce, turn_port_->nonce());
 }
 
@@ -1309,10 +1359,9 @@ TEST_F(TurnPortTest, TestTurnAllocateMismatch) {
   // Do a normal allocation first.
   CreateTurnPort(kTurnUsername, kTurnPassword, kTurnUdpProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}));
   SocketAddress first_addr(turn_port_->socket()->GetLocalAddress());
 
   // Clear connected_ flag on turnport to suppress the release of
@@ -1332,10 +1381,9 @@ TEST_F(TurnPortTest, TestTurnAllocateMismatch) {
   // Four round trips; first we'll get "stale nonce", then
   // "allocate mismatch", then "stale nonce" again, then finally it will
   // succeed.
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 4, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 4, .clock = &time_controller_}));
 
   // Verifies that the new port has a different address now.
   EXPECT_NE(first_addr, turn_port_->socket()->GetLocalAddress());
@@ -1355,10 +1403,9 @@ TEST_F(TurnPortTest, TestSharedSocketAllocateMismatch) {
   // Do a normal allocation first.
   CreateSharedTurnPort(kTurnUsername, kTurnPassword, kTurnUdpProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}));
   SocketAddress first_addr(turn_port_->socket()->GetLocalAddress());
 
   // Clear connected_ flag on turnport to suppress the release of
@@ -1374,10 +1421,9 @@ TEST_F(TurnPortTest, TestSharedSocketAllocateMismatch) {
 
   turn_port_->PrepareAddress();
   // Extra 2 round trips due to allocate mismatch.
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 4, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 4, .clock = &time_controller_}));
 
   // Verifies that the new port has a different address now.
   EXPECT_NE(first_addr, turn_port_->socket()->GetLocalAddress());
@@ -1390,10 +1436,9 @@ TEST_F(TurnPortTest, TestTurnTcpAllocateMismatch) {
 
   // Do a normal allocation first.
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}));
   SocketAddress first_addr(turn_port_->socket()->GetLocalAddress());
 
   // Clear connected_ flag on turnport to suppress the release of
@@ -1411,10 +1456,9 @@ TEST_F(TurnPortTest, TestTurnTcpAllocateMismatch) {
   EXPECT_EQ(first_addr, turn_port_->socket()->GetLocalAddress());
 
   // Extra 2 round trips due to allocate mismatch.
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 5, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 5, .clock = &time_controller_}));
 
   // Verifies that the new port has a different address now.
   EXPECT_NE(first_addr, turn_port_->socket()->GetLocalAddress());
@@ -1433,14 +1477,14 @@ TEST_F(TurnPortTest, TestRefreshRequestGetsErrorResponse) {
   // When this succeeds, it will schedule a new RefreshRequest with the bad
   // credential.
   turn_port_->request_manager().FlushForTest(TURN_REFRESH_REQUEST);
-  EXPECT_THAT(WaitUntil([&] { return turn_refresh_success_; }, IsTrue(),
-                        {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_refresh_success_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   // Flush it again, it will receive a bad response.
   turn_port_->request_manager().FlushForTest(TURN_REFRESH_REQUEST);
-  EXPECT_THAT(WaitUntil([&] { return !turn_refresh_success_; }, IsTrue(),
-                        {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return !turn_refresh_success_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   EXPECT_FALSE(turn_port_->connected());
   EXPECT_TRUE(CheckAllConnectionsFailedAndPruned());
   EXPECT_FALSE(turn_port_->HasRequests());
@@ -1503,11 +1547,86 @@ TEST_F(TurnPortTest, TestSocketCloseWillDestroyConnection) {
   EXPECT_NE(nullptr, conn);
   EXPECT_TRUE(!turn_port_->connections().empty());
   turn_port_->socket()->NotifyClosedForTest(1);
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return turn_port_->connections().empty(); }, IsTrue(),
-          {.timeout = kConnectionDestructionDelay, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(WaitUntil(
+      [&] { return turn_port_->connections().empty(); },
+      {.timeout = kConnectionDestructionDelay, .clock = &time_controller_}));
+}
+
+TEST_F(TurnPortTest, TestUdpSocketCloseFailsPendingAllocateRequest) {
+  CreateTurnPort(kTurnUsername, kTurnPassword, kTurnUdpProtoAddr);
+  turn_port_->PrepareAddress();
+  ASSERT_FALSE(turn_ready_);
+
+  turn_port_->socket()->NotifyClosedForTest(1);
+
+  // Without advancing the clock, except for the posted NotifyPortError().
+  EXPECT_EQ(error_event_.error_code, STUN_ERROR_SERVER_NOT_REACHABLE);
+  EXPECT_EQ(error_event_.error_text, "Socket was closed");
+  time_controller_.AdvanceTime(TimeDelta::Zero());
+  EXPECT_TRUE(turn_error_);
+  EXPECT_EQ(turn_port_->Candidates().size(), 0U);
+}
+
+TEST_F(TurnPortTest, TestPrivateIpTurnCandidateErrorAddressScrubbedTcp) {
+  const SocketAddress kTurnPrivateIntAddr("192.168.1.1", TURN_SERVER_PORT);
+  const ProtocolAddress kTurnPrivateTcpProtoAddr(kTurnPrivateIntAddr,
+                                                 PROTO_TCP);
+  turn_server_.AddInternalSocket(kTurnPrivateIntAddr, PROTO_TCP);
+  CreateTurnPort(kTurnUsername, kTurnPassword, kTurnPrivateTcpProtoAddr);
+  turn_port_->PrepareAddress();
+  ASSERT_FALSE(turn_ready_);
+  ASSERT_NE(turn_port_->socket(), nullptr);
+
+  turn_port_->socket()->NotifyClosedForTest(1);
+
+  EXPECT_EQ(error_event_.error_code, STUN_ERROR_SERVER_NOT_REACHABLE);
+  EXPECT_EQ(error_event_.address, "");
+  EXPECT_EQ(error_event_.port, 0);
+}
+
+TEST_F(TurnPortTest, TestPrivateIpTurnCandidateErrorAddressScrubbedTls) {
+  const SocketAddress kTurnPrivateIntAddr("192.168.1.1", TURN_SERVER_PORT);
+  const ProtocolAddress kTurnPrivateTlsProtoAddr(kTurnPrivateIntAddr,
+                                                 PROTO_TLS);
+  turn_server_.AddInternalSocket(kTurnPrivateIntAddr, PROTO_TLS);
+  CreateTurnPort(kTurnUsername, kTurnPassword, kTurnPrivateTlsProtoAddr);
+  turn_port_->PrepareAddress();
+  ASSERT_FALSE(turn_ready_);
+  ASSERT_NE(turn_port_->socket(), nullptr);
+
+  turn_port_->socket()->NotifyClosedForTest(1);
+
+  EXPECT_EQ(error_event_.error_code, STUN_ERROR_SERVER_NOT_REACHABLE);
+  EXPECT_EQ(error_event_.address, "");
+  EXPECT_EQ(error_event_.port, 0);
+}
+
+TEST_F(TurnPortTest, TestPublicIpTurnCandidateErrorAddressNotScrubbedTcp) {
+  turn_server_.AddInternalSocket(kTurnTcpIntAddr, PROTO_TCP);
+  CreateTurnPort(kTurnUsername, kTurnPassword, kTurnTcpProtoAddr);
+  turn_port_->PrepareAddress();
+  ASSERT_FALSE(turn_ready_);
+  ASSERT_NE(turn_port_->socket(), nullptr);
+
+  turn_port_->socket()->NotifyClosedForTest(1);
+
+  EXPECT_EQ(error_event_.error_code, STUN_ERROR_SERVER_NOT_REACHABLE);
+  EXPECT_FALSE(error_event_.address.empty());
+  EXPECT_NE(error_event_.port, 0);
+}
+
+TEST_F(TurnPortTest, TestPublicIpTurnCandidateErrorAddressNotScrubbedTls) {
+  turn_server_.AddInternalSocket(kTurnTcpIntAddr, PROTO_TLS);
+  CreateTurnPort(kTurnUsername, kTurnPassword, kTurnTlsProtoAddr);
+  turn_port_->PrepareAddress();
+  ASSERT_FALSE(turn_ready_);
+  ASSERT_NE(turn_port_->socket(), nullptr);
+
+  turn_port_->socket()->NotifyClosedForTest(1);
+
+  EXPECT_EQ(error_event_.error_code, STUN_ERROR_SERVER_NOT_REACHABLE);
+  EXPECT_FALSE(error_event_.address.empty());
+  EXPECT_NE(error_event_.port, 0);
 }
 
 // Test try-alternate-server feature.
@@ -1588,6 +1707,119 @@ TEST_F(TurnPortTest, TestTurnAlternateServerLoopbackTlsIpv6) {
   TestTurnAlternateServerLoopback(PROTO_TLS, true);
 }
 
+// Test catching the case of a redirect to the unspecified address.
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressUdpIpv4) {
+  TestTurnAlternateServerAnyAddress(PROTO_UDP, false);
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressUdpIpv6) {
+  TestTurnAlternateServerAnyAddress(PROTO_UDP, true);
+}
+
+// The IPv4-mapped form of the unspecified address (::ffff:0.0.0.0) must be
+// blocked as well, since dual-stack sockets treat it like 0.0.0.0.
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressUdpIpv4Mapped) {
+  TestTurnAlternateServerBlocked(
+      PROTO_UDP, /*ipv6=*/true,
+      SocketAddress("::ffff:0.0.0.0", TURN_SERVER_PORT));
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressTcpIpv4) {
+  TestTurnAlternateServerAnyAddress(PROTO_TCP, false);
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressTcpIpv6) {
+  TestTurnAlternateServerAnyAddress(PROTO_TCP, true);
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressTcpIpv4Mapped) {
+  TestTurnAlternateServerBlocked(
+      PROTO_TCP, /*ipv6=*/true,
+      SocketAddress("::ffff:0.0.0.0", TURN_SERVER_PORT));
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressTlsIpv4) {
+  TestTurnAlternateServerAnyAddress(PROTO_TLS, false);
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerAnyAddressTlsIpv6) {
+  TestTurnAlternateServerAnyAddress(PROTO_TLS, true);
+}
+
+// Test that a redirect to a server that requires Local Network Access
+// permission only succeeds if the permission is granted.
+TEST_F(TurnPortTest, TestTurnAlternateServerLocalNetworkAccessGrantedUDP) {
+  TestTurnAlternateServerLocalNetworkAccess(
+      PROTO_UDP, LocalNetworkAccessPermissionStatus::kGranted);
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerLocalNetworkAccessGrantedTCP) {
+  TestTurnAlternateServerLocalNetworkAccess(
+      PROTO_TCP, LocalNetworkAccessPermissionStatus::kGranted);
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerLocalNetworkAccessDeniedUDP) {
+  TestTurnAlternateServerLocalNetworkAccess(
+      PROTO_UDP, LocalNetworkAccessPermissionStatus::kDenied);
+}
+
+TEST_F(TurnPortTest, TestTurnAlternateServerLocalNetworkAccessDeniedTCP) {
+  TestTurnAlternateServerLocalNetworkAccess(
+      PROTO_TCP, LocalNetworkAccessPermissionStatus::kDenied);
+}
+
+// Redirects for UDP reuse the socket, which may be closed while the Local
+// Network Access permission for the alternate server is pending. Granting the
+// permission after that must not send an Allocate request on the closed socket.
+TEST_F(TurnPortTest, TestTurnAlternateServerLocalNetworkAccessSocketClosedUDP) {
+  absl::AnyInvocable<void(LocalNetworkAccessPermissionStatus)>
+      permission_callback;
+  auto lna_permission_factory =
+      std::make_unique<MockLocalNetworkAccessPermissionFactory>();
+  EXPECT_CALL(*lna_permission_factory, Create())
+      .WillRepeatedly([&permission_callback] {
+        auto permission =
+            std::make_unique<NiceMock<MockLocalNetworkAccessPermission>>();
+        ON_CALL(*permission, ShouldRequestPermission(kTurnAlternateIntAddr))
+            .WillByDefault(Return(true));
+        // Hold on to the callback, so that the test decides when to respond.
+        ON_CALL(*permission, RequestPermission(_, _))
+            .WillByDefault(
+                [&permission_callback](
+                    const SocketAddress& /* addr */,
+                    absl::AnyInvocable<void(LocalNetworkAccessPermissionStatus)>
+                        callback) {
+                  permission_callback = std::move(callback);
+                });
+        return permission;
+      });
+  lna_permission_factory_ = std::move(lna_permission_factory);
+
+  std::vector<SocketAddress> redirect_addresses;
+  redirect_addresses.push_back(kTurnAlternateIntAddr);
+  TestTurnRedirector redirector(redirect_addresses);
+
+  turn_server_.AddInternalSocket(kTurnIntAddr, PROTO_UDP);
+  turn_server_.AddInternalSocket(kTurnAlternateIntAddr, PROTO_UDP);
+  turn_server_.set_redirect_hook(&redirector);
+  CreateTurnPort(kTurnUsername, kTurnPassword,
+                 ProtocolAddress(kTurnIntAddr, PROTO_UDP));
+
+  turn_port_->PrepareAddress();
+  ASSERT_TRUE(WaitUntil([&] { return permission_callback != nullptr; },
+                        {.timeout = TimeToGetAlternateTurnCandidate(PROTO_UDP),
+                         .clock = &time_controller_}));
+
+  turn_port_->socket()->NotifyClosedForTest(1);
+  std::move(permission_callback)(LocalNetworkAccessPermissionStatus::kGranted);
+  EXPECT_FALSE(turn_port_->HasRequests());
+
+  time_controller_.AdvanceTime(TimeToGetTurnCandidate(PROTO_UDP));
+  EXPECT_TRUE(turn_error_);
+  EXPECT_FALSE(turn_ready_);
+  EXPECT_EQ(turn_port_->Candidates().size(), 0U);
+}
+
 // Do a TURN allocation and try to send a packet to it from the outside.
 // The packet should be dropped. Then, try to send a packet from TURN to the
 // outside. It should reach its destination. Finally, try again from the
@@ -1650,10 +1882,9 @@ TEST_F(TurnPortTest, TestRefreshCreatePermissionRequest) {
   Connection* conn = turn_port_->CreateConnection(udp_port_->Candidates()[0],
                                                   Port::ORIGIN_MESSAGE);
   ASSERT_TRUE(conn != nullptr);
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_create_permission_success_; }, IsTrue(),
-                {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_create_permission_success_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   turn_create_permission_success_ = false;
   // A create-permission-request should be pending.
   // After the next create-permission-response is received, it will schedule
@@ -1661,16 +1892,14 @@ TEST_F(TurnPortTest, TestRefreshCreatePermissionRequest) {
   RelayCredentials bad_credentials("bad_user", "bad_pwd");
   turn_port_->set_credentials(bad_credentials);
   turn_port_->request_manager().FlushForTest(kAllRequestsForTest);
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_create_permission_success_; }, IsTrue(),
-                {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_create_permission_success_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   // Flush the requests again; the create-permission-request will fail.
   turn_port_->request_manager().FlushForTest(kAllRequestsForTest);
-  EXPECT_THAT(
-      WaitUntil([&] { return !turn_create_permission_success_; }, IsTrue(),
-                {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return !turn_create_permission_success_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   EXPECT_TRUE(CheckConnectionFailedAndPruned(conn));
 }
 
@@ -1685,21 +1914,19 @@ TEST_F(TurnPortTest, TestChannelBindGetErrorResponse) {
 
   ASSERT_TRUE(conn2 != nullptr);
   conn1->Ping();
-  EXPECT_THAT(
-      WaitUntil([&] { return conn1->writable(); }, IsTrue(),
-                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return conn1->writable(); },
+                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}));
 
   // Tell the TURN server to reject all bind requests from now on.
   turn_server_.server()->set_reject_bind_requests(true);
 
-  std::string data = "ABC";
-  conn1->Send(data.data(), data.length(), options);
+  auto data = std::to_array<uint8_t>({'A', 'B', 'C'});
+  conn1->Send(data, options);
 
-  EXPECT_THAT(
-      WaitUntil([&] { return CheckConnectionFailedAndPruned(conn1); }, IsTrue(),
-                {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return CheckConnectionFailedAndPruned(conn1); },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   // Verify that packets are allowed to be sent after a bind request error.
   // They'll just use a send indication instead.
   conn2->RegisterReceivedPacketCallback(
@@ -1708,10 +1935,10 @@ TEST_F(TurnPortTest, TestChannelBindGetErrorResponse) {
         // received unchanneled, not channeled.
         udp_packets_.emplace_back(packet);
       });
-  conn1->Send(data.data(), data.length(), options);
-  EXPECT_THAT(WaitUntil([&] { return !udp_packets_.empty(); }, IsTrue(),
-                        {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-              IsRtcOk());
+  conn1->Send(data, options);
+  EXPECT_TRUE(
+      WaitUntil([&] { return !udp_packets_.empty(); },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   conn2->DeregisterReceivedPacketCallback();
 }
 
@@ -1747,9 +1974,9 @@ TEST_F(TurnPortTest, TestTurnLocalIPv6AddressServerIPv4) {
   CreateTurnPort(kLocalIPv6Addr, kTurnUsername, kTurnPassword,
                  kTurnUdpProtoAddr);
   turn_port_->PrepareAddress();
-  ASSERT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
-                        {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-              IsRtcOk());
+  ASSERT_TRUE(
+      WaitUntil([&] { return turn_error_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   EXPECT_TRUE(turn_port_->Candidates().empty());
 }
 
@@ -1773,10 +2000,9 @@ TEST_F(TurnPortTest, TestCandidateAddressFamilyMatch) {
   CreateTurnPort(kLocalIPv6Addr, kTurnUsername, kTurnPassword,
                  kTurnUdpIPv6ProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 2, .clock = &time_controller_}));
   ASSERT_EQ(1U, turn_port_->Candidates().size());
 
   // Create an IPv4 candidate. It will match the TURN candidate.
@@ -1802,16 +2028,15 @@ TEST_F(TurnPortTest, TestConnectionFailedAndPrunedOnCreatePermissionFailure) {
   turn_server_.server()->set_reject_private_addresses(true);
   CreateTurnPort(kTurnUsername, kTurnPassword, kTurnTcpProtoAddr);
   turn_port_->PrepareAddress();
-  EXPECT_THAT(
-      WaitUntil([&] { return turn_ready_; }, IsTrue(),
-                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return turn_ready_; },
+                {.timeout = kSimulatedRtt * 3, .clock = &time_controller_}));
 
   CreateUdpPort(SocketAddress("10.0.0.10", 0));
   udp_port_->PrepareAddress();
-  EXPECT_THAT(WaitUntil([&] { return udp_ready_; }, IsTrue(),
-                        {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-              IsRtcOk());
+  EXPECT_TRUE(
+      WaitUntil([&] { return udp_ready_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   // Create a connection.
   TestConnectionWrapper conn(turn_port_->CreateConnection(
       udp_port_->Candidates()[0], Port::ORIGIN_MESSAGE));
@@ -1819,15 +2044,12 @@ TEST_F(TurnPortTest, TestConnectionFailedAndPrunedOnCreatePermissionFailure) {
 
   // Asynchronously, CreatePermission request should be sent and fail, which
   // will make the connection pruned and failed.
-  EXPECT_THAT(
-      WaitUntil(
-          [&] { return CheckConnectionFailedAndPruned(conn.connection()); },
-          IsTrue(), {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-      IsRtcOk());
-  EXPECT_THAT(
-      WaitUntil([&] { return !turn_create_permission_success_; }, IsTrue(),
-                {.timeout = kSimulatedRtt, .clock = &time_controller_}),
-      IsRtcOk());
+  EXPECT_TRUE(WaitUntil(
+      [&] { return CheckConnectionFailedAndPruned(conn.connection()); },
+      {.timeout = kSimulatedRtt, .clock = &time_controller_}));
+  EXPECT_TRUE(
+      WaitUntil([&] { return !turn_create_permission_success_; },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
   // Check that the connection is not deleted asynchronously.
   time_controller_.AdvanceTime(kConnectionDestructionDelay);
   EXPECT_NE(nullptr, conn.connection());
@@ -1894,16 +2116,14 @@ TEST_F(TurnPortTest, TestResolverShutdown) {
   CreateTurnPort(kLocalIPv6Addr, kTurnUsername, kTurnPassword,
                  ProtocolAddress(kTurnInvalidAddr, PROTO_UDP));
   turn_port_->PrepareAddress();
-  ASSERT_THAT(WaitUntil([&] { return turn_error_; }, IsTrue(),
-                        {.timeout = kResolverTimeout}),
-              IsRtcOk());
+  ASSERT_TRUE(
+      WaitUntil([&] { return turn_error_; }, {.timeout = kResolverTimeout}));
   EXPECT_TRUE(turn_port_->Candidates().empty());
   turn_port_.reset();
   Thread::Current()->PostTask([this] { test_finish_ = true; });
   // Waiting for above message to be processed.
-  ASSERT_THAT(WaitUntil([&] { return test_finish_; }, IsTrue(),
-                        {.clock = &time_controller_}),
-              IsRtcOk());
+  ASSERT_TRUE(
+      WaitUntil([&] { return test_finish_; }, {.clock = &time_controller_}));
   EXPECT_EQ(last_fd_count, GetFDCount());
 }
 #endif
@@ -1947,6 +2167,65 @@ class MessageObserver : public StunMessageObserver {
   // Number of TurnMessages that had STUN_ATTR_COUNTER.
   unsigned int* attr_counter_ = nullptr;
 };
+
+// Test that an unauthenticated TURN ALLOCATE success response is NOT accepted
+// if integrity is expected but not present.
+// This is a regression test for b/504572664.
+TEST_F(TurnPortTest, TestUnauthenticatedAllocateSuccessRejected) {
+  SocketAddress fake_server_addr("99.99.99.99", 3478);
+  CreateTurnPort(kTurnUsername, kTurnPassword,
+                 ProtocolAddress(fake_server_addr, PROTO_UDP));
+
+  std::unique_ptr<AsyncPacketSocket> server_socket =
+      socket_factory()->CreateUdpSocket(env_, fake_server_addr, 0, 0);
+
+  std::string transaction_id;
+  server_socket->RegisterReceivedPacketCallback(
+      [&](AsyncPacketSocket* /* socket */, const ReceivedIpPacket& packet) {
+        ByteBufferReader reader(packet.payload());
+        TurnMessage msg;
+        if (msg.Read(&reader) && msg.type() == STUN_ALLOCATE_REQUEST) {
+          transaction_id = msg.transaction_id();
+        }
+      });
+
+  turn_port_->PrepareAddress();
+
+  // Wait for the request to reach the server.
+  ASSERT_TRUE(
+      WaitUntil([&] { return !transaction_id.empty(); },
+                {.timeout = kSimulatedRtt, .clock = &time_controller_}));
+
+  TurnMessage forged_success(STUN_ALLOCATE_RESPONSE, transaction_id);
+
+  // Add required attributes for ALLOCATE success.
+  SocketAddress relayed_addr("198.51.100.99", 6666);
+  SocketAddress mapped_addr("203.0.113.77", 5555);
+
+  forged_success.AddAttribute(std::make_unique<StunXorAddressAttribute>(
+      STUN_ATTR_XOR_RELAYED_ADDRESS, relayed_addr));
+  forged_success.AddAttribute(std::make_unique<StunXorAddressAttribute>(
+      STUN_ATTR_XOR_MAPPED_ADDRESS, mapped_addr));
+  forged_success.AddAttribute(
+      std::make_unique<StunUInt32Attribute>(STUN_ATTR_LIFETIME, 300));
+
+  ByteBufferWriter buf;
+  forged_success.Write(&buf);
+
+  // Send the forged response to the TurnPort.
+  SocketAddress local_addr = turn_port_->socket()->GetLocalAddress();
+  AsyncSocketPacketOptions local_options;
+  server_socket->SendTo(buf.Data(), buf.Length(), local_addr, local_options);
+
+  // Wait a bit for the packet to be processed.
+  time_controller_.AdvanceTime(kSimulatedRtt);
+
+  // If vulnerable, turn_ready_ would be true because it accepted the forged
+  // success. The correct behavior is to reject it and eventually fail or
+  // receive the 401.
+  EXPECT_FALSE(turn_ready_)
+      << "Vulnerability present: Unauthenticated ALLOCATE success accepted!";
+}
 
 // Do a TURN allocation, establish a TLS connection, and send some data.
 // Add customizer and check that it get called.
@@ -2011,7 +2290,9 @@ TEST_F(TurnPortTest, TestTurnCustomizerDisallowChannelData) {
 
 // Do a TURN allocation, establish a TLS connection, and send some data.
 // Add customizer and check that it can add attribute to messages.
-TEST_F(TurnPortTest, TestTurnCustomizerAddAttribute) {
+// This destroys the integrity checks on the message.
+// TODO: crbug.com/504567957 - enable once integrity issues have been sorted.
+TEST_F(TurnPortTest, DISABLED_TestTurnCustomizerAddAttribute) {
   unsigned int observer_message_counter = 0;
   unsigned int observer_channel_data_counter = 0;
   unsigned int observer_attr_counter = 0;
@@ -2106,6 +2387,12 @@ TEST_F(TurnPortTest, TestTurnDangerousAlternateServer) {
   ASSERT_EQ(0U, turn_port_->Candidates().size());
 }
 
+// Redirects for UDP reuse the socket and don't go through PrepareAddress(), but
+// must be blocked from going to a dangerous port too.
+TEST_F(TurnPortTest, TestTurnDangerousAlternateServerUDP) {
+  TestTurnAlternateServerBlocked(PROTO_UDP, /*ipv6=*/false, kTurnDangerousAddr);
+}
+
 class TurnPortWithMockDnsResolverTest : public TurnPortTest {
  public:
   TurnPortWithMockDnsResolverTest()
@@ -2134,7 +2421,10 @@ TEST_F(TurnPortWithMockDnsResolverTest, TestHostnameResolved) {
         .WillRepeatedly(ReturnPointee(resolver_result));
     EXPECT_CALL(*resolver_result, GetError).WillRepeatedly(Return(0));
     EXPECT_CALL(*resolver_result, GetResolvedAddress(AF_INET, _))
-        .WillOnce(DoAll(SetArgPointee<1>(kTurnUdpIntAddr), Return(true)));
+        .WillOnce([](int /*family*/, SocketAddress* addr) {
+          *addr = kTurnUdpIntAddr;
+          return true;
+        });
   });
   TestTurnAllocateSucceeds(kSimulatedRtt * 2);
 }
@@ -2154,7 +2444,10 @@ TEST_F(TurnPortWithMockDnsResolverTest, TestHostnameResolvedIPv6Network) {
         .WillRepeatedly(ReturnPointee(resolver_result));
     EXPECT_CALL(*resolver_result, GetError).WillRepeatedly(Return(0));
     EXPECT_CALL(*resolver_result, GetResolvedAddress(AF_INET6, _))
-        .WillOnce(DoAll(SetArgPointee<1>(kTurnUdpIPv6IntAddr), Return(true)));
+        .WillOnce([](int /*family*/, SocketAddress* addr) {
+          *addr = kTurnUdpIPv6IntAddr;
+          return true;
+        });
   });
   TestTurnAllocateSucceeds(kSimulatedRtt * 2);
 }
@@ -2186,19 +2479,20 @@ TEST_P(TurnPortIPAddressTypeMetricsTest, TestIPAddressTypeMetrics) {
   metrics::Reset();
 
   SetDnsResolverExpectations(
-      [](webrtc::MockAsyncDnsResolver* resolver,
-         webrtc::MockAsyncDnsResolverResult* resolver_result) {
+      [](MockAsyncDnsResolver* resolver,
+         MockAsyncDnsResolverResult* resolver_result) {
         EXPECT_CALL(*resolver, Start(SocketAddress("localhost", 5000),
                                      /*family=*/AF_INET, _))
-            .WillOnce([](const webrtc::SocketAddress& /* addr */,
-                         int /* family */,
+            .WillOnce([](const SocketAddress& /* addr */, int /* family */,
                          absl::AnyInvocable<void()> callback) { callback(); });
         EXPECT_CALL(*resolver, result)
             .WillRepeatedly(ReturnPointee(resolver_result));
         EXPECT_CALL(*resolver_result, GetError).WillRepeatedly(Return(0));
         EXPECT_CALL(*resolver_result, GetResolvedAddress(AF_INET, _))
-            .WillOnce(DoAll(SetArgPointee<1>(SocketAddress("127.0.0.1", 5000)),
-                            Return(true)));
+            .WillOnce([](int /*family*/, SocketAddress* addr) {
+              *addr = SocketAddress("127.0.0.1", 5000);
+              return true;
+            });
       });
 
   ProtocolAddress server_address({GetParam().address, 5000}, PROTO_UDP);
@@ -2208,8 +2502,7 @@ TEST_P(TurnPortIPAddressTypeMetricsTest, TestIPAddressTypeMetrics) {
   CreateTurnPort(local_address, kTurnUsername, kTurnPassword, server_address);
   turn_port_->PrepareAddress();
 
-  ASSERT_THAT(WaitUntil([&] { return turn_port_->HasRequests(); }, IsTrue()),
-              IsRtcOk());
+  ASSERT_TRUE(WaitUntil([&] { return turn_port_->HasRequests(); }));
 
   auto samples =
       metrics::Samples("WebRTC.PeerConnection.Turn.ServerAddressType");

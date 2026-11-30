@@ -6,9 +6,10 @@
 #define MacOSNotificationCenter_h
 
 #import <Foundation/Foundation.h>
+#include "mozilla/RefPtr.h"
+#include "mozilla/TimeStamp.h"
 #include "nsIAlertsService.h"
 #include "nsTArray.h"
-#include "mozilla/RefPtr.h"
 
 // mozNotificationCenterDelegate is used to access the macOS notification
 // center. It is not related to the DesktopNotificationCenter object, which was
@@ -35,13 +36,19 @@ class MacOSNotificationCenter : public nsIAlertsService,
   void OnActivate(NSString* aAlertName,
                   NSUserNotificationActivationType aActivationType,
                   NSUserNotificationAction* aAdditionalActivationAction);
+  void OnApplicationDidBecomeActive();
 
  protected:
   virtual ~MacOSNotificationCenter();
 
+  nsIAlertCallbacks::ApplicationState GetApplicationState() const;
+
  private:
   mozNotificationCenterDelegate* mDelegate;
   nsTArray<RefPtr<MacOSNotificationInfo> > mActiveAlerts;
+  // The last time the application became active, used to determine whether
+  // the application was activated by a notification click.
+  TimeStamp mLastApplicationActivation;
   bool mSuppressForScreenSharing;
 };
 

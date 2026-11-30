@@ -133,34 +133,6 @@ async function stubGeneratedPasswordForBrowsingContextId(id) {
   };
 }
 
-function checkEditTelemetryRecorded(expectedCount, msg) {
-  info("Check that expected telemetry event was recorded");
-  const snapshot = Services.telemetry.snapshotEvents(
-    Ci.nsITelemetry.DATASET_PRERELEASE_CHANNELS,
-    false
-  );
-  let resultsCount = 0;
-  if ("parent" in snapshot) {
-    const telemetryProps = Object.freeze({
-      category: "pwmgr",
-      method: "filled_field_edited",
-      object: "generatedpassword",
-    });
-    const results = snapshot.parent.filter(
-      ([_time, category, method, object]) =>
-        category === telemetryProps.category &&
-        method === telemetryProps.method &&
-        object === telemetryProps.object
-    );
-    resultsCount = results.length;
-  }
-  equal(
-    resultsCount,
-    expectedCount,
-    "Check count of pwmgr.filled_field_edited for generatedpassword: " + msg
-  );
-}
-
 async function startTestConditions(contextId) {
   LMP.useBrowsingContext(contextId);
 
@@ -207,6 +179,7 @@ add_setup(async () => {
 });
 
 add_task(async function test_onPasswordEditedOrGenerated_generatedPassword() {
+  Services.fog.testResetFOG();
   await startTestConditions(99);
   let { generatedPassword } =
     await stubGeneratedPasswordForBrowsingContextId(99);
@@ -328,17 +301,21 @@ add_task(async function test_onPasswordEditedOrGenerated_generatedPassword() {
     "Should have 1 saved login still"
   );
 
-  checkEditTelemetryRecorded(1, "with auto-save");
+  equal(
+    1,
+    Glean.pwmgr.filledFieldEditedGeneratedpassword.testGetValue().length,
+    "Check count of pwmgr.filled_field_edited_generatedpassword: with auto-save"
+  );
 
   LoginManagerParent._browsingContextGlobal.get.restore();
   restorePrompter();
   LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().clear();
   await Services.logins.removeAllUserFacingLoginsAsync();
-  Services.telemetry.clearEvents();
 });
 
 add_task(
   async function test_onPasswordEditedOrGenerated_editToEmpty_generatedPassword() {
+    Services.fog.testResetFOG();
     await startTestConditions(99);
     let { generatedPassword } =
       await stubGeneratedPasswordForBrowsingContextId(99);
@@ -416,13 +393,16 @@ add_task(
       "Cached password shouldn't be updated"
     );
 
-    checkEditTelemetryRecorded(0, "Blanking doesn't count as an edit");
+    equal(
+      null,
+      Glean.pwmgr.filledFieldEditedGeneratedpassword.testGetValue(),
+      "Check count of pwmgr.filled_field_edited_generatedpassword: Blanking doesn't count as an edit"
+    );
 
     LoginManagerParent._browsingContextGlobal.get.restore();
     restorePrompter();
     LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().clear();
     await Services.logins.removeAllUserFacingLoginsAsync();
-    Services.telemetry.clearEvents();
   }
 );
 
@@ -430,8 +410,12 @@ add_task(async function test_addUsernameBeforeAutoSaveEdit() {
   await startTestConditions(99);
   let { generatedPassword } =
     await stubGeneratedPasswordForBrowsingContextId(99);
-  let { fakePromptToChangePassword, restorePrompter, resetPrompterHistory } =
-    stubPrompter();
+  let {
+    fakePromptToSavePassword,
+    fakePromptToChangePassword,
+    restorePrompter,
+    resetPrompterHistory,
+  } = stubPrompter();
   let rootBrowser = LMP.getRootBrowser();
   let fakePopupNotifications = {
     getNotification: sinon.stub().returns({ dismissed: true }),
@@ -505,11 +489,8 @@ add_task(async function test_addUsernameBeforeAutoSaveEdit() {
 
   info("Edit the password");
   const newPassword = generatedPassword + "🔥";
-  storageChangedPromised = TestUtils.topicObserved(
-    "passwordmgr-storage-changed",
-    (_, data) => data == "modifyLogin"
-  );
-  // will update the doorhanger with changed password
+  // After the username was added, the generated password cache was cleared,
+  // so the cache entry should not auto-save.
   await LMP._onPasswordEditedOrGenerated(
     rootBrowser,
     "https://www.example.com",
@@ -521,53 +502,39 @@ add_task(async function test_addUsernameBeforeAutoSaveEdit() {
       triggeredByFillingGenerated: true,
     }
   );
-  let generatedPW =
-    LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().get(
-      "https://www.example.com^userContextId=6"
-    );
-  Assert.ok(generatedPW.edited, "Cached edited boolean should be true");
-  equal(generatedPW.value, newPassword, "Cached password should be updated");
-  let [dataArray] = await storageChangedPromised;
-  login = dataArray.queryElementAt(1, Ci.nsILoginInfo);
-  loginWithUsername.password = newPassword;
-  // the password should be updated in storage, but not the username (until the user confirms the doorhanger)
-  assertLoginProperties(login, loginWithUsername);
-  Assert.ok(login.matches(loginWithUsername, false), "Check updated login");
-  equal(
-    (await Services.logins.getAllLogins()).length,
-    1,
-    "Should have 1 saved login still"
-  );
 
   Assert.ok(
-    fakePopupNotifications.getNotification.calledOnce,
-    "getNotification was called"
+    !LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().get(
+      "https://www.example.com^userContextId=6"
+    ),
+    "Generated password cache should remain cleared"
   );
+
+  let storedLogins = await Services.logins.getAllLogins();
+  equal(storedLogins.length, 1, "Should have 1 saved login still");
+  equal(
+    storedLogins[0].password,
+    generatedPassword,
+    "Login password should be unchanged (no auto-save without cache)"
+  );
+
+  // Since no existing login matched the new username, promptToSavePassword
+  // is shown (not promptToChangePassword).
   Assert.ok(LMP._getPrompter.calledOnce, "Checking _getPrompter was called");
   Assert.ok(
-    fakePromptToChangePassword.calledOnce,
-    "Checking promptToChangePassword was called"
+    fakePromptToSavePassword.calledOnce,
+    "promptToSavePassword should be called"
   );
   Assert.ok(
-    fakePromptToChangePassword.getCall(0).args[3],
-    "promptToChangePassword had a truthy 'dismissed' argument"
-  );
-  // The generated password changed, so we expect notifySaved to be true
-  Assert.ok(
-    fakePromptToChangePassword.getCall(0).args[4],
-    "promptToChangePassword should have a falsey 'notifySaved' argument"
+    !fakePromptToChangePassword.called,
+    "promptToChangePassword should not be called"
   );
   resetPrompterHistory();
 
   info(
-    "Simulate a second edit to check that the telemetry event for the first edit is not recorded twice"
+    "Simulate a second edit — cache is still cleared, promptToSavePassword is called again"
   );
   const newerPassword = newPassword + "🦊";
-  storageChangedPromised = TestUtils.topicObserved(
-    "passwordmgr-storage-changed",
-    (_, data) => data == "modifyLogin"
-  );
-  info("Calling _onPasswordEditedOrGenerated again");
   await LMP._onPasswordEditedOrGenerated(
     rootBrowser,
     "https://www.example.com",
@@ -579,36 +546,27 @@ add_task(async function test_addUsernameBeforeAutoSaveEdit() {
       triggeredByFillingGenerated: true,
     }
   );
-  generatedPW = LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().get(
-    "https://www.example.com^userContextId=6"
+
+  // Cache is still cleared — no auto-save, no storage update.
+  Assert.ok(
+    !LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().get(
+      "https://www.example.com^userContextId=6"
+    ),
+    "Generated password cache should still be cleared"
   );
-  Assert.ok(generatedPW.edited, "Cached edited state should remain true");
-  equal(generatedPW.value, newerPassword, "Cached password should be updated");
-  [dataArray] = await storageChangedPromised;
-  login = dataArray.queryElementAt(1, Ci.nsILoginInfo);
-  loginWithUsername.password = newerPassword;
-  assertLoginProperties(login, loginWithUsername);
-  Assert.ok(login.matches(loginWithUsername, false), "Check updated login");
   equal(
     (await Services.logins.getAllLogins()).length,
     1,
     "Should have 1 saved login still"
   );
-
-  checkEditTelemetryRecorded(1, "with auto-save");
-
+  Assert.ok(LMP._getPrompter.calledOnce, "Checking _getPrompter was called");
   Assert.ok(
-    fakePromptToChangePassword.calledOnce,
-    "Checking promptToChangePassword was called"
-  );
-  equal(
-    fakePromptToChangePassword.getCall(0).args[2].password,
-    newerPassword,
-    "promptToChangePassword had the updated password"
+    fakePromptToSavePassword.calledOnce,
+    "promptToSavePassword should be called again"
   );
   Assert.ok(
-    fakePromptToChangePassword.getCall(0).args[3],
-    "promptToChangePassword had a truthy 'dismissed' argument"
+    !fakePromptToChangePassword.called,
+    "promptToChangePassword should not be called"
   );
 
   LoginManagerParent._browsingContextGlobal.get.restore();
@@ -616,7 +574,6 @@ add_task(async function test_addUsernameBeforeAutoSaveEdit() {
   restorePrompter();
   LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().clear();
   await Services.logins.removeAllUserFacingLoginsAsync();
-  Services.telemetry.clearEvents();
 });
 
 add_task(async function test_editUsernameOfFilledSavedLogin() {
@@ -748,7 +705,6 @@ add_task(async function test_editUsernameOfFilledSavedLogin() {
   restorePrompter();
   LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().clear();
   await Services.logins.removeAllUserFacingLoginsAsync();
-  Services.telemetry.clearEvents();
 });
 
 add_task(
@@ -792,6 +748,7 @@ add_task(
 
 add_task(
   async function test_onPasswordEditedOrGenerated_generatedPassword_withSavedEmptyUsername() {
+    Services.fog.testResetFOG();
     await startTestConditions(99);
     let login0Props = Object.assign({}, loginTemplate, {
       username: "",
@@ -867,19 +824,23 @@ add_task(
     Assert.ok(logins[0].equals(expected), "Ensure no changes");
     equal(logins.length, 1, "Should have 1 saved login still");
 
-    checkEditTelemetryRecorded(1, "Updating cache, not storage (no auto-save)");
+    equal(
+      1,
+      Glean.pwmgr.filledFieldEditedGeneratedpassword.testGetValue().length,
+      "Check count of pwmgr.filled_field_edited_generatedpassword: Updating cache, not storage (no auto-save)"
+    );
 
     LoginManagerParent._browsingContextGlobal.get.restore();
     restorePrompter();
     LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().clear();
     await Services.logins.removeAllUserFacingLoginsAsync();
-    Services.telemetry.clearEvents();
   }
 );
 
 add_task(
   async function test_onPasswordEditedOrGenerated_generatedPassword_withSavedEmptyUsernameAndUsernameValue() {
     // Save as the above task but with a non-empty username field value.
+    Services.fog.testResetFOG();
     await startTestConditions(99);
     let login0Props = Object.assign({}, loginTemplate, {
       username: "",
@@ -981,16 +942,16 @@ add_task(
     Assert.ok(logins[0].equals(expected), "Ensure no changes");
     equal(logins.length, 1, "Should have 1 saved login still");
 
-    checkEditTelemetryRecorded(
+    equal(
       1,
-      "Updating cache, not storage (no auto-save) with username in field"
+      Glean.pwmgr.filledFieldEditedGeneratedpassword.testGetValue().length,
+      "Check count of pwmgr.filled_field_edited_generatedpassword: Updating cache, not storage (no auto-save) with username in field"
     );
 
     LoginManagerParent._browsingContextGlobal.get.restore();
     restorePrompter();
     LoginManagerParent.getGeneratedPasswordsByPrincipalOrigin().clear();
     await Services.logins.removeAllUserFacingLoginsAsync();
-    Services.telemetry.clearEvents();
   }
 );
 

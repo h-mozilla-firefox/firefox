@@ -12,6 +12,7 @@ EXPORTS += [
     "MediaCodecsSupport.h",
     "MediaTelemetryConstants.h",
     "PDMFactory.h",
+    "PDMFactorySupport.h",
     "PEMFactory.h",
     "PlatformDecoderModule.h",
     "PlatformEncoderModule.h",
@@ -33,6 +34,7 @@ UNIFIED_SOURCES += [
     "EncoderConfig.cpp",
     "MediaCodecsSupport.cpp",
     "PDMFactory.cpp",
+    "PDMFactorySupport.cpp",
     "PEMFactory.cpp",
     "PlatformDecoderModule.cpp",
     "PlatformEncoderModule.cpp",
@@ -126,6 +128,9 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
     ]
     LOCAL_INCLUDES += [
         "/media/libyuv/libyuv/include",
+    ]
+    TEST_DIRS += [
+        "android/gtest",
     ]
 
 FINAL_LIBRARY = "xul"

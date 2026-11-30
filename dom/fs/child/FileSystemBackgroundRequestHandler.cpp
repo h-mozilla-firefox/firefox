@@ -5,6 +5,7 @@
 #include "FileSystemBackgroundRequestHandler.h"
 
 #include "fs/FileSystemChildFactory.h"
+#include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/FileSystemManagerChild.h"
 #include "mozilla/dom/PFileSystemManager.h"
 #include "mozilla/ipc/BackgroundChild.h"
@@ -54,10 +55,11 @@ void FileSystemBackgroundRequestHandler::Shutdown() {
 
     mCreatingFileSystemManagerChild = false;
 
-    // We must either resolve/reject the promise or steal the internal promise
-    // before the holder is destroyed. The former isn't possible during
-    // shutdown.
-    mCreateFileSystemManagerChildPromiseHolder.Steal().leak();
+    // All downstream Then handlers should have been disconnected by
+    // FileSystemManager::Shutdown so we expect no dispatches from this
+    // rejection.
+    mCreateFileSystemManagerChildPromiseHolder.RejectIfExists(NS_ERROR_ABORT,
+                                                              __func__);
   }
 }
 
@@ -75,6 +77,18 @@ FileSystemBackgroundRequestHandler::CreateFileSystemManagerChild(
   using mozilla::ipc::BackgroundChild;
   using mozilla::ipc::Endpoint;
   using mozilla::ipc::PBackgroundChild;
+
+  // Throw if this process wouldn't be allowed to access storage.
+  EnumSet<ValidatePrincipalOptions> options;
+  if (CurrentRemoteType().IsInference()) {
+    options += ValidatePrincipalOptions::AllowSystemIfLoaded;
+  }
+  if (!BackgroundChild::ValidatePrincipalInfo(aPrincipalInfo, options)) {
+    MOZ_ASSERT_UNREACHABLE(
+        "ValidatePrincipalInfo failure in CreateFileSystemManagerChild");
+    return FileSystemManagerChild::ActorPromise::CreateAndReject(
+        NS_ERROR_FAILURE, __func__);
+  }
 
   if (!mCreatingFileSystemManagerChild) {
     PBackgroundChild* backgroundChild =

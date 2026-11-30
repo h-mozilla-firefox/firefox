@@ -3,13 +3,41 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "nsHostRecord.h"
+
 #include "TRRQuery.h"
 // Put DNSLogging.h at the end to avoid LOG being overwritten by other headers.
 #include "DNSLogging.h"
-#include "mozilla/StaticPrefs_network.h"
-#include "mozilla/glean/NetwerkDnsMetrics.h"
 #include "TRRService.h"
 #include "mozilla/ProfilerMarkers.h"
+#include "mozilla/StaticPrefs_network.h"
+#include "mozilla/glean/NetwerkDnsMetrics.h"
+#include "prio.h"
+
+static nsLiteralCString AddrFamilyLabel(uint16_t aAF) {
+  switch (aAF) {
+    case PR_AF_INET:
+      return "ipv4"_ns;
+    case PR_AF_INET6:
+      return "ipv6"_ns;
+    case PR_AF_UNSPEC:
+      return "unspec"_ns;
+    default:
+      return "other"_ns;
+  }
+}
+
+nsLiteralCString RecordFamilyLabel(nsHostRecord* aRec) {
+  switch (aRec->type) {
+    case nsIDNSService::RESOLVE_TYPE_DEFAULT:
+      return AddrFamilyLabel(aRec->af);
+    case nsIDNSService::RESOLVE_TYPE_HTTPSSVC:
+      return "https"_ns;
+    case nsIDNSService::RESOLVE_TYPE_TXT:
+      return "txt"_ns;
+    default:
+      return "other"_ns;
+  }
+}
 
 //----------------------------------------------------------------------------
 // this macro filters out any flags that are not used when constructing the
@@ -31,29 +59,31 @@
 using namespace mozilla;
 using namespace mozilla::net;
 
-struct HostResolverMarker {
-  static constexpr mozilla::Span<const char> MarkerTypeName() {
-    return mozilla::MakeStringSpan("HostResolver");
-  }
-  static void StreamJSONMarkerData(
-      mozilla::baseprofiler::SpliceableJSONWriter& aWriter,
-      const mozilla::ProfilerString8View& aHost,
-      const mozilla::ProfilerString8View& aOriginSuffix, uint16_t aType,
+struct HostResolverMarker : public BaseMarkerType<HostResolverMarker> {
+  static constexpr const char* Name = "HostResolver";
+  // "Native DNS Lookup" and "TRR DNS Lookup" only differ by their name.
+  static constexpr bool ETWStoreName = true;
+  using MS = MarkerSchema;
+  static constexpr MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+  };
+  static constexpr MS::PayloadField PayloadFields[] = {
+      {"host", MS::InputType::CString, nullptr, MS::Format::SanitizedString},
+      {"originSuffix", MS::InputType::CString, nullptr,
+       MS::Format::SanitizedString},
+      {"qtype", MS::InputType::Uint32, nullptr, MS::Format::Integer},
+      {"flags", MS::InputType::Uint32, nullptr, MS::Format::Hexadecimal},
+  };
+  static constexpr const char* TableLabel = "{marker.data.host}";
+
+  // TODO: Remove once bug 2071910 is fixed.
+  static void TranslateMarkerInputToSchema(
+      void* aContext, const mozilla::ProfilerString8View& aHost,
+      const mozilla::ProfilerString8View& aOriginSuffix, uint32_t aType,
       uint32_t aFlags) {
-    aWriter.StringProperty("host", aHost);
-    aWriter.StringProperty("originSuffix", aOriginSuffix);
-    aWriter.IntProperty("qtype", aType);
-    aWriter.StringProperty("flags", nsPrintfCString("0x%x", aFlags));
-  }
-  static MarkerSchema MarkerTypeDisplay() {
-    using MS = MarkerSchema;
-    MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.SetTableLabel("{marker.data.host}");
-    schema.AddKeyFormat("host", MS::Format::SanitizedString);
-    schema.AddKeyFormat("originSuffix", MS::Format::SanitizedString);
-    schema.AddKeyFormat("qtype", MS::Format::Integer);
-    schema.AddKeyFormat("flags", MS::Format::String);
-    return schema;
+    ETW::OutputMarkerSchema(aContext, HostResolverMarker{}, aHost,
+                            aOriginSuffix, aType, aFlags);
   }
 };
 
@@ -85,8 +115,8 @@ bool nsHostKey::operator==(const nsHostKey& other) const {
 }
 
 PLDHashNumber nsHostKey::Hash() const {
-  return AddToHash(HashString(host.get()), HashString(mTrrServer.get()), type,
-                   RES_KEY_FLAGS(flags), af, HashString(originSuffix.get()));
+  return AddToHash(HashString(host), HashString(mTrrServer), type,
+                   RES_KEY_FLAGS(flags), af, HashString(originSuffix));
 }
 
 size_t nsHostKey::SizeOfExcludingThis(
@@ -259,8 +289,23 @@ size_t AddrHostRecord::SizeOfIncludingThis(MallocSizeOf mallocSizeOf) const {
 
 bool AddrHostRecord::HasUsableResultInternal(
     const mozilla::TimeStamp& now, nsIDNSService::DNSFlags queryFlags) const {
-  // don't use cached negative results for high priority queries.
-  if (negative && IsHighPriority(queryFlags)) {
+  // Normally we don't use cached negative results for high priority queries, so
+  // that user-facing lookups get a fresh answer. Happy Eyeballs, however,
+  // issues high priority per-family (A and AAAA) lookups, so this rule would
+  // force a re-resolution of a permanently-negative family on every connection
+  // (e.g. the AAAA lookup on an IPv4-only network), tanking the DNS cache hit
+  // rate. When HE is enabled, reuse the negative result instead; a background
+  // refresh still runs, so a host that gains the missing family is picked up on
+  // a later lookup.
+  if (negative && IsHighPriority(queryFlags) &&
+      !StaticPrefs::network_http_happy_eyeballs_enabled()) {
+    return false;
+  }
+
+  // The caller explicitly refuses a cached negative (e.g. the TRR service
+  // channel resolving the DoH server) so a transient negative can't stick.
+  if (negative &&
+      (queryFlags & nsIDNSService::RESOLVE_REFRESH_NEGATIVE_CACHE)) {
     return false;
   }
 
@@ -500,6 +545,13 @@ TypeHostRecord::~TypeHostRecord() { mCallbacks.clear(); }
 
 bool TypeHostRecord::HasUsableResultInternal(
     const mozilla::TimeStamp& now, nsIDNSService::DNSFlags queryFlags) const {
+  // The caller explicitly refuses a cached negative so a transient negative
+  // can't stick (see AddrHostRecord::HasUsableResultInternal).
+  if (negative &&
+      (queryFlags & nsIDNSService::RESOLVE_REFRESH_NEGATIVE_CACHE)) {
+    return false;
+  }
+
   if (CheckExpiration(now) == EXP_EXPIRED) {
     return false;
   }
@@ -688,9 +740,14 @@ void TypeHostRecord::ResolveComplete() {
         .AccumulateSingleSample(static_cast<uint32_t>(mTRRSkippedReason));
   }
 
+  // Record the lookup time, keyed by whether it was resolved over DoH/TRR or
+  // natively; failed lookups go to a separate metric.
   if (mTRRSuccess) {
-    glean::dns::by_type_succeeded_lookup_time.AccumulateRawDuration(
+    glean::dns::https_rr_lookup_time.Get("doh"_ns).AccumulateRawDuration(
         mTrrDuration);
+  } else if (mNativeSuccess) {
+    glean::dns::https_rr_lookup_time.Get("native"_ns)
+        .AccumulateRawDuration(mNativeDuration);
   } else {
     glean::dns::by_type_failed_lookup_time.AccumulateRawDuration(mTrrDuration);
   }

@@ -171,6 +171,10 @@ class ObjectFuse {
   }
 
  public:
+  // Returns whether properties with the given property key are tracked. We
+  // currently don't track indexed properties.
+  static bool tracksPropertyKey(PropertyKey key) { return !key.isInt(); }
+
   uint32_t generationMaybeInvalid() const {
     return generation_.valueMaybeInvalid();
   }
@@ -178,7 +182,7 @@ class ObjectFuse {
     return invalidatedConstantProperty_;
   }
 
-  bool tryOptimizeConstantProperty(PropertyInfo prop);
+  bool tryOptimizeConstantProperty(PropertyKey key, PropertyInfo prop);
 
   // Data needed for guards in IC code. We use a bitmask to check the
   // PropertyState's upper bit isn't set.
@@ -222,8 +226,10 @@ class ObjectFuse {
   void handlePropertyValueChange(JSContext* cx, PropertyInfo prop);
   void handlePropertyRemove(JSContext* cx, PropertyInfo prop,
                             bool* wasTrackedProp);
+  void finishPropertyRemove(PropertyInfo prop);
   void handleTeleportingShadowedProperty(JSContext* cx, PropertyInfo prop);
   void handleTeleportingProtoMutation(JSContext* cx);
+  void handleGlobalLexicalMutation(JSContext* cx);
   void handleShadowedGlobalProperty(JSContext* cx, PropertyInfo prop);
 
   bool addDependency(uint32_t propSlot, const jit::IonScriptKey& ionScript);
@@ -248,7 +254,6 @@ class ObjectFuse {
   // We should sweep ObjectFuseMap entries based on the key (the object) but
   // never based on the ObjectFuse. We do need to trace weak pointers in the
   // DependentIonScriptSets.
-  bool needsSweep(JSTracer* trc) const { return false; }
   bool traceWeak(JSTracer* trc) {
     dependencies_.traceWeak(trc);
     return true;
@@ -275,11 +280,7 @@ class ObjectFuseMap {
 #endif
 
  public:
-  explicit ObjectFuseMap(JS::Zone* zone) : objectFuses_(zone) {
-#ifdef DEBUG
-    zone_ = zone;
-#endif
-  }
+  explicit ObjectFuseMap(JS::Zone* zone);
 
   ObjectFuse* getOrCreate(JSContext* cx, NativeObject* obj);
   ObjectFuse* get(NativeObject* obj);

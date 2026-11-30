@@ -26,6 +26,7 @@
 #include "mozilla/Maybe.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/TextComposition.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/RangeBinding.h"
 #include "mozilla/dom/Selection.h"
 #include "nsContentUtils.h"
@@ -35,7 +36,6 @@
 #include "nsGkAtoms.h"
 #include "nsIContent.h"
 #include "nsINode.h"
-#include "nsRange.h"
 #include "nsTArray.h"
 #include "nsTextNode.h"
 
@@ -65,6 +65,11 @@ nsresult HTMLEditor::InsertLineBreakAsSubAction() {
     if (result.inspect().Canceled()) {
       return NS_OK;
     }
+  }
+
+  if (GetEditActionEditContext()) {
+    // Don't insert line break if there is an EditContext
+    return NS_OK;
   }
 
   // XXX This may be called by execCommand() with "insertLineBreak".
@@ -402,7 +407,7 @@ HTMLEditor::AutoInsertLineBreakHandler::InsertLinefeed(
                          "EndOfLine) failed, but ignored");
     if (NS_FAILED(aHTMLEditor.TopLevelEditSubActionDataRef()
                       .mChangedRange->CollapseTo(pointToInsert))) {
-      NS_WARNING("nsRange::CollapseTo() failed");
+      NS_WARNING("Range::CollapseTo() failed");
       return Err(NS_ERROR_FAILURE);
     }
     NS_WARNING(
@@ -415,7 +420,7 @@ HTMLEditor::AutoInsertLineBreakHandler::InsertLinefeed(
                     .mChangedRange->SetStartAndEnd(
                         pointToInsert.ToRawRangeBoundary(),
                         pointToPutCaret.ToRawRangeBoundary()))) {
-    NS_WARNING("nsRange::SetStartAndEnd() failed");
+    NS_WARNING("Range::SetStartAndEnd() failed");
     return Err(NS_ERROR_FAILURE);
   }
 

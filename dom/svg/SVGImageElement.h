@@ -14,7 +14,7 @@
 #include "nsImageLoadingContent.h"
 
 nsresult NS_NewSVGImageElement(
-    nsIContent** aResult, already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+    nsIContent** aResult, already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
 
 namespace mozilla {
 class SVGImageFrame;
@@ -29,14 +29,13 @@ class SVGImageElement final : public SVGImageElementBase,
   friend class mozilla::SVGImageFrame;
 
  protected:
-  explicit SVGImageElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+  explicit SVGImageElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
   virtual ~SVGImageElement();
   JSObject* WrapNode(JSContext* aCx,
                      JS::Handle<JSObject*> aGivenProto) override;
   friend nsresult(::NS_NewSVGImageElement(
       nsIContent** aResult,
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo));
+      already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo));
 
  public:
   // interfaces:
@@ -64,7 +63,7 @@ class SVGImageElement final : public SVGImageElementBase,
 
   void DestroyContent() override;
 
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* name) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* name) const override;
 
   // SVGSVGElement methods:
   bool HasValidDimensions() const override;
@@ -93,6 +92,12 @@ class SVGImageElement final : public SVGImageElementBase,
   void GetFetchPriority(nsAString& aFetchPriority) const;
   void SetFetchPriority(const nsAString& aFetchPriority) {
     SetAttr(nsGkAtoms::fetchpriority, aFetchPriority, IgnoreErrors());
+  }
+  void SetReferrerPolicy(const nsAString& aPolicy, mozilla::ErrorResult& rv) {
+    SetAttr(nsGkAtoms::referrerpolicy, aPolicy, rv);
+  }
+  void GetReferrerPolicy(nsAString& aPolicy) {
+    GetEnumAttr(nsGkAtoms::referrerpolicy, "", aPolicy);
   }
 
   void SetDecoding(const nsAString& aDecoding, ErrorResult& aError) {

@@ -40,9 +40,9 @@ XPCOMUtils.defineLazyServiceGetter(
 );
 XPCOMUtils.defineLazyServiceGetter(
   lazy,
-  "nssComponent",
-  "@mozilla.org/psm;1",
-  Ci.nsINSSComponent
+  "sslTokensCache",
+  "@mozilla.org/network/ssl-tokens-cache;1",
+  Ci.nsISSLTokensCache
 );
 
 XPCOMUtils.defineLazyPreferenceGetter(
@@ -50,19 +50,6 @@ XPCOMUtils.defineLazyPreferenceGetter(
   "bounceTrackingProtectionMode",
   "privacy.bounceTrackingProtection.mode",
   Ci.nsIBounceTrackingProtection.MODE_DISABLED
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "permissionManagerIsolateByPrivateBrowsing",
-  "permissions.isolateBy.privateBrowsing",
-  false
-);
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "permissionManagerIsolateByUserContext",
-  "permissions.isolateBy.userContext",
-  false
 );
 
 /**
@@ -329,160 +316,6 @@ const CookieCleaner = {
       Services.cache2.clearAllOriginDictionaries();
       aResolve();
     });
-  },
-};
-
-// A cleaner for clearing cookie banner handling exceptions.
-const CookieBannerExceptionCleaner = {
-  async deleteAll() {
-    try {
-      Services.cookieBanners.removeAllDomainPrefs(false);
-    } catch (e) {
-      // Don't throw an error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
-  },
-
-  async deleteByPrincipal(aPrincipal) {
-    try {
-      Services.cookieBanners.removeDomainPref(aPrincipal.URI, false);
-    } catch (e) {
-      // Don't throw an error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
-  },
-
-  async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    let { privateBrowsingId } = aOriginAttributesPattern;
-
-    try {
-      let uri = Services.io.newURI("https://" + aSchemelessSite);
-
-      // privateBrowsingId unset clears both normal and private browsing.
-      // Otherwise only clear either normal or private browsing depending on the
-      // value.
-      if (
-        privateBrowsingId == null ||
-        privateBrowsingId ===
-          Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID
-      ) {
-        Services.cookieBanners.removeDomainPref(uri, false);
-      }
-      if (
-        privateBrowsingId == null ||
-        privateBrowsingId !==
-          Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID
-      ) {
-        Services.cookieBanners.removeDomainPref(uri, true);
-      }
-    } catch (e) {
-      // Don't throw an error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
-  },
-
-  async deleteByHost(aHost, aOriginAttributes) {
-    try {
-      let isPrivate =
-        !!aOriginAttributes.privateBrowsingId &&
-        aOriginAttributes.privateBrowsingId !==
-          Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID;
-
-      Services.cookieBanners.removeDomainPref(
-        Services.io.newURI("https://" + aHost),
-        isPrivate
-      );
-    } catch (e) {
-      // Don't throw an error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
-  },
-};
-
-// A cleaner for cleaning cookie banner handling executed records.
-const CookieBannerExecutedRecordCleaner = {
-  async deleteAll() {
-    try {
-      Services.cookieBanners.removeAllExecutedRecords(false);
-    } catch (e) {
-      // Don't throw an error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
-  },
-
-  async deleteByPrincipal(aPrincipal) {
-    try {
-      Services.cookieBanners.removeExecutedRecordForSite(
-        aPrincipal.baseDomain,
-        false
-      );
-    } catch (e) {
-      // Don't throw an error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
-  },
-
-  async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    let { privateBrowsingId } = aOriginAttributesPattern;
-
-    try {
-      // privateBrowsingId unset clears both normal and private browsing.
-      // Otherwise only clear either normal or private browsing depending on the
-      // value
-      if (
-        privateBrowsingId == null ||
-        privateBrowsingId ===
-          Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID
-      ) {
-        Services.cookieBanners.removeExecutedRecordForSite(
-          aSchemelessSite,
-          false
-        );
-      }
-      if (
-        privateBrowsingId == null ||
-        privateBrowsingId !==
-          Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID
-      ) {
-        Services.cookieBanners.removeExecutedRecordForSite(
-          aSchemelessSite,
-          true
-        );
-      }
-    } catch (e) {
-      // Don't throw an error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
-  },
-
-  async deleteByHost(aHost, aOriginAttributes) {
-    try {
-      let isPrivate =
-        !!aOriginAttributes.privateBrowsingId &&
-        aOriginAttributes.privateBrowsingId !==
-          Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID;
-
-      Services.cookieBanners.removeExecutedRecordForSite(aHost, isPrivate);
-    } catch (e) {
-      // Don't throw error if the cookie banner handling is disabled.
-      if (e.result != Cr.NS_ERROR_NOT_AVAILABLE) {
-        throw e;
-      }
-    }
   },
 };
 
@@ -1283,9 +1116,12 @@ const StorageAccessCleaner = {
     return Services.perms.removeFromPrincipal(aPrincipal, "storageAccessAPI");
   },
 
-  _deleteInternal(filter) {
-    Services.perms.all
-      .filter(({ type }) => type == "storageAccessAPI")
+  _deleteInternal(filter, aOriginAttributesPattern = {}) {
+    Services.perms
+      .getAllForOriginAttributesPattern(
+        JSON.stringify(aOriginAttributesPattern),
+        ["storageAccessAPI"]
+      )
       .filter(filter)
       .forEach(perm => {
         try {
@@ -1308,18 +1144,9 @@ const StorageAccessCleaner = {
   },
 
   async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    // If we don't isolate by private browsing / user context we need to clear
-    // the pattern field. Otherwise permissions returned by the permission
-    // manager will never match. The permission manager strips these fields when
-    // their prefs are set to `false`.
-    if (!lazy.permissionManagerIsolateByPrivateBrowsing) {
-      delete aOriginAttributesPattern.privateBrowsingId;
-    }
-    if (!lazy.permissionManagerIsolateByUserContext) {
-      delete aOriginAttributesPattern.userContextId;
-    }
-    this._deleteInternal(({ principal }) =>
-      hasSite({ principal }, aSchemelessSite, aOriginAttributesPattern)
+    this._deleteInternal(
+      ({ principal }) => hasSite({ principal }, aSchemelessSite),
+      aOriginAttributesPattern
     );
   },
 
@@ -1461,12 +1288,15 @@ const AuthCacheCleaner = {
 };
 
 // Type of the shutdown exception permission.
-const SHUTDOWN_EXCEPTION_PERMISSION = "cookie";
+const SHUTDOWN_EXCEPTION_PERMISSION = "persist-data-on-shutdown";
 
 const ShutdownExceptionsCleaner = {
-  async _deleteInternal(filter) {
-    Services.perms.all
-      .filter(({ type }) => type == SHUTDOWN_EXCEPTION_PERMISSION)
+  async _deleteInternal(filter, aOriginAttributesPattern = {}) {
+    Services.perms
+      .getAllForOriginAttributesPattern(
+        JSON.stringify(aOriginAttributesPattern),
+        [SHUTDOWN_EXCEPTION_PERMISSION]
+      )
       .filter(filter)
       .forEach(perm => {
         try {
@@ -1495,19 +1325,9 @@ const ShutdownExceptionsCleaner = {
   },
 
   async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    // If we don't isolate by private browsing / user context we need to clear
-    // the pattern field. Otherwise permissions returned by the permission
-    // manager will never match. The permission manager strips these fields when
-    // their prefs are set to `false`.
-    if (!lazy.permissionManagerIsolateByPrivateBrowsing) {
-      delete aOriginAttributesPattern.privateBrowsingId;
-    }
-    if (!lazy.permissionManagerIsolateByUserContext) {
-      delete aOriginAttributesPattern.userContextId;
-    }
-
-    this._deleteInternal(({ principal }) =>
-      hasSite({ principal }, aSchemelessSite, aOriginAttributesPattern)
+    this._deleteInternal(
+      ({ principal }) => hasSite({ principal }, aSchemelessSite),
+      aOriginAttributesPattern
     );
   },
 
@@ -1532,9 +1352,14 @@ const ShutdownExceptionsCleaner = {
 };
 
 const PermissionsCleaner = {
-  async _deleteInternal(filter) {
-    Services.perms.all
-      // Skip shutdown exception permission because it is handled by ShutDownExceptionsCleaner
+  async _deleteInternal(filter, aOriginAttributesPattern = {}) {
+    Services.perms
+      .getAllForOriginAttributesPattern(
+        JSON.stringify(aOriginAttributesPattern),
+        []
+      )
+      // Skip persist-data-on-shutdown because it is handled by
+      // ShutdownExceptionsCleaner.
       .filter(({ type }) => type != SHUTDOWN_EXCEPTION_PERMISSION)
       .filter(filter)
       .forEach(perm => {
@@ -1601,21 +1426,11 @@ const PermissionsCleaner = {
   },
 
   async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    // If we don't isolate by private browsing / user context we need to clear
-    // the pattern field. Otherwise permissions returned by the permission
-    // manager will never match. The permission manager strips these fields when
-    // their prefs are set to `false`.
-    if (!lazy.permissionManagerIsolateByPrivateBrowsing) {
-      delete aOriginAttributesPattern.privateBrowsingId;
-    }
-    if (!lazy.permissionManagerIsolateByUserContext) {
-      delete aOriginAttributesPattern.userContextId;
-    }
-
     await this._deleteInternal(
       ({ principal, type }) =>
-        hasSite({ principal }, aSchemelessSite, aOriginAttributesPattern) ||
-        this._thirdPartyStoragePermissionMatchesHost(type, aSchemelessSite)
+        hasSite({ principal }, aSchemelessSite) ||
+        this._thirdPartyStoragePermissionMatchesHost(type, aSchemelessSite),
+      aOriginAttributesPattern
     );
   },
 
@@ -1756,7 +1571,7 @@ const TlsTokenCacheCleaner = {
     if (aOriginAttributes.partitionKey) {
       pattern.partitionKey = aOriginAttributes.partitionKey;
     }
-    lazy.nssComponent.removeSSLTokensByHostAndOriginAttributesPattern(
+    lazy.sslTokensCache.removeSSLTokensByHostAndOriginAttributesPattern(
       aHost,
       JSON.stringify(pattern)
     );
@@ -1767,14 +1582,14 @@ const TlsTokenCacheCleaner = {
   },
 
   async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    lazy.nssComponent.removeSSLTokensBySiteAndOriginAttributesPattern(
+    lazy.sslTokensCache.removeSSLTokensBySiteAndOriginAttributesPattern(
       aSchemelessSite,
       JSON.stringify(aOriginAttributesPattern)
     );
   },
 
   async deleteAll() {
-    lazy.nssComponent.clearSSLExternalAndInternalSessionCache();
+    lazy.sslTokensCache.clearSSLExternalAndInternalSessionCache();
   },
 };
 
@@ -2253,21 +2068,10 @@ const StoragePermissionsCleaner = {
   },
 
   async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    // If we don't isolate by private browsing / user context we need to clear
-    // the pattern field. Otherwise permissions returned by the permission
-    // manager will never match. The permission manager strips these fields when
-    // their prefs are set to `false`.
-    if (!lazy.permissionManagerIsolateByPrivateBrowsing) {
-      delete aOriginAttributesPattern.privateBrowsingId;
-    }
-    if (!lazy.permissionManagerIsolateByUserContext) {
-      delete aOriginAttributesPattern.userContextId;
-    }
-
-    let permissions = this._getStoragePermissions();
+    let permissions = this._getStoragePermissions(aOriginAttributesPattern);
     for (let perm of permissions) {
       let { principal } = perm;
-      if (hasSite({ principal }, aSchemelessSite, aOriginAttributesPattern)) {
+      if (hasSite({ principal }, aSchemelessSite)) {
         Services.perms.removePermission(perm);
       }
     }
@@ -2304,11 +2108,11 @@ const StoragePermissionsCleaner = {
     await Services.perms.removeOrphanedInteractionRecords();
   },
 
-  _getStoragePermissions() {
-    let storagePermissions = Services.perms.getAllByTypes([
-      "storage-access",
-      "persistent-storage",
-    ]);
+  _getStoragePermissions(aOriginAttributesPattern = {}) {
+    let storagePermissions = Services.perms.getAllForOriginAttributesPattern(
+      JSON.stringify(aOriginAttributesPattern),
+      ["storage-access", "persistent-storage"]
+    );
 
     return storagePermissions.filter(
       permission =>
@@ -2461,16 +2265,6 @@ const FLAGS_MAP = [
   },
 
   {
-    flag: Ci.nsIClearDataService.CLEAR_COOKIE_BANNER_EXCEPTION,
-    cleaners: [CookieBannerExceptionCleaner],
-  },
-
-  {
-    flag: Ci.nsIClearDataService.CLEAR_COOKIE_BANNER_EXECUTED_RECORD,
-    cleaners: [CookieBannerExecutedRecordCleaner],
-  },
-
-  {
     flag: Ci.nsIClearDataService.CLEAR_FINGERPRINTING_PROTECTION_STATE,
     cleaners: [FingerprintingProtectionStateCleaner],
   },
@@ -2495,6 +2289,16 @@ const FLAGS_MAP = [
     cleaners: [BfcacheCleaner],
   },
 ];
+
+// Returns the nsIClearDataService.CLEAR_* constant name matching a single flag
+// value, for use in log messages. Falls back to the hexadecimal value.
+function flagToName(aFlag) {
+  return (
+    Object.entries(Ci.nsIClearDataService).find(
+      ([key, value]) => key.startsWith("CLEAR_") && value === aFlag
+    )?.[0] ?? `0x${aFlag.toString(16)}`
+  );
+}
 
 export function ClearDataService() {
   this._initialize();
@@ -2782,7 +2586,10 @@ ClearDataService.prototype = Object.freeze({
       return Promise.all(
         c.cleaners.map(cleaner => {
           return aHelper(cleaner).catch(e => {
-            console.error(e);
+            console.error(
+              `ClearDataService failed to clear ${flagToName(c.flag)}:`,
+              e
+            );
             resultFlags |= c.flag;
           });
         })

@@ -3,6 +3,8 @@
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 import argparse
 import os
+import shutil
+import sys
 
 from mozlog.commandline import add_logging_group
 
@@ -27,6 +29,7 @@ ANDROID_APPS = FIREFOX_ANDROID_APPS + CHROME_ANDROID_APPS
 FIREFOX_APPS = FIREFOX_ANDROID_APPS + [FIREFOX]
 
 CHROMIUM_DISTROS = [CHROME, CHROMIUM_RELEASE]
+SAFARI_APPS = [SAFARI, SAFARI_TP]
 APPS = {
     FIREFOX: {"long_name": "Firefox Desktop"},
     CHROME: {"long_name": "Google Chrome Desktop"},
@@ -67,6 +70,10 @@ TRACE_APPS = (CHROME, CHROMIUM_RELEASE)
 
 SIMPLEPERF_APPS = (FENIX, GECKOVIEW)
 
+SAMPLY_PROFILE_APPS = (FIREFOX,)
+
+PERF_PROFILE_APPS = (FIREFOX,)
+
 APP_BINARIES = {
     "fenix": "org.mozilla.fenix",
     "focus": "org.mozilla.focus",
@@ -75,11 +82,47 @@ APP_BINARIES = {
 }
 
 
+def default_desktop_binary(app):
+    """Return the usual install location of a non-Firefox desktop browser on
+    this platform, or None if it isn't installed there."""
+    candidates = []
+    if app == CHROME:
+        if sys.platform == "darwin":
+            candidates = [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            ]
+        elif sys.platform == "win32":
+            candidates = [
+                os.path.join(
+                    os.environ[var], "Google", "Chrome", "Application", "chrome.exe"
+                )
+                for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+                if os.environ.get(var)
+            ]
+        else:
+            candidates = [
+                shutil.which("google-chrome"),
+                shutil.which("google-chrome-stable"),
+                "/usr/bin/google-chrome",
+            ]
+    elif app == SAFARI and sys.platform == "darwin":
+        candidates = ["/Applications/Safari.app/Contents/MacOS/Safari"]
+    elif app == SAFARI_TP and sys.platform == "darwin":
+        candidates = [
+            "/Applications/Safari Technology Preview.app/Contents/MacOS/"
+            "Safari Technology Preview"
+        ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def print_all_activities():
     all_activities = []
     for next_app in APPS:
         if APPS[next_app].get("default_activity", None) is not None:
-            _activity = "%s:%s" % (next_app, APPS[next_app]["default_activity"])
+            _activity = f"{next_app}:{APPS[next_app]['default_activity']}"
             all_activities.append(_activity)
     return all_activities
 
@@ -88,7 +131,7 @@ def print_all_intents():
     all_intents = []
     for next_app in APPS:
         if APPS[next_app].get("default_intent", None) is not None:
-            _intent = "%s:%s" % (next_app, APPS[next_app]["default_intent"])
+            _intent = f"{next_app}:{APPS[next_app]['default_intent']}"
             all_intents.append(_intent)
     return all_intents
 
@@ -125,7 +168,7 @@ def create_parser(mach_interface=False):
         dest="activity",
         default=None,
         help="Name of Android activity used to launch the Android app."
-        "i.e.: %s" % print_all_activities(),
+        f"i.e.: {print_all_activities()}",
     )
     add_arg(
         "-i",
@@ -133,7 +176,7 @@ def create_parser(mach_interface=False):
         dest="intent",
         default=None,
         help="Name of Android intent action used to launch the Android app."
-        "i.e.: %s" % print_all_intents(),
+        f"i.e.: {print_all_intents()}",
     )
     add_arg(
         "--host",
@@ -240,6 +283,27 @@ def create_parser(mach_interface=False):
         help="Enable Simpleperf profiling (Android only).",
     )
     add_arg(
+        "--etw-profile",
+        action="store_true",
+        dest="etw_profile",
+        default=False,
+        help="Enable system-wide ETW profiling via Xperf (Windows only). ",
+    )
+    add_arg(
+        "--samply-profile",
+        action="store_true",
+        dest="samply_profile",
+        default=False,
+        help="Enable system-wide profiling via Samply (macOS only).",
+    )
+    add_arg(
+        "--perf-profile",
+        action="store_true",
+        dest="perf_profile",
+        default=False,
+        help="Enable system-wide profiling via perf (Linux only).",
+    )
+    add_arg(
         "--symbolsPath",
         dest="symbols_path",
         help="Path to the symbols for the build we are testing",
@@ -288,7 +352,10 @@ def create_parser(mach_interface=False):
         help="Parameters to add to the test_url query string",
     )
     add_arg(
-        "--print-tests", action=_PrintTests, help="Print all available Raptor tests"
+        "--print-tests",
+        "--list-tests",
+        action=_PrintTests,
+        help="Print all available Raptor tests",
     )
     add_arg(
         "--debug-mode",
@@ -316,14 +383,6 @@ def create_parser(mach_interface=False):
         action="store_false",
         default=True,
         help="Disable Fission (site isolation) in Gecko.",
-    )
-    add_arg(
-        "--enable-fission-mobile",
-        dest="fission_mobile",
-        action="store_true",
-        default=False,
-        help="Temporary work-around to enable fission on mobile as it is enabled "
-        "by default for desktop now but not mobile.",
     )
     add_arg(
         "--setpref",
@@ -389,6 +448,16 @@ def create_parser(mach_interface=False):
         type=str,
         help="Name of conditioned profile to use. Prefix with `artifact:` "
         "if we should obtain the profile from CI.",
+    )
+    add_arg(
+        "--install-extension",
+        dest="install_extensions",
+        action="append",
+        default=[],
+        metavar="ADDON_ID_OR_URL",
+        help="Install a webextension into the test profile before running. Accepts "
+        "an AMO addon GUID/slug, a direct .xpi URL, or a local .xpi path. May be "
+        "specified multiple times.",
     )
     add_arg(
         "--test-bytecode-cache",
@@ -563,9 +632,11 @@ def create_parser(mach_interface=False):
 def verify_options(parser, args):
     ctx = vars(args)
     if args.binary is None and args.app != "chrome-m":
-        args.binary = APP_BINARIES.get(args.app, None)
+        args.binary = APP_BINARIES.get(args.app) or default_desktop_binary(args.app)
         if args.binary is None:
-            parser.error("--binary is required!")
+            parser.error(
+                f"Couldn't find an installed {args.app}, pass --binary <path/to/binary>"
+            )
         else:
             print(f"Using {args.binary} as default binary argument for {args.app} app")
 
@@ -703,11 +774,11 @@ class _PrintTests(_StopAction):
 
             # print in readable format
             if _app == "firefox":
-                title = "\nRaptor Tests Available for %s" % APPS[_app]["long_name"]
+                title = f"\nRaptor Tests Available for {APPS[_app]['long_name']}"
             else:
-                title = "\nRaptor Tests Available for %s (--app=%s)" % (
-                    APPS[_app]["long_name"],
-                    _app,
+                title = (
+                    f"\nRaptor Tests Available for {APPS[_app]['long_name']} "
+                    f"(--app={_app})"
                 )
 
             print(title)
@@ -742,12 +813,12 @@ class _PrintTests(_StopAction):
 
             # print the list in a nice, readable format
             for key in sorted(test_list.keys()):
-                print("\n%s" % key)
-                print("  type: %s" % test_list[key]["type"])
+                print(f"\n{key}")
+                print(f"  type: {test_list[key]['type']}")
                 if len(test_list[key]["subtests"]) != 0:
                     print("  subtests:")
                     for _sub in sorted(test_list[key]["subtests"]):
-                        print("    %s" % _sub)
+                        print(f"    {_sub}")
 
         print("\nDone.")
         # exit Raptor

@@ -38,8 +38,8 @@
 #include "nsThreadUtils.h"
 #include "nsWindowsHelpers.h"
 
-#define LOG(...) MOZ_LOG(sPDMLog, mozilla::LogLevel::Debug, (__VA_ARGS__))
-#define LOGV(...) MOZ_LOG(sPDMLog, mozilla::LogLevel::Verbose, (__VA_ARGS__))
+#define LOG(...) MOZ_LOG_FMT(sPDMLog, mozilla::LogLevel::Debug, __VA_ARGS__)
+#define LOGV(...) MOZ_LOG_FMT(sPDMLog, mozilla::LogLevel::Verbose, __VA_ARGS__)
 
 using mozilla::layers::Image;
 using mozilla::layers::IMFYCbCrImage;
@@ -66,7 +66,7 @@ WMFVideoMFTManager::WMFVideoMFTManager(
       mImageSize(aConfig.mImage),
       mStreamType(GetStreamTypeFromMimeType(aConfig.mMimeType)),
       mSoftwareImageSize(aConfig.mImage),
-      mSoftwarePictureSize(aConfig.mImage),
+      mPictureSize(aConfig.mImage),
       mVideoStride(0),
       mColorSpace(aConfig.mColorSpace),
       mColorRange(aConfig.mColorRange),
@@ -302,7 +302,7 @@ MediaResult WMFVideoMFTManager::InitInternal() {
   if (!mDXVAFailureReason.IsEmpty()) {
     // DXVA failure reason being set can mean that D3D11 failed, or that DXVA is
     // entirely disabled.
-    LOG("DXVA failure: %s", mDXVAFailureReason.get());
+    LOG("DXVA failure: {}", mDXVAFailureReason.get());
   }
 
   if (!mUseHwAccel) {
@@ -325,12 +325,16 @@ MediaResult WMFVideoMFTManager::InitInternal() {
         uint32_t(media::MediaDecoderBackend::WMFSoftware));
   }
 
-  // Note that some HDR videos are 8bit, and end up decoding to NV12/YV12,
-  // rather than the more obvious P010, and the decoder won't let us force P010.
-  // See https://bugzilla.mozilla.org/show_bug.cgi?id=2008887
+  // Note that some HDR videos are 8bit, and end up decoding to NV12/YV12 rather
+  // than the more common HDR formats (P010/P012/P016 which are all identical
+  // layouts in memory) which is uncommon but fine, whether it is HDR is a
+  // decision we make based on transfer function rather than format.
+  //
+  // See https://bugzilla.mozilla.org/show_bug.cgi?id=2008887 for samples of
+  // this kind of video.
   const GUID& outputSubType = GetOutputSubtype();
-  LOG("Created a video decoder, useDxva=%s, streamType=%s, outputSubType=%s, "
-      "isHDR=%u",
+  LOG("Created a video decoder, useDxva={}, streamType={}, outputSubType={}, "
+      "isHDR={}",
       mUseHwAccel ? "Yes" : "No", EnumValueToString(mStreamType),
       GetSubTypeStr(outputSubType).get(), (unsigned int)IsHDR());
 
@@ -361,7 +365,7 @@ MediaResult WMFVideoMFTManager::InitInternal() {
     return InitInternal();
   }
 
-  LOG("Video Decoder initialized, Using DXVA: %s",
+  LOG("Video Decoder initialized, Using DXVA: {}",
       (mUseHwAccel ? "Yes" : "No"));
 
   // Now we need to convert the video decode output to a display format.
@@ -381,8 +385,8 @@ MediaResult WMFVideoMFTManager::InitInternal() {
   } else {
     GetDefaultStride(outputType, mVideoInfo.ImageRect().width, &mVideoStride);
   }
-  LOG("WMFVideoMFTManager frame geometry stride=%u picture=(%d, %d, %d, %d) "
-      "display=(%d,%d)",
+  LOG("WMFVideoMFTManager frame geometry stride={} picture=({}, {}, {}, {}) "
+      "display=({},{})",
       mVideoStride, mVideoInfo.ImageRect().x, mVideoInfo.ImageRect().y,
       mVideoInfo.ImageRect().width, mVideoInfo.ImageRect().height,
       mVideoInfo.mDisplay.width, mVideoInfo.mDisplay.height);
@@ -488,7 +492,7 @@ WMFVideoMFTManager::Input(MediaRawData* aSample) {
       aSample->mTime.ToMicroseconds(), aSample->mDuration.ToMicroseconds(),
       &inputSample);
   NS_ENSURE_TRUE(SUCCEEDED(hr) && inputSample != nullptr, hr);
-  LOGV("WMFVIdeoMFTManager(%p)::Input: %s", this,
+  LOGV("WMFVIdeoMFTManager({})::Input: {}", fmt::ptr(this),
        aSample->mDuration.ToString().get());
 
   if (!mColorSpace && aSample->mTrackInfo) {
@@ -546,7 +550,7 @@ TimeUnit WMFVideoMFTManager::GetSampleDurationOrLastKnownDuration(
     // A negative duration will cause issues up the stack. It's also unclear
     // why this would happen, but the API allows for it by returning a signed
     // int, so we handle it here.
-    LOG("Got negative sample duration: %f seconds. Using mLastDuration "
+    LOG("Got negative sample duration: {} seconds. Using mLastDuration "
         "instead.",
         duration.ToSeconds());
   } else {
@@ -590,7 +594,7 @@ WMFVideoMFTManager::CreateBasicVideoFrame(IMFSample* aSample,
     stride = mVideoStride;
   }
   if (stride <= 0) {
-    LOG("CreateBasicVideoFrame: invalid stride %ld", stride);
+    LOG("CreateBasicVideoFrame: invalid stride {}", stride);
     return E_FAIL;
   }
 
@@ -680,8 +684,8 @@ WMFVideoMFTManager::CreateBasicVideoFrame(IMFSample* aSample,
   }
   TimeUnit duration = GetSampleDurationOrLastKnownDuration(aSample);
   NS_ENSURE_TRUE(duration.IsValid(), E_FAIL);
-  gfx::IntRect pictureRegion = mVideoInfo.ScaledImageRect(
-      mSoftwarePictureSize.width, mSoftwarePictureSize.height);
+  gfx::IntRect pictureRegion =
+      mVideoInfo.ScaledImageRect(mPictureSize.width, mPictureSize.height);
 
   if (colorDepth != gfx::ColorDepth::COLOR_8 || !mKnowsCompositor ||
       !mKnowsCompositor->SupportsD3D11() || !mIMFUsable) {
@@ -705,11 +709,25 @@ WMFVideoMFTManager::CreateBasicVideoFrame(IMFSample* aSample,
     // Store YCbCr to 3 ID3D11Texture2Ds
     image = new IMFYCbCrImage(buffer, twoDBuffer, mKnowsCompositor,
                               mImageContainer);
-    VideoData::SetVideoDataToImage(image, mVideoInfo, b, pictureRegion, false);
+    if (MediaResult r = VideoData::SetVideoDataToImage(image, mVideoInfo, b,
+                                                       pictureRegion, false);
+        NS_FAILED(r)) {
+      LOG("CreateBasicVideoFrame: failed to set video data to image (D3D11 "
+          "texture path): {}",
+          r.Description().get());
+      return E_FAIL;
+    }
   } else {
     // Store YCbCr to shmem
     image = mImageContainer->CreatePlanarYCbCrImage();
-    VideoData::SetVideoDataToImage(image, mVideoInfo, b, pictureRegion, true);
+    if (MediaResult r = VideoData::SetVideoDataToImage(image, mVideoInfo, b,
+                                                       pictureRegion, true);
+        NS_FAILED(r)) {
+      LOG("CreateBasicVideoFrame: failed to set video data to image (shmem "
+          "path): {}",
+          r.Description().get());
+      return E_FAIL;
+    }
   }
 
   RefPtr<VideoData> v = VideoData::CreateFromImage(
@@ -751,7 +769,7 @@ WMFVideoMFTManager::CreateD3DVideoFrame(IMFSample* aSample,
   HRESULT hr;
 
   gfx::IntRect pictureRegion =
-      mVideoInfo.ScaledImageRect(mImageSize.width, mImageSize.height);
+      mVideoInfo.ScaledImageRect(mPictureSize.width, mPictureSize.height);
   RefPtr<Image> image;
   if (mZeroCopyNV12Texture && mDXVA2Manager->SupportsZeroCopyNV12Texture()) {
     hr = mDXVA2Manager->WrapTextureWithImage(aSample, pictureRegion,
@@ -816,12 +834,13 @@ WMFVideoMFTManager::Output(int64_t aStreamOffset, RefPtr<MediaData>& aOutData) {
   while (true) {
     hr = mDecoder->Output(&sample);
     if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-      LOGV("WMFVideoMFTManager(%p)::Output: need more input", this);
+      LOGV("WMFVideoMFTManager({})::Output: need more input", fmt::ptr(this));
       return MF_E_TRANSFORM_NEED_MORE_INPUT;
     }
 
     if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-      LOGV("WMFVideoMFTManager(%p)::Output: transform stream change", this);
+      LOGV("WMFVideoMFTManager({})::Output: transform stream change",
+           fmt::ptr(this));
       MOZ_ASSERT(!sample);
       // Video stream output type change, probably geometric aperture change or
       // pixel type.
@@ -868,16 +887,25 @@ WMFVideoMFTManager::Output(int64_t aStreamOffset, RefPtr<MediaData>& aOutData) {
       hr = mDecoder->GetOutputMediaType(outputType);
       NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
 
+      gfx::IntRect picture;
+      hr = GetPictureRegion(outputType, picture);
+      NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
+      MOZ_ASSERT(picture.width != 0 && picture.height != 0);
+      mPictureSize = gfx::IntSize(picture.width, picture.height);
+      LOG("Output stream change, picture=[{},{}]", mPictureSize.width,
+          mPictureSize.height);
+
       // Now we need to convert the video decode output to a display format.
       if (mUseHwAccel) {
+        const gfx::IntRect pictureRegion =
+            mVideoInfo.ScaledImageRect(mPictureSize.width, mPictureSize.height);
         hr = mDXVA2Manager->ConfigureForSize(
             outputType,
             mColorSpace.refOr(
                 DefaultColorSpace({mImageSize.width, mImageSize.height})),
             mColorRange, mColorDepth,
             mVideoInfo.mTransferFunction.refOr(gfx::TransferFunction::BT709),
-            mVideoInfo.mHDRMetadata, mVideoInfo.ImageRect().width,
-            mVideoInfo.ImageRect().height);
+            mVideoInfo.mHDRMetadata, pictureRegion.width, pictureRegion.height);
         NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
       } else {
         // The stride may have changed, recheck for it.
@@ -891,15 +919,8 @@ WMFVideoMFTManager::Output(int64_t aStreamOffset, RefPtr<MediaData>& aOutData) {
         NS_ENSURE_TRUE(width <= MAX_VIDEO_WIDTH, E_FAIL);
         NS_ENSURE_TRUE(height <= MAX_VIDEO_HEIGHT, E_FAIL);
         mSoftwareImageSize = gfx::IntSize(width, height);
-
-        gfx::IntRect picture;
-        hr = GetPictureRegion(outputType, picture);
-        NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-        MOZ_ASSERT(picture.width != 0 && picture.height != 0);
-        mSoftwarePictureSize = gfx::IntSize(picture.width, picture.height);
-        LOG("Output stream change, image size=[%ux%u], picture=[%u,%u]",
-            mSoftwareImageSize.width, mSoftwareImageSize.height,
-            mSoftwarePictureSize.width, mSoftwarePictureSize.height);
+        LOG("Output stream change, image size=[{}x{}]",
+            mSoftwareImageSize.width, mSoftwareImageSize.height);
       }
       // Catch infinite loops, but some decoders perform at least 2 stream
       // changes on consecutive calls, so be permissive.
@@ -934,14 +955,15 @@ WMFVideoMFTManager::Output(int64_t aStreamOffset, RefPtr<MediaData>& aOutData) {
         LOG("Couldn't get pts from IMFSample, falling back on container pts");
         pts = TimeUnit::Zero();
       }
-      LOG("WMFVIdeoMFTManager(%p)::Output: %s", this, pts.ToString().get());
+      LOG("WMFVIdeoMFTManager({})::Output: {}", fmt::ptr(this),
+          pts.ToString().get());
       TimeUnit duration = GetSampleDurationOrLastKnownDuration(sample);
 
       // AV1 MFT fix: Sample duration after seeking is always equal to the
       // sample time, for some reason. Set it to last duration instead.
       if (mStreamType == WMFStreamType::AV1 && duration == pts) {
-        LOG("Video sample duration (%" PRId64 ") matched timestamp (%" PRId64
-            "), setting to previous sample duration (%" PRId64 ") instead.",
+        LOG("Video sample duration ({}) matched timestamp ({}), setting to "
+            "previous sample duration ({}) instead.",
             pts.ToMicroseconds(), duration.ToMicroseconds(),
             mLastDuration.ToMicroseconds());
         duration = mLastDuration;
@@ -953,8 +975,8 @@ WMFVideoMFTManager::Output(int64_t aStreamOffset, RefPtr<MediaData>& aOutData) {
       }
       if (mSeekTargetThreshold.isSome()) {
         if ((pts + duration) < mSeekTargetThreshold.ref()) {
-          LOG("Dropping video frame which pts (%" PRId64 " + %" PRId64
-              ") is smaller than seek target (%" PRId64 ").",
+          LOG("Dropping video frame which pts ({} + {}) is smaller than seek "
+              "target ({}).",
               pts.ToMicroseconds(), duration.ToMicroseconds(),
               mSeekTargetThreshold->ToMicroseconds());
           // It is necessary to clear the pointer to release the previous output
@@ -986,7 +1008,7 @@ WMFVideoMFTManager::Output(int64_t aStreamOffset, RefPtr<MediaData>& aOutData) {
     MOZ_ASSERT(!mPTSQueue.IsEmpty());
     int64_t originalPts = mPTSQueue[0];
     mPTSQueue.RemoveElementAt(0);
-    LOG("Overriding decoded pts of %s with original pts of %" PRId64,
+    LOG("Overriding decoded pts of {} with original pts of {}",
         frame->mTime.ToString().get(), originalPts);
     frame->mTime = TimeUnit::FromMicroseconds(originalPts);
   }

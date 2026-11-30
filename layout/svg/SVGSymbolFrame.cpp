@@ -10,8 +10,7 @@
 
 nsIFrame* NS_NewSVGSymbolFrame(mozilla::PresShell* aPresShell,
                                mozilla::ComputedStyle* aStyle) {
-  return new (aPresShell)
-      mozilla::SVGSymbolFrame(aStyle, aPresShell->GetPresContext());
+  return new mozilla::SVGSymbolFrame(aStyle, aPresShell->GetPresContext());
 }
 
 namespace mozilla {
@@ -30,7 +29,8 @@ void SVGSymbolFrame::Init(nsIContent* aContent, nsContainerFrame* aParent,
   MOZ_ASSERT(aContent->IsSVGElement(nsGkAtoms::symbol),
              "Content is not an SVG 'symbol' element!");
 
-  if (!dom::SVGSymbolElement::FromNode(aContent)->CouldBeRendered()) {
+  if (!aParent->IsSVGUseFrame() ||
+      !dom::SVGSymbolElement::FromNode(aContent)->CouldBeRendered()) {
     AddStateBits(NS_FRAME_IS_NONDISPLAY);
   }
 

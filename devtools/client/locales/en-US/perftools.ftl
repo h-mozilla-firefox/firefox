@@ -120,8 +120,8 @@ pref-thread-stream-trans =
   .title = Network stream transport
 perftools-thread-socket-thread =
   .title = The thread where networking code runs any blocking socket calls
-perftools-thread-img-decoder =
-  .title = Image decoding threads
+perftools-thread-jxl-img-decode =
+  .title = JPEG XL image decoding threads
 perftools-thread-dns-resolver =
   .title = DNS resolution happens on this thread
 perftools-thread-task-controller =
@@ -178,6 +178,9 @@ perftools-presets-ml-description2 = Preset for investigating machine learning bu
 
 perftools-presets-networking-label = Networking
 perftools-presets-networking-description = Preset for investigating networking bugs in { -brand-shorter-name }.
+
+perftools-presets-networking-with-logs-label = Networking with Logs
+perftools-presets-networking-with-logs-description = Preset for investigating networking bugs in { -brand-shorter-name }, including networking logs. These logs may contain sensitive information such as the URLs you visit.
 
 # "Power" is used in the sense of energy (electricity used by the computer).
 perftools-presets-power-label = Power

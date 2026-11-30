@@ -26,7 +26,6 @@ import java.util.Objects;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.mozilla.geckoview.AllowOrDeny;
-import org.mozilla.geckoview.BuildConfig;
 import org.mozilla.geckoview.ContentBlocking;
 import org.mozilla.geckoview.ExperimentDelegate;
 import org.mozilla.geckoview.GeckoDisplay;
@@ -231,6 +230,12 @@ public class TestRunnerActivity extends Activity {
         @Override
         public GeckoResult<GeckoSession> onNewTab(
             final WebExtension source, final WebExtension.CreateTabDetails details) {
+
+          // TODO bug 1372178: extensions cannot set (non-)privateness.
+          // NOTE: If we ever introduce support for private browsing in
+          // TestRunnerActivity, we need to have similar checks as
+          // GeckoWebExtension.kt (registerTabHandler, onNewTab).
+
           GeckoSessionSettings settings = null;
           if (details.cookieStoreId != null) {
             settings = new GeckoSessionSettings.Builder().contextId(details.cookieStoreId).build();
@@ -239,7 +244,22 @@ public class TestRunnerActivity extends Activity {
           if (details.active == Boolean.TRUE) {
             webExtensionController().setTabActive(mOwnedSessions.peek(), false);
           }
-          final GeckoSession newSession = createSession(settings, details.active == Boolean.TRUE);
+          // Bug 1467915 introduced createBackgroundSession so that sessions
+          // created with window.open() would have a display surface. This
+          // means that window.open()'d sessions would have their own Display.
+          //
+          // This onNewTab delegate here handles browser.tabs.create() calls,
+          // and should open a foreground tab iff details.active is true. This
+          // handler is also reused by AppTestDelegate.openNewForegroundTab.
+          //
+          // Bug 2040023 shows that sessions without surface cause unexpected
+          // behavior, which we can fix by using createBackgroundSession here
+          // as well. Confusingly (but not mistaken), we use createSession for
+          // background tabs, and createBackgroundSession for foreground tabs.
+          final GeckoSession newSession =
+              details.active == Boolean.TRUE
+                  ? createBackgroundSession(settings, /* active */ true)
+                  : createSession(settings, /* active */ false);
           return GeckoResult.fromValue(newSession);
         }
       };
@@ -383,6 +403,11 @@ public class TestRunnerActivity extends Activity {
   /**
    * Creates a session with a display attached.
    *
+   * <p>NOTE: This might not be very realistic, i.e. differing from A-C/Fenix. GeckoView ordinarily
+   * has only one display, associated with a view's active session via GeckoView.setSession. But
+   * this method here creates a distinct display for a created session (introduced in bug 1467915).
+   * TODO bug 2040375: Consider changing this test-only implementation to match A-C/Fenix.
+   *
    * @param settings settings for the newly created {@link GeckoSession}, could be null if no extra
    *     settings need to be added.
    * @param active Whether this session is the "active" session for extension purposes. The active
@@ -473,7 +498,6 @@ public class TestRunnerActivity extends Activity {
                   .safeBrowsingProviders(google, googleLegacy, google5)
                   .build())
           .lowMemoryDetection(false) // Avoid unpredictability in tests
-          .isolatedProcessEnabled(BuildConfig.MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS)
           .appZygoteProcessEnabled(
               Objects.equals(
                   System.getenv("MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_WITH_ZYGOTE"), "1"));

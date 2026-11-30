@@ -12,6 +12,9 @@ const { E10SUtils } = ChromeUtils.importESModule(
 const { Preferences } = ChromeUtils.importESModule(
   "resource://gre/modules/Preferences.sys.mjs"
 );
+const { GeckoViewPictureInPictureController } = ChromeUtils.importESModule(
+  "resource://gre/modules/GeckoViewPictureInPicture.sys.mjs"
+);
 
 this.test = class extends ExtensionAPI {
   onStartup() {
@@ -21,12 +24,14 @@ this.test = class extends ExtensionAPI {
           "resource://android/assets/web_extensions/test-support/TestSupportChild.sys.mjs",
       },
       allFrames: true,
+      safeForUntrustedWebProcess: true,
     });
     ChromeUtils.registerProcessActor("TestSupportProcess", {
       child: {
         esModuleURI:
           "resource://android/assets/web_extensions/test-support/TestSupportProcessChild.sys.mjs",
       },
+      safeForUntrustedWebProcess: true,
     });
   }
 
@@ -100,6 +105,22 @@ this.test = class extends ExtensionAPI {
           );
         },
 
+        /* Whether the video at `selector` is being cloned into another video element. */
+        async isVideoCloning(tabId, selector) {
+          return getActorForTab(tabId, "TestSupport").sendQuery(
+            "IsVideoCloning",
+            { selector }
+          );
+        },
+
+        /* The message the video controls overlay shows over the video at `selector`, if any. */
+        async getVideoStatusMessage(tabId, selector) {
+          return getActorForTab(tabId, "TestSupport").sendQuery(
+            "GetVideoStatusMessage",
+            { selector }
+          );
+        },
+
         async getRequestedLocales() {
           return Services.locale.requestedLocales;
         },
@@ -110,9 +131,37 @@ this.test = class extends ExtensionAPI {
           return pids[0];
         },
 
+        async getBrowsingContextGroupIdForTab(tabId) {
+          const tab = context.extension.tabManager.get(tabId);
+          return tab.browser.browsingContext.group.id;
+        },
+
+        async getRemoteTypeForTab(tabId) {
+          const tab = context.extension.tabManager.get(tabId);
+          return tab.browser.remoteType;
+        },
+
+        async mintPictureInPicturePlacementToken(tabId) {
+          const tab = context.extension.tabManager.get(tabId);
+          return GeckoViewPictureInPictureController.mintPlacementToken(
+            tab.browser.browsingContext.group.id,
+            tab.browser.remoteType
+          );
+        },
+
         async waitForContentTransformsReceived(tabId) {
-          return getActorForTab(tabId).sendQuery(
-            "WaitForContentTransformsReceived"
+          const { browsingContext } =
+            context.extension.tabManager.get(tabId).browser;
+          return Promise.all(
+            browsingContext
+              .getAllBrowsingContextsInSubtree()
+              .map(bc => bc.currentWindowGlobal)
+              .filter(windowGlobal => windowGlobal?.isProcessRoot)
+              .map(windowGlobal =>
+                windowGlobal
+                  .getActor("TestSupport")
+                  .sendQuery("WaitForContentTransformsReceived")
+              )
           );
         },
 
@@ -223,20 +272,6 @@ this.test = class extends ExtensionAPI {
           return Services.appinfo.fissionAutostart;
         },
 
-        async triggerCookieBannerDetected(tabId) {
-          const actor = getActorForTab(tabId, "CookieBanner");
-          return actor.receiveMessage({
-            name: "CookieBanner::DetectedBanner",
-          });
-        },
-
-        async triggerCookieBannerHandled(tabId) {
-          const actor = getActorForTab(tabId, "CookieBanner");
-          return actor.receiveMessage({
-            name: "CookieBanner::HandledBanner",
-          });
-        },
-
         async triggerTranslationsOffer(tabId) {
           const browser = context.extension.tabManager.get(tabId).browser;
           const { CustomEvent } = browser.documentGlobal;
@@ -279,10 +314,10 @@ this.test = class extends ExtensionAPI {
           alertsService.teardown();
         },
 
-        async notifyUserGestureActivation(tabId) {
-          return getActorForTab(tabId, "TestSupport").sendQuery(
-            "NotifyUserGestureActivation"
-          );
+        async showPicker(tabId, selector) {
+          return getActorForTab(tabId, "TestSupport").sendQuery("ShowPicker", {
+            selector,
+          });
         },
 
         /* Seeds the tracking protection database with the given content blocking log. */
@@ -320,6 +355,125 @@ this.test = class extends ExtensionAPI {
             "@mozilla.org/webauthn/service;1"
           ].getService(Ci.nsIWebAuthnService);
           webauthnService.removeVirtualAuthenticator(authenticatorId);
+        },
+
+        /*
+         * Seed the IP protection test auth provider (selected by setting the
+         * "toolkit.ipProtection.android.authProvider" pref to "test") with a
+         * faked Guardian backend, mirroring the desktop xpcshell setupStubs.
+         * `options.entitlement` overrides the default test entitlement fields.
+         */
+        async setupIPPAuthProvider(options = {}) {
+          const { Entitlement, ProxyPass, ProxyUsage } =
+            ChromeUtils.importESModule(
+              "moz-src:///toolkit/components/ipprotection/GuardianTypes.sys.mjs"
+            );
+          const { IPPDummyAuthProvider } = ChromeUtils.importESModule(
+            "moz-src:///toolkit/components/ipprotection/tests/IPPDummyAuthProvider.sys.mjs"
+          );
+          const signedIn = options.signedIn ?? true;
+          const entitlement = new Entitlement({
+            autostart: false,
+            created_at: "2023-01-01T12:00:00.000Z",
+            limited_bandwidth: false,
+            location_controls: false,
+            subscribed: false,
+            uid: 42,
+            website_inclusion: false,
+            maxBytes: "0",
+            ...(options.entitlement ?? {}),
+          });
+          IPPDummyAuthProvider.simulateSignIn(signedIn);
+          IPPDummyAuthProvider.setEntitlement(entitlement, { silent: true });
+          IPPDummyAuthProvider.setGetEntitlementResponse({ entitlement });
+          IPPDummyAuthProvider.setEnrollResponse({
+            isEnrolledAndEntitled: true,
+            entitlement,
+          });
+          IPPDummyAuthProvider.setProxyPassError(null);
+          // The JWT proxy-pass token is minted in background.js, where btoa is
+          // available (the parent sandbox only exposes ChromeUtils).
+          if (options.proxyPassToken) {
+            const usage = new ProxyUsage(
+              "5368709120",
+              "4294967296",
+              "3026-02-01T00:00:00.000Z"
+            );
+            IPPDummyAuthProvider.setProxyPass({
+              status: 200,
+              error: undefined,
+              pass: new ProxyPass(options.proxyPassToken),
+              usage,
+            });
+            IPPDummyAuthProvider.setProxyUsage(usage);
+          }
+        },
+
+        /*
+         * Set what the test auth provider's fetchProxyUsage resolves to. When
+         * `usage.unlimited` is true the byte fields are ignored (ProxyUsage
+         * leaves them null). Pass null to clear.
+         */
+        async setIPPProxyUsage(usage) {
+          const { ProxyUsage } = ChromeUtils.importESModule(
+            "moz-src:///toolkit/components/ipprotection/GuardianTypes.sys.mjs"
+          );
+          const { IPPDummyAuthProvider } = ChromeUtils.importESModule(
+            "moz-src:///toolkit/components/ipprotection/tests/IPPDummyAuthProvider.sys.mjs"
+          );
+          IPPDummyAuthProvider.setProxyUsage(
+            usage
+              ? new ProxyUsage(
+                  usage.max ?? null,
+                  usage.remaining ?? null,
+                  usage.reset ?? null,
+                  usage.unlimited ?? true
+                )
+              : null
+          );
+        },
+
+        /*
+         * Make the test auth provider's fetchProxyPass throw the given error
+         * string (propagated verbatim to the activation error), or pass null to
+         * restore the normal response path.
+         */
+        async setIPPProxyPassError(error) {
+          const { IPPDummyAuthProvider } = ChromeUtils.importESModule(
+            "moz-src:///toolkit/components/ipprotection/tests/IPPDummyAuthProvider.sys.mjs"
+          );
+          IPPDummyAuthProvider.setProxyPassError(error ?? null);
+        },
+
+        /* Toggle the test auth provider's sign-in state and recompute service state. */
+        async simulateIPPSignIn(signedIn) {
+          const { IPProtectionService } = ChromeUtils.importESModule(
+            "moz-src:///toolkit/components/ipprotection/IPProtectionService.sys.mjs"
+          );
+          const { IPPDummyAuthProvider } = ChromeUtils.importESModule(
+            "moz-src:///toolkit/components/ipprotection/tests/IPPDummyAuthProvider.sys.mjs"
+          );
+          IPPDummyAuthProvider.simulateSignIn(signedIn);
+          IPProtectionService.updateState();
+        },
+
+        /*
+         * Returns the active proxy connection's proxyInfo (host, port, type),
+         * or null when there is no active connection.
+         */
+        async getIPPProxyInfo() {
+          const { IPPProxyManager } = ChromeUtils.importESModule(
+            "moz-src:///toolkit/components/ipprotection/IPPProxyManager.sys.mjs"
+          );
+          const proxyInfo = IPPProxyManager.channelFilter()?.proxyInfo;
+          if (!proxyInfo) {
+            return null;
+          }
+          return {
+            host: proxyInfo.host,
+            port: proxyInfo.port,
+            type: proxyInfo.type,
+          };
         },
       },
     };

@@ -570,10 +570,14 @@ async function doTelemetryTypeTest({ feature, tests }) {
  *     Additional histories that will be passed to PlacesTestUtils.addVisits().
  *   {UrlbarQueryContext} context
  *     The query context that will be passed to check_results().
- *   {object} conditionalPayloadProperties (optional)
+ *   {object} payloadRules (optional)
  *     The properties that will be passed to check_results().
  *   {Array} expected
  *     The expected results that will be passed to check_results().
+ *   {Array} merinoSuggestions (optional)
+ *     Merino suggestions that will be used for this test. Overrides
+ *     `env.merinoSuggestions`. Generally, if any test has `merinoSuggestions`,
+ *     they all should, and `env.merinoSuggestions` should not be used.
  */
 async function doResultCheckTest({ env, tests }) {
   // Setup
@@ -585,9 +589,11 @@ async function doResultCheckTest({ env, tests }) {
     env?.remoteSettingRecords ?? []
   );
 
+  let startedMerino = false;
   if (env?.merinoSuggestions) {
     await MerinoTestUtils.server.start();
     MerinoTestUtils.server.response.body.suggestions = env.merinoSuggestions;
+    startedMerino = true;
   }
 
   let additionalProviderCleanup;
@@ -610,14 +616,23 @@ async function doResultCheckTest({ env, tests }) {
     nimbus,
     histories,
     context,
-    conditionalPayloadProperties,
+    payloadRules,
     expected,
+    merinoSuggestions = null,
   } of tests) {
     if (description) {
-      info(description);
+      info("doResultCheckTest: " + description);
     }
     for (let [name, value] of prefs) {
       UrlbarPrefs.set(name, value);
+    }
+
+    if (merinoSuggestions) {
+      if (!startedMerino) {
+        await MerinoTestUtils.server.start();
+        startedMerino = true;
+      }
+      MerinoTestUtils.server.response.body.suggestions = merinoSuggestions;
     }
 
     let cleanUpNimbus;
@@ -631,7 +646,7 @@ async function doResultCheckTest({ env, tests }) {
 
     await check_results({
       context,
-      conditionalPayloadProperties,
+      payloadRules,
       matches: expected,
     });
 
@@ -651,7 +666,7 @@ async function doResultCheckTest({ env, tests }) {
     UrlbarPrefs.clear(name);
   }
   additionalProviderCleanup?.();
-  if (env?.merinoSuggestions) {
+  if (startedMerino) {
     await MerinoTestUtils.server.stop();
   }
 }
@@ -790,7 +805,7 @@ async function doShowLessFrequentlyTest({
  *
  *   {UrlbarQueryContext} context
  *     The query context that will be passed to check_results().
- *   {object} conditionalPayloadProperties (optional)
+ *   {object} payloadRules (optional)
  *     The properties that will be passed to check_results().
  *   {number} targetIndex
  *     Index of result that will be executed the command.
@@ -816,16 +831,10 @@ async function doDismissTest({ env, tests }) {
   await QuickSuggestTestUtils.forceSync();
 
   // Test
-  for (let {
-    context,
-    conditionalPayloadProperties,
-    targetIndex,
-    before,
-    after,
-  } of tests) {
+  for (let { context, payloadRules, targetIndex, before, after } of tests) {
     await check_results({
       context,
-      conditionalPayloadProperties,
+      payloadRules,
       matches: before.results,
     });
 
@@ -844,7 +853,7 @@ async function doDismissTest({ env, tests }) {
     // Do another search. The result shouldn't be added.
     await check_results({
       context,
-      conditionalPayloadProperties,
+      payloadRules,
       matches: after.results,
     });
 
@@ -974,8 +983,8 @@ function triggerCommand({
         acknowledgeFeedback() {
           addCall("acknowledgeFeedback");
         },
-        invalidateResultMenuCommands() {
-          addCall("invalidateResultMenuCommands");
+        updateResultMenuCommands() {
+          addCall("updateResultMenuCommands");
         },
       },
     },

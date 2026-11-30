@@ -245,7 +245,8 @@ static void IncrementScaleRestyleCountIfNeeded(nsIFrame* aFrame,
     nsStyleTransformMatrix::TransformReferenceBox refBox(aFrame);
     transform = nsStyleTransformMatrix::ReadTransforms(
         display->mTranslate, display->mRotate, display->mScale, nullptr,
-        display->mTransform, refBox, AppUnitsPerCSSPixel());
+        display->mTransform, refBox, AppUnitsPerCSSPixel(),
+        nsStyleTransformMatrix::Zoomed::Yes);
   }
 
   if (parentHasChildrenOnlyTransform) {

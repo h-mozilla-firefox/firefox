@@ -42,7 +42,7 @@ struct RTCDtlsFingerprint;
 
 class RTCCertificate final : public nsISupports, public nsWrapperCache {
  public:
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(RTCCertificate)
 
   // WebIDL method that implements RTCPeerConnection.generateCertificate.
@@ -54,6 +54,9 @@ class RTCCertificate final : public nsISupports, public nsWrapperCache {
   RTCCertificate(nsIGlobalObject* aGlobal, SECKEYPrivateKey* aPrivateKey,
                  CERTCertificate* aCertificate, SSLKEAType aAuthType,
                  PRTime aExpires);
+
+  void operator=(const RTCCertificate&) = delete;
+  RTCCertificate(const RTCCertificate&) = delete;
 
   nsIGlobalObject* GetParentObject() const { return mGlobal; }
   virtual JSObject* WrapObject(JSContext* aCx,
@@ -77,8 +80,6 @@ class RTCCertificate final : public nsISupports, public nsWrapperCache {
 
  private:
   ~RTCCertificate() = default;
-  void operator=(const RTCCertificate&) = delete;
-  RTCCertificate(const RTCCertificate&) = delete;
 
   bool ReadCertificate(JSStructuredCloneReader* aReader);
   bool ReadPrivateKey(JSStructuredCloneReader* aReader);

@@ -65,85 +65,32 @@ nsresult StringToUsage(const nsString& aUsage, CryptoKey::KeyUsage& aUsageOut) {
     aUsageOut = CryptoKey::WRAPKEY;
   } else if (aUsage.EqualsLiteral(WEBCRYPTO_KEY_USAGE_UNWRAPKEY)) {
     aUsageOut = CryptoKey::UNWRAPKEY;
+  } else if (aUsage.EqualsLiteral(WEBCRYPTO_KEY_USAGE_ENCAPSULATEKEY)) {
+    aUsageOut = CryptoKey::ENCAPSULATEKEY;
+  } else if (aUsage.EqualsLiteral(WEBCRYPTO_KEY_USAGE_ENCAPSULATEBITS)) {
+    aUsageOut = CryptoKey::ENCAPSULATEBITS;
+  } else if (aUsage.EqualsLiteral(WEBCRYPTO_KEY_USAGE_DECAPSULATEKEY)) {
+    aUsageOut = CryptoKey::DECAPSULATEKEY;
+  } else if (aUsage.EqualsLiteral(WEBCRYPTO_KEY_USAGE_DECAPSULATEBITS)) {
+    aUsageOut = CryptoKey::DECAPSULATEBITS;
   } else {
     return NS_ERROR_DOM_SYNTAX_ERR;
   }
   return NS_OK;
 }
 
-// To protect against key ID collisions, PrivateKeyFromPrivateKeyTemplate
-// generates a random ID for each key. The given template must contain an
-// attribute slot for a key ID, but it must consist of a null pointer and have a
-// length of 0.
+// PK11_CreatePrivateKeyFromTemplate (NSS bug 2047310) creates the session
+// object from the template and returns a SECKEYPrivateKey that owns it,
+// replacing the old PK11_CreateGenericObject + PK11_FindKeyByKeyID
+// ownership-transfer workaround that leaked a session object per key.
 UniqueSECKEYPrivateKey PrivateKeyFromPrivateKeyTemplate(
     CK_ATTRIBUTE* aTemplate, CK_ULONG aTemplateSize) {
-  // Create a generic object with the contents of the key
   UniquePK11SlotInfo slot(PK11_GetInternalSlot());
   if (!slot) {
     return nullptr;
   }
-
-  // Generate a random 160-bit object ID. This ID must be unique.
-  UniqueSECItem objID(::SECITEM_AllocItem(nullptr, nullptr, 20));
-  SECStatus rv = PK11_GenerateRandomOnSlot(slot.get(), objID->data, objID->len);
-  if (rv != SECSuccess) {
-    return nullptr;
-  }
-  // Check if something is already using this ID.
-  SECKEYPrivateKey* preexistingKey =
-      PK11_FindKeyByKeyID(slot.get(), objID.get(), nullptr);
-  if (preexistingKey) {
-    // PK11_FindKeyByKeyID returns a non-owning reference, so destroying it
-    // here does not touch the PKCS#11 object backing the preexisting key.
-    SECKEY_DestroyPrivateKey(preexistingKey);
-    // Try again with a new ID (but only once - collisions are very unlikely).
-    rv = PK11_GenerateRandomOnSlot(slot.get(), objID->data, objID->len);
-    if (rv != SECSuccess) {
-      return nullptr;
-    }
-    preexistingKey = PK11_FindKeyByKeyID(slot.get(), objID.get(), nullptr);
-    if (preexistingKey) {
-      SECKEY_DestroyPrivateKey(preexistingKey);
-      return nullptr;
-    }
-  }
-
-  CK_ATTRIBUTE* idAttributeSlot = nullptr;
-  for (CK_ULONG i = 0; i < aTemplateSize; i++) {
-    if (aTemplate[i].type == CKA_ID) {
-      if (aTemplate[i].pValue != nullptr || aTemplate[i].ulValueLen != 0) {
-        return nullptr;
-      }
-      idAttributeSlot = aTemplate + i;
-      break;
-    }
-  }
-  if (!idAttributeSlot) {
-    return nullptr;
-  }
-
-  idAttributeSlot->pValue = objID->data;
-  idAttributeSlot->ulValueLen = objID->len;
-  UniquePK11GenericObject obj(
-      PK11_CreateGenericObject(slot.get(), aTemplate, aTemplateSize, PR_FALSE));
-  // Unset the ID attribute slot's pointer and length so that data that only
-  // lives for the scope of this function doesn't escape.
-  idAttributeSlot->pValue = nullptr;
-  idAttributeSlot->ulValueLen = 0;
-  if (!obj) {
-    return nullptr;
-  }
-
-  // Have NSS translate the object to a private key. Since NSS 3.122 (bug
-  // 2017945) PK11_FindKeyByKeyID returns a wrapper that does not own the
-  // underlying PKCS#11 object. We created this session object above, so we own
-  // it and must mark it owned so it is destroyed along with the key.
-  UniqueSECKEYPrivateKey privKey(
-      PK11_FindKeyByKeyID(slot.get(), objID.get(), nullptr));
-  if (privKey) {
-    SECKEYPRIVATEKEY_SET_OWNED(privKey.get(), PR_TRUE);
-  }
-  return privKey;
+  return UniqueSECKEYPrivateKey(PK11_CreatePrivateKeyFromTemplate(
+      slot.get(), aTemplate, aTemplateSize, nullptr));
 }
 
 CryptoKey::CryptoKey(nsIGlobalObject* aGlobal)
@@ -205,6 +152,9 @@ void CryptoKey::GetAlgorithm(JSContext* aCx,
     case KeyAlgorithmProxy::OKP:
       converted = ToJSValue(aCx, mAlgorithm.mEd, &val);
       break;
+    case KeyAlgorithmProxy::MLKEM:
+      converted = ToJSValue(aCx, mAlgorithm.mMlKem, &val);
+      break;
   }
   if (!converted) {
     aRv.NoteJSContextException(aCx);
@@ -246,6 +196,22 @@ void CryptoKey::GetUsages(nsTArray<nsString>& aRetVal) const {
   if (mAttributes & UNWRAPKEY) {
     aRetVal.AppendElement(
         NS_LITERAL_STRING_FROM_CSTRING(WEBCRYPTO_KEY_USAGE_UNWRAPKEY));
+  }
+  if (mAttributes & ENCAPSULATEKEY) {
+    aRetVal.AppendElement(
+        NS_LITERAL_STRING_FROM_CSTRING(WEBCRYPTO_KEY_USAGE_ENCAPSULATEKEY));
+  }
+  if (mAttributes & ENCAPSULATEBITS) {
+    aRetVal.AppendElement(
+        NS_LITERAL_STRING_FROM_CSTRING(WEBCRYPTO_KEY_USAGE_ENCAPSULATEBITS));
+  }
+  if (mAttributes & DECAPSULATEKEY) {
+    aRetVal.AppendElement(
+        NS_LITERAL_STRING_FROM_CSTRING(WEBCRYPTO_KEY_USAGE_DECAPSULATEKEY));
+  }
+  if (mAttributes & DECAPSULATEBITS) {
+    aRetVal.AppendElement(
+        NS_LITERAL_STRING_FROM_CSTRING(WEBCRYPTO_KEY_USAGE_DECAPSULATEBITS));
   }
 }
 
@@ -445,6 +411,9 @@ uint32_t CryptoKey::GetAllowedUsagesForAlgorithm(const nsString& aAlgorithm) {
              aAlgorithm.EqualsASCII(WEBCRYPTO_ALG_PBKDF2) ||
              aAlgorithm.EqualsASCII(WEBCRYPTO_ALG_X25519)) {
     allowedUsages = DERIVEBITS | DERIVEKEY;
+  } else if (IsMLKEMAlgorithm(aAlgorithm)) {
+    allowedUsages =
+        ENCAPSULATEBITS | ENCAPSULATEKEY | DECAPSULATEBITS | DECAPSULATEKEY;
   }
   return allowedUsages;
 }
@@ -655,7 +624,8 @@ SECItem* CreateEDPointForXCoordinate(const CryptoBuffer& aX,
   return point;
 }
 
-UniqueSECKEYPrivateKey CryptoKey::PrivateKeyFromJwk(const JsonWebKey& aJwk) {
+UniqueSECKEYPrivateKey CryptoKey::PrivateKeyFromJwk(const JsonWebKey& aJwk,
+                                                    const nsString aAlgName) {
   CK_OBJECT_CLASS privateKeyValue = CKO_PRIVATE_KEY;
   CK_BBOOL falseValue = CK_FALSE;
 
@@ -766,6 +736,18 @@ UniqueSECKEYPrivateKey CryptoKey::PrivateKeyFromJwk(const JsonWebKey& aJwk) {
 
     if (!namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_ED25519) &&
         !namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_CURVE25519)) {
+      return nullptr;
+    }
+
+    MOZ_ASSERT(!aAlgName.IsEmpty());
+
+    if (namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_ED25519) &&
+        !aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
+      return nullptr;
+    }
+
+    if (namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_CURVE25519) &&
+        !aAlgName.EqualsLiteral(WEBCRYPTO_ALG_X25519)) {
       return nullptr;
     }
 
@@ -1116,7 +1098,8 @@ UniqueSECKEYPublicKey CreateECPublicKey(const SECItem* aKeyData,
   return key;
 }
 
-UniqueSECKEYPublicKey CryptoKey::PublicKeyFromJwk(const JsonWebKey& aJwk) {
+UniqueSECKEYPublicKey CryptoKey::PublicKeyFromJwk(const JsonWebKey& aJwk,
+                                                  const nsString aAlgName) {
   if (aJwk.mKty.EqualsLiteral(JWK_TYPE_RSA)) {
     // Verify that all of the required parameters are present
     CryptoBuffer n, e;
@@ -1211,6 +1194,17 @@ UniqueSECKEYPublicKey CryptoKey::PublicKeyFromJwk(const JsonWebKey& aJwk) {
 
     if (!namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_ED25519) &&
         !namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_CURVE25519)) {
+      return nullptr;
+    }
+
+    MOZ_ASSERT(!aAlgName.IsEmpty());
+    if (namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_ED25519) &&
+        !aAlgName.EqualsLiteral(WEBCRYPTO_ALG_ED25519)) {
+      return nullptr;
+    }
+
+    if (namedCurve.EqualsLiteral(WEBCRYPTO_NAMED_CURVE_CURVE25519) &&
+        !aAlgName.EqualsLiteral(WEBCRYPTO_ALG_X25519)) {
       return nullptr;
     }
 
@@ -1340,6 +1334,99 @@ UniqueSECKEYPublicKey CryptoKey::PublicOKPKeyFromRaw(
   return CreateECPublicKey(&rawItem, aNamedCurve);
 }
 
+UniqueSECKEYPublicKey CryptoKey::PublicMLKEMKeyFromRaw(
+    CryptoBuffer& aKeyData, const MLKEMParams& aMLKEMParams) {
+  if (aKeyData.Length() != aMLKEMParams.mPublicKeyLength) {
+    return nullptr;
+  }
+
+  if (!EnsureNSSInitializedChromeOrContent()) {
+    return nullptr;
+  }
+
+  UniquePLArenaPool arena(PORT_NewArena(DER_DEFAULT_CHUNKSIZE));
+  if (!arena) {
+    return nullptr;
+  }
+
+  UniqueSECKEYPublicKey key(PORT_ArenaZNew(arena.get(), SECKEYPublicKey));
+  if (!key) {
+    return nullptr;
+  }
+
+  key->arena = arena.release();
+  key->keyType = kyberKey;
+  key->pkcs11Slot = nullptr;
+  key->pkcs11ID = CK_INVALID_HANDLE;
+  key->u.kyber.params = aMLKEMParams.mKyberParams;
+
+  if (!aKeyData.ToSECItem(key->arena, &key->u.kyber.publicValue)) {
+    return nullptr;
+  }
+
+  if (!PublicKeyValid(key.get())) {
+    return nullptr;
+  }
+
+  return key;
+}
+
+nsresult CryptoKey::PublicMLKEMKeyToRaw(SECKEYPublicKey* aPubKey,
+                                        CryptoBuffer& aRetVal) {
+  if (aPubKey->keyType != kyberKey) {
+    return NS_ERROR_DOM_OPERATION_ERR;
+  }
+
+  if (!aRetVal.Assign(&aPubKey->u.kyber.publicValue)) {
+    return NS_ERROR_DOM_OPERATION_ERR;
+  }
+  return NS_OK;
+}
+
+UniqueSECKEYPrivateKey CryptoKey::PrivateMLKEMKeyFromSeed(
+    const CryptoBuffer& aSeed, const MLKEMParams& aMLKEMParams) {
+  if (aSeed.Length() != KYBER_KEYPAIR_COIN_BYTES) {
+    return nullptr;
+  }
+
+  CK_OBJECT_CLASS privateKeyValue = CKO_PRIVATE_KEY;
+  CK_KEY_TYPE mlKemValue = CKK_ML_KEM;
+  CK_BBOOL falseValue = CK_FALSE;
+  CK_ML_KEM_PARAMETER_SET_TYPE parameterSet = aMLKEMParams.mParameterSet;
+
+  // Softoken derives CKA_VALUE from the seed when it is not supplied.
+  CK_ATTRIBUTE keyTemplate[7] = {
+      {CKA_CLASS, &privateKeyValue, sizeof(privateKeyValue)},
+      {CKA_KEY_TYPE, &mlKemValue, sizeof(mlKemValue)},
+      {CKA_TOKEN, &falseValue, sizeof(falseValue)},
+      {CKA_SENSITIVE, &falseValue, sizeof(falseValue)},
+      {CKA_PRIVATE, &falseValue, sizeof(falseValue)},
+      {CKA_PARAMETER_SET, &parameterSet, sizeof(parameterSet)},
+      {CKA_SEED, (void*)aSeed.Elements(), (CK_ULONG)aSeed.Length()},
+  };
+
+  return PrivateKeyFromPrivateKeyTemplate(keyTemplate, std::size(keyTemplate));
+}
+
+nsresult CryptoKey::PrivateMLKEMKeyToSeed(SECKEYPrivateKey* aPrivKey,
+                                          CryptoBuffer& aRetVal) {
+  ScopedAutoSECItem seed;
+  if (PK11_ReadRawAttribute(PK11_TypePrivKey, aPrivKey, CKA_SEED, &seed) !=
+      SECSuccess) {
+    return NS_ERROR_DOM_OPERATION_ERR;
+  }
+
+  if (seed.len != KYBER_KEYPAIR_COIN_BYTES) {
+    return NS_ERROR_DOM_OPERATION_ERR;
+  }
+
+  if (!aRetVal.Assign(&seed)) {
+    return NS_ERROR_DOM_OPERATION_ERR;
+  }
+
+  return NS_OK;
+}
+
 bool PublicECKeyEncoded(SECKEYPublicKey* aPubKey) {
   if (!aPubKey) {
     return false;
@@ -1407,13 +1494,19 @@ bool CryptoKey::WriteStructuredClone(JSContext* aCX,
   // Write in five pieces
   // 1. Attributes
   // 2. Symmetric key as raw (if present)
-  // 3. Private key as pkcs8 (if present)
+  // 3. Private key as pkcs8, or as its seed for ML-KEM (if present)
   // 4. Public key as spki (if present)
   // 5. Algorithm in whatever form it chooses
   CryptoBuffer priv, pub;
 
   if (mPrivateKey) {
-    if (NS_FAILED(CryptoKey::PrivateKeyToPkcs8(mPrivateKey.get(), priv))) {
+    if (mPrivateKey->keyType == kyberKey) {
+      if (NS_FAILED(
+              CryptoKey::PrivateMLKEMKeyToSeed(mPrivateKey.get(), priv))) {
+        return false;
+      }
+    } else if (NS_FAILED(
+                   CryptoKey::PrivateKeyToPkcs8(mPrivateKey.get(), priv))) {
       return false;
     }
   }
@@ -1455,7 +1548,12 @@ already_AddRefed<CryptoKey> CryptoKey::ReadStructuredClone(
     return nullptr;
   }
   if (priv.Length() > 0) {
-    key->mPrivateKey = CryptoKey::PrivateKeyFromPkcs8(priv);
+    MLKEMParams mlKemParams;
+    if (GetMLKEMParams(key->mAlgorithm.mName, mlKemParams)) {
+      key->mPrivateKey = CryptoKey::PrivateMLKEMKeyFromSeed(priv, mlKemParams);
+    } else {
+      key->mPrivateKey = CryptoKey::PrivateKeyFromPkcs8(priv);
+    }
   }
   if (pub.Length() > 0) {
     key->mPublicKey = CryptoKey::PublicKeyFromSpki(pub);

@@ -28,8 +28,8 @@
 #include "absl/strings/string_view.h"
 #include "api/crypto/crypto_options.h"
 #include "api/dtls_transport_interface.h"
+#include "api/environment/environment.h"
 #include "api/field_trials.h"
-#include "api/field_trials_view.h"
 #include "api/ice_transport_interface.h"
 #include "api/make_ref_counted.h"
 #include "api/scoped_refptr.h"
@@ -37,6 +37,7 @@
 #include "api/test/rtc_error_matchers.h"
 #include "api/transport/stun.h"
 #include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
 #include "p2p/base/ice_transport_internal.h"
 #include "p2p/base/packet_transport_internal.h"
 #include "p2p/base/transport_description.h"
@@ -47,7 +48,6 @@
 #include "rtc_base/buffer.h"
 #include "rtc_base/byte_order.h"
 #include "rtc_base/copy_on_write_buffer.h"
-#include "rtc_base/fake_clock.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/network/received_packet.h"
 #include "rtc_base/network/sent_packet.h"
@@ -59,9 +59,10 @@
 #include "rtc_base/stream.h"
 #include "system_wrappers/include/metrics.h"
 #include "test/create_test_environment.h"
+#include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
-#include "test/run_loop.h"
+#include "test/time_controller/simulated_time_controller.h"
 #include "test/wait_until.h"
 
 namespace webrtc {
@@ -119,19 +120,23 @@ class DtlsTestClient {
   }
 
   // Set up fake ICE transport and real DTLS transport under test.
-  void SetupTransports(IceRole role, bool rtt_estimate = true) {
+  void SetupTransports(const Environment& env,
+                       IceRole role,
+                       bool rtt_estimate = true,
+                       bool dtls_in_stun = false) {
     dtls_transport_ = nullptr;
     ice_transport_ = nullptr;
 
     CryptoOptions crypto_options;
     if (pqc_) {
-      FieldTrials field_trials("WebRTC-EnableDtlsPqc/Enabled/");
+      FieldTrials field_trials =
+          CreateTestFieldTrials("WebRTC-EnableDtlsPqc/Enabled/");
       crypto_options.ephemeral_key_exchange_cipher_groups.Update(&field_trials);
     }
 
     auto fake_ice_transport = std::make_unique<FakeIceTransportInternal>(
-        absl::StrCat("fake-", name_), 0,
-        /* network_thread= */ nullptr, /* field_trials_string= */ "");
+        env, absl::StrCat("fake-", name_), 0,
+        /* network_thread= */ nullptr);
     if (rtt_estimate) {
       fake_ice_transport->set_rtt_estimate(
           async_delay_ms_ ? std::optional<int>(async_delay_ms_) : std::nullopt,
@@ -141,6 +146,11 @@ class DtlsTestClient {
       fake_ice_transport->SetAsyncDelay(async_delay_ms_);
     }
     fake_ice_transport->SetIceRole(role);
+    if (dtls_in_stun) {
+      auto ice_config = fake_ice_transport->config();
+      ice_config.dtls_handshake_in_stun = true;
+      fake_ice_transport->SetIceConfig(ice_config);
+    }
     // Hook the raw packets so that we can verify they are encrypted.
     fake_ice_transport->RegisterReceivedPacketCallback(
         this, [&](PacketTransportInternal* transport,
@@ -152,8 +162,8 @@ class DtlsTestClient {
         make_ref_counted<FakeIceTransport>(std::move(fake_ice_transport));
 
     dtls_transport_ = std::make_unique<DtlsTransportInternalImpl>(
-        CreateTestEnvironment(), ice_transport_, crypto_options,
-        ssl_max_version_, ssl_stream_factory_);
+        env, ice_transport_, crypto_options, ssl_max_version_,
+        ssl_stream_factory_);
     // Note: Certificate may be null here if testing passthrough.
     dtls_transport_->SetLocalCertificate(certificate_);
     dtls_transport_->SubscribeWritableState(
@@ -177,6 +187,7 @@ class DtlsTestClient {
   }
 
   DtlsTransportInternalImpl* dtls_transport() { return dtls_transport_.get(); }
+  void ResetDtlsTransport() { dtls_transport_ = nullptr; }
 
   // Simulate fake ICE transports connecting.
   bool Connect(DtlsTestClient* peer, bool asymmetric) {
@@ -551,9 +562,12 @@ class FakeSSLStreamAdapter : public SSLStreamAdapter {
 class DtlsTransportInternalImplTestBase {
  public:
   DtlsTransportInternalImplTestBase()
-      : client1_("P1"), client2_("P2"), use_dtls_(false) {
-    start_time_ns_ = fake_clock_.TimeNanos();
-  }
+      : time_controller_(Timestamp::Millis(0)),
+        env_(CreateTestEnvironment({.time = &time_controller_})),
+        client1_("P1"),
+        client2_("P2"),
+        use_dtls_(false),
+        start_time_(time_controller_.GetClock()->CurrentTime()) {}
 
   void SetPqc(bool value) {
     client1_.SetPqc(value);
@@ -579,15 +593,15 @@ class DtlsTransportInternalImplTestBase {
     Negotiate(client1_server);
     EXPECT_TRUE(client1_.Connect(&client2_, false));
 
-    EXPECT_THAT(
-        webrtc::WaitUntil(
-            [&] {
-              return client1_.dtls_transport()->writable() &&
-                     client2_.dtls_transport()->writable();
-            },
-            IsTrue(),
-            {.timeout = TimeDelta::Millis(kTimeout), .clock = &fake_clock_}),
-        IsRtcOk());
+    EXPECT_THAT(webrtc::WaitUntil(
+                    [&] {
+                      return client1_.dtls_transport()->writable() &&
+                             client2_.dtls_transport()->writable();
+                    },
+                    IsTrue(),
+                    {.timeout = TimeDelta::Millis(kTimeout),
+                     .clock = &time_controller_}),
+                IsRtcOk());
     if (!client1_.dtls_transport()->writable() ||
         !client2_.dtls_transport()->writable())
       return false;
@@ -617,8 +631,8 @@ class DtlsTransportInternalImplTestBase {
   }
 
   void Negotiate(bool client1_server = true) {
-    client1_.SetupTransports(ICEROLE_CONTROLLING);
-    client2_.SetupTransports(ICEROLE_CONTROLLED);
+    client1_.SetupTransports(env_, ICEROLE_CONTROLLING);
+    client2_.SetupTransports(env_, ICEROLE_CONTROLLED);
     client1_.dtls_transport()->SetDtlsRole(client1_server ? SSL_SERVER
                                                           : SSL_CLIENT);
     client2_.dtls_transport()->SetDtlsRole(client1_server ? SSL_CLIENT
@@ -637,11 +651,11 @@ class DtlsTransportInternalImplTestBase {
     RTC_LOG(LS_INFO) << "Expect packets, size=" << size;
     client2_.ExpectPackets(size);
     client1_.SendPackets(size, count, srtp);
-    EXPECT_THAT(
-        webrtc::WaitUntil(
-            [&] { return client2_.NumPacketsReceived(); }, Eq(count),
-            {.timeout = TimeDelta::Millis(kTimeout), .clock = &fake_clock_}),
-        IsRtcOk());
+    EXPECT_THAT(webrtc::WaitUntil([&] { return client2_.NumPacketsReceived(); },
+                                  Eq(count),
+                                  {.timeout = TimeDelta::Millis(kTimeout),
+                                   .clock = &time_controller_}),
+                IsRtcOk());
   }
 
   int client1_recv_packets = 0;
@@ -678,7 +692,8 @@ class DtlsTransportInternalImplTestBase {
   }
 
   bool LogRecv(absl::string_view name, const CopyOnWriteBuffer& packet) {
-    auto timestamp_ms = (fake_clock_.TimeNanos() - start_time_ns_) / 1000000;
+    auto timestamp_ms =
+        (time_controller_.GetClock()->CurrentTime() - start_time_).ms();
     RTC_LOG(LS_INFO) << "time=" << timestamp_ms << " : " << name
                      << ": ReceivePacket packet len=" << packet.size()
                      << ", data[0]: " << static_cast<uint8_t>(packet.data()[0]);
@@ -689,7 +704,8 @@ class DtlsTransportInternalImplTestBase {
                bool drop,
                const char* data,
                size_t len) {
-    auto timestamp_ms = (fake_clock_.TimeNanos() - start_time_ns_) / 1000000;
+    auto timestamp_ms =
+        (time_controller_.GetClock()->CurrentTime() - start_time_).ms();
     if (drop) {
       RTC_LOG(LS_INFO) << "time=" << timestamp_ms << " : " << name
                        << ": dropping packet len=" << len
@@ -706,7 +722,8 @@ class DtlsTransportInternalImplTestBase {
                 bool block,
                 const char* data,
                 size_t len) {
-    auto timestamp_ms = (fake_clock_.TimeNanos() - start_time_ns_) / 1000000;
+    auto timestamp_ms =
+        (time_controller_.GetClock()->CurrentTime() - start_time_).ms();
     if (block) {
       RTC_LOG(LS_INFO) << "time=" << timestamp_ms << " : " << name
                        << ": blocking packet len=" << len
@@ -721,20 +738,20 @@ class DtlsTransportInternalImplTestBase {
 
   template <typename Fn>
   bool WaitUntil(Fn func) {
-    return webrtc::WaitUntil(
-               func, IsTrue(),
-               {.timeout = TimeDelta::Millis(kTimeout), .clock = &fake_clock_})
+    return webrtc::WaitUntil(func, IsTrue(),
+                             {.timeout = TimeDelta::Millis(kTimeout),
+                              .clock = &time_controller_})
         .ok();
   }
 
  protected:
-  test::RunLoop main_thread_;
-  ScopedFakeClock fake_clock_;
+  GlobalSimulatedTimeController time_controller_;
+  const Environment env_;
   DtlsTestClient client1_;
   DtlsTestClient client2_;
   bool use_dtls_;
   bool pqc_ = false;
-  uint64_t start_time_ns_;
+  Timestamp start_time_;
   SSLProtocolVersion ssl_expected_version_;
 };
 
@@ -783,7 +800,7 @@ TEST_F(DtlsTransportInternalImplTest, TestSendPacketWithOptions) {
   EXPECT_THAT(
       webrtc::WaitUntil(
           [&] { return client2_.NumPacketsReceived(); }, Eq(1u),
-          {.timeout = TimeDelta::Millis(kTimeout), .clock = &fake_clock_}),
+          {.timeout = TimeDelta::Millis(kTimeout), .clock = &time_controller_}),
       IsRtcOk());
 
   // Now check the sent packet info on client1.
@@ -815,7 +832,7 @@ TEST_F(DtlsTransportInternalImplTest, TestSendSrtpBypassPacketWithOptions) {
   EXPECT_THAT(
       webrtc::WaitUntil(
           [&] { return client2_.NumPacketsReceived(); }, Eq(1u),
-          {.timeout = TimeDelta::Millis(kTimeout), .clock = &fake_clock_}),
+          {.timeout = TimeDelta::Millis(kTimeout), .clock = &time_controller_}),
       IsRtcOk());
 
   // Now check the sent packet info on client1.
@@ -823,17 +840,32 @@ TEST_F(DtlsTransportInternalImplTest, TestSendSrtpBypassPacketWithOptions) {
   EXPECT_GE(client1_.sent_packet().send_time_ms, 0);
 }
 
+TEST_F(DtlsTransportInternalImplTest,
+       DestructionDeregistersCallbacksFromIceTransport) {
+  PrepareDtls(KT_DEFAULT);
+  ASSERT_TRUE(Connect());
+  client1_.ResetDtlsTransport();
+  client1_.fake_ice_transport()->NotifyWritableState(
+      client1_.fake_ice_transport());
+  client1_.fake_ice_transport()->NotifyReceivingState(
+      client1_.fake_ice_transport());
+  client1_.fake_ice_transport()->NotifyReadyToSend(
+      client1_.fake_ice_transport());
+  client1_.fake_ice_transport()->NotifySentPacket(client1_.fake_ice_transport(),
+                                                  SentPacketInfo(0, 0));
+  client1_.fake_ice_transport()->NotifyNetworkRouteChanged(std::nullopt);
+}
+
 TEST_F(DtlsTransportInternalImplTest, TestWriteError) {
   PrepareDtls(KT_DEFAULT);
   FakeSSLStreamAdapter* fake_stream = nullptr;
   client1_.set_ssl_stream_factory(
-      [&](std::unique_ptr<StreamInterface> stream,
-          absl::AnyInvocable<void(SSLHandshakeError)> handshake_error_callback,
-          const FieldTrialsView* field_trials) {
+      [&](const Environment& env, std::unique_ptr<StreamInterface> stream,
+          absl::AnyInvocable<void(SSLHandshakeError)>
+              handshake_error_callback) {
         auto fake =
             std::make_unique<FakeSSLStreamAdapter>(SSLStreamAdapter::Create(
-                std::move(stream), std::move(handshake_error_callback),
-                field_trials));
+                env, std::move(stream), std::move(handshake_error_callback)));
         fake->Init();
         fake_stream = fake.get();
         return fake;
@@ -850,13 +882,12 @@ TEST_F(DtlsTransportInternalImplTest, TestPacketOptionsResetAfterWriteError) {
   PrepareDtls(KT_DEFAULT);
   FakeSSLStreamAdapter* fake_stream = nullptr;
   client1_.set_ssl_stream_factory(
-      [&](std::unique_ptr<StreamInterface> stream,
-          absl::AnyInvocable<void(SSLHandshakeError)> handshake_error_callback,
-          const FieldTrialsView* field_trials) {
+      [&](const Environment& env, std::unique_ptr<StreamInterface> stream,
+          absl::AnyInvocable<void(SSLHandshakeError)>
+              handshake_error_callback) {
         auto fake =
             std::make_unique<FakeSSLStreamAdapter>(SSLStreamAdapter::Create(
-                std::move(stream), std::move(handshake_error_callback),
-                field_trials));
+                env, std::move(stream), std::move(handshake_error_callback)));
         fake->Init();
         fake_stream = fake.get();
         return fake;
@@ -1078,24 +1109,27 @@ class DtlsTransportInternalImplVersionTest
     client1_.SetPqc(config1.pqc);
     client2_.SetPqc(config2.pqc);
 
-    client1_.SetupTransports(config1.ice_role.value_or(ICEROLE_CONTROLLING),
-                             rtt_estimate);
-    client2_.SetupTransports(config2.ice_role.value_or(ICEROLE_CONTROLLED),
-                             rtt_estimate);
+    client1_.SetupTransports(
+        env_, config1.ice_role.value_or(ICEROLE_CONTROLLING), rtt_estimate);
+    client2_.SetupTransports(
+        env_, config2.ice_role.value_or(ICEROLE_CONTROLLED), rtt_estimate);
     client1_.dtls_transport()->SetDtlsRole(
         config1.ssl_role.value_or(SSL_CLIENT));
     client2_.dtls_transport()->SetDtlsRole(
         config2.ssl_role.value_or(SSL_SERVER));
 
+    // No SDP exchange in this fixture; stand in for JsepTransport's call.
     if (config1.dtls_in_stun) {
       auto config = client1_.fake_ice_transport()->config();
       config.dtls_handshake_in_stun = true;
       client1_.fake_ice_transport()->SetIceConfig(config);
+      client1_.dtls_transport()->MaybeStartDtlsInStun();
     }
     if (config2.dtls_in_stun) {
       auto config = client2_.fake_ice_transport()->config();
       config.dtls_handshake_in_stun = true;
       client2_.fake_ice_transport()->SetIceConfig(config);
+      client2_.dtls_transport()->MaybeStartDtlsInStun();
     }
 
     SetRemoteFingerprintFromCert(client1_.dtls_transport(),
@@ -1567,6 +1601,122 @@ TEST_F(DtlsTransportInternalImplTest, TestCertificatesAfterConnect) {
             certificate1->GetSSLCertificate().ToPEMString());
 }
 
+TEST_F(DtlsTransportInternalImplTest, TestImplicitRoleDetection) {
+  PrepareDtls(KT_DEFAULT);
+
+  client1_.SetupTransports(env_, ICEROLE_CONTROLLING);
+  client2_.SetupTransports(env_, ICEROLE_CONTROLLED);
+
+  client2_.dtls_transport()->SetDtlsRole(SSL_CLIENT);
+
+  SetRemoteFingerprintFromCert(client2_.dtls_transport(),
+                               client1_.certificate());
+
+  client2_.Connect(&client1_, false);
+
+  EXPECT_THAT(
+      webrtc::WaitUntil(
+          [&] {
+            SSLRole role;
+            return client1_.dtls_transport()->GetDtlsRole(&role) &&
+                   role == SSL_SERVER;
+          },
+          IsTrue(),
+          {.timeout = TimeDelta::Millis(kTimeout), .clock = &time_controller_}),
+      IsRtcOk());
+}
+
+TEST_F(DtlsTransportInternalImplTest,
+       NoEarlyDtlsInStunStartWithoutPeerSupport) {
+  if (!SSLStreamAdapter::IsBoringSsl()) {
+    GTEST_SKIP() << "DTLS-in-STUN requires BoringSSL.";
+  }
+  PrepareDtls(KT_DEFAULT);
+
+  client1_.SetupTransports(env_, ICEROLE_CONTROLLING);
+
+  auto ice_config = client1_.fake_ice_transport()->config();
+  ice_config.dtls_handshake_in_stun = true;
+  client1_.fake_ice_transport()->SetIceConfig(ice_config);
+  ASSERT_FALSE(client1_.fake_ice_transport()->writable());
+
+  client1_.dtls_transport()->SetDtlsRole(SSL_SERVER);
+  SetRemoteFingerprintFromCert(client1_.dtls_transport(),
+                               client2_.certificate());
+
+  // Without DTLS-in-STUN, DTLS starts after ICE becomes writable.
+  EXPECT_EQ(client1_.dtls_transport()->dtls_state(), DtlsTransportState::kNew);
+
+  client1_.fake_ice_transport()->SetWritable(true);
+  EXPECT_EQ(client1_.dtls_transport()->dtls_state(),
+            DtlsTransportState::kConnecting);
+}
+
+// MaybeStartDtlsInStun() confirms peer support; DTLS starts before ICE is
+// writable.
+TEST_F(DtlsTransportInternalImplTest,
+       EarlyDtlsInStunStartAfterPeerSupportConfirmed) {
+  if (!SSLStreamAdapter::IsBoringSsl()) {
+    GTEST_SKIP() << "DTLS-in-STUN requires BoringSSL.";
+  }
+  PrepareDtls(KT_DEFAULT);
+
+  client1_.SetupTransports(env_, ICEROLE_CONTROLLING);
+
+  auto ice_config = client1_.fake_ice_transport()->config();
+  ice_config.dtls_handshake_in_stun = true;
+  client1_.fake_ice_transport()->SetIceConfig(ice_config);
+  ASSERT_FALSE(client1_.fake_ice_transport()->writable());
+
+  client1_.dtls_transport()->MaybeStartDtlsInStun();
+
+  client1_.dtls_transport()->SetDtlsRole(SSL_SERVER);
+  SetRemoteFingerprintFromCert(client1_.dtls_transport(),
+                               client2_.certificate());
+
+  // With DTLS-in-STUN, DTLS starts immediately.
+  EXPECT_EQ(client1_.dtls_transport()->dtls_state(),
+            DtlsTransportState::kConnecting);
+}
+
+// A piggybacked ClientHello arriving before the answer has been applied starts
+// DTLS even though the ice-option has not been negotiated.
+TEST_F(DtlsTransportInternalImplTest, EarlyDtlsInStunStartOnPiggybackedHello) {
+  if (!SSLStreamAdapter::IsBoringSsl()) {
+    GTEST_SKIP() << "DTLS-in-STUN requires BoringSSL.";
+  }
+  PrepareDtls(KT_DEFAULT);
+
+  // Deliver packets synchronously.
+  client1_.set_async_delay(0);
+  client2_.set_async_delay(0);
+
+  // The ice config must be set before the DTLS transport is created since that
+  // is when the piggybacking callbacks are registered.
+  client1_.SetupTransports(env_, ICEROLE_CONTROLLING, /*rtt_estimate=*/true,
+                           /*dtls_in_stun=*/true);
+  client2_.SetupTransports(env_, ICEROLE_CONTROLLED, /*rtt_estimate=*/true,
+                           /*dtls_in_stun=*/true);
+
+  // client2_ applied the answer and starts the handshake as the DTLS client.
+  // client1_ has not applied it so it knows neither the remote fingerprint nor
+  // that SPED was negotiated.
+  client2_.dtls_transport()->MaybeStartDtlsInStun();
+  client2_.dtls_transport()->SetDtlsRole(SSL_CLIENT);
+  SetRemoteFingerprintFromCert(client2_.dtls_transport(),
+                               client1_.certificate());
+  ASSERT_EQ(client2_.dtls_transport()->dtls_state(),
+            DtlsTransportState::kConnecting);
+  ASSERT_EQ(client1_.dtls_transport()->dtls_state(), DtlsTransportState::kNew);
+
+  ASSERT_TRUE(client2_.ConnectIceTransport(&client1_));
+  ASSERT_TRUE(client2_.SendIcePing());
+  ASSERT_FALSE(client1_.fake_ice_transport()->writable());
+
+  EXPECT_EQ(client1_.dtls_transport()->dtls_state(),
+            DtlsTransportState::kConnecting);
+}
+
 // Test that packets are retransmitted according to the expected schedule.
 // Each time a timeout occurs, the retransmission timer should be doubled up to
 // 60 seconds. The timer defaults to 1 second, but for WebRTC we should be
@@ -1609,9 +1759,9 @@ TEST_F(DtlsTransportInternalImplTest, TestRetransmissionSchedule) {
     // millisecond before the expected time and verify that no unexpected
     // retransmissions were sent. Then advance it the final millisecond and
     // verify that the expected retransmission was sent.
-    fake_clock_.AdvanceTime(TimeDelta::Millis(timeout_schedule_ms[i] - 1));
+    time_controller_.AdvanceTime(TimeDelta::Millis(timeout_schedule_ms[i] - 1));
     EXPECT_EQ(expected_hellos, client1_.received_dtls_client_hellos());
-    fake_clock_.AdvanceTime(TimeDelta::Millis(1));
+    time_controller_.AdvanceTime(TimeDelta::Millis(1));
     EXPECT_EQ(++expected_hellos, client1_.received_dtls_client_hellos());
   }
 }
@@ -1687,6 +1837,9 @@ class DtlsEventOrderingTest
     if (pqc && ::testing::get<2>(GetParam()) != SSL_PROTOCOL_DTLS_13) {
       GTEST_SKIP() << "PQC requires DTLS1.3";
     }
+    if (pqc && !SSLStreamAdapter::IsBoringSsl()) {
+      GTEST_SKIP() << "PQC needs boringssl.";
+    }
 
     SetPqc(::testing::get<3>(GetParam()));
     SetMaxProtocolVersions(::testing::get<2>(GetParam()),
@@ -1696,8 +1849,8 @@ class DtlsEventOrderingTest
     // remote fingerprint on callee, but neither is writable and the caller
     // doesn't have the callee's fingerprint.
     PrepareDtls(KT_DEFAULT);
-    client1_.SetupTransports(ICEROLE_CONTROLLING);
-    client2_.SetupTransports(ICEROLE_CONTROLLED);
+    client1_.SetupTransports(env_, ICEROLE_CONTROLLING);
+    client2_.SetupTransports(env_, ICEROLE_CONTROLLED);
     // Similar to how NegotiateOrdering works.
     client1_.dtls_transport()->SetDtlsRole(SSL_SERVER);
     client2_.dtls_transport()->SetDtlsRole(SSL_CLIENT);
@@ -1855,6 +2008,17 @@ std::vector<std::tuple<EndpointConfig, EndpointConfig>> AllEndpointVariants() {
              }) {
           for (auto dtls_in_stun1 : {false, true}) {
             for (auto dtls_in_stun2 : {false, true}) {
+              // The endpoint receiving the remote certificate directly (callee)
+              // knows if the caller supports dtls_in_stun.
+              bool caller_dtls_in_stun = (ice_role == ICEROLE_CONTROLLING)
+                                             ? dtls_in_stun1
+                                             : dtls_in_stun2;
+              bool callee_dtls_in_stun = (ice_role == ICEROLE_CONTROLLING)
+                                             ? dtls_in_stun2
+                                             : dtls_in_stun1;
+              if (caller_dtls_in_stun != callee_dtls_in_stun) {
+                continue;
+              }
               v.push_back(std::make_tuple(
                   EndpointConfig{
                       .max_protocol_version = version1,
@@ -2034,6 +2198,12 @@ TEST_P(DtlsTransportInternalImplDtlsInStunTest, PartiallyPiggybacked) {
 
 TEST_P(DtlsTransportInternalImplDtlsInStunTest,
        DtlsDoesNotSignalWritableUnlessIceWritableOnce) {
+  if (!SSLStreamAdapter::IsBoringSsl() &&
+      std::get<0>(GetParam()).dtls_in_stun &&
+      std::get<1>(GetParam()).dtls_in_stun) {
+    GTEST_SKIP() << "DTLS-in-STUN needs boringssl.";
+  }
+
   Prepare(/* rtt_estimate= */ false);
   AddPacketLogging();
 

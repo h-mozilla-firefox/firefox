@@ -17,15 +17,16 @@
 #ifndef wasm_module_types_h
 #define wasm_module_types_h
 
+#include "mozilla/Maybe.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/Span.h"
+#include "mozilla/Variant.h"
 
 #include "js/AllocPolicy.h"
 #include "js/HashTable.h"
 #include "js/RefCounted.h"
 #include "js/Utility.h"
 #include "js/Vector.h"
-
 #include "wasm/WasmCompileArgs.h"
 #include "wasm/WasmConstants.h"
 #include "wasm/WasmExprType.h"
@@ -34,6 +35,7 @@
 #include "wasm/WasmSerialize.h"
 #include "wasm/WasmShareable.h"
 #include "wasm/WasmTypeDecls.h"
+#include "wasm/WasmTypeDef.h"
 #include "wasm/WasmValType.h"
 #include "wasm/WasmValue.h"
 
@@ -41,10 +43,6 @@ namespace js {
 namespace wasm {
 
 class FuncType;
-
-// A Module can either be asm.js or wasm.
-
-enum ModuleKind { Wasm, AsmJS };
 
 // CacheableChars is used to cacheably store UniqueChars.
 
@@ -88,8 +86,14 @@ struct CacheableName {
     return true;
   }
 
+  bool operator==(const CacheableName& other) const {
+    return utf8Bytes() == other.utf8Bytes();
+  }
+
   static CacheableName fromUTF8Chars(UniqueChars&& utf8Chars);
   [[nodiscard]] static bool fromUTF8Chars(const char* utf8Chars,
+                                          CacheableName* name);
+  [[nodiscard]] static bool fromUTF8Bytes(mozilla::Span<const char> utf8Bytes,
                                           CacheableName* name);
 
   [[nodiscard]] JSString* toJSString(JSContext* cx) const;
@@ -115,6 +119,20 @@ struct NameHasher {
 
   static bool match(const Key& aKey, const Lookup& aLookup) {
     return aKey == aLookup;
+  }
+};
+
+// A variant of the same hash policy for tables/sets that own their keys.
+struct CacheableNameHasher {
+  using Key = CacheableName;
+  using Lookup = mozilla::Span<const char>;
+
+  static HashNumber hash(const Lookup& aLookup) {
+    return mozilla::HashString(aLookup.data(), aLookup.Length());
+  }
+
+  static bool match(const Key& aKey, const Lookup& aLookup) {
+    return aKey.utf8Bytes() == aLookup;
   }
 };
 
@@ -170,6 +188,8 @@ class Export {
   const CacheableName& fieldName() const { return fieldName_; }
 
   DefinitionKind kind() const { return pod.kind_; }
+  // The index of the exported item in the index space for its kind.
+  uint32_t index() const { return pod.index_; }
   uint32_t funcIndex() const;
   uint32_t tagIndex() const;
   uint32_t memoryIndex() const;
@@ -443,15 +463,17 @@ struct GlobalType {
 
   GlobalType() = default;
   GlobalType(ValType type, bool isMutable) : type(type), isMutable(isMutable) {}
+
+  // Checks whether the `src` global type is compatible with the `dst` global
+  // type. This is a subtyping relationship on the value type + extra rules for
+  // mutability.
+  // https://webassembly.github.io/spec/core/valid/matching.html#global-types
+  static bool matches(GlobalType src, GlobalType dst);
 };
 
 // A GlobalDesc describes a single global variable.
 //
 // wasm can import and export mutable and immutable globals.
-//
-// asm.js can import mutable and immutable globals, but a mutable global has a
-// location that is private to the module, and its initial value is copied into
-// that cell from the environment.  asm.js cannot export globals.
 class GlobalDesc {
   GlobalKind kind_ = GlobalKind::Constant;
   // Stores the value type of this global for all kinds, and the initializer
@@ -460,7 +482,6 @@ class GlobalDesc {
   // Metadata for the global when `variable` or `import`.
   unsigned offset_ = 0;
   bool isMutable_ = false;
-  bool isWasm_ = false;
   bool isExport_ = false;
   // Metadata for the global when `import`.
   uint32_t importIndex_ = 0;
@@ -468,31 +489,26 @@ class GlobalDesc {
   // Private, as they have unusual semantics.
 
   bool isExport() const { return !isConstant() && isExport_; }
-  bool isWasm() const { return !isConstant() && isWasm_; }
 
  public:
   GlobalDesc() = default;
 
-  explicit GlobalDesc(InitExpr&& initial, bool isMutable,
-                      ModuleKind kind = ModuleKind::Wasm)
+  explicit GlobalDesc(InitExpr&& initial, bool isMutable)
       : kind_((!isMutable && initial.isLiteral()) ? GlobalKind::Constant
                                                   : GlobalKind::Variable) {
     initial_ = std::move(initial);
     if (isVariable()) {
       isMutable_ = isMutable;
-      isWasm_ = kind == Wasm;
       isExport_ = false;
       offset_ = UINT32_MAX;
     }
   }
 
-  explicit GlobalDesc(const GlobalType& type, uint32_t importIndex,
-                      ModuleKind kind = ModuleKind::Wasm)
+  explicit GlobalDesc(const GlobalType& type, uint32_t importIndex)
       : kind_(GlobalKind::Import) {
     initial_ = InitExpr(LitVal(type.type));
     importIndex_ = importIndex;
     isMutable_ = type.isMutable;
-    isWasm_ = kind == Wasm;
     isExport_ = false;
     offset_ = UINT32_MAX;
   }
@@ -542,11 +558,10 @@ class GlobalDesc {
   // Note that isIndirect() isn't equivalent to getting a WasmGlobalObject:
   // an immutable exported global will still get an object, but will not be
   // indirect.
-  bool isIndirect() const {
-    return isMutable() && isWasm() && (isImport() || isExport());
-  }
+  bool isIndirect() const { return isMutable() && (isImport() || isExport()); }
 
   ValType type() const { return initial_.type(); }
+  GlobalType globalType() const { return GlobalType(type(), isMutable()); }
 
   size_t sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const;
   WASM_DECLARE_FRIEND_SERIALIZE(GlobalDesc);
@@ -793,7 +808,6 @@ using CustomSectionVector = Vector<CustomSection, 0, SystemAllocPolicy>;
 // section. The offset of a name is expressed relative to the beginning of the
 // name section's payload so that Names can stored in wasm::Code, which only
 // holds the name section's bytes, not the whole bytecode.
-
 struct Name {
   // All fields are treated as cacheable POD:
   uint32_t offsetInNamePayload;
@@ -802,15 +816,48 @@ struct Name {
   WASM_CHECK_CACHEABLE_POD(offsetInNamePayload, length);
 
   Name() : offsetInNamePayload(UINT32_MAX), length(0) {}
+
+  bool valid() const { return offsetInNamePayload != UINT32_MAX; }
 };
 
 WASM_DECLARE_CACHEABLE_POD(Name);
 
-using NameVector = Vector<Name, 0, SystemAllocPolicy>;
+struct IndirectNameKey {
+  uint32_t outer;
+  uint32_t inner;
+
+  WASM_CHECK_CACHEABLE_POD(outer, inner);
+
+  IndirectNameKey() : outer(UINT32_MAX), inner(UINT32_MAX) {}
+  IndirectNameKey(uint32_t outer, uint32_t inner)
+      : outer(outer), inner(inner) {}
+
+  bool operator==(const IndirectNameKey& rhs) const = default;
+};
+WASM_DECLARE_CACHEABLE_POD(IndirectNameKey);
+
+struct IndirectNameKeyHasher {
+  using Lookup = IndirectNameKey;
+
+  static HashNumber hash(const Lookup& l) {
+    return mozilla::HashGeneric(l.outer, l.inner);
+  }
+  static bool match(const IndirectNameKey& key, const Lookup& l) {
+    return key == l;
+  }
+};
+
+using NameMap =
+    HashMap<uint32_t, Name, DefaultHasher<uint32_t>, SystemAllocPolicy>;
+using IndirectNameMap =
+    HashMap<IndirectNameKey, Name, IndirectNameKeyHasher, SystemAllocPolicy>;
 
 struct NameSection {
   Name moduleName;
-  NameVector funcNames;
+  NameMap funcNames;
+  // We have no need for other name data at the moment, but more maps can be
+  // added here.
+
   uint32_t customSectionIndex;
 
   size_t sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const;
@@ -854,6 +901,14 @@ struct Limits {
         maximum(maximum),
         shared(shared),
         pageSize(pageSize) {}
+
+  // Checks whether the `src` limits are compatible with the `dst` limits; i.e.
+  // that a memory or table with the `src` limits can be used in a context where
+  // the `dst` limits are expected. This also checks the memory-only `shared`
+  // and `pageSize` fields, which are always the same for tables:
+  // https://webassembly.github.io/spec/core/valid/matching.html#match-limits
+  // https://webassembly.github.io/spec/core/valid/matching.html#memory-types
+  static bool matches(Limits src, Limits dst);
 };
 
 WASM_DECLARE_CACHEABLE_POD(Limits);
@@ -927,6 +982,11 @@ struct TableType {
   TableType() = default;
   TableType(Limits limits, RefType elemType)
       : limits(limits), elemType(elemType) {}
+
+  // Checks if the `src` table type is compatible with the `dst` table type,
+  // e.g. for imports:
+  // https://webassembly.github.io/spec/core/valid/matching.html#table-types
+  static bool matches(TableType src, TableType dst);
 };
 
 struct TableDesc {
@@ -934,16 +994,14 @@ struct TableDesc {
 
   bool isImported = false;
   bool isExported = false;
-  bool isAsmJS = false;
   mozilla::Maybe<InitExpr> initExpr;
 
   TableDesc() = default;
   TableDesc(const TableType& type, mozilla::Maybe<InitExpr>&& initExpr,
-            bool isAsmJS, bool isImported = false, bool isExported = false)
+            bool isImported = false, bool isExported = false)
       : type(type),
         isImported(isImported),
         isExported(isExported),
-        isAsmJS(isAsmJS),
         initExpr(std::move(initExpr)) {}
 
   AddressType addressType() const { return type.limits.addressType; }
@@ -956,6 +1014,94 @@ struct TableDesc {
 };
 
 using TableDescVector = Vector<TableDesc, 0, SystemAllocPolicy>;
+
+// The type of an item that can be imported into or exported from a core
+// module, independent of any particular module:
+// https://webassembly.github.io/spec/core/syntax/types.html#external-types
+//
+// Value types within the extern type refer to TypeDefs by raw pointer, so the
+// owner of this type must keep the relevant type context alive.
+class CoreExternType {
+  using Payload = mozilla::Variant<SharedTypeDef, TableType, Limits, GlobalType,
+                                   SharedTagType>;
+  Payload payload_;
+
+  explicit CoreExternType(Payload&& payload) : payload_(std::move(payload)) {}
+
+ public:
+  static CoreExternType func(const TypeDef& funcType) {
+    return CoreExternType(Payload(SharedTypeDef(&funcType)));
+  }
+  static CoreExternType table(TableType tableType) {
+    return CoreExternType(Payload(tableType));
+  }
+  static CoreExternType memory(Limits limits) {
+    return CoreExternType(Payload(limits));
+  }
+  static CoreExternType global(GlobalType globalType) {
+    return CoreExternType(Payload(globalType));
+  }
+  static CoreExternType tag(const SharedTagType& tagType) {
+    return CoreExternType(Payload(tagType));
+  }
+
+  DefinitionKind kind() const;
+
+  const TypeDef& asFunc() const { return *payload_.as<SharedTypeDef>(); }
+  TableType asTable() const { return payload_.as<TableType>(); }
+  Limits asMemory() const { return payload_.as<Limits>(); }
+  GlobalType asGlobal() const { return payload_.as<GlobalType>(); }
+  const TagType& asTag() const { return *payload_.as<SharedTagType>(); }
+
+  // Checks whether an item of the `src` type can be used where the `dst` type
+  // is expected, e.g. for imports:
+  // https://webassembly.github.io/spec/core/valid/matching.html#external-types
+  static bool matches(const CoreExternType& src, const CoreExternType& dst);
+};
+
+// The type of a core module instance, which is just its named exports.
+class CoreInstanceType : public AtomicRefCounted<CoreInstanceType> {
+  using ExportMap = HashMap<CacheableName, CoreExternType, CacheableNameHasher,
+                            SystemAllocPolicy>;
+  ExportMap exports_;
+
+ public:
+  [[nodiscard]] bool addExport(CacheableName&& name, CoreExternType&& type);
+  mozilla::Maybe<const CoreExternType&> getExport(
+      const CacheableName& name) const;
+};
+
+using MutableCoreInstanceType = RefPtr<CoreInstanceType>;
+using SharedCoreInstanceType = RefPtr<const CoreInstanceType>;
+
+struct CoreImportType {
+  CacheableName module;
+  CacheableName field;
+  CoreExternType type;
+};
+
+using CoreImportTypeVector = Vector<CoreImportType, 0, SystemAllocPolicy>;
+
+// The type of a core module: its imports in order, and the type of the
+// instances it produces.
+class CoreModuleType : public AtomicRefCounted<CoreModuleType> {
+  // Keeps alive all TypeDefs referenced by the imports and exports.
+  SharedTypeContext types_;
+  CoreImportTypeVector imports_;
+  SharedCoreInstanceType instanceType_;
+
+ public:
+  CoreModuleType(SharedTypeContext types, CoreImportTypeVector&& imports,
+                 SharedCoreInstanceType instanceType)
+      : types_(std::move(types)),
+        imports_(std::move(imports)),
+        instanceType_(std::move(instanceType)) {}
+
+  const CoreImportTypeVector& imports() const { return imports_; }
+  const SharedCoreInstanceType& instanceType() const { return instanceType_; }
+};
+
+using SharedCoreModuleType = RefPtr<const CoreModuleType>;
 
 }  // namespace wasm
 }  // namespace js

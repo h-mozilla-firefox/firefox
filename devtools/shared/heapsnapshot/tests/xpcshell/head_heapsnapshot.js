@@ -17,7 +17,7 @@ const { require } = ChromeUtils.importESModule(
 const { Match } = ChromeUtils.importESModule("resource://test/Match.sys.mjs");
 const { Census } = ChromeUtils.importESModule("resource://test/Census.sys.mjs");
 const { addDebuggerToGlobal } = ChromeUtils.importESModule(
-  "resource://gre/modules/jsdebugger.sys.mjs"
+  "moz-src:///devtools/platform/jsdebugger.sys.mjs"
 );
 
 const DevToolsUtils = require("resource://devtools/shared/DevToolsUtils.js");
@@ -35,10 +35,10 @@ const { LabelAndShallowSizeVisitor } = DominatorTreeNode;
 // Always log packets when running tests. runxpcshelltests.py will throw
 // the output away anyway, unless you give it the --verbose flag.
 if (Services.appinfo.processType == Services.appinfo.PROCESS_TYPE_DEFAULT) {
-  Services.prefs.setBoolPref("devtools.debugger.log", true);
+  Services.prefs.setIntPref("logging.devtools_rdp", 5);
   Services.prefs.setBoolPref("security.allow_eval_with_system_principal", true);
   registerCleanupFunction(() => {
-    Services.prefs.clearUserPref("devtools.debugger.log");
+    Services.prefs.clearUserPref("logging.devtools_rdp");
     Services.prefs.clearUserPref("security.allow_eval_with_system_principal");
   });
 }

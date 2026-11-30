@@ -12,10 +12,15 @@ ChromeUtils.defineESModuleGetters(lazy, {
   ChatStore:
     "moz-src:///browser/components/aiwindow/ui/modules/ChatStore.sys.mjs",
   ContextualIdentityService:
-    "resource://gre/modules/ContextualIdentityService.sys.mjs",
+    "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
   FormHistory: "resource://gre/modules/FormHistory.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   PrincipalsCollector: "resource://gre/modules/PrincipalsCollector.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  SessionStore:
+    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
+  TabStateFlusher:
+    "moz-src:///browser/components/sessionstore/TabStateFlusher.sys.mjs",
 });
 
 var logConsole;
@@ -81,6 +86,33 @@ export var Sanitizer = {
   TIMESPAN_24HOURS: 6,
 
   /**
+   * What the user used to open the clear browsing data dialog, recorded as
+   * the entry_point of browser.sanitizer.dialog_opened and dialog_closed.
+   */
+  DIALOG_ENTRY_POINTS: Object.freeze({
+    SHORTCUT: "shortcut",
+    MENU_BAR: "menu_bar",
+    APP_MENU: "app_menu",
+    QUICK_ACTION: "quick_action",
+    ADDRESS_BAR_SUGGESTION: "address_bar_suggestion",
+    SIDEBAR_HISTORY: "sidebar_history",
+    SETTINGS_HISTORY: "settings_history",
+    SETTINGS_SITE_DATA: "settings_site_data",
+    FIRE_BUTTON: "fire_button",
+    OTHER: "other",
+  }),
+
+  /**
+   * How the clear browsing data dialog closed, recorded as the outcome of
+   * browser.sanitizer.dialog_closed.
+   */
+  DIALOG_OUTCOMES: Object.freeze({
+    DELETED: "deleted",
+    CANCELLED: "cancelled",
+    DISMISSED: "dismissed",
+  }),
+
+  /**
    * Mapping time span constants to get total time in ms from the selected
    * time spans
    */
@@ -114,14 +146,20 @@ export var Sanitizer = {
    *
    * @param parentWindow the browser window to use as parent for the created
    *        dialog.
-   * @param {string} mode - flag to let the dialog know if it is opened
+   * @param {string} [mode] - flag to let the dialog know if it is opened
    *        using the clear on shutdown (clearOnShutdown) settings option
    *        in about:preferences or in a clear site data context (clearSiteData)
+   * @param {object} [options]
+   * @param {string} [options.entryPoint] - What the user used to open the
+   *        dialog, one of DIALOG_ENTRY_POINTS, recorded in its telemetry.
+   * @param {Event} [options.triggeringEvent] - The event that made the user
+   *        open the dialog. If it came from the keyboard, the dialog's initial
+   *        focus shows a focus ring.
    * @returns {"accept" | "cancel"} - The selected dialog box option.
    *
    * @throws if parentWindow is undefined or doesn't have a gDialogBox.
    */
-  async showUI(parentWindow, mode) {
+  async showUI(parentWindow, mode, { entryPoint, triggeringEvent } = {}) {
     // Treat the hidden window as not being a parent window:
     if (
       parentWindow?.document.documentURI ==
@@ -134,12 +172,17 @@ export var Sanitizer = {
     let deferred = Promise.withResolvers();
 
     if (parentWindow?.gDialogBox) {
-      parentWindow.gDialogBox.open(`chrome://browser/content/${dialogFile}`, {
-        inBrowserWindow: true,
-        mode,
-        onAccept: () => deferred.resolve("accept"),
-        onCancel: () => deferred.resolve("cancel"),
-      });
+      parentWindow.gDialogBox.open(
+        `chrome://browser/content/${dialogFile}`,
+        {
+          inBrowserWindow: true,
+          mode,
+          entryPoint,
+          onAccept: () => deferred.resolve("accept"),
+          onCancel: () => deferred.resolve("cancel"),
+        },
+        triggeringEvent
+      );
     } else {
       Services.ww.openWindow(
         parentWindow,
@@ -149,6 +192,7 @@ export var Sanitizer = {
         {
           needNativeUI: true,
           mode,
+          entryPoint,
           onAccept: () => deferred.resolve("accept"),
           onCancel: () => deferred.resolve("cancel"),
         }
@@ -307,6 +351,14 @@ export var Sanitizer = {
    *         - range (default: null): array-tuple of [from, to] timestamps
    *         - privateStateForNewWindow (default: "non-private"): when clearing
    *           open windows, defines the private state for the newly opened window.
+   *         - keepPinnedTabs (default: false): when clearing open windows, add
+   *           the pinned tabs of the non-private windows to the new window
+   *           once everything else is cleared, unloaded, on their current page
+   *           only and without site data.
+   *         - progress: object to record the sanitization progress in. If
+   *           closing the open windows was refused, for example from a
+   *           beforeunload prompt, its openWindows property is "aborted" and
+   *           nothing has been cleared.
    * @returns {object} An object containing debug information about the
    *          sanitization progress. This state object is also used as
    *          AsyncShutdown metadata.
@@ -518,7 +570,6 @@ export var Sanitizer = {
             progress,
             principalsForShutdownClearing,
             Ci.nsIClearDataService.CLEAR_COOKIES |
-              Ci.nsIClearDataService.CLEAR_COOKIE_BANNER_EXECUTED_RECORD |
               Ci.nsIClearDataService.CLEAR_FINGERPRINTING_PROTECTION_STATE |
               Ci.nsIClearDataService.CLEAR_BOUNCE_TRACKING_PROTECTION_STATE
           );
@@ -527,7 +578,6 @@ export var Sanitizer = {
           await clearData(
             range,
             Ci.nsIClearDataService.CLEAR_COOKIES |
-              Ci.nsIClearDataService.CLEAR_COOKIE_BANNER_EXECUTED_RECORD |
               Ci.nsIClearDataService.CLEAR_FINGERPRINTING_PROTECTION_STATE |
               Ci.nsIClearDataService.CLEAR_BOUNCE_TRACKING_PROTECTION_STATE
           );
@@ -549,7 +599,6 @@ export var Sanitizer = {
             progress,
             principalsForShutdownClearing,
             Ci.nsIClearDataService.CLEAR_DOM_STORAGES |
-              Ci.nsIClearDataService.CLEAR_COOKIE_BANNER_EXECUTED_RECORD |
               Ci.nsIClearDataService.CLEAR_FINGERPRINTING_PROTECTION_STATE
           );
         } else {
@@ -557,7 +606,6 @@ export var Sanitizer = {
           await clearData(
             range,
             Ci.nsIClearDataService.CLEAR_DOM_STORAGES |
-              Ci.nsIClearDataService.CLEAR_COOKIE_BANNER_EXECUTED_RECORD |
               Ci.nsIClearDataService.CLEAR_FINGERPRINTING_PROTECTION_STATE
           );
         }
@@ -631,8 +679,7 @@ export var Sanitizer = {
                 tabBrowser.getCachedFindBar(tab).clear();
               }
             }
-            // Clear any saved find value
-            tabBrowser._lastFindValue = "";
+            tabBrowser.clearLastFindValue();
           }
         } catch (ex) {
           seenException = ex;
@@ -678,17 +725,23 @@ export var Sanitizer = {
     },
 
     siteSettings: {
-      async clear(range) {
+      async clear(range, _options, clearHonoringExceptions) {
         let timerId = Glean.browserSanitizer.sitesettings.start();
+        // On shutdown, use CLEAR_SITE_PERMISSIONS so PermissionsCleaner
+        // keeps persist-data-on-shutdown exceptions intact. For a manual
+        // Clear Now the user has explicitly asked to wipe everything, so
+        // fall through to CLEAR_PERMISSIONS which clears that type too.
+        let permissionsFlag = clearHonoringExceptions
+          ? Ci.nsIClearDataService.CLEAR_SITE_PERMISSIONS
+          : Ci.nsIClearDataService.CLEAR_PERMISSIONS;
         await clearData(
           range,
-          Ci.nsIClearDataService.CLEAR_SITE_PERMISSIONS |
+          permissionsFlag |
             Ci.nsIClearDataService.CLEAR_CONTENT_PREFERENCES |
             Ci.nsIClearDataService.CLEAR_DOM_PUSH_NOTIFICATIONS |
             Ci.nsIClearDataService.CLEAR_CLIENT_AUTH_REMEMBER_SERVICE |
             Ci.nsIClearDataService.CLEAR_CERT_EXCEPTIONS |
             Ci.nsIClearDataService.CLEAR_CREDENTIAL_MANAGER_STATE |
-            Ci.nsIClearDataService.CLEAR_COOKIE_BANNER_EXCEPTION |
             Ci.nsIClearDataService.CLEAR_FINGERPRINTING_PROTECTION_STATE
         );
         Glean.browserSanitizer.sitesettings.stopAndAccumulate(timerId);
@@ -711,9 +764,115 @@ export var Sanitizer = {
           win.skipNextCanClose = false;
         }
       },
-      async clear(range, { privateStateForNewWindow = "non-private" }) {
+      /**
+       * Session store states of the pinned tabs of the non-private windows, in
+       * window order, scrubbed by _scrubTabState, so that they can be added
+       * back to the new window.
+       *
+       * @param {Window[]} windowList
+       * @returns {object[]}
+       */
+      _collectPinnedTabs(windowList) {
+        return windowList
+          .filter(win => !lazy.PrivateBrowsingUtils.isWindowPrivate(win))
+          .flatMap(win => win.gBrowser.tabs.filter(tab => tab.pinned))
+          .map(tab =>
+            this._scrubTabState(JSON.parse(lazy.SessionStore.getTabState(tab)))
+          );
+      },
+      /**
+       * Remove the data that sanitizing should delete from a tab state, so
+       * that only the tab's current page is kept.
+       *
+       * @param {object} state - A tab state from SessionStore.getTabState.
+       * @returns {object} The same state object.
+       */
+      _scrubTabState(state) {
+        // Keep only the current entry, which state.index points to (1-based).
+        // It can be missing or out of range, so fall back to the last entry.
+        let index = Math.min(
+          Math.max(state.index || state.entries.length, 1),
+          state.entries.length
+        );
+        state.entries = state.entries.slice(index - 1, index);
+        for (let entry of state.entries) {
+          for (let key of [
+            // Entries of the subframes.
+            "children",
+            // Scroll positions and layout state.
+            "presState",
+            "scroll",
+            // history.state.
+            "structuredCloneState",
+            "structuredCloneVersion",
+          ]) {
+            delete entry[key];
+          }
+        }
+        state.index = state.entries.length;
+        delete state.requestedIndex;
+        for (let key of [
+          // Data extensions attached to the tab.
+          "extData",
+          // Form field values.
+          "formdata",
+          // Scroll positions.
+          "scroll",
+          // The search mode of the address bar and what was typed in it.
+          "searchMode",
+          "userTypedClear",
+          "userTypedValue",
+          // sessionStorage.
+          "storage",
+        ]) {
+          delete state[key];
+        }
+        return state;
+      },
+      /**
+       * Add pinned tabs collected by _collectPinnedTabs to a window. Called
+       * once all the other data has been cleared, so that the tabs can't load
+       * anything before. They stay unloaded until selected. A tab that fails
+       * to restore is skipped.
+       *
+       * @param {Window} win
+       * @param {object[]} pinnedTabs
+       */
+      _restorePinnedTabs(win, pinnedTabs) {
+        for (let state of pinnedTabs) {
+          try {
+            let tab = win.gBrowser.addTrustedTab(
+              state.entries[0]?.url ?? "about:blank",
+              {
+                createLazyBrowser: true,
+                pinned: true,
+                skipAnimation: true,
+                userContextId: state.userContextId,
+              }
+            );
+            if (tab) {
+              lazy.SessionStore.setTabState(tab, state);
+            }
+          } catch (ex) {
+            console.error(ex);
+          }
+        }
+      },
+      async clear(
+        range,
+        { privateStateForNewWindow = "non-private", keepPinnedTabs = false }
+      ) {
         // NB: this closes all *browser* windows, not other windows like the library, about window,
         // browser console, etc.
+
+        if (keepPinnedTabs) {
+          // Recently changed tabs may not be in the session store yet.
+          await Promise.all(
+            Array.from(Services.wm.getEnumerator("navigator:browser"), win =>
+              lazy.TabStateFlusher.flushWindow(win)
+            )
+          );
+        }
 
         // Keep track of the time in case we get stuck in la-la-land because of onbeforeunload
         // dialogs
@@ -742,12 +901,16 @@ export var Sanitizer = {
         }
 
         if (!windowList.length) {
-          return;
+          return null;
         }
 
         // If/once we get here, we should actually be able to close all windows.
 
         let timerId = Glean.browserSanitizer.openwindows.start();
+
+        let pinnedTabs = keepPinnedTabs
+          ? this._collectPinnedTabs(windowList)
+          : [];
 
         // First create a new window. We do this first so that on non-mac, we don't
         // accidentally close the app by closing all the windows.
@@ -836,6 +999,8 @@ export var Sanitizer = {
         }
         newWindow.focus();
         await promiseReady;
+        // Restored by sanitizeInternal once everything else is cleared.
+        return pinnedTabs.length ? { newWindow, pinnedTabs } : null;
       },
     },
 
@@ -965,12 +1130,24 @@ async function sanitizeInternal(items, aItemsToClear, options) {
   // can cancel the whole thing if the user selects to keep a window open
   // from a beforeunload prompt.
   let openWindowsIndex = itemsToClear.indexOf("openWindows");
+  // The pinned tabs to add back to the new window, if any.
+  let keptPinnedTabs = null;
   if (openWindowsIndex != -1) {
     itemsToClear.splice(openWindowsIndex, 1);
-    await items.openWindows.clear(
-      null,
-      Object.assign(options, { progress: progress.openWindowsProgress })
-    );
+    try {
+      keptPinnedTabs = await items.openWindows.clear(
+        null,
+        Object.assign(options, { progress: progress.openWindowsProgress })
+      );
+    } catch (ex) {
+      // Nothing has been cleared yet, so there is nothing to retry at the next
+      // startup either.
+      progress.openWindows = "aborted";
+      if (!progress.isShutdown) {
+        removePendingSanitization(uid);
+      }
+      throw ex;
+    }
     progress.openWindows = "cleared";
     delete progress.openWindowsProgress;
   }
@@ -1029,6 +1206,12 @@ async function sanitizeInternal(items, aItemsToClear, options) {
 
   log("All sanitizations are complete");
   Glean.browserSanitizer.total.stopAndAccumulate(timerId);
+  if (keptPinnedTabs && !keptPinnedTabs.newWindow.closed) {
+    items.openWindows._restorePinnedTabs(
+      keptPinnedTabs.newWindow,
+      keptPinnedTabs.pinnedTabs
+    );
+  }
   if (!progress.isShutdown) {
     removePendingSanitization(uid);
   }
@@ -1174,20 +1357,49 @@ async function maybeSanitizeSessionPrincipals(progress, principals, flags) {
   log("Sanitizing " + principals.length + " principals");
 
   let promises = [];
-  let permissions = new Map();
-  Services.perms.getAllWithTypePrefix("cookie").forEach(perm => {
-    permissions.set(perm.principal.origin, perm);
-  });
+  let exceptionPartitionSites = new Set();
+  let shutdownExceptionHosts = [];
+  for (let perm of Services.perms.getAllByTypes(["persist-data-on-shutdown"])) {
+    // persist-data-on-shutdown only has one meaningful state: ALLOW, set via the
+    // "Manage Exceptions…" dialog. Anything else means no exception is in effect.
+    if (
+      perm.capability == Ci.nsIPermissionManager.ALLOW_ACTION &&
+      isSupportedPrincipal(perm.principal)
+    ) {
+      exceptionPartitionSites.add(perm.principal.baseDomain);
+      shutdownExceptionHosts.push(perm.principal.host);
+    }
+  }
 
   principals.forEach(principal => {
     progress.step = "checking-principal";
-    let cookieAllowed = cookiesAllowedForDomainOrSubDomain(
-      principal,
-      permissions
-    );
-    progress.step = "principal-checked:" + cookieAllowed;
+    // Both isCookieSession and isShutdownExceptionAllowed use
+    // testPermissionFromPrincipal, which walks from the principal up to its
+    // base domain, so each predicate finds a permission set on the principal
+    // itself or on any ancestor.
+    //
+    // Decision order:
+    //   1. A cookie SESSION found on the principal or any ancestor forces
+    //      clearing. The user has explicitly asked for session-only cookies;
+    //      this takes priority over a shutdown exception.
+    //   2. A shutdown exception found on the principal or any ancestor (via
+    //      the same walk) preserves first-party data. For partitioned data,
+    //      the exception is matched against the partitionKey's base domain,
+    //      so only the excepted site's own cookie jar is protected.
+    //   3. Otherwise clear.
+    let preserve;
+    if (isCookieSession(principal)) {
+      preserve = false;
+    } else {
+      preserve = isShutdownExceptionApplicable(
+        principal,
+        exceptionPartitionSites,
+        shutdownExceptionHosts
+      );
+    }
+    progress.step = "principal-checked:" + preserve;
 
-    if (!cookieAllowed) {
+    if (!preserve) {
       promises.push(sanitizeSessionPrincipal(progress, principal, flags));
     }
   });
@@ -1199,70 +1411,44 @@ async function maybeSanitizeSessionPrincipals(progress, principals, flags) {
   progress.step = "promises resolved";
 }
 
-function cookiesAllowedForDomainOrSubDomain(principal, permissions) {
-  log("Checking principal: " + principal.asciiSpec);
-
-  // If we have the 'cookie' permission for this principal, let's return
-  // immediately.
-  let cookiePermission = checkIfCookiePermissionIsSet(principal);
-  if (cookiePermission != null) {
-    return cookiePermission;
+// Returns true if a shutdown exception applies to this principal:
+// - for first-party data (no partitionKey): a persist-data-on-shutdown ALLOW
+//   permission exists on the principal host, any ancestor domain or any subdomain
+// - for partitioned data: the partitionKey's base domain is in exceptionPartitionSites,
+//   meaning the top-level site that owns this cookie jar has an exception.
+function isShutdownExceptionApplicable(
+  principal,
+  exceptionPartitionSites,
+  shutdownExceptionHosts
+) {
+  let { partitionKey } = principal.originAttributes;
+  if (!partitionKey) {
+    if (
+      Services.perms.testPermissionFromPrincipal(
+        principal,
+        "persist-data-on-shutdown"
+      ) == Ci.nsIPermissionManager.ALLOW_ACTION
+    ) {
+      return true;
+    }
+    return shutdownExceptionHosts.some(host =>
+      Services.eTLD.hasRootDomain(host, principal.host)
+    );
   }
-
-  for (let perm of permissions.values()) {
-    if (perm.type != "cookie") {
-      permissions.delete(perm.principal.origin);
-      continue;
-    }
-    // We consider just permissions set for http, https and file URLs.
-    if (!isSupportedPrincipal(perm.principal)) {
-      permissions.delete(perm.principal.origin);
-      continue;
-    }
-
-    // We don't care about scheme, port, and anything else.
-    if (Services.eTLD.hasRootDomain(perm.principal.host, principal.host)) {
-      log("Cookie check on principal: " + perm.principal.asciiSpec);
-      let rootDomainCookiePermission = checkIfCookiePermissionIsSet(
-        perm.principal
-      );
-      if (rootDomainCookiePermission != null) {
-        return rootDomainCookiePermission;
-      }
-    }
+  let baseDomain;
+  try {
+    baseDomain = ChromeUtils.getBaseDomainFromPartitionKey(partitionKey);
+  } catch {
+    return false;
   }
-
-  log("Cookie not allowed.");
-  return false;
+  return exceptionPartitionSites.has(baseDomain);
 }
 
-/**
- * Checks if a cookie permission is set for a given principal
- *
- * @returns {boolean} - true: cookie permission "ACCESS_ALLOW", false: cookie permission "ACCESS_DENY"/"ACCESS_SESSION"
- * @returns {null} - No cookie permission is set for this principal
- */
-function checkIfCookiePermissionIsSet(principal) {
-  let p = Services.perms.testPermissionFromPrincipal(principal, "cookie");
-
-  if (p == Ci.nsICookiePermission.ACCESS_ALLOW) {
-    log("Cookie allowed!");
-    return true;
-  }
-
-  if (
-    p == Ci.nsICookiePermission.ACCESS_DENY ||
-    p == Ci.nsICookiePermission.ACCESS_SESSION
-  ) {
-    log("Cookie denied or session!");
-    return false;
-  }
-  // This is an old profile with unsupported permission values
-  if (p != Ci.nsICookiePermission.ACCESS_DEFAULT) {
-    log("Not supported cookie permission: " + p);
-    return false;
-  }
-  return null;
+function isCookieSession(principal) {
+  return (
+    Services.perms.testPermissionFromPrincipal(principal, "cookie") ==
+    Ci.nsICookiePermission.ACCESS_SESSION
+  );
 }
 
 async function sanitizeSessionPrincipal(progress, principal, flags) {

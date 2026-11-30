@@ -5,12 +5,11 @@
 #include "VibrancyManager.h"
 #include "ViewRegion.h"
 #include "nsRegion.h"
-#include "ViewRegion.h"
 
 #import <objc/message.h>
 
-#include "nsCocoaWindow.h"
 #include "mozilla/StaticPrefs_widget.h"
+#include "nsCocoaWindow.h"
 
 using namespace mozilla;
 
@@ -123,7 +122,7 @@ bool VibrancyManager::UpdateVibrantRegion(
     return hadRegion;
   }
   if (!slot) {
-    slot = MakeUnique<ViewRegion>();
+    slot = std::make_unique<ViewRegion>();
   }
   return slot->UpdateRegion(aRegion, mCoordinateConverter, mContainerView, ^() {
     return [[MOZVibrantView alloc] initWithFrame:NSZeroRect vibrancyType:aType];

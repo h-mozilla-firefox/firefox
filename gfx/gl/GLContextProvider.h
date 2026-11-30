@@ -5,11 +5,9 @@
 #ifndef GLCONTEXTPROVIDER_H_
 #define GLCONTEXTPROVIDER_H_
 
-#include "mozilla/AlreadyAddRefed.h"
-
 #include "GLContextTypes.h"
 #include "SurfaceTypes.h"
-
+#include "mozilla/AlreadyAddRefed.h"
 #include "nsSize.h"  // for gfx::IntSize (needed by GLContextProviderImpl.h below)
 #include "nsStringFwd.h"  // needed by GLContextProviderImpl.h below
 
@@ -46,7 +44,9 @@ namespace gl {
 #endif
 
 #define GL_CONTEXT_PROVIDER_NAME GLContextProviderEGL
+#define GL_CONTEXT_PROVIDER_EGL
 #include "GLContextProviderImpl.h"
+#undef GL_CONTEXT_PROVIDER_EGL
 #undef GL_CONTEXT_PROVIDER_NAME
 
 #if defined(MOZ_WIDGET_GTK)

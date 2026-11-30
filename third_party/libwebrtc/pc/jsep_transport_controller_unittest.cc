@@ -18,12 +18,12 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "api/candidate.h"
 #include "api/crypto/crypto_options.h"
 #include "api/dtls_transport_interface.h"
 #include "api/environment/environment.h"
-#include "api/environment/environment_factory.h"
 #include "api/field_trials.h"
 #include "api/ice_transport_interface.h"
 #include "api/jsep.h"
@@ -45,6 +45,7 @@
 #include "p2p/dtls/dtls_transport_internal.h"
 #include "p2p/dtls/fake_dtls_transport.h"
 #include "p2p/test/fake_ice_transport.h"
+#include "p2p/test/fake_port_allocator.h"
 #include "pc/dtls_transport.h"
 #include "pc/rtp_transport.h"
 #include "pc/rtp_transport_internal.h"
@@ -64,6 +65,7 @@
 #include "rtc_base/task_queue_for_test.h"
 #include "rtc_base/thread.h"
 #include "system_wrappers/include/metrics.h"
+#include "test/create_test_environment.h"
 #include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
@@ -74,6 +76,7 @@ namespace webrtc {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::Optional;
 using ::testing::Pair;
 
 constexpr TimeDelta kTimeout = TimeDelta::Millis(100);
@@ -99,7 +102,8 @@ class FakeIceTransportFactory : public IceTransportFactory {
       int component,
       IceTransportInit init) override {
     return make_ref_counted<FakeIceTransport>(
-        std::make_unique<FakeIceTransportInternal>(transport_name, component));
+        std::make_unique<FakeIceTransportInternal>(init.env(), transport_name,
+                                                   component));
   }
 };
 
@@ -113,19 +117,60 @@ class FakeDtlsTransportFactory : public DtlsTransportFactory {
   }
 };
 
+// Unlike FakeDtlsTransport, notifies about DTLS role changes the same way that
+// DtlsTransportInternalImpl does.
+class RoleChangeNotifyingFakeDtlsTransport : public FakeDtlsTransport {
+ public:
+  using FakeDtlsTransport::FakeDtlsTransport;
+
+  bool SetDtlsRole(SSLRole role) override {
+    SSLRole current_role;
+    const bool changed = !GetDtlsRole(&current_role) || current_role != role;
+    FakeDtlsTransport::SetDtlsRole(role);
+    if (changed) {
+      SendDtlsRoleChange(this, role);
+    }
+    return true;
+  }
+};
+
+class RoleChangeNotifyingFakeDtlsTransportFactory
+    : public FakeDtlsTransportFactory {
+ public:
+  std::unique_ptr<DtlsTransportInternal> CreateDtlsTransport(
+      scoped_refptr<IceTransportInterface> ice,
+      const CryptoOptions& crypto_options,
+      SSLProtocolVersion max_version) override {
+    return std::make_unique<RoleChangeNotifyingFakeDtlsTransport>(
+        std::move(ice));
+  }
+};
+
 class JsepTransportControllerTest : public JsepTransportController::Observer,
                                     public ::testing::Test {
  public:
   JsepTransportControllerTest()
-      : env_(CreateEnvironment(&field_trials_)),
+      : env_(CreateTestEnvironment({.field_trials = &field_trials_})),
         signaling_thread_(Thread::Current()) {
     fake_ice_transport_factory_ = std::make_unique<FakeIceTransportFactory>();
     fake_dtls_transport_factory_ = std::make_unique<FakeDtlsTransportFactory>();
+  }
+  ~JsepTransportControllerTest() override {
+    if (network_thread_ != nullptr && port_allocator_) {
+      network_thread_->BlockingCall([&] { port_allocator_ = std::nullopt; });
+    }
   }
 
   void CreateJsepTransportController(JsepTransportController::Config config,
                                      Thread* network_thread = Thread::Current(),
                                      PortAllocator* port_allocator = nullptr) {
+    if (port_allocator == nullptr) {
+      if (!port_allocator_) {
+        port_allocator_.emplace(env_, network_thread->socketserver(),
+                                network_thread);
+      }
+      port_allocator = &*port_allocator_;
+    }
     config.transport_observer = this;
     config.rtcp_handler = [](const CopyOnWriteBuffer& packet,
                              int64_t packet_time_us) {
@@ -188,6 +233,24 @@ class JsepTransportControllerTest : public JsepTransportController::Observer,
     bundle_group.AddContentName(kAudioMid1);
     bundle_group.AddContentName(kVideoMid1);
     bundle_group.AddContentName(kDataMid1);
+    description->AddGroup(bundle_group);
+    return description;
+  }
+
+  // Creates an audio and a video section in a BUNDLE group, both using
+  // `conn_role` and the fingerprint of `cert`.
+  absl_nonnull std::unique_ptr<SessionDescription>
+  CreateBundledDescriptionWithDtls(
+      ConnectionRole conn_role,
+      absl_nonnull scoped_refptr<RTCCertificate> cert) {
+    auto description = std::make_unique<SessionDescription>();
+    AddAudioSection(description.get(), kAudioMid1, kIceUfrag1, kIcePwd1,
+                    ICEMODE_FULL, conn_role, cert);
+    AddVideoSection(description.get(), kVideoMid1, kIceUfrag1, kIcePwd1,
+                    ICEMODE_FULL, conn_role, cert);
+    ContentGroup bundle_group(GROUP_TYPE_BUNDLE);
+    bundle_group.AddContentName(kAudioMid1);
+    bundle_group.AddContentName(kVideoMid1);
     description->AddGroup(bundle_group);
     return description;
   }
@@ -381,6 +444,7 @@ class JsepTransportControllerTest : public JsepTransportController::Observer,
   std::unique_ptr<Thread> network_thread_;
   std::unique_ptr<FakeIceTransportFactory> fake_ice_transport_factory_;
   std::unique_ptr<FakeDtlsTransportFactory> fake_dtls_transport_factory_;
+  std::optional<FakePortAllocator> port_allocator_;
   Thread* const signaling_thread_ = nullptr;
   Thread* ice_signaled_on_thread_ = nullptr;
   // Used to verify the SignalRtpTransportChanged/SignalDtlsTransportChanged are
@@ -506,9 +570,11 @@ TEST_F(JsepTransportControllerTest, NeedIceRestart) {
   // Initially NeedsIceRestart should return false.
   EXPECT_FALSE(transport_controller_->NeedsIceRestart(kAudioMid1));
   EXPECT_FALSE(transport_controller_->NeedsIceRestart(kVideoMid1));
-  // Set the needs-ice-restart flag and verify NeedsIceRestart starts returning
-  // true.
+  // Set the needs-ice-restart flag, synchronize the transport states and verify
+  // NeedsIceRestart starts returning true.
   transport_controller_->SetNeedsIceRestartFlag();
+  transport_controller_->SetTransportStates(
+      transport_controller_->GetTransportStates_n());
   EXPECT_TRUE(transport_controller_->NeedsIceRestart(kAudioMid1));
   EXPECT_TRUE(transport_controller_->NeedsIceRestart(kVideoMid1));
   // For a nonexistent transport, false should be returned.
@@ -653,6 +719,95 @@ TEST_F(JsepTransportControllerTest, GetDtlsRole) {
 
   ASSERT_TRUE(role);
   EXPECT_EQ(SSL_CLIENT, *role);
+}
+
+// A DTLS role change while a remote answer is applied (here, while the video
+// section gets bundled onto the audio transport) posts a snapshot of the
+// transport states to the signaling thread. That snapshot is older than the one
+// that SetRemoteDescription() stores and must not replace it.
+TEST_F(JsepTransportControllerTest, DtlsRoleNotOverwrittenByMidHopSnapshot) {
+  network_thread_ = Thread::CreateWithSocketServer();
+  network_thread_->Start();
+  fake_dtls_transport_factory_ =
+      std::make_unique<RoleChangeNotifyingFakeDtlsTransportFactory>();
+  CreateJsepTransportController(JsepTransportController::Config(),
+                                network_thread_.get());
+  auto offer_certificate =
+      RTCCertificate::Create(SSLIdentity::Create("offer", KT_DEFAULT));
+  auto answer_certificate =
+      RTCCertificate::Create(SSLIdentity::Create("answer", KT_DEFAULT));
+  EXPECT_TRUE(transport_controller_->SetLocalCertificate(offer_certificate));
+
+  // With the balanced bundle policy, the offer creates one transport per m=
+  // section and the answer bundles them.
+  auto offer = CreateBundledDescriptionWithDtls(CONNECTIONROLE_ACTPASS,
+                                                offer_certificate);
+  auto answer = CreateBundledDescriptionWithDtls(CONNECTIONROLE_PASSIVE,
+                                                 answer_certificate);
+  EXPECT_TRUE(transport_controller_
+                  ->SetLocalDescription(SdpType::kOffer, offer.get(), nullptr)
+                  .ok());
+  EXPECT_TRUE(
+      transport_controller_
+          ->SetRemoteDescription(SdpType::kAnswer, offer.get(), answer.get())
+          .ok());
+  // Run the tasks that were posted to the signaling thread.
+  main_thread_.Flush();
+
+  EXPECT_THAT(transport_controller_->GetDtlsRole(kAudioMid1),
+              Optional(SSL_CLIENT));
+  EXPECT_THAT(transport_controller_->GetDtlsRole(kVideoMid1),
+              Optional(SSL_CLIENT));
+
+  SendTask(network_thread_.get(), [&] { transport_controller_.reset(); });
+}
+
+// The DTLS role can also be set outside of SetLocalDescription() and
+// SetRemoteDescription(), e.g. when a DTLS ClientHello arrives before the
+// answer has been applied. If the snapshot that is posted for that change is
+// still queued when a description is applied, it must not replace the newer
+// snapshot.
+TEST_F(JsepTransportControllerTest,
+       DtlsRoleNotOverwrittenBySnapshotQueuedBeforeDescription) {
+  network_thread_ = Thread::CreateWithSocketServer();
+  network_thread_->Start();
+  fake_dtls_transport_factory_ =
+      std::make_unique<RoleChangeNotifyingFakeDtlsTransportFactory>();
+  CreateJsepTransportController(JsepTransportController::Config(),
+                                network_thread_.get());
+  auto offer_certificate =
+      RTCCertificate::Create(SSLIdentity::Create("offer", KT_DEFAULT));
+  auto answer_certificate =
+      RTCCertificate::Create(SSLIdentity::Create("answer", KT_DEFAULT));
+  EXPECT_TRUE(transport_controller_->SetLocalCertificate(offer_certificate));
+
+  auto offer = CreateBundledDescriptionWithDtls(CONNECTIONROLE_ACTPASS,
+                                                offer_certificate);
+  auto answer = CreateBundledDescriptionWithDtls(CONNECTIONROLE_ACTIVE,
+                                                 answer_certificate);
+  EXPECT_TRUE(transport_controller_
+                  ->SetLocalDescription(SdpType::kOffer, offer.get(), nullptr)
+                  .ok());
+
+  // Simulate an early ClientHello, which makes the audio transport the DTLS
+  // server before the answer is applied.
+  SendTask(network_thread_.get(), [&] {
+    transport_controller_->GetDtlsTransport(kAudioMid1)
+        ->SetDtlsRole(SSL_SERVER);
+  });
+  // Apply the answer before the posted snapshot has been processed.
+  EXPECT_TRUE(
+      transport_controller_
+          ->SetRemoteDescription(SdpType::kAnswer, offer.get(), answer.get())
+          .ok());
+  main_thread_.Flush();
+
+  EXPECT_THAT(transport_controller_->GetDtlsRole(kAudioMid1),
+              Optional(SSL_SERVER));
+  EXPECT_THAT(transport_controller_->GetDtlsRole(kVideoMid1),
+              Optional(SSL_SERVER));
+
+  SendTask(network_thread_.get(), [&] { transport_controller_.reset(); });
 }
 
 TEST_F(JsepTransportControllerTest, GetStats) {
@@ -2333,6 +2488,32 @@ TEST_F(JsepTransportControllerTest, RejectFirstContentInBundleGroup) {
   EXPECT_EQ(nullptr, transport_controller_->GetDtlsTransport(kDataMid1));
 }
 
+TEST_F(JsepTransportControllerTest,
+       RejectMissingContentInStaleRemoteOfferBundleGroup) {
+  CreateJsepTransportController(JsepTransportController::Config());
+
+  auto local_offer = CreateSessionDescriptionWithBundleGroup();
+  std::unique_ptr<SessionDescription> remote_answer(local_offer->Clone());
+  EXPECT_TRUE(
+      transport_controller_
+          ->SetLocalDescription(SdpType::kOffer, local_offer.get(), nullptr)
+          .ok());
+  EXPECT_TRUE(transport_controller_
+                  ->SetRemoteDescription(SdpType::kAnswer, local_offer.get(),
+                                         remote_answer.get())
+                  .ok());
+
+  auto remote_reoffer = std::make_unique<SessionDescription>();
+  AddAudioSection(remote_reoffer.get(), kAudioMid1, kIceUfrag1, kIcePwd1,
+                  ICEMODE_FULL, CONNECTIONROLE_ACTPASS, nullptr);
+  remote_reoffer->contents()[0].rejected = true;
+
+  RTCError error = transport_controller_->SetRemoteDescription(
+      SdpType::kOffer, local_offer.get(), remote_reoffer.get());
+  EXPECT_FALSE(error.ok());
+  EXPECT_EQ(RTCErrorType::INVALID_PARAMETER, error.type());
+}
+
 // Tests that applying non-RTCP-mux offer would fail when kRtcpMuxPolicyRequire
 // is used.
 TEST_F(JsepTransportControllerTest, ApplyNonRtcpMuxOfferWhenMuxingRequired) {
@@ -2897,6 +3078,127 @@ TEST_F(JsepTransportControllerTest, CustomRtpTransportFactory) {
   EXPECT_EQ(factory->audio_transport_, audio_rtp_transport);
   EXPECT_NE(nullptr, video_rtp_transport);
   EXPECT_EQ(factory->video_transport_, video_rtp_transport);
+}
+
+TEST_F(JsepTransportControllerTest, IceRolePreservedOnSubsequentAnswer) {
+  CreateJsepTransportController(JsepTransportController::Config());
+
+  // Local Offer (Full ICE) -> Controlling
+  auto local_offer = std::make_unique<SessionDescription>();
+  AddAudioSection(local_offer.get(), kAudioMid1, kIceUfrag1, kIcePwd1,
+                  ICEMODE_FULL, CONNECTIONROLE_ACTPASS, nullptr);
+  EXPECT_TRUE(
+      transport_controller_
+          ->SetLocalDescription(SdpType::kOffer, local_offer.get(), nullptr)
+          .ok());
+
+  auto fake_dtls = static_cast<FakeDtlsTransport*>(
+      transport_controller_->GetDtlsTransport(kAudioMid1));
+  ASSERT_NE(fake_dtls, nullptr);
+  EXPECT_EQ(ICEROLE_CONTROLLING, fake_dtls->fake_ice_transport()->GetIceRole());
+
+  // Remote Answer -> Established
+  auto remote_answer = std::make_unique<SessionDescription>();
+  AddAudioSection(remote_answer.get(), kAudioMid1, kIceUfrag2, kIcePwd2,
+                  ICEMODE_FULL, CONNECTIONROLE_PASSIVE, nullptr);
+  EXPECT_TRUE(transport_controller_
+                  ->SetRemoteDescription(SdpType::kAnswer, local_offer.get(),
+                                         remote_answer.get())
+                  .ok());
+
+  // Subsequent Remote Offer -> Local Answer (No ICE Restart)
+  auto remote_reoffer = std::make_unique<SessionDescription>();
+  AddAudioSection(remote_reoffer.get(), kAudioMid1, kIceUfrag2, kIcePwd2,
+                  ICEMODE_FULL, CONNECTIONROLE_ACTPASS, nullptr);
+  EXPECT_TRUE(transport_controller_
+                  ->SetRemoteDescription(SdpType::kOffer, local_offer.get(),
+                                         remote_reoffer.get())
+                  .ok());
+
+  auto local_reanswer = std::make_unique<SessionDescription>();
+  AddAudioSection(local_reanswer.get(), kAudioMid1, kIceUfrag1, kIcePwd1,
+                  ICEMODE_FULL, CONNECTIONROLE_PASSIVE, nullptr);
+  EXPECT_TRUE(transport_controller_
+                  ->SetLocalDescription(SdpType::kAnswer, local_reanswer.get(),
+                                        remote_reoffer.get())
+                  .ok());
+
+  EXPECT_EQ(ICEROLE_CONTROLLING, fake_dtls->fake_ice_transport()->GetIceRole());
+}
+
+TEST_F(JsepTransportControllerTest, IceRolePreservedOnSubsequentOffer) {
+  CreateJsepTransportController(JsepTransportController::Config());
+
+  // Remote Offer -> Local Answer -> Controlled
+  auto remote_offer = std::make_unique<SessionDescription>();
+  AddAudioSection(remote_offer.get(), kAudioMid1, kIceUfrag1, kIcePwd1,
+                  ICEMODE_FULL, CONNECTIONROLE_ACTPASS, nullptr);
+  EXPECT_TRUE(
+      transport_controller_
+          ->SetRemoteDescription(SdpType::kOffer, nullptr, remote_offer.get())
+          .ok());
+
+  auto local_answer = std::make_unique<SessionDescription>();
+  AddAudioSection(local_answer.get(), kAudioMid1, kIceUfrag2, kIcePwd2,
+                  ICEMODE_FULL, CONNECTIONROLE_PASSIVE, nullptr);
+  EXPECT_TRUE(transport_controller_
+                  ->SetLocalDescription(SdpType::kAnswer, local_answer.get(),
+                                        remote_offer.get())
+                  .ok());
+
+  auto fake_dtls = static_cast<FakeDtlsTransport*>(
+      transport_controller_->GetDtlsTransport(kAudioMid1));
+  ASSERT_NE(fake_dtls, nullptr);
+  EXPECT_EQ(ICEROLE_CONTROLLED, fake_dtls->fake_ice_transport()->GetIceRole());
+
+  // Subsequent Local Offer (No ICE Restart)
+  auto local_reoffer = std::make_unique<SessionDescription>();
+  AddAudioSection(local_reoffer.get(), kAudioMid1, kIceUfrag2, kIcePwd2,
+                  ICEMODE_FULL, CONNECTIONROLE_ACTPASS, nullptr);
+  EXPECT_TRUE(transport_controller_
+                  ->SetLocalDescription(SdpType::kOffer, local_reoffer.get(),
+                                        local_answer.get())
+                  .ok());
+
+  EXPECT_EQ(ICEROLE_CONTROLLED, fake_dtls->fake_ice_transport()->GetIceRole());
+}
+
+TEST_F(JsepTransportControllerTest, IceRoleRedeterminedOnIceRestart) {
+  CreateJsepTransportController(JsepTransportController::Config());
+
+  // Remote Offer -> Local Answer -> Controlled
+  auto remote_offer = std::make_unique<SessionDescription>();
+  AddAudioSection(remote_offer.get(), kAudioMid1, kIceUfrag1, kIcePwd1,
+                  ICEMODE_FULL, CONNECTIONROLE_ACTPASS, nullptr);
+  EXPECT_TRUE(
+      transport_controller_
+          ->SetRemoteDescription(SdpType::kOffer, nullptr, remote_offer.get())
+          .ok());
+
+  auto local_answer = std::make_unique<SessionDescription>();
+  AddAudioSection(local_answer.get(), kAudioMid1, kIceUfrag2, kIcePwd2,
+                  ICEMODE_FULL, CONNECTIONROLE_PASSIVE, nullptr);
+  EXPECT_TRUE(transport_controller_
+                  ->SetLocalDescription(SdpType::kAnswer, local_answer.get(),
+                                        remote_offer.get())
+                  .ok());
+
+  auto fake_dtls = static_cast<FakeDtlsTransport*>(
+      transport_controller_->GetDtlsTransport(kAudioMid1));
+  ASSERT_NE(fake_dtls, nullptr);
+  EXPECT_EQ(ICEROLE_CONTROLLED, fake_dtls->fake_ice_transport()->GetIceRole());
+
+  // Subsequent Local Offer with ICE Restart -> Controlling
+  auto restart_local_offer = std::make_unique<SessionDescription>();
+  AddAudioSection(restart_local_offer.get(), kAudioMid1, kIceUfrag3, kIcePwd3,
+                  ICEMODE_FULL, CONNECTIONROLE_ACTPASS, nullptr);
+  EXPECT_TRUE(transport_controller_
+                  ->SetLocalDescription(SdpType::kOffer,
+                                        restart_local_offer.get(),
+                                        remote_offer.get())
+                  .ok());
+
+  EXPECT_EQ(ICEROLE_CONTROLLING, fake_dtls->fake_ice_transport()->GetIceRole());
 }
 
 }  // namespace

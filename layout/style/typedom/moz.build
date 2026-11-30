@@ -84,8 +84,14 @@ UNIFIED_SOURCES += [
     "CSSVariableReferenceValue.cpp",
     "StylePropertyMap.cpp",
     "StylePropertyMapReadOnly.cpp",
+    "TypedOMUtils.cpp",
 ]
 
 FINAL_LIBRARY = "xul"
 
 include("/ipc/chromium/chromium-config.mozbuild")
+
+SOURCE_HEADERS += [
+    "CSSUnsupportedValue.h",
+    "TypedOMUtils.h",
+]

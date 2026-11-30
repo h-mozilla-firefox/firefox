@@ -284,14 +284,14 @@ class EventTarget : public nsISupports, public nsWrapperCache {
    * Called on the activation target during dispatch of activation events.
    * https://dom.spec.whatwg.org/#eventtarget-activation-behavior
    */
-  MOZ_CAN_RUN_SCRIPT
-  virtual void ActivationBehavior(EventChainPostVisitor& aVisitor) {}
+  MOZ_CAN_RUN_SCRIPT virtual void ActivationBehavior(
+      EventChainPostVisitor& aVisitor) {}
 
   /**
    * Called on the activation target during dispatch of activation events.
    * https://dom.spec.whatwg.org/#eventtarget-legacy-canceled-activation-behavior
    */
-  virtual void LegacyCanceledActivationBehavior(
+  MOZ_CAN_RUN_SCRIPT virtual void LegacyCanceledActivationBehavior(
       EventChainPostVisitor& aVisitor) {}
 
   /**
@@ -299,6 +299,7 @@ class EventTarget : public nsISupports, public nsWrapperCache {
    * chain creation. This is used to handle things that must be executed before
    * dispatching the event to DOM.
    */
+  MOZ_CAN_RUN_SCRIPT
   virtual nsresult PreHandleEvent(EventChainVisitor& aVisitor) { return NS_OK; }
 
   /**

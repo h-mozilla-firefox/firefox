@@ -12,6 +12,7 @@
 #include "mozilla/EffectCompositor.h"
 #include "mozilla/ElementAnimationData.h"
 #include "mozilla/ServoStyleSet.h"
+#include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/TimelineCollection.h"
 #include "mozilla/dom/AnimationEffect.h"
 #include "mozilla/dom/Document.h"
@@ -21,7 +22,9 @@
 #include "mozilla/dom/KeyframeEffect.h"
 #include "mozilla/dom/MutationObservers.h"
 #include "mozilla/dom/ScrollTimeline.h"
+#include "mozilla/dom/TimelineName.h"
 #include "mozilla/dom/ViewTimeline.h"
+#include "nsContentUtils.h"
 #include "nsDOMMutationObserver.h"
 #include "nsIFrame.h"
 #include "nsINode.h"
@@ -41,6 +44,7 @@ using mozilla::dom::Element;
 using mozilla::dom::KeyframeEffect;
 using mozilla::dom::MutationObservers;
 using mozilla::dom::ScrollTimeline;
+using mozilla::dom::UnresolvedTimeline;
 using mozilla::dom::ViewTimeline;
 
 ////////////////////////// nsAnimationManager ////////////////////////////
@@ -78,16 +82,14 @@ class MOZ_STACK_CLASS ServoCSSAnimationBuilder final {
     MOZ_ASSERT(aComputedStyle);
   }
 
+  const ComputedStyle* Style() const { return mComputedStyle; }
+
   bool BuildKeyframes(const Element& aElement, nsPresContext* aPresContext,
                       nsAtom* aName,
                       const StyleComputedTimingFunction& aTimingFunction,
                       nsTArray<Keyframe>& aKeyframes) {
     return aPresContext->StyleSet()->GetKeyframesForName(
         aElement, *mComputedStyle, aName, aTimingFunction, aKeyframes);
-  }
-  void SetKeyframes(KeyframeEffect& aEffect, nsTArray<Keyframe>&& aKeyframes,
-                    const dom::AnimationTimeline* aTimeline) {
-    aEffect.SetKeyframes(std::move(aKeyframes), mComputedStyle, aTimeline);
   }
 
   // Currently all the animation building code in this file is based on
@@ -147,12 +149,17 @@ static void RemoveCorrespondingAnimation(
   auto result = aTimelineNamesToAnimationMap.Lookup(aName);
   if (result) {
     auto& l = result.Data();
+    // Note that we don't care about scoped names - we already know that
+    // we need to remove this exact animation.
     auto foundIt =
         std::find_if(l.cbegin(), l.cend(), AnimationMatches{aAnimation});
     if (foundIt != l.cend()) {
       l.RemoveElementAt(foundIt);
     }
-    result.Remove();
+    // Drop the list if there's no other animation referencing this name.
+    if (l.IsEmpty()) {
+      result.Remove();
+    }
   }
 #ifdef DEBUG
   // One animation refers to one timeline, so if there is a duplication,
@@ -167,169 +174,83 @@ static void RemoveCorrespondingAnimation(
 #endif
 }
 
-static void UpdateOldAnimationPropertiesWithNew(
-    CSSAnimation& aOld, TimingParams&& aNewTiming,
-    nsTArray<Keyframe>&& aNewKeyframes, bool aNewIsStylePaused,
-    CSSAnimationProperties aOverriddenProperties,
-    ServoCSSAnimationBuilder& aBuilder, dom::AnimationTimeline* aTimeline,
-    const nsAtom* aTimelineName, dom::CompositeOperation aNewComposite,
-    dom::AnimationRange&& aTimelineRange,
-    nsAnimationManager::TimelineNamesToAnimationMap&
-        aTimelineNamesToAnimationMap) {
-  const auto* oldTimelineName = aOld.GetTimelineName();
-  const bool timelineReferenceChanged =
-      aOld.GetTimeline() != aTimeline || oldTimelineName != aTimelineName;
-  if (timelineReferenceChanged && oldTimelineName) {
-    RemoveCorrespondingAnimation(oldTimelineName, &aOld,
-                                 aTimelineNamesToAnimationMap);
-  }
-  bool animationChanged = false;
-
-  // Update the old from the new so we can keep the original object
-  // identity (and any expando properties attached to it).
-  if (aOld.GetEffect()) {
-    dom::AnimationEffect* oldEffect = aOld.GetEffect();
-
-    // Copy across the changes that are not overridden
-    TimingParams updatedTiming = oldEffect->SpecifiedTiming();
-    if (~aOverriddenProperties & CSSAnimationProperties::Duration) {
-      updatedTiming.SetDuration(aNewTiming.Duration());
-    }
-    if (~aOverriddenProperties & CSSAnimationProperties::IterationCount) {
-      updatedTiming.SetIterations(aNewTiming.Iterations());
-    }
-    if (~aOverriddenProperties & CSSAnimationProperties::Direction) {
-      updatedTiming.SetDirection(aNewTiming.Direction());
-    }
-    if (~aOverriddenProperties & CSSAnimationProperties::Delay) {
-      updatedTiming.SetDelay(aNewTiming.Delay());
-    }
-    if (~aOverriddenProperties & CSSAnimationProperties::FillMode) {
-      updatedTiming.SetFill(aNewTiming.Fill());
-    }
-
-    animationChanged = oldEffect->SpecifiedTiming() != updatedTiming;
-    oldEffect->SetSpecifiedTiming(std::move(updatedTiming));
-
-    if (KeyframeEffect* oldKeyframeEffect = oldEffect->AsKeyframeEffect()) {
-      if (~aOverriddenProperties & CSSAnimationProperties::Keyframes) {
-        aBuilder.SetKeyframes(*oldKeyframeEffect, std::move(aNewKeyframes),
-                              aTimeline);
-      }
-
-      if (~aOverriddenProperties & CSSAnimationProperties::Composition) {
-        animationChanged = oldKeyframeEffect->Composite() != aNewComposite;
-        oldKeyframeEffect->SetCompositeFromStyle(aNewComposite);
-      }
-    }
-  }
-
-  // Checking pointers should be enough. If both are scroll-timeline, we reuse
-  // the scroll-timeline object if their scrollers and axes are the same.
-  if (aOld.GetTimeline() != aTimeline) {
-    aOld.SetTimeline(aTimeline, aTimelineName);
-    animationChanged = true;
-  }
-
-  if (aOld.GetTimelineRange() != aTimelineRange) {
-    aOld.SetTimelineRange(std::move(aTimelineRange));
-    animationChanged = true;
-  }
-
-  // Handle changes in play state. If the animation is idle, however,
-  // changes to animation-play-state should *not* restart it.
-  if (aOld.PlayState() != AnimationPlayState::Idle &&
-      ~aOverriddenProperties & CSSAnimationProperties::PlayState) {
-    bool wasPaused = aOld.PlayState() == AnimationPlayState::Paused;
-    if (!wasPaused && aNewIsStylePaused) {
-      aOld.PauseFromStyle();
-      animationChanged = true;
-    } else if (wasPaused && !aNewIsStylePaused) {
-      aOld.PlayFromStyle();
-      animationChanged = true;
-    }
-  }
-
-  // Updating the effect timing above might already have caused the
-  // animation to become irrelevant so only add a changed record if
-  // the animation is still relevant.
-  if (animationChanged && aOld.IsRelevant()) {
-    MutationObservers::NotifyAnimationChanged(&aOld);
-  }
-
-  if (timelineReferenceChanged && aTimelineName) {
-    auto& entries = aTimelineNamesToAnimationMap.LookupOrInsert(
-        aTimelineName, nsTArray<RefPtr<CSSAnimation>>{});
-    entries.AppendElement(&aOld);
-  }
-}
-
+// https://drafts.csswg.org/scroll-animations-1/#timeline-scoping
 static already_AddRefed<dom::AnimationTimeline> GetNamedProgressTimeline(
     dom::Document* aDocument, const NonOwningAnimationTarget& aTarget,
-    const nsAtom* aName) {
+    const dom::ScopedTimelineName& aName) {
   auto* presContext = aDocument->GetPresContext();
+  const auto* targetShadowRoot =
+      Servo_GetShadowRootForScoped(aTarget.mElement, aName.mCascadeLevel);
   const auto* timelineManager =
       presContext ? presContext->TimelineManager() : nullptr;
-  // A named progress timeline is referenceable in animation-timeline by:
-  // 1. the declaring element itself
-  // 2. that element’s descendants
-  // https://drafts.csswg.org/scroll-animations-1/#timeline-scope
   for (Element* e = aTarget.mElement->GetPseudoElement(aTarget.mPseudoRequest);
-       e; e = e->GetFlattenedTreeParentElement()) {
-    // If multiple elements have declared the same timeline name, the matching
-    // timeline is the one declared on the nearest element in tree order, which
-    // considers siblings closer than parents.
-    // Note: This is fine for parallel traversal because we update animations by
-    // SequentialTask.
+       e; e = e->GetParentElementCrossingShadowRoot()) {
+    // Check ourselves first.
     const auto [element, pseudo] = AnimationUtils::GetElementPseudoPair(e);
-    if (auto* collection =
-            TimelineCollection<ScrollTimeline>::Get(element, pseudo)) {
-      if (RefPtr<ScrollTimeline> timeline = collection->Lookup(aName)) {
-        return timeline.forget();
-      }
+    if (auto result = TimelineManager::GetNamedTimelineForThisElement(
+            element, pseudo, aName.mName, targetShadowRoot)) {
+      return result.forget();
     }
-
-    if (auto* collection =
-            TimelineCollection<ViewTimeline>::Get(element, pseudo)) {
-      if (RefPtr<ViewTimeline> timeline = collection->Lookup(aName)) {
-        return timeline.forget();
-      }
+    // We're scoped, or have reached the top.
+    if (timelineManager && (TimelineManager::TimelineNameScopedByElement(
+                                element, pseudo, aName.mName) ||
+                            e->IsRootElement())) {
+      return timelineManager->GetNamedTimelineInSubtree(
+          e, aName.mName, targetShadowRoot, aDocument);
     }
-
-    if (!timelineManager) {
-      continue;
-    }
-
-    if (auto scopedTimeline = timelineManager->GetScopedTimeline(e, aName)) {
-      return already_AddRefed{scopedTimeline->take()};
-    }
+    // Continue the search with our parent.
   }
-
-  // If we cannot find a matched scroll-timeline-name, this animation is not
-  // associated with a timeline.
-  // https://drafts.csswg.org/css-animations-2/#valdef-animation-timeline-custom-ident
   return nullptr;
 }
 
 static already_AddRefed<dom::AnimationTimeline> GetTimeline(
     const StyleAnimationTimeline& aStyleTimeline, nsPresContext* aPresContext,
-    const NonOwningAnimationTarget& aTarget) {
+    const NonOwningAnimationTarget& aTarget,
+    dom::AnimationTimeline* aOldTimeline) {
   switch (aStyleTimeline.tag) {
     case StyleAnimationTimeline::Tag::Timeline: {
       // Check scroll-timeline-name property or view-timeline-property.
-      nsAtom* name = aStyleTimeline.AsTimeline().value.AsAtom();
-      return name != nsGkAtoms::_empty
-                 ? GetNamedProgressTimeline(aPresContext->Document(), aTarget,
-                                            name)
-                 : nullptr;
+      const auto& scopedName =
+          dom::ScopedTimelineName{aStyleTimeline.AsTimeline()};
+      if (scopedName.mName == nsGkAtoms::_empty) {
+        // `animation-timeline: none`.
+        return nullptr;
+      }
+      return GetNamedProgressTimeline(aPresContext->Document(), aTarget,
+                                      scopedName);
     }
     case StyleAnimationTimeline::Tag::Scroll: {
       const auto& scroll = aStyleTimeline.AsScroll();
+      const bool reuseOldTimeline = [&]() {
+        const auto* scrollTimeline =
+            aOldTimeline ? aOldTimeline->AsScrollTimeline() : nullptr;
+        if (!scrollTimeline || scrollTimeline->IsViewTimeline()) {
+          return false;
+        }
+        return scrollTimeline->IsReusableAnonymousTimeline(scroll);
+      }();
+      if (reuseOldTimeline) {
+        // TODO(dshin): Refcount churn. Hopefully this doesn't happen often
+        // enough?
+        return do_AddRef(aOldTimeline);
+      }
       return ScrollTimeline::MakeAnonymous(aPresContext->Document(), aTarget,
                                            scroll.axis, scroll.scroller);
     }
     case StyleAnimationTimeline::Tag::View: {
       const auto& view = aStyleTimeline.AsView();
+      const bool reuseOldTimeline = [&]() {
+        const auto* viewTimeline =
+            aOldTimeline ? aOldTimeline->AsViewTimeline() : nullptr;
+        if (!viewTimeline) {
+          return false;
+        }
+        return viewTimeline->IsReusableAnonymousTimeline(view);
+      }();
+      if (reuseOldTimeline) {
+        // TODO(dshin): Same potential issue as `scroll()` above.
+        return do_AddRef(aOldTimeline);
+      }
       return ViewTimeline::MakeAnonymous(aPresContext->Document(), aTarget,
                                          view.axis, view.inset);
     }
@@ -341,7 +262,7 @@ static already_AddRefed<dom::AnimationTimeline> GetTimeline(
 }
 
 static bool RefersToNamedTimeline(const CSSAnimation* aAnimation) {
-  return aAnimation->GetTimelineName();
+  return aAnimation->GetTimelineName().mName;
 }
 
 // Returns a new animation set up with given StyleAnimation.
@@ -357,10 +278,11 @@ static already_AddRefed<CSSAnimation> BuildAnimation(
   MOZ_ASSERT(aPresContext);
 
   nsAtom* animationName = aStyle.GetAnimationName(animIdx);
+  const StyleComputedTimingFunction& timingFunction =
+      aStyle.GetAnimationTimingFunction(animIdx);
   nsTArray<Keyframe> keyframes;
   if (!aBuilder.BuildKeyframes(*aTarget.mElement, aPresContext, animationName,
-                               aStyle.GetAnimationTimingFunction(animIdx),
-                               keyframes)) {
+                               timingFunction, keyframes)) {
     return nullptr;
   }
 
@@ -372,68 +294,84 @@ static already_AddRefed<CSSAnimation> BuildAnimation(
       aStyle.GetAnimationDirection(animIdx),
       aStyle.GetAnimationFillMode(animIdx));
 
-  bool isStylePaused =
+  const auto composition = StyleToDom(aStyle.GetAnimationComposition(animIdx));
+  const bool isStylePaused =
       aStyle.GetAnimationPlayState(animIdx) == StyleAnimationPlayState::Paused;
-
-  const auto& styleTimeline = aStyle.GetTimeline(animIdx);
-  RefPtr<dom::AnimationTimeline> timeline =
-      GetTimeline(styleTimeline, aPresContext, aTarget);
-  auto timelineName = [&]() -> const nsAtom* {
-    if (!styleTimeline.IsTimeline()) {
-      return nullptr;
-    }
-    const auto* atom = styleTimeline.AsTimeline().value.AsAtom();
-    if (atom == nsGkAtoms::_empty) {
-      // This is actually `animation-timeline: none`.
-      return nullptr;
-    }
-    return atom;
-  }();
-
-  auto range = dom::AnimationRange{aStyle.GetAnimationRangeStart(animIdx),
-                                   aStyle.GetAnimationRangeEnd(animIdx)};
 
   // Find the matching animation with animation name in the old list
   // of animations and remove the matched animation from the list.
   RefPtr<CSSAnimation> oldAnim =
       PopExistingAnimation(animationName, aCollection);
+  const auto& styleTimeline = aStyle.GetTimeline(animIdx);
+  RefPtr<dom::AnimationTimeline> timeline =
+      GetTimeline(styleTimeline, aPresContext, aTarget,
+                  oldAnim ? oldAnim->GetTimeline() : nullptr);
+  const auto timelineName = [&]() -> dom::ScopedTimelineName {
+    if (!styleTimeline.IsTimeline()) {
+      return {};
+    }
+    const auto* atom = styleTimeline.AsTimeline().value.AsAtom();
+    if (atom == nsGkAtoms::_empty) {
+      // This is actually `animation-timeline: none`.
+      return {};
+    }
+    return dom::ScopedTimelineName{styleTimeline.AsTimeline()};
+  }();
 
-  const auto composition = StyleToDom(aStyle.GetAnimationComposition(animIdx));
+  auto range = dom::AnimationRange{aStyle.GetAnimationRangeStart(animIdx),
+                                   aStyle.GetAnimationRangeEnd(animIdx)};
+
+  // Reuse the existing animation. Update |oldAnim| with the new properties and
+  // the corresponding map of timeline names.
   if (oldAnim) {
-    // Copy over the start times and (if still paused) pause starts
-    // for each animation (matching on name only) that was also in the
-    // old list of animations.
-    // This means that we honor dynamic changes, which isn't what the
-    // spec says to do, but WebKit seems to honor at least some of
-    // them.  See
-    // http://lists.w3.org/Archives/Public/www-style/2011Apr/0079.html
-    // In order to honor what the spec said, we'd copy more data over.
-    UpdateOldAnimationPropertiesWithNew(
-        *oldAnim, std::move(timing), std::move(keyframes), isStylePaused,
-        oldAnim->GetOverriddenProperties(), aBuilder, timeline, timelineName,
-        composition, std::move(range), aTimelineNamesToAnimationMap);
+    const nsAtom* oldTimelineName = oldAnim->GetTimelineName().mName;
+    const bool timelineReferenceChanged =
+        oldAnim->GetTimeline() != timeline.get() ||
+        oldTimelineName != timelineName.mName;
+    // Remove the animation from the map if needed.
+    if (timelineReferenceChanged && oldTimelineName) {
+      RemoveCorrespondingAnimation(oldTimelineName, oldAnim,
+                                   aTimelineNamesToAnimationMap);
+    }
+
+    // Sync the old animation with those new properties. This may ignore the
+    // properties overridden by Web Animations.
+    oldAnim->UpdatePropertiesWithNew(
+        aTarget, aBuilder.Style(), std::move(timing), std::move(keyframes),
+        timingFunction, composition, timeline.get(), timelineName,
+        std::move(range), isStylePaused);
+
+    if (timelineReferenceChanged && timelineName.mName) {
+      auto& entries = aTimelineNamesToAnimationMap.LookupOrInsert(
+          timelineName.mName, nsTArray<RefPtr<CSSAnimation>>{});
+      entries.AppendElement(oldAnim);
+    }
+
     // For now, only name-referenced timeline, or `none`, which is represented
     // as IsTimeline with the empty atom, can result in no timeline.
-    MOZ_ASSERT_IF(timelineName && !timeline, styleTimeline.IsTimeline());
+    MOZ_ASSERT_IF(timelineName.mName && !timeline, styleTimeline.IsTimeline());
     return oldAnim.forget();
   }
 
+  // Since we don't have an existing animation, create a new one instead.
   KeyframeEffectParams effectOptions(composition);
   auto effect = MakeRefPtr<dom::CSSAnimationKeyframeEffect>(
       aPresContext->Document(),
       OwningAnimationTarget(aTarget.mElement, aTarget.mPseudoRequest),
       std::move(timing), effectOptions);
-
-  aBuilder.SetKeyframes(*effect, std::move(keyframes), timeline);
+  effect->SetDefaultTimingFunction(timingFunction);
+  effect->SetDefaultComposite(composition);
+  effect->KeyframeEffect::SetKeyframes(std::move(keyframes), aBuilder.Style(),
+                                       timeline, &range);
 
   auto animation = MakeRefPtr<CSSAnimation>(
-      aPresContext->Document()->GetScopeObject(), animationName);
+      aPresContext->Document()->GetScopeObject(), animationName, isStylePaused);
   animation->SetOwningElement(
       OwningElementRef(*aTarget.mElement, aTarget.mPseudoRequest));
 
-  animation->SetTimelineNoUpdate(timeline, timelineName);
+  animation->SetTimelineNoUpdate(timeline, timelineName, Animation::FromJS::No);
   animation->SetEffectNoUpdate(effect);
-  animation->SetTimelineRangeNoUpdate(std::move(range));
+  animation->SetTimelineRangeNoUpdate(std::move(range), Animation::FromJS::No);
 
   if (isStylePaused) {
     animation->PauseFromStyle();
@@ -499,13 +437,14 @@ void nsAnimationManager::UpdateAnimations(
              "document tree");
 
   if (!aComputedStyle ||
-      aComputedStyle->StyleDisplay()->mDisplay == StyleDisplay::None) {
+      (!StaticPrefs::layout_css_display_animations_enabled() &&
+       aComputedStyle->StyleDisplay()->mDisplay == StyleDisplay::None)) {
     // If we are in a display:none subtree we will have no computed values.
     // However, if we are on the root of display:none subtree, the computed
     // values might not have been cleared yet.
-    // In either case, since CSS animations should not run in display:none
-    // subtrees we should stop (actually, destroy) any animations on this
-    // element here.
+    // Stop (actually, destroy) any animations here: either there are no
+    // computed values, or display animations are disabled and this is a
+    // display:none root.
     StopAnimationsForElement(aElement, aPseudoRequest);
     return;
   }
@@ -519,22 +458,52 @@ void nsAnimationManager::UpdateAnimations(
 void nsAnimationManager::RemoveNamedTimelineAnimation(
     const nsAtom* aName, mozilla::dom::CSSAnimation* aAnimation) {
   RemoveCorrespondingAnimation(aName, aAnimation, mAnimationsWithNamedTimeline);
+  mAnimationsWithDeferredUpdate.Remove(aAnimation);
 }
 
-static void UpdateNamedTimelineAnimation(dom::Document* aDocument,
-                                         CSSAnimation* aAnimation,
-                                         const nsAtom* aTimelineName) {
-  if (aTimelineName != aAnimation->GetTimelineName()) {
+/**
+ * Try to update the named timeline associated with this animation.
+ * If such named timeline is not found, and if deferring is allowed,
+ * by passing a Some() aAnimationsWithDeferredUpdate, the animation
+ * is added to the provided hashset, to be updated once a frame.
+ * This follows the spec resolution made in
+ * https://github.com/w3c/csswg-drafts/issues/13963.
+ */
+static void UpdateNamedTimelineAnimation(
+    dom::Document* aDocument, CSSAnimation* aAnimation,
+    const nsAtom* aTimelineName,
+    Maybe<nsTHashSet<RefPtr<mozilla::dom::CSSAnimation>>&>
+        aAnimationsWithDeferredUpdate) {
+  const auto scopedName = aAnimation->GetTimelineName();
+  if (aTimelineName != scopedName.mName) {
     return;
   }
   const auto target = aAnimation->GetTargetForAnimation();
+  if (MOZ_UNLIKELY(!target.mElement)) {
+    // Animation likely does not have an associated effect.
+    return;
+  }
+  // Ok, we know at least one timeline by this name got updated, which may
+  // change our lookup result. Lookup by our scoped name again.
   const RefPtr<dom::AnimationTimeline> newTimeline =
-      GetNamedProgressTimeline(aDocument, target, aTimelineName);
+      GetNamedProgressTimeline(aDocument, target, scopedName);
   const auto* oldTimeline = aAnimation->GetTimeline();
   if (oldTimeline == newTimeline) {
     return;
   }
-  aAnimation->SetTimeline(newTimeline, aTimelineName);
+  if (aAnimationsWithDeferredUpdate &&
+      (!newTimeline || newTimeline->IsUnresolvedTimeline())) {
+    // We know this animation is looking for a named animation - but it does not
+    // exist. One may become available later, so defer setting the new timeline
+    // (There may be more incoming changes).
+    aAnimationsWithDeferredUpdate->Insert(aAnimation);
+    return;
+  }
+  // No need to call `SetTimeline` and force compositor animation update -
+  // timeline changing shouldn't cause change in animation state or playback
+  // rate.
+  aAnimation->SetTimelineNoUpdate(newTimeline, scopedName,
+                                  Animation::FromJS::No);
 }
 
 #ifdef DEBUG
@@ -548,15 +517,16 @@ static void CheckNamedTimelineMap(
 #endif
 
 void nsAnimationManager::UpdateNamedTimelineAnimations(
-    const nsTArray<RefPtr<const nsAtom>>& aChanged) {
+    const nsTHashSet<RefPtr<const nsAtom>>& aChanged) {
   auto* document = mPresContext->Document();
-  for (const auto& name : aChanged) {
+  for (const nsAtom* name : aChanged) {
     auto entries = mAnimationsWithNamedTimeline.Lookup(name);
     if (!entries) {
       continue;
     }
     for (auto& animation : *entries) {
-      UpdateNamedTimelineAnimation(document, animation.get(), name.get());
+      UpdateNamedTimelineAnimation(document, animation.get(), name,
+                                   SomeRef(mAnimationsWithDeferredUpdate));
     }
   }
 #ifdef DEBUG
@@ -567,11 +537,71 @@ void nsAnimationManager::UpdateNamedTimelineAnimations(
 void nsAnimationManager::UpdateAllNamedTimelineAnimations() {
   auto* document = mPresContext->Document();
   for (auto& entry : mAnimationsWithNamedTimeline) {
-    const auto& name = entry.GetKey();
+    const auto* name = entry.GetKey();
     for (auto& animation : entry.GetData()) {
-      UpdateNamedTimelineAnimation(document, animation.get(), name);
+      UpdateNamedTimelineAnimation(document, animation.get(), name,
+                                   SomeRef(mAnimationsWithDeferredUpdate));
     }
   }
+#ifdef DEBUG
+  CheckNamedTimelineMap(mAnimationsWithNamedTimeline);
+#endif
+}
+
+void nsAnimationManager::MarkNamedTimelineAnimationForUpdate(
+    const nsAtom* aName) {
+  if (mAllNamedTimelineAnimationsPending) {
+    return;
+  }
+  mTimelineNamesPendingUpdate.Insert(aName);
+}
+
+void nsAnimationManager::MarkNamedTimelineAnimationsForUpdate(
+    Span<const RefPtr<const nsAtom>> aNames) {
+  for (const auto& name : aNames) {
+    MarkNamedTimelineAnimationForUpdate(name);
+  }
+}
+
+void nsAnimationManager::FlushPendingNamedTimelineUpdates() {
+  if (!HasPendingNamedTimelineUpdates()) {
+    return;
+  }
+  // Timeline changes must not run script, see UpdateDeferredTimelineChanges().
+  MOZ_ASSERT(!nsContentUtils::IsSafeToRunScript());
+  nsAutoAnimationMutationBatch mb(mPresContext->Document());
+  if (mAllNamedTimelineAnimationsPending) {
+    mAllNamedTimelineAnimationsPending = false;
+    mTimelineNamesPendingUpdate.Clear();
+    UpdateAllNamedTimelineAnimations();
+    return;
+  }
+  const auto names = std::move(mTimelineNamesPendingUpdate);
+  MOZ_ASSERT(mTimelineNamesPendingUpdate.IsEmpty());
+  UpdateNamedTimelineAnimations(names);
+}
+
+void nsAnimationManager::UpdateDeferredTimelineChanges() {
+  if (!HasPendingNamedTimelineUpdates() &&
+      mAnimationsWithDeferredUpdate.IsEmpty()) {
+    return;
+  }
+  // This is unneeded once we resolve Bug 2033912.
+  nsAutoScriptBlocker scriptBlocker;
+  // Names marked outside of a style traversal, e.g. by removing a timeline's
+  // element from the tree, are flushed here.
+  FlushPendingNamedTimelineUpdates();
+  auto* document = mPresContext->Document();
+  for (auto* animation : mAnimationsWithDeferredUpdate) {
+    if (!animation->GetTimelineName().mName) {
+      // May have switched to e.g. a document timeline.
+      // That's ok, just skip it.
+      continue;
+    }
+    UpdateNamedTimelineAnimation(document, animation,
+                                 animation->GetTimelineName().mName, Nothing{});
+  }
+  mAnimationsWithDeferredUpdate.Clear();
 #ifdef DEBUG
   CheckNamedTimelineMap(mAnimationsWithNamedTimeline);
 #endif
@@ -594,12 +624,13 @@ void nsAnimationManager::DoUpdateAnimations(
 
   nsAutoAnimationMutationBatch mb(aTarget.mElement->OwnerDoc());
 
-  // Build the updated animations list. Even if we remove entries in
-  // `mAnimationsWithNamedTimeline` in this function later, entries are added
-  // when we build the list, breaking the symmetry. This is unfortunate, but
-  // unavoidable, because `newAmimations.Length()` does not necessarily equal to
-  // the length of animations defined in `aStyle`, e.g. when a referenced
-  // `animiation-name` does not exist.
+  // Build the updated animations list. Even if cancelling the removed
+  // animations later in this function drops their entries from
+  // `mAnimationsWithNamedTimeline`, entries are added when we build the list,
+  // breaking the symmetry. This is unfortunate, but unavoidable, because
+  // `newAmimations.Length()` does not necessarily equal to the length of
+  // animations defined in `aStyle`, e.g. when a referenced `animiation-name`
+  // does not exist.
   //
   // Old entries in `collection` may be reused. If they are, they are removed
   // from `collection` and put into `newAnimations`.
@@ -609,13 +640,6 @@ void nsAnimationManager::DoUpdateAnimations(
 
   if (newAnimations.IsEmpty()) {
     if (collection) {
-      for (const auto& animation : collection->mAnimations) {
-        if (!RefersToNamedTimeline(animation)) {
-          continue;
-        }
-        RemoveCorrespondingAnimation(animation->GetTimelineName(), animation,
-                                     mAnimationsWithNamedTimeline);
-      }
       collection->Destroy();
     }
     return;
@@ -636,9 +660,5 @@ void nsAnimationManager::DoUpdateAnimations(
     const auto& anim = newAnimations[newAnimIdx];
     aBuilder.NotifyNewOrRemovedAnimation(*anim);
     newAnimations[newAnimIdx]->CancelFromStyle(PostRestyleMode::IfNeeded);
-    if (RefersToNamedTimeline(anim)) {
-      RemoveCorrespondingAnimation(anim->GetTimelineName(), anim,
-                                   mAnimationsWithNamedTimeline);
-    }
   }
 }

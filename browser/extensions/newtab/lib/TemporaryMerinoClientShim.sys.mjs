@@ -15,7 +15,7 @@ const lazy = XPCOMUtils.declareLazy({
   ObliviousHTTP: "resource://gre/modules/ObliviousHTTP.sys.mjs",
   SkippableTimer: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
   UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
-  UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
 });
 
 /**
@@ -53,7 +53,9 @@ const SESSION_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 export class TemporaryMerinoClientShim {
   #lazy = XPCOMUtils.declareLazy({
     logger: () =>
-      lazy.UrlbarUtils.getLogger({ prefix: `MerinoClient [${this.#name}]` }),
+      lazy.UrlbarShared.getLogger({
+        prefix: `MerinoClient [${this.#name}]`,
+      }),
   });
 
   /**
@@ -132,8 +134,10 @@ export class TemporaryMerinoClientShim {
     this.#sessionTimeoutMs = value;
   }
 
-  // Note: Cannot be JSDoc due to https://github.com/pyodide/sphinx-js/issues/242
-  // The current session ID. Null when there is no active session.
+  /**
+   * @returns {?string}
+   *   The current session ID. Null when there is no active session.
+   */
   get sessionID() {
     return this.#sessionID;
   }
@@ -147,9 +151,11 @@ export class TemporaryMerinoClientShim {
     return this.#sequenceNumber;
   }
 
-  // Note: Cannot be JSDoc due to https://github.com/pyodide/sphinx-js/issues/242
-  // A string that indicates the status of the last fetch. Possible values:
-  // success, timeout, network_error, http_error
+  /**
+   * @returns {string}
+   *   A string that indicates the status of the last fetch. Possible values:
+   *   success, timeout, network_error, http_error
+   */
   get lastFetchStatus() {
     return this.#lastFetchStatus;
   }
@@ -174,6 +180,10 @@ export class TemporaryMerinoClientShim {
    *   used for accuweather's location autocomplete endpoint
    * @param {string} [options.endpointUrl]
    *   If specified, overrides the default `merinoEndpointURL` pref value.
+   * @param {string} [options.acceptLanguage]
+   *   If specified, sent as the `Accept-Language` request header so Merino
+   *   (and any upstream provider it delegates to) can return localized
+   *   results.
    * @returns {Promise<MerinoClientSuggestion[]>}
    *   The Merino suggestions or null if there's an error or unexpected
    *   response.
@@ -184,6 +194,7 @@ export class TemporaryMerinoClientShim {
     timeoutMs = lazy.UrlbarPrefs.get("merinoTimeoutMs"),
     otherParams = {},
     endpointUrl = null,
+    acceptLanguage = null,
   }) {
     this.#lazy.logger.debug("Fetch start", { query });
 
@@ -332,7 +343,10 @@ export class TemporaryMerinoClientShim {
           // `response` in the outer scope and set it here instead of returning
           // the response from this inner function and assuming it will also be
           // returned by `Promise.race`.
-          let result = await this.#fetch(url, { signal: controller.signal });
+          let result = await this.#fetch(url, {
+            signal: controller.signal,
+            acceptLanguage,
+          });
           response = result?.response;
           this.#lazy.logger.debug("Got response", {
             status: response?.status,
@@ -479,6 +493,8 @@ export class TemporaryMerinoClientShim {
    *   Timeout in milliseconds. This method will return once the timeout
    *   elapses, a response is received, or an error occurs, whichever happens
    *   first.
+   * @param {string=} options.endpointUrl
+   *   Overrides the Merino endpoint URL from the merinoEndpointURL pref.
    * @returns {Promise<MerinoClientSuggestion>}
    *   The Merino suggestions or null if there's an error or unexpected
    *   response.
@@ -529,6 +545,7 @@ export class TemporaryMerinoClientShim {
       otherParams,
       timeoutMs,
       endpointUrl,
+      acceptLanguage: Services.locale.appLocaleAsBCP47,
     });
     return response?.[0] ?? null;
   }
@@ -562,6 +579,8 @@ export class TemporaryMerinoClientShim {
    *   region codes.
    * @param {string=} options.city
    *   The city that should be a city name.
+   * @param {string=} options.endpointUrl
+   *   The hourly forecasts endpoint. Without it, null is returned.
    * @returns {Promise<Array<{date_time: string, epoch_date_time: number, icon_id: number, temperature: {c: number, f: number}, url: string}>|null>}
    *   Array of hourly forecast slots, or null if the endpoint is not
    *   configured or an error occurs.
@@ -622,7 +641,9 @@ export class TemporaryMerinoClientShim {
     }
 
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, {
+        headers: { "Accept-Language": Services.locale.appLocaleAsBCP47 },
+      });
       /**
        * @type {Array<{
        *   date_time: string,
@@ -643,80 +664,98 @@ export class TemporaryMerinoClientShim {
   }
 
   /**
-   * Fetch the list of available sports teams from the Merino WCS endpoint.
+   * Fetch the daily "Picture of the day" from the Merino endpoint.
    *
    * @param {object} options
    *   Options object
    * @param {string} options.source
    *   The source that is requesting this fetch.
    * @param {string} options.endpointUrl
-   *   The teams endpoint URL.
-   * @returns {Promise<Array|null>}
-   *   Array of team objects, or null if the endpoint is not configured or an
-   *   error occurs.
+   *   The picture-of-the-day endpoint URL.
+   * @param {string} [options.acceptLanguage]
+   *   Optional BCP-47 locale string sent as the Accept-Language header so the
+   *   backend can return a localized description.
+   * @returns {Promise<{data: object|null, error: null | "invalid_url" | "load_error"}>}
+   *   `error: null` with `data: null` means the endpoint is not configured
+   *   (deliberate skip).
    */
-  async fetchSportsTeams({ source, endpointUrl }) {
-    if (!endpointUrl) {
-      return null;
-    }
-    let url = URL.parse(endpointUrl);
-    if (!url) {
-      this.#lazy.logger.error("Invalid sports teams endpoint URL", endpointUrl);
-      return null;
-    }
-    if (source) {
-      url.searchParams.set("source", source);
-    }
-    try {
-      const response = await fetch(url);
-
-      // The `data` variable has the teams response we'll be reading
-      const data = /** @type {any} */ (await response.json());
-      this.#lazy.logger.debug("fetchSportsTeams response", data);
-      return data;
-    } catch (e) {
-      this.#lazy.logger.error("Sports teams fetch error", e);
-      return null;
-    }
+  async fetchPictureOfTheDay({ source, endpointUrl, acceptLanguage }) {
+    return this.#fetchJSON("Picture of the day", {
+      source,
+      endpointUrl,
+      acceptLanguage,
+    });
   }
 
   /**
-   * Fetch upcoming matches from the Merino WCS endpoint.
+   * Fetch the framed widgets manifest, which lists each framed widget's id,
+   * document URL and whether it is enabled.
    *
    * @param {object} options
    *   Options object
    * @param {string} options.source
    *   The source that is requesting this fetch.
    * @param {string} options.endpointUrl
-   *   The matches endpoint URL.
-   * @returns {Promise<Array|null>}
-   *   Array of match objects, or null if the endpoint is not configured or an
-   *   error occurs.
+   *   The framed widgets endpoint URL.
+   * @param {string} [options.locale]
+   *   Optional BCP-47 locale sent as the `locale` query param and the
+   *   Accept-Language header. Merino defaults to en-US without it.
+   * @returns {Promise<{data: object|null, error: null | "invalid_url" | "load_error"}>}
+   *   Same contract as fetchPictureOfTheDay.
    */
-  async fetchSportsMatches({ source, endpointUrl }) {
+  async fetchFramedWidgets({ source, endpointUrl, locale }) {
+    return this.#fetchJSON("Framed widgets", {
+      source,
+      endpointUrl,
+      acceptLanguage: locale,
+      params: locale ? { locale } : {},
+    });
+  }
+
+  /**
+   * GETs a Merino JSON endpoint with an optional `source` query param, extra
+   * query params and Accept-Language header.
+   *
+   * @param {string} label - name used in log messages
+   * @param {object} options - see fetchPictureOfTheDay; `params` holds extra
+   *   query params
+   * @returns {Promise<{data: object|null, error: null | "invalid_url" | "load_error"}>}
+   */
+  async #fetchJSON(
+    label,
+    { source, endpointUrl, acceptLanguage, params = {} }
+  ) {
     if (!endpointUrl) {
-      return null;
+      return { data: null, error: null };
     }
     let url = URL.parse(endpointUrl);
     if (!url) {
-      this.#lazy.logger.error(
-        "Invalid sports matches endpoint URL",
-        endpointUrl
-      );
-      return null;
+      this.#lazy.logger.error(`Invalid ${label} endpoint URL`, endpointUrl);
+      return { data: null, error: "invalid_url" };
     }
     if (source) {
       url.searchParams.set("source", source);
     }
+    for (const [name, value] of Object.entries(params)) {
+      url.searchParams.set(name, value);
+    }
+    const fetchOptions = acceptLanguage
+      ? { headers: { "Accept-Language": acceptLanguage } }
+      : undefined;
     try {
-      const response = await fetch(url);
-      // The `data` variable has the matches response we'll be reading
+      const response = await fetch(url, fetchOptions);
+      if (!response.ok) {
+        this.#lazy.logger.error(
+          `${label} fetch failed with status ${response.status}`
+        );
+        return { data: null, error: "load_error" };
+      }
       const data = /** @type {any} */ (await response.json());
-      this.#lazy.logger.debug("fetchSportsMatches response", data);
-      return data;
+      this.#lazy.logger.debug(`${label} response`, data);
+      return { data, error: null };
     } catch (e) {
-      this.#lazy.logger.error("Sports matches fetch error", e);
-      return null;
+      this.#lazy.logger.error(`${label} fetch error`, e);
+      return { data: null, error: "load_error" };
     }
   }
 
@@ -777,6 +816,8 @@ export class TemporaryMerinoClientShim {
    *   Options object.
    * @param {AbortSignal} options.signal
    *   An `AbortController.signal` for the fetch.
+   * @param {string} [options.acceptLanguage]
+   *   If set, sent as the `Accept-Language` request header.
    * @returns {Promise<?FetchResult>}
    *   The fetch result, or null if the fetch couldn't be started.
    *
@@ -786,7 +827,7 @@ export class TemporaryMerinoClientShim {
    * @property {number} elapsedMs
    *   The duration of the fetch in ms.
    */
-  async #fetch(url, { signal }) {
+  async #fetch(url, { signal, acceptLanguage }) {
     let configUrl;
     let relayUrl;
     if (this.#allowOhttp) {
@@ -796,10 +837,12 @@ export class TemporaryMerinoClientShim {
 
     let useOhttp = configUrl && relayUrl;
 
+    let headers = acceptLanguage ? { "Accept-Language": acceptLanguage } : {};
+
     let response;
     let startMs = ChromeUtils.now();
     if (!useOhttp) {
-      response = await fetch(url, { signal });
+      response = await fetch(url, { signal, headers });
     } else {
       let config = await lazy.ObliviousHTTP.getOHTTPConfig(configUrl);
       if (!config) {
@@ -810,7 +853,7 @@ export class TemporaryMerinoClientShim {
       this.#lazy.logger.debug("Sending request using OHTTP", { url });
       response = await lazy.ObliviousHTTP.ohttpRequest(relayUrl, config, url, {
         signal,
-        headers: {},
+        headers,
       });
     }
 
@@ -841,7 +884,7 @@ export class TemporaryMerinoClientShim {
   }
 
   // State related to the current session.
-  /** @type {string} */
+  /** @type {?string} */
   #sessionID = null;
   #sequenceNumber = 0;
   /** @type {SkippableTimer} */
@@ -853,7 +896,7 @@ export class TemporaryMerinoClientShim {
   #timeoutTimer = null;
   /** @type {AbortController} */
   #fetchController = null;
-  /** @type {string} */
+  /** @type {?string} */
   #lastFetchStatus = null;
   /** @type {PromiseWithResolvers<?Response|?OHTTPResponse>} */
   #nextResponseDeferred = null;

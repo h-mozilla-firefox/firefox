@@ -8,6 +8,7 @@
 #include "nsCOMPtr.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/Mutex.h"
+#include "nsIPrefBranch.h"
 #include "nsProxyRelease.h"
 #include "nsThreadUtils.h"
 #include "nsIInterfaceRequestor.h"
@@ -108,6 +109,15 @@ class Connection final : public mozIStorageConnection,
    * it does not exist.
    */
   nsresult initialize(nsIFileURL* aFileURL);
+
+  /**
+   * Creates the connection to the encrypted database.
+   *
+   * @param aDatabaseFile
+   *        The nsIFile of the location of the database to open, or create if it
+   *        does not exist.
+   */
+  nsresult initializeSecure(nsIFile* aDatabaseFile);
 
   /**
    * Same as initialize, but to be used on the async thread.
@@ -254,7 +264,7 @@ class Connection final : public mozIStorageConnection,
   // overload delegates to it using the shared mDBConn. Async callers pass
   // their own captured native connection pointer to avoid racing with
   // AsyncClose() which can null mDBConn on the main thread.
-  inline bool transactionInProgress(const SQLiteMutexAutoLock& aProofOfLock,
+  inline bool transactionInProgress(const SQLiteMutexAutoLock& /*aProofOfLock*/,
                                     sqlite3* aNativeConnection) {
     return aNativeConnection &&
            !static_cast<bool>(::sqlite3_get_autocommit(aNativeConnection));
@@ -506,7 +516,8 @@ class Connection final : public mozIStorageConnection,
    * This variable should be accessed while holding the
    * sharedAsyncExecutionMutex.
    */
-  bool mAsyncExecutionThreadShuttingDown;
+  bool mAsyncExecutionThreadShuttingDown
+      MOZ_GUARDED_BY(sharedAsyncExecutionMutex);
 
   /**
    * Set to true just prior to calling sqlite3_close on the
@@ -515,7 +526,23 @@ class Connection final : public mozIStorageConnection,
    * This variable should be accessed while holding the
    * sharedAsyncExecutionMutex.
    */
-  bool mConnectionClosed;
+  bool mConnectionClosed MOZ_GUARDED_BY(sharedAsyncExecutionMutex);
+
+  /**
+   * Set to true if the underlying database file is encrypted on disk.
+   */
+  bool mDatabaseEncrypted;
+
+  /**
+   * Default SQLite page size for this connection, kept in lock-step with
+   * mDatabaseEncrypted via SetDatabaseEncrypted() so initializeInternal() and
+   * GetDefaultPageSize() never disagree (a mismatch makes obfsvfs silently
+   * drop writes).
+   */
+  int32_t mPageSize;
+
+  // Set mDatabaseEncrypted and derive mPageSize together.
+  void SetDatabaseEncrypted(bool aEncrypted);
 
   /**
    * Stores the growth increment chunk size, set through SetGrowthIncrement().

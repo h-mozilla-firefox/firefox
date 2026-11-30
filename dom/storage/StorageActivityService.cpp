@@ -189,6 +189,11 @@ void StorageActivityService::SendActivityToParent(nsIPrincipal* aPrincipal) {
     return;
   }
 
+  if (!::mozilla::ipc::BackgroundChild::ValidatePrincipal(aPrincipal, {})) {
+    MOZ_ASSERT_UNREACHABLE("ValidatePrincipal failure in SendActivityToParent");
+    return;
+  }
+
   actor->SendStorageActivity(principalInfo);
 }
 
@@ -277,7 +282,7 @@ StorageActivityService::MoveOriginInTime(nsIPrincipal* aPrincipal,
     return rv;
   }
 
-  mActivities.InsertOrUpdate(origin, aWhen / PR_USEC_PER_SEC);
+  mActivities.InsertOrUpdate(origin, aWhen);
   return NS_OK;
 }
 

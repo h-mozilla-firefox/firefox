@@ -18,12 +18,8 @@ buildscript {
     }
 }
 
-plugins {
-    alias libs.plugins.python.envs.plugin
-}
-
 apply from: "$appServicesRootDir/build-scripts/component-common.gradle"
-apply from: "$appServicesRootDir/publish.gradle"
+apply from: "$publishDir/publish.gradle"
 
 // Needs to happen before `dependencies` in order for the variables
 // exposed by the plugin to be available for this project.
@@ -37,7 +33,7 @@ ext {
 apply plugin: "org.mozilla.telemetry.glean-gradle-plugin"
 
 android {
-    namespace 'org.mozilla.appservices.syncmanager'
+    namespace = 'org.mozilla.appservices.syncmanager'
 }
 
 dependencies {
@@ -55,4 +51,4 @@ dependencies {
 
 ext.configureUniFFIBindgen("sync_manager")
 ext.dependsOnTheMegazord()
-ext.configurePublish()
+ext.configurePublish(appServicesGroupId, project.name, project.ext.description)

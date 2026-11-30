@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "builtin/Array-inl.h"
-
 #include "mozilla/CheckedInt.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/MathAlgorithms.h"
@@ -47,6 +45,7 @@
 #include "vm/TypedArrayObject.h"
 #include "vm/WrapperObject.h"
 
+#include "builtin/Array-inl.h"
 #include "builtin/Sorting-inl.h"
 #include "vm/ArgumentsObject-inl.h"
 #include "vm/ArrayObject-inl.h"
@@ -105,12 +104,7 @@ bool js::PrototypeMayHaveIndexedProperties(NativeObject* obj) {
   } while (true);
 }
 
-/*
- * Whether obj may have indexed properties anywhere besides its dense
- * elements. This includes other indexed properties in its shape hierarchy, and
- * indexed properties or elements along its prototype chain.
- */
-bool js::ObjectMayHaveExtraIndexedProperties(JSObject* obj) {
+bool js::ObjectMayHaveExtraIndexedPropertiesSlow(JSObject* obj) {
   MOZ_ASSERT_IF(obj->hasDynamicPrototype(), !obj->is<NativeObject>());
 
   if (ObjectMayHaveExtraIndexedOwnProperties(obj)) {
@@ -908,6 +902,12 @@ bool js::ArraySetLength(JSContext* cx, Handle<ArrayObject*> arr, HandleId id,
     }
   } while (false);
 
+  // Trim the initialized length, if needed, to preserve the <= length
+  // invariant. This must happen before the fallible attribute change below.
+  // (Capacity was already reduced during element deletion, if necessary.)
+  arr->setDenseInitializedLengthMaybeNonExtensible(
+      cx, std::min(arr->getDenseInitializedLength(), newLen));
+
   // Update array length. Technically we should have been doing this
   // throughout the loop, in step 19.d.iii.
   arr->setLength(cx, newLen);
@@ -926,16 +926,6 @@ bool js::ArraySetLength(JSContext* cx, Handle<ArrayObject*> arr, HandleId id,
 
   // All operations past here until the |!succeeded| code must be infallible,
   // so that all element fields remain properly synchronized.
-
-  // Trim the initialized length, if needed, to preserve the <= length
-  // invariant.  (Capacity was already reduced during element deletion, if
-  // necessary.)
-  ObjectElements* header = arr->getElementsHeader();
-  header->initializedLength = std::min(header->initializedLength, newLen);
-
-  if (!arr->isExtensible()) {
-    arr->shrinkCapacityToInitializedLength(cx);
-  }
 
   if (desc.hasWritable() && !desc.writable()) {
     arr->setNonWritableLength(cx);
@@ -1137,7 +1127,7 @@ static bool ArraySpeciesCreate(JSContext* cx, HandleObject origArray,
   FixedInvokeArgs<2> args(cx);
 
   args[0].setObject(*origArray);
-  args[1].set(NumberValue(length));
+  args[1].setNumber(length);
 
   RootedValue rval(cx);
   if (!CallSelfHostedFunction(cx, cx->names().ArraySpeciesCreate,
@@ -2473,7 +2463,8 @@ bool js::array_sort(JSContext* cx, unsigned argc, Value* vp) {
   // If we have a comparator argument, use the JIT trampoline implementation
   // instead. This avoids a performance cliff (especially with large arrays)
   // because C++ => JIT calls are much slower than Trampoline => JIT calls.
-  if (args.hasDefined(0) && jit::IsBaselineInterpreterEnabled()) {
+  if (args.hasDefined(0) && jit::IsBaselineInterpreterEnabled() &&
+      !jit::TooManyActualArguments(args.length())) {
     return CallTrampolineNativeJitCode(cx, jit::TrampolineNative::ArraySort,
                                        args);
   }
@@ -4409,17 +4400,59 @@ static bool SearchElementDense(JSContext* cx, HandleValue val, Iter iterator,
   // Fast path for numbers.
   if (val.isNumber()) {
     double dval = val.toNumber();
-    // For |includes|, two NaN values are considered equal, so we use a
-    // different implementation for NaN.
-    if (Kind == SearchKind::Includes && std::isnan(dval)) {
-      auto cmp = [](JSContext*, const Value& element, bool* equal) {
-        *equal = (element.isDouble() && std::isnan(element.toDouble()));
+    if (std::isnan(dval)) {
+      // For |includes|, two NaN values are considered equal, so we use a
+      // different implementation for NaN.
+      if (Kind == SearchKind::Includes) {
+        auto cmp = [](JSContext*, const Value& element, bool* equal) {
+          *equal = (element.isDouble() && std::isnan(element.toDouble()));
+          return true;
+        };
+        return iterator(cx, cmp, rval);
+      }
+
+      // Otherwise, NaN is never equal to anything and won't be found. We can't
+      // fall through to the bit-wise comparison below because those could
+      // wrongly match.
+      auto cmp = [](JSContext*, const Value&, bool* equal) {
+        *equal = false;
         return true;
       };
       return iterator(cx, cmp, rval);
     }
-    auto cmp = [dval](JSContext*, const Value& element, bool* equal) {
-      *equal = (element.isNumber() && element.toNumber() == dval);
+
+    if (dval == 0.0) {
+      // Both |includes| and |indexOf| treat 0.0 as equal to -0.0, so we have
+      // to search for all three possible representations.
+      auto cmp = [](JSContext*, const Value& element, bool* equal) {
+        *equal = Int32Value(0).asRawBits() == element.asRawBits() ||
+                 DoubleValue(0.0).asRawBits() == element.asRawBits() ||
+                 DoubleValue(-0.0).asRawBits() == element.asRawBits();
+        return true;
+      };
+      return iterator(cx, cmp, rval);
+    }
+
+    int32_t ival;
+    if (mozilla::NumberIsInt32(dval, &ival)) {
+      // If the number fits into an int32_t, we have to search for it both as
+      // an Int32 and as a Double value.
+      uint64_t int32Bits = Int32Value(ival).asRawBits();
+      uint64_t doubleBits = DoubleValue(dval).asRawBits();
+      auto cmp = [int32Bits, doubleBits](JSContext*, const Value& element,
+                                         bool* equal) {
+        *equal = int32Bits == element.asRawBits() ||
+                 doubleBits == element.asRawBits();
+        return true;
+      };
+      return iterator(cx, cmp, rval);
+    }
+
+    // Since the number doesn't fit into an int32_t, any matching element must
+    // be stored as a Double value.
+    uint64_t doubleBits = DoubleValue(dval).asRawBits();
+    auto cmp = [doubleBits](JSContext*, const Value& element, bool* equal) {
+      *equal = doubleBits == element.asRawBits();
       return true;
     };
     return iterator(cx, cmp, rval);
@@ -5416,15 +5449,35 @@ static JSObject* CreateArrayConstructor(JSContext* cx, JSProtoKey key) {
 
 static JSObject* CreateArrayPrototype(JSContext* cx, JSProtoKey key) {
   MOZ_ASSERT(key == JSProto_Array);
+
   RootedObject proto(cx, &cx->global()->getObjectPrototype());
-  return NewArrayWithProto<0>(cx, 0, proto, TenuredObject);
+  Rooted<SharedShape*> shape(cx, GetArrayShapeWithProto(cx, proto));
+  if (!shape) {
+    return nullptr;
+  }
+
+  // Use an alloc kind without space for fixed elements so the element capacity
+  // starts at zero. This ensures that adding the first dense element goes
+  // through growElements, where we pop ArrayProtoHasNoIndexedPropsFuse.
+  constexpr gc::AllocKind allocKind = gc::GetGCArrayKind(0);
+  AutoSetNewObjectMetadata metadata(cx);
+  ArrayObject* arr =
+      ArrayObject::create(cx, allocKind, gc::Heap::Tenured, shape,
+                          /* length = */ 0, /* slotSpan = */ 0, metadata);
+  if (!arr) {
+    return nullptr;
+  }
+  MOZ_ASSERT(arr->getDenseCapacity() == 0);
+
+  probes::CreateObject(cx, arr);
+  return arr;
 }
 
 static bool array_proto_finish(JSContext* cx, JS::HandleObject ctor,
                                JS::HandleObject proto) {
   // Add Array.prototype[@@unscopables]. ECMA-262 draft (2016 Mar 19) 22.1.3.32.
-  RootedObject unscopables(cx,
-                           NewPlainObjectWithProto(cx, nullptr, TenuredObject));
+  RootedObject unscopables(
+      cx, NewPlainObjectWithProto(cx, nullptr, {.newKind = TenuredObject}));
   if (!unscopables) {
     return false;
   }

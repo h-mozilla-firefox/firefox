@@ -307,7 +307,7 @@ class JS_PUBLIC_API Sprinter : public StringPrinter {
  public:
   explicit Sprinter(JSContext* maybeCx = nullptr, bool shouldReportOOM = true)
       : StringPrinter(js::MallocArena, maybeCx, shouldReportOOM) {}
-  ~Sprinter() {}
+  ~Sprinter() = default;
 
   JS::UniqueChars release() { return releaseChars(); }
 };
@@ -316,7 +316,7 @@ class JS_PUBLIC_API JSSprinter : public StringPrinter {
  public:
   explicit JSSprinter(JSContext* cx)
       : StringPrinter(js::StringBufferArena, cx, true) {}
-  ~JSSprinter() {}
+  ~JSSprinter() = default;
 
   JSString* release(JSContext* cx) { return releaseJS(cx); }
 };
@@ -376,7 +376,7 @@ class JS_PUBLIC_API Fprinter final : public GenericPrinter {
 // else just stderr).
 class SEprinter final : public GenericPrinter {
  public:
-  constexpr SEprinter() {}
+  SEprinter() = default;
 
   // Puts |len| characters from |s| at the current position. Ignores errors.
   virtual void put(const char* s, size_t len) override {
@@ -406,7 +406,10 @@ class JS_PUBLIC_API LSprinter final : public GenericPrinter {
 
  public:
   explicit LSprinter(LifoAlloc* lifoAlloc);
-  ~LSprinter();
+
+  // This LSprinter might be allocated as part of the same LifoAlloc, so we
+  // should not expect the destructor to be called.
+  ~LSprinter() = default;
 
   // Copy the content of the chunks into another printer, such that we can
   // flush the content of this printer to a file.
@@ -440,7 +443,7 @@ class JS_PUBLIC_API EscapePrinter final : public GenericPrinter {
 
  public:
   EscapePrinter(Delegate& out, Escape& esc) : out(out), esc(esc) {}
-  ~EscapePrinter() {}
+  ~EscapePrinter() = default;
 
   using GenericPrinter::put;
   void put(const char* s, size_t len) override {

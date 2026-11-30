@@ -10,25 +10,29 @@
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
-  CleanupManager: "resource://normandy/lib/CleanupManager.sys.mjs",
+const lazy = XPCOMUtils.declareLazy({
+  AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   ExperimentManager: "resource://nimbus/lib/ExperimentManager.sys.mjs",
   FeatureManifest: "resource://nimbus/FeatureManifest.sys.mjs",
+  FirstStartup: "resource://gre/modules/FirstStartup.sys.mjs",
   NimbusMigrations: "resource://nimbus/lib/Migrations.sys.mjs",
   NimbusTelemetry: "resource://nimbus/lib/Telemetry.sys.mjs",
   RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
   RemoteSettingsExperimentLoader:
     "resource://nimbus/lib/RemoteSettingsExperimentLoader.sys.mjs",
   UnenrollmentCause: "resource://nimbus/lib/ExperimentManager.sys.mjs",
-});
 
-ChromeUtils.defineLazyGetter(lazy, "log", () => {
-  const { Logger } = ChromeUtils.importESModule(
-    "resource://messaging-system/lib/Logger.sys.mjs"
-  );
-  return new Logger("ExperimentAPI");
+  log: () => {
+    const { Logger } = ChromeUtils.importESModule(
+      "resource://messaging-system/lib/Logger.sys.mjs"
+    );
+    return new Logger("ExperimentAPI");
+  },
+
+  COLLECTION_ID: {
+    pref: "messaging-system.rsexperimentloader.collection_id",
+    default: "nimbus-desktop-experiments",
+  },
 });
 
 const CRASHREPORTER_ENABLED =
@@ -42,16 +46,8 @@ const Prefs = Object.freeze({
   ROLLOUTS_ENABLED: "nimbus.rollouts.enabled",
   TELEMETRY_ENABLED: "datareporting.healthreport.uploadEnabled",
   STUDIES_ENABLED: "app.shield.optoutstudies.enabled",
-  COLLECTION_ID: "messaging-system.rsexperimentloader.collection_id",
   NIMBUS_PROFILE_ID: "nimbus.profileId",
 });
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "COLLECTION_ID",
-  Prefs.COLLECTION_ID,
-  "nimbus-desktop-experiments"
-);
 
 function parseJSON(value) {
   if (value) {
@@ -189,6 +185,11 @@ export const ExperimentAPI = new (class {
    */
   #studiesEnabled = false;
 
+  /**
+   * @type {FirstStartupTimestamps | null }
+   */
+  #firstStartupTimestamps = null;
+
   constructor() {
     if (IS_MAIN_PROCESS) {
       // Ensure that the profile ID is cached in a pref.
@@ -265,6 +266,10 @@ export const ExperimentAPI = new (class {
   }
 
   async #init({ extraContext, forceSync }) {
+    if (lazy.FirstStartup.state === lazy.FirstStartup.IN_PROGRESS) {
+      this.#firstStartupTimestamps = {};
+    }
+
     // Compute the enabled state and cache it. It is possible for the enabled
     // state to change during ExperimentAPI initialization, but we do not
     // register our observers until the end of this function.
@@ -302,10 +307,18 @@ export const ExperimentAPI = new (class {
       );
     }
 
+    if (this.#firstStartupTimestamps) {
+      this.#firstStartupTimestamps.storeInitEnd = ChromeUtils.now();
+    }
+
     try {
       await this.manager.onStartup(extraContext);
     } catch (e) {
       lazy.log.error("Failed to initialize ExperimentManager:", e);
+    }
+
+    if (this.#firstStartupTimestamps) {
+      this.#firstStartupTimestamps.managerInitEnd = ChromeUtils.now();
     }
 
     try {
@@ -314,51 +327,85 @@ export const ExperimentAPI = new (class {
       lazy.log.error("Failed to enable RemoteSettingsExperimentLoader:", e);
     }
 
-    try {
-      await lazy.NimbusMigrations.applyMigrations(
-        lazy.NimbusMigrations.Phase.AFTER_REMOTE_SETTINGS_UPDATE
-      );
-    } catch (e) {
-      lazy.log.error(
-        `Failed to apply migrations in phase ${
+    // TODO(bug 2066569): this should be more robust and cover more of this
+    // function.
+    const inShutdown = Services.startup.isInOrBeyondShutdownPhase(
+      Ci.nsIAppStartup.SHUTDOWN_PHASE_APPSHUTDOWNCONFIRMED
+    );
+
+    // If we're in shutdown, we should try to avoid doing as much as possible to
+    // avoid timing out. In that vein, we're going to skip attempting to apply
+    // migrations (which might just fail anyway due to shutdown).
+    if (!inShutdown) {
+      try {
+        await lazy.NimbusMigrations.applyMigrations(
           lazy.NimbusMigrations.Phase.AFTER_REMOTE_SETTINGS_UPDATE
-        }`,
-        e
-      );
+        );
+      } catch (e) {
+        lazy.log.error(
+          `Failed to apply migrations in phase ${
+            lazy.NimbusMigrations.Phase.AFTER_REMOTE_SETTINGS_UPDATE
+          }`,
+          e
+        );
+      }
+    }
+
+    // ... but we should still try to report telemetry and connect the crash
+    // reporter.
+
+    if (this.#firstStartupTimestamps) {
+      this.#firstStartupTimestamps.loaderInitEnd = ChromeUtils.now();
     }
 
     if (CRASHREPORTER_ENABLED) {
       this.manager.store.on("update", this._annotateCrashReport);
       this._annotateCrashReport();
 
-      lazy.CleanupManager.addCleanupHandler(
-        ExperimentAPI._removeCrashReportAnnotator
-      );
+      if (!inShutdown) {
+        lazy.AsyncShutdown.appShutdownConfirmed.addBlocker(
+          "ExperimentAPI: removing crash report annotator",
+          this._removeCrashReportAnnotator
+        );
+      }
     }
 
-    Services.prefs.addObserver(
-      Prefs.ROLLOUTS_ENABLED,
-      this._onEnabledPrefChange
-    );
-    Services.prefs.addObserver(
-      Prefs.STUDIES_ENABLED,
-      this._onEnabledPrefChange
-    );
-    Services.prefs.addObserver(
-      Prefs.TELEMETRY_ENABLED,
-      this._onEnabledPrefChange
-    );
-    Services.prefs.addObserver(
-      Prefs.AI_FEATURES_ENABLED,
-      this._onEnabledPrefChange
-    );
-
-    // If Nimbus was disabled between the start of this function and registering
-    // the pref observers we have not handled it yet.
+    // Avoid registering these observers during shutdown as they may trigger
+    // enrollment changes (and in the case of `Prefs.AI_FEATURES_ENABLED`,
+    // trigger an entire update which will then fail).
     //
-    // If the enabled state hasn't actually changed, calling this function is a
-    // no-op.
-    await this._onEnabledPrefChange();
+    // We will detect these changes on the next restart and trigger
+    // unenrollments in `ExperimentManager.onStartup` (for studies and rollouts)
+    // or `RemoteSettingsExperimentLoader.enable` (for AI-based experiments).
+    if (!inShutdown) {
+      Services.prefs.addObserver(
+        Prefs.ROLLOUTS_ENABLED,
+        this._onEnabledPrefChange
+      );
+      Services.prefs.addObserver(
+        Prefs.STUDIES_ENABLED,
+        this._onEnabledPrefChange
+      );
+      Services.prefs.addObserver(
+        Prefs.TELEMETRY_ENABLED,
+        this._onEnabledPrefChange
+      );
+      Services.prefs.addObserver(
+        Prefs.AI_FEATURES_ENABLED,
+        this._onEnabledPrefChange
+      );
+
+      // If Nimbus was disabled between the start of this function and registering
+      // the pref observers we have not handled it yet.
+      //
+      // If the enabled state hasn't actually changed, calling this function is a
+      // no-op.
+      await this._onEnabledPrefChange();
+    }
+
+    if (this.#firstStartupTimestamps) {
+      this.#firstStartupTimestamps.nimbusInitEnd = ChromeUtils.now();
+    }
   }
 
   /**
@@ -407,7 +454,9 @@ export const ExperimentAPI = new (class {
     this.#experimentLoader?.disable();
     this.#experimentLoader = null;
 
-    lazy.CleanupManager.removeCleanupHandler(this._removeCrashReportAnnotator);
+    lazy.AsyncShutdown.appShutdownConfirmed.removeBlocker(
+      this._removeCrashReportAnnotator
+    );
     this.#experimentManager?.store.off("update", this._annotateCrashReport);
     this.#experimentManager = null;
 
@@ -505,11 +554,21 @@ export const ExperimentAPI = new (class {
    * and doing so breaks a lot of tests due to enabling the
    * RemoteSettingsExperimentLoader et al.
    *
+   * Resolves immediately if Nimbus is disabled and initialization has not started.
+   *
    * @returns {Promise}
    *          A promise that resolves when the API has synchronized to the main
-   *          store
+   *          store, or immediately when Nimbus is disabled.
    */
   async ready() {
+    if (!this.#initializedPromise) {
+      this.#computeEnabled();
+
+      if (!this.enabled) {
+        return Promise.resolve();
+      }
+    }
+
     return this.manager.store.ready();
   }
 
@@ -561,11 +620,13 @@ export const ExperimentAPI = new (class {
       aiFeaturesPreviouslyEnabled !== this.aiFeaturesEnabled;
 
     if (studiesEnabledChanged || rolloutsEnabledChanged) {
-      if (!this.studiesEnabled) {
+      if (studiesEnabledChanged && !this.studiesEnabled) {
+        Glean.nimbusEvents.studiesOptOut.record();
         this.manager._handleStudiesOptOut();
       }
 
-      if (!this.rolloutsEnabled) {
+      if (rolloutsEnabledChanged && !this.rolloutsEnabled) {
+        Glean.nimbusEvents.rolloutsOptOut.record();
         this.manager._handleRolloutsOptOut();
       }
 
@@ -667,6 +728,67 @@ export const ExperimentAPI = new (class {
    */
   async optInToExperiment(options) {
     return this._rsLoader._optInToExperiment(options);
+  }
+
+  /**
+   * Perform a Nimbus update limited to the provided feature IDs, without
+   * waiting for the next scheduled update.
+   *
+   * NB: Please talk to the Nimbus team before adding new callers of this API.
+   *
+   * @param {string} trigger
+   * The name of the event that triggered the update.
+   *
+   * @param {string[]} featureIds
+   * Only recipes that include at least one of these features are evaluated.
+   *
+   * @returns {Promise<void>}
+   */
+  async updateRecipesForFeatures(trigger, featureIds) {
+    if (!featureIds?.length) {
+      throw new Error("featureIds required");
+    }
+    await this.init();
+    if (!this.studiesEnabled && !this.rolloutsEnabled) {
+      return;
+    }
+    await this._rsLoader.finishedUpdating();
+    await this._rsLoader.updateRecipes(trigger, {
+      onlyFeatureIds: new Set(featureIds),
+    });
+  }
+
+  /**
+   * @typedef {object} FirstStartupTimestamps
+   *
+   * All properties are timestamps in milliseconds, as reported by
+   * `ChromeUtils.now`.
+   *
+   * @property {number | undefined} storeInitEnd
+   * The time that the ExperimentStore finished initializing.
+   *
+   * @property {number | undefined} managerInitEnd
+   * The time that the ExperimentManager finished initialization.
+   *
+   * @property {number | undefined} loaderInitEnd
+   * The time that the RemoteSettingsExperimentLoader finished
+   * initialization.
+   *
+   * @property {number | undefined} nimbusInitEnd
+   * The time that Nimbus became fully initialized.
+   */
+
+  /**
+   * Return the first startup timestamps.
+   *
+   * The timestamps will be cleared.
+   *
+   * @returns {FirstStartupTimestamps | null} The timestamps, if any.
+   */
+  getAndClearFirstStartupTimestamps() {
+    const timestamps = this.#firstStartupTimestamps;
+    this.#firstStartupTimestamps = null;
+    return timestamps;
   }
 })();
 

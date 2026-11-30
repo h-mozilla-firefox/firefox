@@ -21,12 +21,6 @@ ChromeUtils.defineESModuleGetters(lazy, {
 let URLs, dates, today;
 
 add_setup(async () => {
-  // test_history_context_menu opens the legacy bookmarks sidebar panel and
-  // inspects its tree view, so opt out of the updated bookmarks panel here.
-  // TODO(Bug 2039395): adapt this test to the new bookmarks sidebar panel and remove this sidebar.updateBookmarks.enabled pushPrefEnv)
-  await SpecialPowers.pushPrefEnv({
-    set: [["sidebar.updatedBookmarks.enabled", false]],
-  });
   const historyInfo = await populateHistory();
   URLs = historyInfo.URLs;
   dates = historyInfo.dates;
@@ -37,6 +31,37 @@ registerCleanupFunction(async () => {
   await PlacesUtils.history.clear();
   Services.prefs.clearUserPref("sidebar.history.sortOption");
 });
+
+const SORT_BUTTONS = {
+  date: "_menuSortByDate",
+  site: "_menuSortBySite",
+  dateSite: "_menuSortByDateSite",
+  lastVisited: "_menuSortByLastVisited",
+  mostVisited: "_menuSortByMostVisited",
+};
+
+async function sortBy(sortOption, { component, contentWindow }) {
+  const menu = component._menu;
+  const menuButton = component.menuButton;
+
+  const promiseMenuShown = BrowserTestUtils.waitForEvent(menu, "popupshown");
+  EventUtils.synthesizeMouseAtCenter(menuButton, {}, contentWindow);
+  await promiseMenuShown;
+
+  const sortButton = component[SORT_BUTTONS[sortOption]];
+  menu.activateItem(sortButton);
+  await BrowserTestUtils.waitForMutationCondition(
+    sortButton,
+    { attributes: true, attributeFilter: ["checked"] },
+    () => sortButton.hasAttribute("checked")
+  );
+  await TestUtils.waitForCondition(
+    () =>
+      component.controller.historyCache.sortOption === sortOption.toLowerCase(),
+    `History is sorted by ${sortOption}.`
+  );
+  await component.updateComplete;
+}
 
 // TO DO - move below helper into universal helper with Places Bug 1954843
 /**
@@ -155,6 +180,47 @@ add_task(async function test_history_cards_created() {
   SidebarController.hide();
 });
 
+add_task(async function test_history_row_tooltips() {
+  const untitledURL = "https://example.com/untitled";
+  await PlacesUtils.history.insert({
+    url: untitledURL,
+    visits: [{ date: new Date() }],
+  });
+
+  const { component } = await showHistorySidebar();
+  const { lists } = component;
+  await BrowserTestUtils.waitForMutationCondition(
+    lists[0].shadowRoot,
+    { subtree: true, childList: true },
+    () => lists[0].rowEls.length === URLs.length + 1
+  );
+
+  for (const row of lists[0].rowEls) {
+    if (row.url === untitledURL) {
+      await assertRowTooltip(
+        row,
+        untitledURL,
+        "Tooltip shows only the URL when the visit has no title."
+      );
+    } else {
+      await assertRowTooltip(
+        row,
+        `Example Domain ${URLs.indexOf(row.url)}\n${row.url}`,
+        `Tooltip shows the title and URL for ${row.url}.`
+      );
+    }
+  }
+
+  await PlacesUtils.history.remove(untitledURL);
+  await BrowserTestUtils.waitForMutationCondition(
+    lists[0].shadowRoot,
+    { subtree: true, childList: true },
+    () => lists[0].rowEls.length === URLs.length,
+    { msg: "The untitled visit is removed." }
+  );
+  SidebarController.hide();
+});
+
 add_task(async function test_history_searchbox_focus_and_context_menu() {
   const { component, contentWindow } = await showHistorySidebar();
   const { searchTextbox } = component;
@@ -216,8 +282,7 @@ add_task(async function test_history_searchbox_focused_with_history_pending() {
   sandbox.restore();
 });
 
-add_task(async function test_history_search() {
-  const { component, contentWindow } = await showHistorySidebar();
+async function test_history_search({ component, contentWindow }) {
   const { searchTextbox } = component;
 
   info("Input a search query.");
@@ -233,7 +298,7 @@ add_task(async function test_history_search() {
       ) &&
       component.lists[0]
   );
-  await BrowserTestUtils.waitForCondition(() => {
+  await TestUtils.waitForCondition(() => {
     const { rowEls } = component.lists[0];
     return rowEls.length === 1 && rowEls[0].mainEl.href === URLs[1];
   }, "There is one matching search result.");
@@ -253,47 +318,48 @@ add_task(async function test_history_search() {
     () => !component.lists[0].emptyState,
     "The original cards are restored."
   );
+}
+
+add_task(async function test_history_search_for_all_sort_options() {
+  const { component, contentWindow } = await showHistorySidebar();
+  const sortOptions = [
+    "date",
+    "site",
+    "dateSite",
+    "lastVisited",
+    "mostVisited",
+  ];
+  for (const option of sortOptions) {
+    info(`Testing search with sort option: ${option}`);
+    await sortBy(option, { component, contentWindow });
+    await test_history_search({ component, contentWindow });
+  }
   SidebarController.hide();
 });
 
 add_task(async function test_history_sort() {
   const { component, contentWindow } = await showHistorySidebar();
-  const { menuButton } = component;
-  const menu = component._menu;
-  const sortByDateButton = component._menuSortByDate;
-  const sortBySiteButton = component._menuSortBySite;
-  const sortByDateSiteButton = component._menuSortByDateSite;
-  const sortByLastVisitedButton = component._menuSortByLastVisited;
 
   info("Sort history by site.");
-  let promiseMenuShown = BrowserTestUtils.waitForEvent(menu, "popupshown");
-  EventUtils.synthesizeMouseAtCenter(menuButton, {}, contentWindow);
-  await promiseMenuShown;
-  menu.activateItem(sortBySiteButton);
+  await sortBy("site", { component, contentWindow });
   await BrowserTestUtils.waitForMutationCondition(
     component.shadowRoot,
     { childList: true, subtree: true },
     () => component.lists.length === URLs.length
   );
   ok(true, "There is a card for each site.");
-
-  ok(sortBySiteButton.hasAttribute("checked"), "Sort by site is checked.");
   for (const card of component.cards) {
     Assert.equal(card.expanded, true, "All cards are expanded.");
   }
 
   info("Sort history by date.");
-  promiseMenuShown = BrowserTestUtils.waitForEvent(menu, "popupshown");
-  EventUtils.synthesizeMouseAtCenter(menuButton, {}, contentWindow);
-  await promiseMenuShown;
-  menu.activateItem(sortByDateButton);
+  await sortBy("date", { component, contentWindow });
   await BrowserTestUtils.waitForMutationCondition(
     component.shadowRoot,
     { childList: true, subtree: true },
     () => component.lists.length === dates.length
   );
   ok(true, "There is a card for each date.");
-  ok(sortByDateButton.hasAttribute("checked"), "Sort by date is checked.");
   for (const [i, card] of component.cards.entries()) {
     Assert.equal(
       card.expanded,
@@ -303,10 +369,7 @@ add_task(async function test_history_sort() {
   }
 
   info("Sort history by date and site.");
-  promiseMenuShown = BrowserTestUtils.waitForEvent(menu, "popupshown");
-  EventUtils.synthesizeMouseAtCenter(menuButton, {}, contentWindow);
-  await promiseMenuShown;
-  menu.activateItem(sortByDateSiteButton);
+  await sortBy("dateSite", { component, contentWindow });
   await BrowserTestUtils.waitForMutationCondition(
     component.shadowRoot,
     { childList: true, subtree: true },
@@ -315,10 +378,6 @@ add_task(async function test_history_sort() {
   Assert.ok(
     true,
     "There is a card for each date, and a nested card for each site."
-  );
-  ok(
-    sortByDateSiteButton.hasAttribute("checked"),
-    "Sort by date and site is checked."
   );
   const outerCards = [...component.cards].filter(
     el => !el.classList.contains("nested-card")
@@ -332,10 +391,7 @@ add_task(async function test_history_sort() {
   }
 
   info("Sort history by last visited.");
-  promiseMenuShown = BrowserTestUtils.waitForEvent(menu, "popupshown");
-  EventUtils.synthesizeMouseAtCenter(menuButton, {}, contentWindow);
-  await promiseMenuShown;
-  menu.activateItem(sortByLastVisitedButton);
+  await sortBy("lastVisited", { component, contentWindow });
   await BrowserTestUtils.waitForMutationCondition(
     component.shadowRoot,
     { childList: true, subtree: true },
@@ -346,9 +402,14 @@ add_task(async function test_history_sort() {
     URLs.length,
     "There is a single card with a row for each site."
   );
-  ok(
-    sortByLastVisitedButton.hasAttribute("checked"),
-    "Sort by last visited is checked."
+
+  info("Sort history by most visited.");
+  await sortBy("mostVisited", { component, contentWindow });
+  Assert.equal(component.lists.length, 1, "There is a single card.");
+  Assert.equal(
+    component.lists[0].tabItems.length,
+    URLs.length,
+    "There is a single card with a row for each site."
   );
 
   SidebarController.hide();
@@ -357,20 +418,9 @@ add_task(async function test_history_sort() {
 
 add_task(async function test_history_sort_persists() {
   let { component, contentWindow } = await showHistorySidebar();
-  let {
-    _menu: sortMenu,
-    menuButton: sortMenuButton,
-    _menuSortByDateSite: sortByDateSiteOption,
-  } = component;
 
   info("Sort history by date and site.");
-  const promiseMenuShown = BrowserTestUtils.waitForEvent(
-    sortMenu,
-    "popupshown"
-  );
-  EventUtils.synthesizeMouseAtCenter(sortMenuButton, {}, contentWindow);
-  await promiseMenuShown;
-  sortMenu.activateItem(sortByDateSiteOption);
+  await sortBy("dateSite", { component, contentWindow });
   await TestUtils.waitForTick();
 
   info("Close the sidebar.");
@@ -378,7 +428,7 @@ add_task(async function test_history_sort_persists() {
 
   info("Reopen the sidebar and verify that sort order has not changed.");
   component = (await showHistorySidebar()).component;
-  sortByDateSiteOption = component._menuSortByDateSite;
+  const sortByDateSiteOption = component._menuSortByDateSite;
   await BrowserTestUtils.waitForMutationCondition(
     sortByDateSiteOption,
     { attributes: true, attributeFilter: ["checked"] },
@@ -637,19 +687,9 @@ add_task(async function test_history_context_menu() {
     rows[0].mainEl.href.includes("https") ? 8 : 7,
     rows[0].mainEl.href.length - 1
   );
-  let siteForgottenIsCorrect;
-  await BrowserTestUtils.waitForMutationCondition(
-    forgetSiteText,
-    { attributes: true, attributeFilter: ["data-l10n-args"] },
-    () => {
-      let text = JSON.parse(forgetSiteText.getAttribute("data-l10n-args")).site;
-      siteForgottenIsCorrect =
-        text.includes(siteToForget) || siteToForget.includes(text);
-      return siteForgottenIsCorrect;
-    }
-  );
+  let siteArg = JSON.parse(forgetSiteText.getAttribute("data-l10n-args")).site;
   ok(
-    siteForgottenIsCorrect,
+    siteArg.includes(siteToForget) || siteToForget.includes(siteArg),
     "The text for forgetting a specific site should be set"
   );
   let dialogClosed = BrowserTestUtils.waitForEvent(dialog, "unload");
@@ -690,9 +730,27 @@ add_task(async function test_history_context_menu() {
   await hidden;
   await promiseTabOpened;
 
+  info("Open new container tab should be hidden if containers are disabled");
+  Services.prefs.setBoolPref("privacy.userContext.enabled", false);
+  info("Containers are now disabled");
+  rows[0].mainEl.scrollIntoView();
+  await shown;
+  containerContextMenu = window.document.getElementById(
+    "sidebar-history-context-menu-container-tab"
+  );
+  Assert.equal(
+    false,
+    BrowserTestUtils.isVisible(containerContextMenu),
+    "Open new tab in container is hidden"
+  );
+  await hidden;
+  Services.prefs.setBoolPref("privacy.userContext.enabled", true);
+  info("Containers are now enabled");
+
   info("Add new bookmark");
+  const bookmarkURL = rows[0].mainEl.href;
   let bookmarkName;
-  await withBookmarksDialog(
+  const bookmarkGuid = await withBookmarksDialog(
     false,
     async () => {
       // Open the context menu.
@@ -707,22 +765,18 @@ add_task(async function test_history_context_menu() {
       EventUtils.synthesizeKey("VK_RETURN", {}, dialogWin);
     }
   );
-  await SidebarTestUtils.showPanel(window, "viewBookmarksSidebar");
-  let tree =
-    SidebarController.browser.contentDocument.getElementById("bookmarks-view");
-  let toolbarKey = tree._view._nodeDetails
-    .keys()
-    .find(key => key.includes("toolbar"));
-  let toolbar = tree._view._nodeDetails.get(toolbarKey);
-  await BrowserTestUtils.waitForMutationCondition(
-    toolbar,
-    { attributes: true, attributeFilter: "hasChildren" },
-    () => toolbar.hasChildren
+  Assert.ok(bookmarkGuid, "A bookmark was created for the page.");
+  const bookmark = await PlacesUtils.bookmarks.fetch(bookmarkGuid);
+  Assert.equal(
+    bookmark.title,
+    bookmarkName,
+    "The bookmark has the expected title."
   );
-  toolbar.containerOpen = true;
-  let vals = [];
-  tree._view._nodeDetails.values().forEach(val => vals.push(val.title));
-  ok(vals.includes(bookmarkName), "Bookmark entry exists");
+  Assert.equal(
+    bookmark.url,
+    bookmarkURL,
+    "The bookmark points to the page URL."
+  );
   await PlacesUtils.bookmarks.eraseEverything();
 
   cleanUpExtraTabs();

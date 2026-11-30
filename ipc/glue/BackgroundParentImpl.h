@@ -114,6 +114,9 @@ class BackgroundParentImpl : public PBackgroundParent {
   already_AddRefed<PBackgroundSessionStorageServiceParent>
   AllocPBackgroundSessionStorageServiceParent() override;
 
+  mozilla::ipc::IPCResult RecvPBackgroundSessionStorageServiceConstructor(
+      PBackgroundSessionStorageServiceParent* aActor) override;
+
   mozilla::ipc::IPCResult RecvCreateFileSystemManagerParent(
       const PrincipalInfo& aPrincipalInfo,
       Endpoint<mozilla::dom::PFileSystemManagerParent>&& aParentEndpoint,
@@ -121,10 +124,15 @@ class BackgroundParentImpl : public PBackgroundParent {
 
   mozilla::ipc::IPCResult RecvCreateWebTransportParent(
       const nsAString& aURL, nsIPrincipal* aPrincipal,
-      const uint64_t& aBrowsingContextID,
-      const mozilla::Maybe<IPCClientInfo>& aClientInfo, const bool& aDedicated,
-      const bool& aRequireUnreliable, const uint32_t& aCongestionControl,
+      const uint64_t& aBrowsingContextID, const IPCClientInfo& aClientInfo,
+      const bool& aDedicated, const bool& aRequireUnreliable,
+      const uint32_t& aCongestionControl, nsTArray<nsString>&& aProtocols,
+      nsTArray<WebTransportHeader>&& aHeaders,
       nsTArray<WebTransportHash>&& aServerCertHashes,
+      const mozilla::Maybe<uint16_t>&
+          aAnticipatedConcurrentIncomingUnidirectionalStreams,
+      const mozilla::Maybe<uint16_t>&
+          aAnticipatedConcurrentIncomingBidirectionalStreams,
       Endpoint<PWebTransportParent>&& aParentEndpoint,
       CreateWebTransportParentResolver&& aResolver) override;
 
@@ -217,15 +225,13 @@ class BackgroundParentImpl : public PBackgroundParent {
       PUDPSocketParent*, const Maybe<PrincipalInfo>& aPrincipalInfo,
       const nsACString& aFilter) override;
 
-  PMessagePortParent* AllocPMessagePortParent(
+  already_AddRefed<PMessagePortParent> AllocPMessagePortParent(
       const nsID& aUUID, const nsID& aDestinationUUID,
       const uint32_t& aSequenceID) override;
 
   mozilla::ipc::IPCResult RecvPMessagePortConstructor(
       PMessagePortParent* aActor, const nsID& aUUID,
       const nsID& aDestinationUUID, const uint32_t& aSequenceID) override;
-
-  bool DeallocPMessagePortParent(PMessagePortParent* aActor) override;
 
   mozilla::ipc::IPCResult RecvMessagePortForceClose(
       const nsID& aUUID, const nsID& aDestinationUUID,

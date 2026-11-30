@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <memory>
+#include <tuple>
 #include "secerr.h"
 #include "ssl.h"
 #include "sslerr.h"
@@ -18,6 +19,7 @@ extern "C" {
 #include "gtest_utils.h"
 #include "nss_scoped_ptrs.h"
 #include "tls_connect.h"
+#include "pk11_import.h"
 
 namespace nss_test {
 
@@ -47,7 +49,7 @@ class ReconfigTest : public TlsConnectTestBase,
     }
     EXPECT_NE(nullptr, fd.get());
     if (fd.get()) {
-      dummy_fd.release();
+      std::ignore = dummy_fd.release();
     }
 
     SSLVersionRange vrange = {version_, version_};
@@ -185,9 +187,9 @@ class ReconfigPskTest
     psk_item.type = siBuffer;
     psk_item.len = sizeof(kPskVal_);
     psk_item.data = const_cast<uint8_t*>(kPskVal_);
-    scoped_psk_.reset(PK11_ImportSymKey(slot.get(), CKM_HKDF_KEY_GEN,
-                                        PK11_OriginUnwrap, CKA_DERIVE,
-                                        &psk_item, nullptr));
+    scoped_psk_.reset(nss_test::ImportSymKey(slot.get(), CKM_HKDF_KEY_GEN,
+                                             PK11_OriginUnwrap, CKA_DERIVE,
+                                             &psk_item, nullptr));
     ASSERT_NE(nullptr, scoped_psk_.get());
   }
 
@@ -218,7 +220,7 @@ TEST_P(ReconfigPskTest, ReconfigWithExternalPsk) {
     model.reset(DTLS_ImportFD(nullptr, dummy.get()));
   }
   ASSERT_NE(nullptr, model.get());
-  dummy.release();
+  std::ignore = dummy.release();
 
   SSLVersionRange vrange = {SSL_LIBRARY_VERSION_TLS_1_3,
                             SSL_LIBRARY_VERSION_TLS_1_3};

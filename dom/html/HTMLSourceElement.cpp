@@ -24,7 +24,7 @@ NS_IMPL_NS_NEW_HTML_ELEMENT(Source)
 namespace mozilla::dom {
 
 HTMLSourceElement::HTMLSourceElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : nsGenericHTMLElement(std::move(aNodeInfo)) {}
 
 HTMLSourceElement::~HTMLSourceElement() = default;
@@ -131,7 +131,7 @@ void HTMLSourceElement::AfterSetAttr(int32_t aNameSpaceID, nsAtom* aName,
       }
     }
   } else if (aNameSpaceID == kNameSpaceID_None &&
-             IsAttributeMappedToImages(aName) && IsInPicture()) {
+             IsNoNamespaceAttrMappedToImages(aName) && IsInPicture()) {
     BuildMappedAttributesForImage();
 
     nsCOMPtr<nsIContent> sibling = AsContent();

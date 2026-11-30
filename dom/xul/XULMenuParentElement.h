@@ -6,6 +6,7 @@
 #define XULMenuParentElement_h_
 
 #include "mozilla/Attributes.h"
+#include "mozilla/dom/XULPopupElementBinding.h"
 #include "nsISupports.h"
 #include "nsXULElement.h"
 
@@ -15,7 +16,7 @@ class KeyboardEvent;
 class XULButtonElement;
 
 nsXULElement* NS_NewXULMenuParentElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
 
 class XULMenuParentElement : public nsXULElement {
  public:
@@ -23,7 +24,7 @@ class XULMenuParentElement : public nsXULElement {
   NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(XULMenuParentElement, nsXULElement)
 
   explicit XULMenuParentElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+      already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
 
   bool IsMenuBar() const { return NodeInfo()->Equals(nsGkAtoms::menubar); }
   bool IsMenu() const { return !IsMenuBar(); }
@@ -52,10 +53,11 @@ class XULMenuParentElement : public nsXULElement {
   MOZ_CAN_RUN_SCRIPT void SetActiveMenuChild(XULButtonElement*,
                                              ByKey = ByKey::No);
 
-  XULButtonElement* GetFirstMenuItem() const;
+  XULButtonElement* GetFirstMenuItem(const GetMenuItemsOptions& = {}) const;
   XULButtonElement* GetLastMenuItem() const;
 
-  XULButtonElement* GetNextMenuItemFrom(const XULButtonElement&) const;
+  XULButtonElement* GetNextMenuItemFrom(const XULButtonElement&,
+                                        const GetMenuItemsOptions& = {}) const;
   XULButtonElement* GetPrevMenuItemFrom(const XULButtonElement&) const;
 
   enum class Wrap : bool { No, Yes };

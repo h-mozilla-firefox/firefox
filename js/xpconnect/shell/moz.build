@@ -18,6 +18,9 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "cocoa":
     SOURCES += [
         "xpcshellMacUtils.mm",
     ]
+    SOURCE_HEADERS += [
+        "xpcshellMacUtils.h",
+    ]
 
 include("/ipc/chromium/chromium-config.mozbuild")
 
@@ -41,6 +44,7 @@ if CONFIG["OS_ARCH"] == "WINNT":
 
         OS_LIBS += [
             "advapi32",
+            "shlwapi",
             "user32",
             "version",
             "winmm",

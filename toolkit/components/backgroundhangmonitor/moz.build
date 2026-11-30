@@ -30,6 +30,12 @@ if (
 
     XPCSHELL_TESTS_MANIFESTS += ["tests/xpcshell.toml"]
 
+DIRS += [
+    "aggregation",
+]
+
+TEST_DIRS += ["tests/gtest"]
+
 XPIDL_SOURCES += [
     "nsIHangDetails.idl",
 ]
@@ -38,6 +44,7 @@ XPIDL_MODULE = "backgroundhangmonitor"
 
 EXPORTS.mozilla += [
     "BackgroundHangMonitor.h",
+    "ChromeScriptPath.h",
     "HangAnnotations.h",
     "HangDetails.h",
 ]
@@ -60,3 +67,7 @@ LOCAL_INCLUDES += [
 FINAL_LIBRARY = "xul"
 
 include("/ipc/chromium/chromium-config.mozbuild")
+
+SOURCE_HEADERS += [
+    "ThreadStackHelper.h",
+]

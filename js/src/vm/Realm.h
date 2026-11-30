@@ -17,7 +17,7 @@
 #include "ds/IdValuePair.h"
 #include "gc/Barrier.h"
 #include "gc/WeakMap.h"
-#include "jit/BaselineCompileQueue.h"
+#include "jit/JitRealm.h"
 #include "js/GCVariant.h"
 #include "js/RealmOptions.h"
 #include "js/TelemetryTimers.h"
@@ -36,10 +36,6 @@ namespace js {
 namespace coverage {
 class LCovRealm;
 }  // namespace coverage
-
-namespace jit {
-class BaselineCompileQueue;
-}  // namespace jit
 
 class AutoRestoreRealmDebugMode;
 class DateTimeInfo;
@@ -144,18 +140,18 @@ class NewPlainObjectWithPropsCache {
   }
 };
 
-// Cache for Object.assign's fast path for two plain objects. It's used to
-// optimize:
+// Cache used to optimize the following operations for plain objects:
 //
 //   Object.assign(to, from)
+//   to = {...from}
 //
 // If the |to| object has shape |emptyToShape_| (shape with no properties) and
 // the |from| object has shape |fromShape_|, we can use |newToShape_| for |to|
-// and copy all (data)) properties from the |from| object.
+// and copy all (data) properties from the |from| object.
 //
-// This is a one-entry cache for now. It has a hit rate of > 90% on both
-// Speedometer 2 and Speedometer 3.
-class MOZ_NON_TEMPORARY_CLASS PlainObjectAssignCache {
+// This is a one-entry cache for now. The Object.assign cache has a hit rate of
+// > 90% on both Speedometer 2 and Speedometer 3.
+class MOZ_NON_TEMPORARY_CLASS PlainObjectCopyPropsCache {
   SharedShape* emptyToShape_ = nullptr;
   SharedShape* fromShape_ = nullptr;
   SharedShape* newToShape_ = nullptr;
@@ -167,9 +163,9 @@ class MOZ_NON_TEMPORARY_CLASS PlainObjectAssignCache {
 #endif
 
  public:
-  PlainObjectAssignCache() = default;
-  PlainObjectAssignCache(const PlainObjectAssignCache&) = delete;
-  void operator=(const PlainObjectAssignCache&) = delete;
+  PlainObjectCopyPropsCache() = default;
+  PlainObjectCopyPropsCache(const PlainObjectCopyPropsCache&) = delete;
+  void operator=(const PlainObjectCopyPropsCache&) = delete;
 
   SharedShape* lookup(Shape* emptyToShape, Shape* fromShape) const {
     if (emptyToShape_ == emptyToShape && fromShape_ == fromShape) {
@@ -211,6 +207,7 @@ class MOZ_NON_TEMPORARY_CLASS PlainObjectAssignCache {
 // (if it was even allocated).
 
 class PropertyIteratorObject;
+class SavedFrame;
 
 struct IteratorHashPolicy {
   struct Lookup {
@@ -234,6 +231,7 @@ struct IteratorHashPolicy {
 
 class DebugEnvironments;
 class NonSyntacticVariablesObject;
+class ScriptSourceObject;
 class WithEnvironmentObject;
 
 // ObjectRealm stores various tables and other state associated with particular
@@ -252,9 +250,17 @@ class ObjectRealm {
   // Map from array buffers to views sharing that storage.
   JS::WeakCache<js::InnerViewTable> innerViews;
 
-  // Keep track of the metadata objects which can be associated with each JS
-  // object. Both keys and values are in this realm.
-  using ObjectMetadataTable = WeakMap<JSObject*, JSObject*, ZoneAllocPolicy>;
+  // ScriptSourceObjects of the module scripts in this realm. Used by
+  // Debugger::findSources to locate the script sources.
+  using ModuleScriptSourceSet =
+      JS::GCHashSet<js::WeakHeapPtr<ScriptSourceObject*>,
+                    js::StableCellHasher<js::WeakHeapPtr<ScriptSourceObject*>>,
+                    js::ZoneAllocPolicy>;
+  JS::WeakCache<ModuleScriptSourceSet> moduleScriptSources;
+
+  // Keep track of the allocation site SavedFrame which can be associated with
+  // each JS object. Both keys and values are in this realm.
+  using ObjectMetadataTable = WeakMap<JSObject*, SavedFrame*, ZoneAllocPolicy>;
   js::UniquePtr<ObjectMetadataTable> objectMetadataTable;
 
   using IteratorCache =
@@ -272,6 +278,10 @@ class ObjectRealm {
   void finishRoots();
   void trace(JSTracer* trc);
   void sweepAfterMinorGC(JSTracer* trc);
+
+#ifdef JSGC_HASH_TABLE_CHECKS
+  void checkModuleScriptSourcesAfterMovingGC(JS::Zone* zone);
+#endif
 
   void addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
                               size_t* innerViewsArg,
@@ -334,7 +344,7 @@ class JS::Realm : public JS::shadow::Realm {
 
   JSPrincipals* principals_ = nullptr;
 
-  js::jit::BaselineCompileQueue baselineCompileQueue_;
+  js::jit::JitRealm jitRealm_;
 
   // Bookkeeping information for debug scope objects.
   js::UniquePtr<js::DebugEnvironments> debugEnvs_;
@@ -344,7 +354,6 @@ class JS::Realm : public JS::shadow::Realm {
   // Used by memory reporters and invalid otherwise.
   JS::RealmStats* realmStats_ = nullptr;
 
-  const js::AllocationMetadataBuilder* allocationMetadataBuilder_ = nullptr;
   void* realmPrivate_ = nullptr;
 
   // Default locale for realms with non-default locales.
@@ -370,6 +379,10 @@ class JS::Realm : public JS::shadow::Realm {
   // This lets us set Compartment::hasEnteredRealm without walking the
   // stack.
   unsigned enterRealmDepthIgnoringJit_ = 0;
+
+  // Whether SavedStacks::buildAllocationMetadata is called for new objects.
+  // The Debugger API and JS::EnableRecordingAllocations can enable this.
+  uint32_t hasAllocationMetadataBuilder_ = false;
 
  public:
   // Various timers for collecting time spent delazifying, jit compiling,
@@ -403,10 +416,9 @@ class JS::Realm : public JS::shadow::Realm {
   enum {
     IsDebuggee = 1 << 0,
     DebuggerObservesAllExecution = 1 << 1,
-    DebuggerObservesAsmJS = 1 << 2,
-    DebuggerObservesCoverage = 1 << 3,
-    DebuggerObservesWasm = 1 << 4,
-    DebuggerObservesNativeCall = 1 << 5,
+    DebuggerObservesCoverage = 1 << 2,
+    DebuggerObservesWasm = 1 << 3,
+    DebuggerObservesNativeCall = 1 << 4,
   };
   uint32_t debugModeBits_ = 0;
   friend class js::AutoRestoreRealmDebugMode;
@@ -421,6 +433,9 @@ class JS::Realm : public JS::shadow::Realm {
   // happens.
   bool isTracingExecution_ = false;
 
+  // Set when the embedder hinted that this realm is dying.
+  bool isDyingHint_ = false;
+
   js::UniquePtr<js::coverage::LCovRealm> lcovRealm_ = nullptr;
 
  public:
@@ -430,7 +445,12 @@ class JS::Realm : public JS::shadow::Realm {
   js::DtoaCache dtoaCache;
   js::NewProxyCache newProxyCache;
   js::NewPlainObjectWithPropsCache newPlainObjectWithPropsCache;
-  js::PlainObjectAssignCache plainObjectAssignCache;
+  js::PlainObjectCopyPropsCache plainObjectAssignCache;
+
+  // Same, for object spread. Separate because spread defines own properties
+  // while Object.assign uses [[Set]], so Object.assign must not reuse a shape
+  // derived from a |from| with an own __proto__ property.
+  js::PlainObjectCopyPropsCache plainObjectSpreadCache;
 
   // Last time at which an animation was played for this realm.
   js::MainThreadData<mozilla::TimeStamp> lastAnimationTime;
@@ -497,7 +517,8 @@ class JS::Realm : public JS::shadow::Realm {
                               size_t* innerViewsArg,
                               size_t* objectMetadataTablesArg,
                               size_t* savedStacksSet,
-                              size_t* nonSyntacticLexicalEnvironmentsArg);
+                              size_t* nonSyntacticLexicalEnvironmentsArg,
+                              size_t* cacheIRStubs);
 
   JS::Zone* zone() { return zone_; }
   const JS::Zone* zone() const { return zone_; }
@@ -584,6 +605,10 @@ class JS::Realm : public JS::shadow::Realm {
 
   void fixupAfterMovingGC(JSTracer* trc);
 
+#ifdef JSGC_HASH_TABLE_CHECKS
+  void checkModuleScriptSourcesAfterMovingGC();
+#endif
+
   void enter() { enterRealmDepthIgnoringJit_++; }
   void leave() {
     MOZ_ASSERT(enterRealmDepthIgnoringJit_ > 0);
@@ -600,18 +625,13 @@ class JS::Realm : public JS::shadow::Realm {
   }
 
   bool hasAllocationMetadataBuilder() const {
-    return allocationMetadataBuilder_;
+    return hasAllocationMetadataBuilder_;
   }
-  const js::AllocationMetadataBuilder* getAllocationMetadataBuilder() const {
-    return allocationMetadataBuilder_;
+  const void* addressOfHasAllocationMetadataBuilder() const {
+    return &hasAllocationMetadataBuilder_;
   }
-  const void* addressOfMetadataBuilder() const {
-    return &allocationMetadataBuilder_;
-  }
-  bool isRecordingAllocations();
-  void setAllocationMetadataBuilder(
-      const js::AllocationMetadataBuilder* builder);
-  void forgetAllocationMetadataBuilder();
+  void enableAllocationMetadataBuilder();
+  void disableAllocationMetadataBuilder();
   void setNewObjectMetadata(JSContext* cx, JS::HandleObject obj);
 
   bool hasObjectPendingMetadata() const {
@@ -690,7 +710,7 @@ class JS::Realm : public JS::shadow::Realm {
   //    parsing are disabled.
   //
   //    Whether AOT wasm is disabled is togglable by the Debugger API. By
-  //    default it is disabled. See debuggerObservesAsmJS below.
+  //    default it is disabled. See debuggerObservesWasm below.
   //
   // 2. When a realm's debuggerObservesAllExecution() == true, all of
   //    the realm's scripts are considered debuggee scripts.
@@ -764,16 +784,6 @@ class JS::Realm : public JS::shadow::Realm {
   }
 
   // True if this realm's global is a debuggee of some Debugger object
-  // whose allowUnobservedAsmJS flag is false.
-  bool debuggerObservesAsmJS() const {
-    static const unsigned Mask = IsDebuggee | DebuggerObservesAsmJS;
-    return (debugModeBits_ & Mask) == Mask;
-  }
-  void updateDebuggerObservesAsmJS() {
-    updateDebuggerObservesFlag(DebuggerObservesAsmJS);
-  }
-
-  // True if this realm's global is a debuggee of some Debugger object
   // whose allowUnobservedWasm flag is false.
   //
   // Note that since AOT wasm functions cannot bail out, this flag really
@@ -844,18 +854,20 @@ class JS::Realm : public JS::shadow::Realm {
 
   mozilla::HashCodeScrambler randomHashCodeScrambler();
 
-  js::jit::BaselineCompileQueue& baselineCompileQueue() {
-    return baselineCompileQueue_;
-  }
+  js::jit::JitRealm& jitRealm() { return jitRealm_; }
+
   static constexpr size_t offsetOfBaselineCompileQueue() {
-    return offsetof(Realm, baselineCompileQueue_);
+    return offsetof(Realm, jitRealm_) +
+           js::jit::JitRealm::offsetOfBaselineCompileQueue();
   }
-  void removeFromCompileQueue(JSScript* script);
 
   js::DebugEnvironments* debugEnvs() { return debugEnvs_.get(); }
   js::UniquePtr<js::DebugEnvironments>& debugEnvsRef() { return debugEnvs_; }
 
   js::SavedStacks& savedStacks() { return savedStacks_; }
+
+  void setIsDyingHint() { isDyingHint_ = true; }
+  bool isDyingHint() const { return isDyingHint_; }
 
   // Recompute the probability with which this realm should record
   // profiling data (stack traces, allocations log, etc.) about each
@@ -871,8 +883,8 @@ class JS::Realm : public JS::shadow::Realm {
   static constexpr size_t offsetOfCompartment() {
     return offsetof(JS::Realm, compartment_);
   }
-  static constexpr size_t offsetOfAllocationMetadataBuilder() {
-    return offsetof(JS::Realm, allocationMetadataBuilder_);
+  static constexpr size_t offsetOfHasAllocationMetadataBuilder() {
+    return offsetof(JS::Realm, hasAllocationMetadataBuilder_);
   }
   static constexpr size_t offsetOfDebugModeBits() {
     return offsetof(JS::Realm, debugModeBits_);
@@ -1035,6 +1047,9 @@ class MOZ_RAII AutoSetNewObjectMetadata {
   AutoSetNewObjectMetadata(const AutoSetNewObjectMetadata& aOther) = delete;
   void operator=(const AutoSetNewObjectMetadata& aOther) = delete;
 };
+
+// Get the allocation metadata associated with an object, or nullptr.
+SavedFrame* GetAllocationMetadata(JSObject* obj);
 
 } /* namespace js */
 

@@ -4,14 +4,17 @@
 
 #include "vm/Watchtower.h"
 
+#include "builtin/Array.h"
 #include "js/CallAndConstruct.h"
 #include "js/experimental/TypedData.h"
 #include "vm/Compartment.h"
 #include "vm/JSContext.h"
 #include "vm/JSObject.h"
 #include "vm/NativeObject.h"
+#include "vm/ObjectFuse.h"
 #include "vm/PlainObject.h"
 #include "vm/Realm.h"
+#include "vm/TypedArrayObject.h"
 
 #include "vm/Compartment-inl.h"
 #include "vm/JSObject-inl.h"
@@ -84,6 +87,7 @@ static bool ReshapeForShadowedProp(JSContext* cx, Handle<NativeObject*> obj,
 
     if (mozilla::Maybe<PropertyInfo> propInfo = nproto->lookup(cx, id)) {
       if (proto->hasObjectFuse()) {
+        MOZ_ASSERT(ObjectFuse::tracksPropertyKey(id));
         if (auto* objFuse = cx->zone()->objectFuses.get(nproto)) {
           objFuse->handleTeleportingShadowedProperty(cx, *propInfo);
         }
@@ -145,6 +149,23 @@ void MaybePopReturnFuses(JSContext* cx, Handle<NativeObject*> nobj) {
   }
 }
 
+void MaybePopTypedArrayConstructorSpeciesFuses(JSContext* cx,
+                                               NativeObject* nobj) {
+  MOZ_ASSERT(nobj->hasRealmFuseProperty());
+
+  if (IsTypedArrayConstructor(nobj)) {
+    nobj->realm()->realmFuses.optimizeTypedArraySpeciesFuse.popFuse(
+        cx, nobj->realm()->realmFuses);
+  }
+}
+
+static void MaybePopHasNoIndexedPropsFuses(JSContext* cx, NativeObject* nobj) {
+  MOZ_ASSERT(nobj->hasRealmFuseProperty());
+  if (InvalidatingRealmFuse* fuse = MaybeGetHasNoIndexedPropsFuse(nobj)) {
+    fuse->popFuse(cx, nobj->realm()->realmFuses);
+  }
+}
+
 // static
 bool Watchtower::watchPropertyAddSlow(JSContext* cx, Handle<NativeObject*> obj,
                                       HandleId id) {
@@ -162,6 +183,15 @@ bool Watchtower::watchPropertyAddSlow(JSContext* cx, Handle<NativeObject*> obj,
       MaybePopReturnFuses(cx, obj);
     }
   }
+  if (MOZ_UNLIKELY(obj->hasRealmFuseProperty())) {
+    if (id.isWellKnownSymbol(JS::SymbolCode::species)) {
+      MaybePopTypedArrayConstructorSpeciesFuses(cx, obj);
+    }
+    uint32_t index;
+    if (IdIsIndex(id, &index) && !obj->isIndexed()) {
+      MaybePopHasNoIndexedPropsFuses(cx, obj);
+    }
+  }
 
   if (MOZ_UNLIKELY(obj->useWatchtowerTestingLog())) {
     RootedValue val(cx, IdToValue(id));
@@ -173,7 +203,7 @@ bool Watchtower::watchPropertyAddSlow(JSContext* cx, Handle<NativeObject*> obj,
   return true;
 }
 
-static bool ReshapeForProtoMutation(JSContext* cx, HandleObject obj) {
+static bool ReshapeForProtoMutation(JSContext* cx, Handle<NativeObject*> obj) {
   // To avoid the JIT guarding on each prototype in the proto chain to detect
   // prototype mutation, we can instead reshape the rest of the proto chain such
   // that a guard on any of them is sufficient. To avoid excessive reshaping and
@@ -257,16 +287,18 @@ static_assert(
     "IsTypedArrayProtoKey(JSProto_TypedArray) is expected to return false");
 
 static bool WatchProtoChangeImpl(JSContext* cx, HandleObject obj) {
-  if (!obj->isUsedAsPrototype()) {
+  if (!obj->is<NativeObject>()) {
     return true;
   }
-  if (!ReshapeForProtoMutation(cx, obj)) {
-    return false;
-  }
-  if (obj->is<NativeObject>()) {
-    InvalidateMegamorphicCache(cx, obj.as<NativeObject>());
+  auto nobj = obj.as<NativeObject>();
 
-    NativeObject* nobj = &obj->as<NativeObject>();
+  if (nobj->isUsedAsPrototype()) {
+    if (!ReshapeForProtoMutation(cx, nobj)) {
+      return false;
+    }
+
+    InvalidateMegamorphicCache(cx, nobj);
+
     if (nobj == nobj->global().maybeGetArrayIteratorPrototype()) {
       nobj->realm()->realmFuses.arrayIteratorPrototypeHasIteratorProto.popFuse(
           cx, nobj->realm()->realmFuses);
@@ -283,6 +315,11 @@ static bool WatchProtoChangeImpl(JSContext* cx, HandleObject obj) {
       nobj->realm()->realmFuses.optimizeTypedArraySpeciesFuse.popFuse(
           cx, nobj->realm()->realmFuses);
     }
+  }
+
+  if (MOZ_UNLIKELY(nobj->hasRealmFuseProperty())) {
+    MaybePopTypedArrayConstructorSpeciesFuses(cx, nobj);
+    MaybePopHasNoIndexedPropsFuses(cx, nobj);
   }
 
   return true;
@@ -304,6 +341,34 @@ bool Watchtower::watchProtoChangeSlow(JSContext* cx, HandleObject obj) {
   }
 
   return true;
+}
+
+// static
+bool Watchtower::watchesFirstDenseElementAddSlow(NativeObject* obj) {
+  MOZ_ASSERT(obj->hasRealmFuseProperty());
+
+  // Adding a dense element only matters if it would pop one of the fuses for
+  // indexed properties on prototypes.
+  InvalidatingRealmFuse* fuse = MaybeGetHasNoIndexedPropsFuse(obj);
+  return fuse && fuse->intact();
+}
+
+// static
+void Watchtower::watchFirstDenseElementAddSlow(JSContext* cx,
+                                               NativeObject* obj) {
+  MOZ_ASSERT(watchesFirstDenseElementAdd(obj));
+  MaybePopHasNoIndexedPropsFuses(cx, obj);
+}
+
+void Watchtower::watchGlobalLexicalRedeclaration(JSContext* cx,
+                                                 Handle<NativeObject*> obj) {
+  if (!obj->hasObjectFuse()) {
+    return;
+  }
+
+  if (ObjectFuse* fuse = obj->zone()->objectFuses.get(obj)) {
+    fuse->handleGlobalLexicalMutation(cx);
+  }
 }
 
 static void MaybePopArrayConstructorFuses(JSContext* cx, NativeObject* obj,
@@ -609,7 +674,7 @@ bool Watchtower::watchPropertyRemoveSlow(JSContext* cx,
   if (MOZ_UNLIKELY(obj->hasRealmFuseProperty())) {
     MaybePopRealmFuses(cx, obj, id);
   }
-  if (obj->hasObjectFuse()) {
+  if (obj->hasObjectFuse() && ObjectFuse::tracksPropertyKey(id)) {
     if (auto* objFuse = cx->zone()->objectFuses.get(obj)) {
       objFuse->handlePropertyRemove(cx, propInfo, wasTrackedObjectFuseProp);
     }
@@ -623,6 +688,15 @@ bool Watchtower::watchPropertyRemoveSlow(JSContext* cx,
   }
 
   return true;
+}
+
+// static
+void Watchtower::finishPropertyRemove(JSContext* cx, NativeObject* obj,
+                                      PropertyInfo propInfo) {
+  MOZ_ASSERT(obj->hasObjectFuse());
+  if (auto* objFuse = cx->zone()->objectFuses.get(obj)) {
+    objFuse->finishPropertyRemove(propInfo);
+  }
 }
 
 // static
@@ -673,11 +747,17 @@ void Watchtower::watchPropertyValueChangeSlow(
   // accessor property or when redefining a data property as an accessor
   // property and vice versa.
 
+  // This is a no-op for indexed properties (sparse elements).
+  if (id.isInt()) {
+    return;
+  }
+
   // Handle object fuses before the check for no-op changes below. We don't
   // attach SetProp stubs for constant properties, so if a constant property is
   // overwritten with the same value, we want to mark it non-constant.
   // See Watchtower::canOptimizeSetSlotSlow.
   if (obj->hasObjectFuse()) {
+    MOZ_ASSERT(ObjectFuse::tracksPropertyKey(id));
     if (auto* objFuse = cx->zone()->objectFuses.get(obj)) {
       objFuse->handlePropertyValueChange(cx, propInfo);
     }
@@ -722,8 +802,10 @@ template void Watchtower::watchPropertyValueChangeSlow<AllowGC::NoGC>(
 // static
 SetSlotOptimizable Watchtower::canOptimizeSetSlotSlow(JSContext* cx,
                                                       NativeObject* obj,
+                                                      PropertyKey key,
                                                       PropertyInfo prop) {
   MOZ_ASSERT(obj->hasObjectFuse());
+  MOZ_ASSERT(ObjectFuse::tracksPropertyKey(key));
 
   ObjectFuse* objFuse = cx->zone()->objectFuses.getOrCreate(cx, obj);
   if (!objFuse) {

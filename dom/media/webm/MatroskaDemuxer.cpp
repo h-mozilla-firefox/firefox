@@ -15,10 +15,10 @@ namespace mozilla {
 
 extern LazyLogModule gMediaDemuxerLog;
 #define MKV_DEBUG(msg, ...) \
-  MOZ_LOG(gMediaDemuxerLog, LogLevel::Debug, (msg, ##__VA_ARGS__))
+  MOZ_LOG_FMT(gMediaDemuxerLog, LogLevel::Debug, msg, ##__VA_ARGS__)
 
 static void ReportCodecUsage(int aCodec) {
-  MKV_DEBUG("ReportCodecUsage, codec: %d", aCodec);
+  MKV_DEBUG("ReportCodecUsage, codec: {}", aCodec);
   switch (aCodec) {
     case NESTEGG_CODEC_AV1:
       mozilla::glean::media::mkv_codec_type
@@ -98,6 +98,19 @@ nsresult MatroskaDemuxer::SetVideoCodecInfo(nestegg* aContext, int aTrackId) {
         MKV_DEBUG("Failed to set extradata for avc");
         return rv;
       }
+      // A non-zero reorder count means decode order can differ from
+      // presentation order (B-frames), in which case peeked packet
+      // timestamps must not feed endTime calculation. Stays true when the
+      // SPS cannot be parsed.
+      uint32_t reorderPics =
+          H264::ComputeMaxNumReorderFrames(mInfo.mVideo.mExtraData.get());
+      if (reorderPics > 0) {
+        MKV_DEBUG(
+            "AVC stream reorders ({} max reorder pics); decode order "
+            "differs from presentation order",
+            reorderPics);
+        mVideoDecodeOrderIsPresentationOrder = false;
+      }
       break;
     }
     case NESTEGG_CODEC_HEVC: {
@@ -106,6 +119,19 @@ nsresult MatroskaDemuxer::SetVideoCodecInfo(nestegg* aContext, int aTrackId) {
       if (NS_FAILED(rv)) {
         MKV_DEBUG("Failed to set extradata for hevc");
         return rv;
+      }
+      // A non-zero reorder count means decode order can differ from
+      // presentation order (B-frames), in which case peeked packet
+      // timestamps must not feed endTime calculation. Stays true when the
+      // SPS cannot be parsed.
+      uint32_t reorderPics =
+          H265::ComputeMaxReorderPics(mInfo.mVideo.mExtraData.get());
+      if (reorderPics > 0) {
+        MKV_DEBUG(
+            "HEVC stream reorders ({} max reorder pics); decode order "
+            "differs from presentation order",
+            reorderPics);
+        mVideoDecodeOrderIsPresentationOrder = false;
       }
       break;
     }
@@ -138,9 +164,8 @@ nsresult MatroskaDemuxer::SetCodecPrivateToVideoExtraData(nestegg* aContext,
   return NS_OK;
 }
 
-nsresult MatroskaDemuxer::SetAudioCodecInfo(
-    nestegg* aContext, int aTrackId, const nestegg_audio_params& aParams) {
-  mAudioCodec = nestegg_track_codec_id(aContext, aTrackId);
+nsresult MatroskaDemuxer::SetContainerAudioCodecInfo(
+    nestegg* aContext, const nestegg_audio_params& aParams) {
   ReportCodecUsage(mAudioCodec);
 
   static const uint64_t NSECS_PER_USEC = 1000;
@@ -157,76 +182,62 @@ nsresult MatroskaDemuxer::SetAudioCodecInfo(
         aacCodecSpecificData.mEncoderDelayFrames = static_cast<uint32_t>(
             std::lround(static_cast<double>(codecDelayUs) * aParams.rate /
                         (USECS_PER_S * AAC_SAMPLES_PER_FRAME)));
-        MKV_DEBUG("AAC stream in MKV container, %" PRIu32
-                  " frames of encoder delay.",
+        MKV_DEBUG("AAC stream in MKV container, {} frames of encoder delay.",
                   aacCodecSpecificData.mEncoderDelayFrames);
       } else {
         aacCodecSpecificData.mEncoderDelayFrames = 0;
       }
 
-      uint64_t frameCount;
-      int r = nestegg_read_total_frames_count(aContext, &frameCount);
-      if (r == -1) {
-        return NS_ERROR_FAILURE;
-      }
-      aacCodecSpecificData.mMediaFrameCount = frameCount;
-      MKV_DEBUG("AAC stream in MKV container, media frames: %" PRIu64
-                ", delay frames : %" PRIu32,
-                frameCount, aacCodecSpecificData.mEncoderDelayFrames);
-
-      // Get the codec specific data from the codec private.
-      nsTArray<const unsigned char*> headers;
-      nsTArray<size_t> headerLens;
-      nsresult rv =
-          GetCodecPrivateData(aContext, aTrackId, &headers, &headerLens);
-      if (NS_FAILED(rv)) {
-        MKV_DEBUG("GetCodecPrivateData error for AAC");
-        return rv;
-      }
-      aacCodecSpecificData.mDecoderConfigDescriptorBinaryBlob->AppendElements(
-          headers[0], headerLens[0]);
+      // Matroska has no table of all frames, so counting them requires
+      // reading every cluster to the end of the file, which would block
+      // ReadMetadata until the whole resource has been downloaded. Leave
+      // mMediaFrameCount unset.
+      MKV_DEBUG("AAC stream in MKV container, delay frames : {}",
+                aacCodecSpecificData.mEncoderDelayFrames);
       mInfo.mAudio.mCodecSpecificConfig =
           AudioCodecSpecificVariant{std::move(aacCodecSpecificData)};
       break;
     }
-    case NESTEGG_CODEC_VORBIS: {
+    case NESTEGG_CODEC_MP3: {
+      mInfo.mAudio.mMimeType = "audio/mpeg";
+      const uint32_t MP3_SAMPLES_PER_FRAME = 1152;
+      Mp3CodecSpecificData mp3CodecSpecificData{};
+      uint64_t codecDelayUs = aParams.codec_delay / NSECS_PER_USEC;
+      if (codecDelayUs > 0) {
+        mp3CodecSpecificData.mEncoderDelayFrames = static_cast<uint32_t>(
+            std::lround(static_cast<double>(codecDelayUs) * aParams.rate /
+                        (USECS_PER_S * MP3_SAMPLES_PER_FRAME)));
+        MKV_DEBUG("MP3 stream in MKV container, {} frames of encoder delay.",
+                  mp3CodecSpecificData.mEncoderDelayFrames);
+      }
+      MKV_DEBUG("MP3 stream in MKV container, delay frames : {}",
+                mp3CodecSpecificData.mEncoderDelayFrames);
       mInfo.mAudio.mCodecSpecificConfig =
-          AudioCodecSpecificVariant{VorbisCodecSpecificData{}};
-      mInfo.mAudio.mMimeType = "audio/vorbis";
-      AutoTArray<const unsigned char*, 4> headers;
-      AutoTArray<size_t, 4> headerLens;
-      nsresult rv =
-          GetCodecPrivateData(aContext, aTrackId, &headers, &headerLens);
-      if (NS_FAILED(rv)) {
-        MKV_DEBUG("GetCodecPrivateData error for vorbis");
-        return rv;
-      }
-      // Vorbis has 3 headers, convert to Xiph extradata format to send them to
-      // the demuxer.
-      RefPtr<MediaByteBuffer> audioCodecSpecificBlob =
-          GetAudioCodecSpecificBlob(mInfo.mAudio.mCodecSpecificConfig);
-      if (!XiphHeadersToExtradata(audioCodecSpecificBlob, headers,
-                                  headerLens)) {
-        MKV_DEBUG("Couldn't parse Xiph headers");
-        return NS_ERROR_FAILURE;
-      }
+          AudioCodecSpecificVariant{std::move(mp3CodecSpecificData)};
       break;
     }
-    case NESTEGG_CODEC_OPUS: {
-      uint64_t codecDelayUs = aParams.codec_delay / NSECS_PER_USEC;
-      mInfo.mAudio.mMimeType = "audio/opus";
-      OpusCodecSpecificData opusCodecSpecificData;
-      opusCodecSpecificData.mContainerCodecDelayFrames =
-          AssertedCast<int64_t>(USECS_PER_S * codecDelayUs / 48000);
-      MKV_DEBUG("Preroll for Opus: %" PRIu64 " frames",
-                opusCodecSpecificData.mContainerCodecDelayFrames);
+    case NESTEGG_CODEC_FLAC: {
+      mInfo.mAudio.mMimeType = "audio/flac";
+      FlacCodecSpecificData flacCodecSpecificData{};
       mInfo.mAudio.mCodecSpecificConfig =
-          AudioCodecSpecificVariant{std::move(opusCodecSpecificData)};
+          AudioCodecSpecificVariant{std::move(flacCodecSpecificData)};
+      break;
+    }
+    case NESTEGG_CODEC_PCM: {
+      // nestegg reports integer/float and little/big-endian PCM under one
+      // codec id, and neither the subtype nor a missing BitDepth can be
+      // told apart here, so only unambiguous little-endian integer depths
+      // are accepted. 32-bit is left out: it may be float.
+      if (aParams.depth != 8 && aParams.depth != 16 && aParams.depth != 24) {
+        MKV_DEBUG("Unsupported PCM bit depth: {}", aParams.depth);
+        return WebMDemuxer::SetContainerAudioCodecInfo(aContext, aParams);
+      }
+      mInfo.mAudio.mMimeType = "audio/wave; codecs=1";
+      mInfo.mAudio.mBitDepth = static_cast<uint32_t>(aParams.depth);
       break;
     }
     default:
-      NS_WARNING("Unknown Matroska audio codec");
-      return NS_ERROR_FAILURE;
+      return WebMDemuxer::SetContainerAudioCodecInfo(aContext, aParams);
   }
   return NS_OK;
 }
@@ -241,7 +252,12 @@ bool MatroskaDemuxer::CheckKeyFrameByExamineByteStream(
              frameType == H264::FrameType::I_FRAME_OTHER;
     }
     case NESTEGG_CODEC_HEVC: {
+#ifdef MOZ_APPLEMEDIA
+      // VideoToolbox can only start from IDR, see MP4Demuxer.
       auto isKeyFrame = H265::IsKeyFrame(aSample);
+#else
+      auto isKeyFrame = H265::IsRandomAccessPoint(aSample);
+#endif
       return isKeyFrame.isOk() ? isKeyFrame.unwrap() : false;
     }
     case NESTEGG_CODEC_VP8:

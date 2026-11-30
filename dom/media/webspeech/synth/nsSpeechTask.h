@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#ifndef mozilla_dom_nsSpeechTask_h
-#define mozilla_dom_nsSpeechTask_h
+#ifndef DOM_MEDIA_WEBSPEECH_SYNTH_NSSPEECHTASK_H_
+#define DOM_MEDIA_WEBSPEECH_SYNTH_NSSPEECHTASK_H_
 
 #include "AudioChannelAgent.h"
 #include "SpeechSynthesisUtterance.h"
@@ -18,7 +18,6 @@ namespace dom {
 
 class SpeechSynthesisUtterance;
 class SpeechSynthesis;
-class MediaSharedKeysListener;
 
 class nsSpeechTask : public nsISpeechTask,
                      public nsIAudioChannelAgentCallback,
@@ -65,6 +64,8 @@ class nsSpeechTask : public nsISpeechTask,
 
   bool IsSpeaking() const { return mState == STATE_SPEAKING; }
 
+  bool IsPaused() const;
+
   bool IsPending() const { return mState == STATE_PENDING; }
 
  protected:
@@ -89,6 +90,11 @@ class nsSpeechTask : public nsISpeechTask,
   virtual nsresult DispatchMarkImpl(const nsAString& aName, float aElapsedTime,
                                     uint32_t aCharIndex);
 
+  // Let a subclass start and stop media control for as long as this task is
+  // speaking. No-ops in the base.
+  virtual void StartMediaControl() {}
+  virtual void StopMediaControl() {}
+
   RefPtr<SpeechSynthesisUtterance> mUtterance;
 
   float mVolume;
@@ -112,11 +118,6 @@ class nsSpeechTask : public nsISpeechTask,
 
   RefPtr<mozilla::dom::AudioChannelAgent> mAudioChannelAgent;
 
-  // Started in DispatchStartImpl, stopped in DispatchEndImpl/
-  // DispatchErrorImpl. Reports the task's audibility while it is speaking and
-  // routes media control keys (e.g. Stop on audio focus loss) into Pause.
-  RefPtr<MediaSharedKeysListener> mSharedKeysListener;
-
   RefPtr<SpeechSynthesis> mSpeechSynthesis;
 
   nsString mChosenVoiceURI;
@@ -129,4 +130,4 @@ class nsSpeechTask : public nsISpeechTask,
 }  // namespace dom
 }  // namespace mozilla
 
-#endif
+#endif  // DOM_MEDIA_WEBSPEECH_SYNTH_NSSPEECHTASK_H_

@@ -8,10 +8,10 @@
 #import <Cocoa/Cocoa.h>
 
 #include "InputData.h"
-#include "nsRect.h"
-#include "imgIContainer.h"
-#include "nsTArray.h"
 #include "Units.h"
+#include "imgIContainer.h"
+#include "nsRect.h"
+#include "nsTArray.h"
 
 // This must be the last include:
 #include "nsObjCExceptions.h"
@@ -36,6 +36,8 @@ extern NSString* const kUrlsWithTitlesPboardType;
 extern NSString* const kMozWildcardPboardType;
 extern NSString* const kMozCustomTypesPboardType;
 extern NSString* const kMozFileUrlsPboardType;
+extern NSString* const kWebCustomFormatPboardTypePrefix;
+extern NSString* const kWebCustomFormatMapPboardType;
 
 @interface UTIHelper : NSObject
 + (NSString*)stringFromPboardType:(NSString*)aType;
@@ -241,7 +243,7 @@ class nsCocoaUtils {
   // Hides the Menu bar and the Dock. Multiple hide/show requests can be nested.
   static void HideOSChromeOnScreen(bool aShouldHide);
 
-  static nsIWidget* GetHiddenWindowWidget();
+  static already_AddRefed<nsIWidget> GetHiddenWindowWidget();
 
   /**
    * Should the application restore its state because it was launched by the OS
@@ -416,11 +418,20 @@ class nsCocoaUtils {
   static uint32_t ConvertGeckoKeyCodeToMacCharCode(uint32_t aKeyCode);
 
   /**
+   * Converts a Cocoa key equivalent character without a printable form (a
+   * function key, Delete, Return, ...) to the Gecko key name (like "VK_F13")
+   * that a XUL key element takes in its keycode attribute. Returns false if
+   * there is no such name.
+   */
+  static bool GetGeckoKeyCodeNameForMacCharCode(uint32_t aCharCode,
+                                                nsAString& aKeyCodeName);
+
+  /**
    * Converts Gecko native modifier flags for `nsIWidget::SynthesizeNative*()`
    * to native modifier flags of macOS.
    */
   static NSEventModifierFlags ConvertWidgetModifiersToMacModifierFlags(
-      nsIWidget::Modifiers aNativeModifiers);
+      nsIWidget::NativeModifiers aNativeModifiers);
 
   /**
    * Get the mouse button, which depends on the event's type and buttonNumber.
@@ -442,16 +453,11 @@ class nsCocoaUtils {
   static mozilla::TimeStamp GetEventTimeStamp(NSTimeInterval aEventTime);
 
   /**
-   * Check whether double clicking on the titlebar should cause the window to
-   * zoom (maximize).
+   * Run the action that the "Double-click a window's title bar to" system
+   * setting asks for on aWindow. Called when a double click lands in one of
+   * our own draggable regions, which stand in for the titlebar that we hide.
    */
-  static bool ShouldZoomOnTitlebarDoubleClick();
-
-  /**
-   * Check whether double clicking on the titlebar should cause the window to
-   * minimize.
-   */
-  static bool ShouldMinimizeOnTitlebarDoubleClick();
+  static void PerformTitlebarDoubleClickAction(NSWindow* aWindow);
 
   /**
    * Get the current video capture permission status.
@@ -517,6 +523,11 @@ class nsCocoaUtils {
   static void SetTransferDataForTypeFromPasteboardItem(
       nsITransferable* aTransferable, const nsCString& aFlavor,
       NSPasteboardItem* aItem);
+
+  /**
+   * Converts a POPUPPOSITION value to the closest corresponding NSRectEdge.
+   */
+  static NSRectEdge PopupPositionToNSRectEdge(int8_t aPosition);
 
  private:
   /**

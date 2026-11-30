@@ -15,6 +15,7 @@
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/ServoBindings.h"
 #include "nsContentUtils.h"  // nsAutoScriptBlocker
+#include "nsNodeInfoManager.h"
 #include "nsString.h"
 #include "nsUnicharUtils.h"
 
@@ -120,37 +121,60 @@ inline nsresult AttrArray::AddNewAttribute(Name* aName, nsAttrValue& aValue) {
   return NS_OK;
 }
 
+const nsAttrValue* AttrArray::AddNewAttributeAssumeAvailableSlot(
+    RefPtr<nsAtom>& aName, nsAttrValue& aValue) {
+  MOZ_ASSERT(HasImpl());
+  MOZ_ASSERT(GetImpl()->mAttrCount < GetImpl()->mCapacity);
+  InternalAttr& attr = mImpl->mBuffer[mImpl->mAttrCount++];
+  new (&attr.mName) nsAttrName(aName.forget());
+  new (&attr.mValue) nsAttrValue();
+  attr.mValue.SwapValueWith(aValue);
+  return &attr.mValue;
+}
+
 nsresult AttrArray::SetAndSwapAttr(nsAtom* aLocalName, nsAttrValue& aValue,
-                                   bool* aHadValue) {
+                                   bool* aHadValue,
+                                   mozilla::dom::IsKnownNewAttr aIsKnownNew) {
   *aHadValue = false;
 
-  for (InternalAttr& attr : Attrs()) {
-    if (attr.mName.Equals(aLocalName)) {
-      attr.mValue.SwapValueWith(aValue);
-      *aHadValue = true;
-      return NS_OK;
+  if (aIsKnownNew == mozilla::dom::IsKnownNewAttr::No) {
+    for (InternalAttr& attr : Attrs()) {
+      if (attr.mName.Equals(aLocalName)) {
+        attr.mValue.SwapValueWith(aValue);
+        *aHadValue = true;
+        return NS_OK;
+      }
     }
+  } else {
+    MOZ_ASSERT(IndexOfAttr(aLocalName) == -1,
+               "Caller asserted attribute is new but it already exists");
   }
 
   return AddNewAttribute(aLocalName, aValue);
 }
 
 nsresult AttrArray::SetAndSwapAttr(mozilla::dom::NodeInfo* aName,
-                                   nsAttrValue& aValue, bool* aHadValue) {
+                                   nsAttrValue& aValue, bool* aHadValue,
+                                   mozilla::dom::IsKnownNewAttr aIsKnownNew) {
   int32_t namespaceID = aName->NamespaceID();
   nsAtom* localName = aName->NameAtom();
   if (namespaceID == kNameSpaceID_None) {
-    return SetAndSwapAttr(localName, aValue, aHadValue);
+    return SetAndSwapAttr(localName, aValue, aHadValue, aIsKnownNew);
   }
 
   *aHadValue = false;
-  for (InternalAttr& attr : Attrs()) {
-    if (attr.mName.Equals(localName, namespaceID)) {
-      attr.mName.SetTo(aName);
-      attr.mValue.SwapValueWith(aValue);
-      *aHadValue = true;
-      return NS_OK;
+  if (aIsKnownNew == mozilla::dom::IsKnownNewAttr::No) {
+    for (InternalAttr& attr : Attrs()) {
+      if (attr.mName.Equals(localName, namespaceID)) {
+        attr.mName.SetTo(aName);
+        attr.mValue.SwapValueWith(aValue);
+        *aHadValue = true;
+        return NS_OK;
+      }
     }
+  } else {
+    MOZ_ASSERT(IndexOfAttr(localName, namespaceID) == -1,
+               "Caller asserted attribute is new but it already exists");
   }
 
   return AddNewAttribute(aName, aValue);
@@ -202,11 +226,27 @@ const nsAttrName* AttrArray::GetSafeAttrNameAt(uint32_t aPos) const {
 }
 
 const nsAttrName* AttrArray::GetExistingAttrNameFromQName(
-    const nsAString& aName) const {
+    const nsAString& aName, RefPtr<nsAtom>* aOutAtom) const {
+  if (aOutAtom) {
+    *aOutAtom = nullptr;
+  }
+  if (!HasAttrs()) {
+    return nullptr;
+  }
+  RefPtr<nsAtom> nameAtom = NS_AtomizeMainThread(aName);
   for (const InternalAttr& attr : Attrs()) {
-    if (attr.mName.QualifiedNameEquals(aName)) {
+    // Equals(nsAtom*) compares mBits; for NodeInfo-typed entries mBits has the
+    // tag bit set and can never equal a clean atom pointer, so this is safe
+    // for both kinds without branching on IsAtom().
+    if (attr.mName.Equals(nameAtom.get())) {
       return &attr.mName;
     }
+    if (!attr.mName.IsAtom() && attr.mName.QualifiedNameEquals(aName)) {
+      return &attr.mName;
+    }
+  }
+  if (aOutAtom) {
+    *aOutAtom = nameAtom.forget();
   }
   return nullptr;
 }
@@ -238,33 +278,20 @@ int32_t AttrArray::IndexOfAttr(const nsAtom* aLocalName,
   return -1;
 }
 
-void AttrArray::Compact() {
-  if (!HasImpl()) {
-    return;
+void AttrArray::NodeInfoChanged(nsNodeInfoManager* aManager) {
+  for (InternalAttr& attr : Attrs()) {
+    if (attr.mName.IsAtom()) {
+      continue;
+    }
+    mozilla::dom::NodeInfo* oldNi = attr.mName.NodeInfo();
+    if (oldNi->NodeInfoManager() == aManager) {
+      continue;
+    }
+    RefPtr<mozilla::dom::NodeInfo> ni =
+        aManager->GetNodeInfo(oldNi->NameAtom(), oldNi->GetPrefixAtom(),
+                              oldNi->NamespaceID(), oldNi->NodeType());
+    attr.mName.SetTo(ni);
   }
-
-  Impl* impl = GetImpl();
-  if (!impl->mAttrCount && !impl->mMappedAttributeBits) {
-    Clear();
-    return;
-  }
-
-  // Nothing to do.
-  if (impl->mAttrCount == impl->mCapacity) {
-    return;
-  }
-
-  // Extract the real pointer for realloc
-  Impl* oldImpl = mImpl.release();
-
-  Impl* newImpl = static_cast<Impl*>(
-      realloc(oldImpl, Impl::AllocationSizeForAttributes(oldImpl->mAttrCount)));
-  if (!newImpl) {
-    SetImpl(oldImpl);
-    return;
-  }
-  newImpl->mCapacity = newImpl->mAttrCount;
-  SetImpl(newImpl);
 }
 
 nsresult AttrArray::EnsureCapacityToClone(const AttrArray& aOther) {

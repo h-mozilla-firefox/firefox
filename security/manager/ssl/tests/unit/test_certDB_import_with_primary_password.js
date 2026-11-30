@@ -87,16 +87,7 @@ function getCertAsByteArray(certPath) {
   return byteArray;
 }
 
-function findCertByCommonName(commonName) {
-  for (let cert of gCertDB.getCerts()) {
-    if (cert.commonName == commonName) {
-      return cert;
-    }
-  }
-  return null;
-}
-
-function run_test() {
+add_task(async function run_test() {
   let certificateDialogsCID = MockRegistrar.register(
     "@mozilla.org/nsCertificateDialogs;1",
     gCertificateDialogs
@@ -109,12 +100,12 @@ function run_test() {
   let token = Cc["@mozilla.org/security/internalkeytoken;1"].createInstance(
     Ci.nsIPKCS11Token
   );
-  token.initPassword("password");
-  token.logoutSimple();
+  await token.changePassword("", "password");
+  await token.logout();
 
   // Sanity check the CA cert is missing.
   equal(
-    findCertByCommonName(CA_CERT_COMMON_NAME),
+    await findCertByCommonName(CA_CERT_COMMON_NAME),
     null,
     "CA cert should not be in the database before import"
   );
@@ -133,7 +124,7 @@ function run_test() {
     "Confirmation dialog for the CA cert should only be shown once"
   );
 
-  let caCert = findCertByCommonName(CA_CERT_COMMON_NAME);
+  let caCert = await findCertByCommonName(CA_CERT_COMMON_NAME);
   notEqual(caCert, null, "CA cert should now be found in the database");
   ok(
     gCertDB.isCertTrusted(
@@ -143,4 +134,4 @@ function run_test() {
     ),
     "CA cert should be trusted for e-mail"
   );
-}
+});

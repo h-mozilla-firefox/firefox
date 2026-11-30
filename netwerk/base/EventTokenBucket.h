@@ -6,12 +6,11 @@
 #define NetEventTokenBucket_h_
 
 #include "ARefBase.h"
+#include "mozilla/TimeStamp.h"
 #include "nsCOMPtr.h"
 #include "nsDeque.h"
 #include "nsINamed.h"
 #include "nsITimer.h"
-
-#include "mozilla/TimeStamp.h"
 
 class nsICancelable;
 
@@ -64,6 +63,7 @@ class EventTokenBucket;
 
 class ATokenBucketEvent {
  public:
+  NS_INLINE_DECL_PURE_VIRTUAL_REFCOUNTING
   virtual void OnTokenBucketAdmitted() = 0;
 };
 

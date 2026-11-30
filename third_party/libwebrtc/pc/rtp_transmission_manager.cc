@@ -47,6 +47,7 @@
 #include "pc/rtp_sender.h"
 #include "pc/rtp_sender_proxy.h"
 #include "pc/rtp_transceiver.h"
+#include "pc/simulcast_description.h"
 #include "pc/usage_pattern.h"
 #include "pc/video_rtp_receiver.h"
 #include "rtc_base/checks.h"
@@ -168,9 +169,10 @@ RtpTransmissionManager::AddTrackPlanB(
   RTC_DCHECK_RUN_ON(signaling_thread());
   RTC_DCHECK(!IsUnifiedPlan());
   if (stream_ids.size() > 1u) {
-    return LOG_ERROR(RTCError::UnsupportedOperation()
-                     << "AddTrack with more than one stream is not supported "
-                        "with Plan B semantics.");
+    return RTC_LOG_ERROR(
+        RTCError::UnsupportedOperation()
+        << "AddTrack with more than one stream is not supported "
+           "with Plan B semantics.");
   }
   std::vector<std::string> adjusted_stream_ids;
   if (stream_ids.empty()) {
@@ -223,8 +225,8 @@ RtpTransmissionManager::AddTrackUnifiedPlan(
                      << MediaTypeToString(transceiver->media_type())
                      << " transceiver for AddTrack.";
     if (transceiver->stopping()) {
-      return LOG_ERROR(RTCError::InvalidParameter()
-                       << "The existing transceiver is stopping.");
+      return RTC_LOG_ERROR(RTCError::InvalidParameter()
+                           << "The existing transceiver is stopping.");
     }
 
     if (transceiver->direction() == RtpTransceiverDirection::kRecvOnly) {
@@ -254,7 +256,9 @@ RtpTransmissionManager::AddTrackUnifiedPlan(
         init_send_encodings
             ? *init_send_encodings
             : std::vector<RtpEncodingParameters>(1, RtpEncodingParameters{}),
-        /*header_extensions_to_negotiate=*/{}, sender_id, /*receiver_id=*/"");
+        /*header_extensions_to_negotiate=*/{},
+        /*simulcast_rejected=*/false, /*initial_simulcast_layers=*/{},
+        sender_id, /*receiver_id=*/"");
     transceiver->internal()->set_created_by_addtrack(true);
     transceiver->internal()->set_direction(RtpTransceiverDirection::kSendRecv);
   }
@@ -274,6 +278,8 @@ RtpTransmissionManager::CreateAndAddTransceiver(
     const std::vector<RtpEncodingParameters>& init_send_encodings,
     const std::vector<RtpHeaderExtensionCapability>&
         header_extensions_to_negotiate,
+    bool simulcast_rejected,
+    const std::vector<SimulcastLayer>& initial_simulcast_layers,
     absl::string_view sender_id,
     absl::string_view receiver_id) {
   RTC_DCHECK_RUN_ON(signaling_thread());
@@ -309,7 +315,8 @@ RtpTransmissionManager::CreateAndAddTransceiver(
           stream_ids, std::move(init_send_encodings), context_,
           codec_lookup_helper_, legacy_stats_, observer, audio_options,
           video_options, crypto_options, video_bitrate_allocator_factory,
-          std::move(header_extensions),
+          std::move(header_extensions), simulcast_rejected,
+          initial_simulcast_layers,
           [this_weak_ptr = weak_ptr_factory_.GetWeakPtr()]() {
             if (this_weak_ptr) {
               this_weak_ptr->OnNegotiationNeeded();
@@ -382,7 +389,7 @@ RtpTransmissionManager::GetAudioTransceiver() const {
   // This method only works with Plan B SDP, where there is a single
   // audio/video transceiver.
   RTC_DCHECK(!IsUnifiedPlan());
-  for (auto transceiver : transceivers_.List()) {
+  for (const auto& transceiver : transceivers_.List()) {
     if (transceiver->media_type() == MediaType::AUDIO) {
       return transceiver;
     }
@@ -397,7 +404,7 @@ RtpTransmissionManager::GetVideoTransceiver() const {
   // This method only works with Plan B SDP, where there is a single
   // audio/video transceiver.
   RTC_DCHECK(!IsUnifiedPlan());
-  for (auto transceiver : transceivers_.List()) {
+  for (const auto& transceiver : transceivers_.List()) {
     if (transceiver->media_type() == MediaType::VIDEO) {
       return transceiver;
     }
@@ -475,7 +482,7 @@ PLAN_B_ONLY void RtpTransmissionManager::CreateAudioReceiverPlanB(
   // the constructor taking stream IDs instead.
   auto audio_receiver = make_ref_counted<AudioRtpReceiver>(
       worker_thread(), remote_sender_info.sender_id, streams, false,
-      voice_media_receive_channel());
+      voice_media_receive_channel(), &env_.clock());
   auto task = (remote_sender_info.sender_id == kDefaultAudioSenderId)
                   ? audio_receiver->GetSetupForUnsignaledMediaChannel()
                   : audio_receiver->GetSetupForMediaChannel(
@@ -500,7 +507,9 @@ PLAN_B_ONLY void RtpTransmissionManager::CreateVideoReceiverPlanB(
   // TODO(https://crbug.com/webrtc/9480): When we remove remote_streams(), use
   // the constructor taking stream IDs instead.
   auto video_receiver = make_ref_counted<VideoRtpReceiver>(
-      worker_thread(), remote_sender_info.sender_id, streams);
+      worker_thread(), remote_sender_info.sender_id, streams,
+      /*enable_sframe_at_owner=*/nullptr,
+      /*media_channel=*/nullptr, &env_.clock());
 
   auto task = video_receiver->GetSetupForMediaChannel(
       remote_sender_info.sender_id == kDefaultVideoSenderId
@@ -662,7 +671,7 @@ RtpTransmissionManager::FindSenderForTrack(
   RTC_DCHECK_RUN_ON(signaling_thread());
   for (const auto& transceiver : transceivers_.List()) {
     RTC_ALLOW_PLAN_B_DEPRECATION_BEGIN()
-    for (auto sender : transceiver->internal()->senders()) {
+    for (const auto& sender : transceiver->internal()->senders()) {
       if (sender->track() == track) {
         return sender;
       }
@@ -681,7 +690,7 @@ RtpTransmissionManager::FindSenderById(absl::string_view sender_id) const {
     // and one can use sender() not senders().
     // Since this function is used both in Plan B and Unified, this is
     // left as-is for now.
-    for (auto sender : transceiver->internal()->senders()) {
+    for (const auto& sender : transceiver->internal()->senders()) {
       if (sender->id() == sender_id) {
         return sender;
       }
@@ -695,7 +704,7 @@ PLAN_B_ONLY scoped_refptr<RtpReceiverProxyWithInternal<RtpReceiverInternal>>
 RtpTransmissionManager::FindReceiverById(absl::string_view receiver_id) const {
   RTC_DCHECK_RUN_ON(signaling_thread());
   for (const auto& transceiver : transceivers_.List()) {
-    for (auto receiver : transceiver->internal()->receivers()) {
+    for (const auto& receiver : transceiver->internal()->receivers()) {
       if (receiver->id() == receiver_id) {
         return receiver;
       }

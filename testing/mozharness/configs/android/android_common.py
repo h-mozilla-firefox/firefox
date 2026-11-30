@@ -17,6 +17,7 @@ if "MOZ_FETCHES_DIR" in os.environ:
 def WebglSuite(name):
     return {
         "run_filename": "runtestsremote.py",
+        "test_summary": True,
         "testsdir": "mochitest",
         "options": [
             "--app=%(app)s",
@@ -37,6 +38,7 @@ def WebglSuite(name):
 
 
 config = {
+    "virtualenv_modules": ["six==1.16.0"],
     "default_actions": [
         "clobber",
         "download-and-extract",
@@ -59,6 +61,7 @@ config = {
     "suite_definitions": {
         "mochitest-plain": {
             "run_filename": "runtestsremote.py",
+            "test_summary": True,
             "testsdir": "mochitest",
             "options": [
                 "--app=%(app)s",
@@ -85,6 +88,7 @@ config = {
         "mochitest-webgpu": WebglSuite("webgpu"),
         "mochitest-plain-gpu": {
             "run_filename": "runtestsremote.py",
+            "test_summary": True,
             "testsdir": "mochitest",
             "options": [
                 "--app=%(app)s",
@@ -104,6 +108,7 @@ config = {
         },
         "mochitest-media": {
             "run_filename": "runtestsremote.py",
+            "test_summary": True,
             "testsdir": "mochitest",
             "options": [
                 "--app=%(app)s",
@@ -259,6 +264,7 @@ config = {
         },
         "xpcshell": {
             "run_filename": "remotexpcshelltests.py",
+            "test_summary": True,
             "testsdir": "xpcshell",
             "options": [
                 "--xre-path=%(xre_path)s",

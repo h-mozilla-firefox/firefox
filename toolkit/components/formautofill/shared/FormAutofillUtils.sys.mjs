@@ -8,6 +8,7 @@ import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  AutofillDataTypes: "resource://gre/modules/shared/AutofillDataTypes.sys.mjs",
   ContentDOMReference: "resource://gre/modules/ContentDOMReference.sys.mjs",
   CreditCard: "resource://gre/modules/CreditCard.sys.mjs",
   FormAutofillNameUtils:
@@ -33,6 +34,8 @@ const ADDRESSES_COLLECTION_NAME = "addresses";
 const CREDITCARDS_COLLECTION_NAME = "creditCards";
 const AUTOFILL_CREDITCARDS_OS_AUTH_LOCKED_PREF =
   FormAutofill.AUTOFILL_CREDITCARDS_OS_AUTH_LOCKED_PREF;
+const AUTOFILL_ML_NATIVE_ONNX_PREF =
+  "extensions.formautofill.useml.nativeOnnxAvailable";
 const MANAGE_ADDRESSES_L10N_IDS = [
   "autofill-add-address-title",
   "autofill-manage-addresses-title",
@@ -76,15 +79,32 @@ const MANAGE_CREDITCARDS_L10N_IDS = [
   "autofill-manage-payment-methods-title",
 ];
 const EDIT_CREDITCARD_L10N_IDS = [
-  "autofill-card-number",
-  "autofill-card-name-on-card",
-  "autofill-card-expires-month",
-  "autofill-card-expires-year",
+  "autofill-card-number-2",
+  "autofill-card-name-on-card-2",
+  "autofill-card-expires-month-2",
+  "autofill-card-expires-year-2",
   "autofill-card-network",
 
   // This string isn't ever displayed, but is used to make the payment methods
   // section easier to find via the search input in about:settings.
   "autofill-card-search-term-credit-cards",
+];
+const MANAGE_PASSPORTS_L10N_IDS = [
+  "autofill-add-passport-title",
+  "autofill-personal-info-manage-title",
+];
+const EDIT_PASSPORT_L10N_IDS = [
+  "autofill-passport-name",
+  "autofill-passport-country",
+  "autofill-passport-number",
+  "autofill-passport-issue-date",
+  "autofill-passport-expiry-date",
+  "autofill-passport-date-month",
+  "autofill-passport-date-day",
+  "autofill-passport-date-year",
+  "autofill-edit-passport-title",
+  "autofill-cancel-button",
+  "autofill-save-button",
 ];
 const FIELD_STATES = {
   NORMAL: "",
@@ -124,55 +144,13 @@ FormAutofillUtils = {
   EDIT_ADDRESS_L10N_IDS,
   MANAGE_CREDITCARDS_L10N_IDS,
   EDIT_CREDITCARD_L10N_IDS,
+  MANAGE_PASSPORTS_L10N_IDS,
+  EDIT_PASSPORT_L10N_IDS,
   MAX_FIELD_VALUE_LENGTH,
   FIELD_STATES,
   FORM_SUBMISSION_REASON,
   ELIGIBLE_ELEMENT_TYPES,
   ELIGIBLE_INPUT_TYPES,
-
-  _fieldNameInfo: {
-    name: "name",
-    "given-name": "name",
-    "additional-name": "name",
-    "family-name": "name",
-    organization: "organization",
-    "street-address": "address",
-    "address-line1": "address",
-    "address-line2": "address",
-    "address-line3": "address",
-    "address-level1": "address",
-    "address-level2": "address",
-    "address-level3": "address",
-    // DE addresses are often split into street name and house number;
-    // combined they form address-line1
-    "address-streetname": "address",
-    "address-housenumber": "address",
-    // NL forms often split the suffix from the house number;
-    // for example 35B becomes '35' as the number and 'B' as the suffix.
-    "address-extra-housesuffix": "address",
-    "postal-code": "address",
-    country: "address",
-    "country-name": "address",
-    tel: "tel",
-    "tel-country-code": "tel",
-    "tel-national": "tel",
-    "tel-area-code": "tel",
-    "tel-local": "tel",
-    "tel-local-prefix": "tel",
-    "tel-local-suffix": "tel",
-    "tel-extension": "tel",
-    email: "email",
-    "cc-name": "creditCard",
-    "cc-given-name": "creditCard",
-    "cc-additional-name": "creditCard",
-    "cc-family-name": "creditCard",
-    "cc-number": "creditCard",
-    "cc-exp-month": "creditCard",
-    "cc-exp-year": "creditCard",
-    "cc-exp": "creditCard",
-    "cc-type": "creditCard",
-    "cc-csc": "creditCard",
-  },
 
   // This list includes autocomplete attributes that indicate that the field
   // is an address or credit-card field, but the field name is not one we
@@ -186,18 +164,79 @@ FormAutofillUtils = {
 
   isAddressField(fieldName) {
     return (
-      !!this._fieldNameInfo[fieldName] && !this.isCreditCardField(fieldName)
+      lazy.AutofillDataTypes.typeIdForFieldName(fieldName) ==
+      lazy.AutofillDataTypes.ADDRESS
     );
   },
 
   isCreditCardField(fieldName) {
-    return this._fieldNameInfo?.[fieldName] == "creditCard";
+    return (
+      lazy.AutofillDataTypes.typeIdForFieldName(fieldName) ==
+      lazy.AutofillDataTypes.CREDIT_CARD
+    );
+  },
+
+  isPassportField(fieldName) {
+    return (
+      lazy.AutofillDataTypes.typeIdForFieldName(fieldName) ==
+      lazy.AutofillDataTypes.PASSPORT
+    );
   },
 
   // Returns true if the field is one we don't fill handle via the autocomplete
   // attribute. It should be identified using heuristics.
   isUnsupportedField(fieldName) {
     return this._unsupportedFieldNameInfo.includes(fieldName);
+  },
+
+  /**
+   * Determine whether the element carries an autocomplete attribute that the
+   * parser could not resolve to a known field name, which we treat as a signal
+   * that the site does not want browser autofill on this field (Bug 1999789).
+   *
+   * getAutocompleteInfo() returns an empty fieldName for both "no attribute" and
+   * "attribute present but unparseable", so the presence of the attribute is
+   * what separates the two.
+   *
+   * Called at field detection time (FormAutofillHeuristics.inferFieldInfo),
+   * which leaves such a field unclassified so that it takes no part in
+   * autofill at all. Also called against the live element right before the
+   * dropdown would be offered on it directly
+   * (FormAutofillChild.shouldSearchForAutoComplete), to catch an attribute
+   * the site changes after detection (Bug 2078883). The field stays
+   * fillable from a sibling's dropdown either way -- only its own popup is
+   * withheld.
+   *
+   * @param {HTMLElement} element
+   * @param {?AutocompleteInfo} autocompleteInfo
+   *        The result of element.getAutocompleteInfo(), which is null when
+   *        autocomplete does not apply to this element type.
+   * @returns {boolean}
+   */
+  hasUnrecognizedAutocomplete(element, autocompleteInfo) {
+    if (autocompleteInfo?.fieldName) {
+      return false;
+    }
+
+    const tokens =
+      element
+        .getAttribute("autocomplete")
+        ?.trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean) ?? [];
+
+    // An absent, empty or whitespace-only attribute expresses no intent, so it
+    // is treated the same as having no attribute at all.
+    if (!tokens.length) {
+      return false;
+    }
+
+    // "off" and "on" parse as valid field names on their own and never reach
+    // here. In a malformed multi-token value they do, and honouring those as a
+    // suppression signal would read as respecting autocomplete=off through a
+    // side door (Bug 1754879).
+    return !tokens.includes("off") && !tokens.includes("on");
   },
 
   isCCNumber(ccNumber) {
@@ -229,11 +268,44 @@ FormAutofillUtils = {
     return Array.from(element.querySelectorAll(types.join(",")));
   },
 
+  /**
+   * Whether the ML autofill feature is turned on. This says nothing about
+   * whether inference can actually run; use `useMLInference` to decide whether
+   * to rely on ML results.
+   */
+  get isMLAutofillEnabled() {
+    return (
+      AppConstants.platform !== "android" && FormAutofillUtils.enableMLAutofill
+    );
+  },
+
+  /**
+   * Whether ML inference should be used to classify fields. On top of the
+   * feature being enabled, this requires that we have confirmed the native ONNX
+   * runtime is available.
+   */
   get useMLInference() {
     return (
-      AppConstants.NIGHTLY_BUILD &&
-      AppConstants.platform !== "android" &&
-      FormAutofillUtils.useMLTelemetry
+      FormAutofillUtils.isMLAutofillEnabled &&
+      FormAutofillUtils.isNativeOnnxRuntimeAvailable
+    );
+  },
+
+  setNativeOnnxRuntimeAvailable(available) {
+    Services.prefs.setBoolPref(AUTOFILL_ML_NATIVE_ONNX_PREF, available);
+  },
+
+  /**
+   * Return true if the ML inferencer is allowed to infer the field type for a
+   * field, or false if the field type has already been sufficiently determined
+   * (autocomplete or fathom) or false if there are no ML tokens for this field.
+   */
+  canUseML(fieldDetail) {
+    return (
+      fieldDetail.mlData &&
+      fieldDetail.reason != "autocomplete" &&
+      fieldDetail.reason != "fathom" &&
+      !FormAutofillUtils.mlIgnoreFieldTypes.includes(fieldDetail.fieldName)
     );
   },
 
@@ -306,14 +378,12 @@ FormAutofillUtils = {
     return lazy.CreditCard.getSupportedNetworks();
   },
 
-  getCategoryFromFieldName(fieldName) {
-    return this._fieldNameInfo[fieldName];
-  },
-
   getCollectionNameFromFieldName(fieldName) {
-    return this.isCreditCardField(fieldName)
-      ? CREDITCARDS_COLLECTION_NAME
-      : ADDRESSES_COLLECTION_NAME;
+    const typeId = lazy.AutofillDataTypes.typeIdForFieldName(fieldName);
+    return (
+      lazy.AutofillDataTypes.get(typeId)?.collectionName ??
+      ADDRESSES_COLLECTION_NAME
+    );
   },
 
   getAddressSeparator() {
@@ -434,7 +504,10 @@ FormAutofillUtils = {
     }
 
     for (let field in address) {
-      if (field != "tel" && this.getCategoryFromFieldName(field) == "tel") {
+      if (
+        field != "tel" &&
+        lazy.AutofillDataTypes.fieldToSubCategory[field] == "tel"
+      ) {
         delete address[field];
       }
     }
@@ -697,16 +770,17 @@ FormAutofillUtils = {
       names = subNames || subLnames;
     }
 
-    // Overwrite subKeys with subIsoids, when available
+    // Build the keys array using a copy to avoid mutating the cached sub_keys data
+    const keys = [...subKeys];
     if (subIsoids && subIsoids.length && subIsoids.length == subKeys.length) {
       for (let i = 0; i < subIsoids.length; i++) {
         if (subIsoids[i]) {
-          subKeys[i] = subIsoids[i];
+          keys[i] = subIsoids[i];
         }
       }
     }
 
-    return new Map(subKeys.map((key, index) => [key, names[index]]));
+    return new Map(keys.map((key, index) => [key, names[index]]));
   },
 
   /**
@@ -1562,14 +1636,103 @@ XPCOMUtils.defineLazyPreferenceGetter(
 
 XPCOMUtils.defineLazyPreferenceGetter(
   FormAutofillUtils,
-  "useMLTelemetry",
-  "extensions.formautofill.addresses.telemetry.mlenabled",
-  true
+  "enableMLAutofill",
+  "extensions.formautofill.useml",
+  false
+);
+
+// Opt-in (Nimbus-controlled): use the two-engine encoder + fusion head field
+// classifier instead of the single text-classification model.
+XPCOMUtils.defineLazyPreferenceGetter(
+  FormAutofillUtils,
+  "enableMLAutofillTwoHead",
+  "extensions.formautofill.useml.twoHead",
+  false
+);
+
+// How long an idle ML autofill engine is kept alive, in milliseconds. Applies to
+// every engine the active classifier creates. -1 means never time out.
+XPCOMUtils.defineLazyPreferenceGetter(
+  FormAutofillUtils,
+  "mlEngineTimeoutMS",
+  "extensions.formautofill.useml.timeoutMS",
+  2 * 60 * 1000
 );
 
 XPCOMUtils.defineLazyPreferenceGetter(
   FormAutofillUtils,
-  "enableMLAutofill",
-  "extensions.formautofill.addresses.useml",
+  "useHeuristicsForOther",
+  "extensions.formautofill.useml.useHeuristicsForOther",
   false
+);
+
+// Field types the ML model is not trusted with, parsed from the comma
+// separated pref. They are classified by the regexp-based heuristics instead.
+XPCOMUtils.defineLazyPreferenceGetter(
+  FormAutofillUtils,
+  "mlIgnoreFieldTypes",
+  "extensions.formautofill.useml.ignoreFieldTypes",
+  "",
+  null,
+  pref =>
+    pref
+      .split(",")
+      .map(fieldType => fieldType.trim())
+      .filter(fieldType => !!fieldType)
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  FormAutofillUtils,
+  "isNativeOnnxRuntimeAvailable",
+  AUTOFILL_ML_NATIVE_ONNX_PREF,
+  false
+);
+
+// Optional mlData tokenizer features, as a JSON array of feature keys (e.g.
+// ["select_option", "input_attributes"]).
+XPCOMUtils.defineLazyPreferenceGetter(
+  FormAutofill,
+  "mlFeatures",
+  "extensions.formautofill.useml.features",
+  "[]",
+  null,
+  value => {
+    try {
+      const list = JSON.parse(value);
+      return new Set(Array.isArray(list) ? list : []);
+    } catch {
+      return new Set();
+    }
+  }
+);
+
+// Field types whose regex-heuristic recommendation is trustworthy enough to feed
+// the model as a "**hint<class>" mlData token (the "regex_hint" mlFeature). A
+// regex prediction outside this set is emitted as "**hintnone" so the model is
+// not tempted to copy a low-precision heuristic guess. JSON array of field-name
+// keys; MUST match the hintable set the shipped model was trained with (part of
+// the model's input contract, version-locked to the model revision).
+XPCOMUtils.defineLazyPreferenceGetter(
+  FormAutofill,
+  "mlHintFields",
+  "extensions.formautofill.useml.hint.fields",
+  "[]",
+  null,
+  value => {
+    try {
+      const list = JSON.parse(value);
+      return new Set(Array.isArray(list) ? list : []);
+    } catch {
+      return new Set();
+    }
+  }
+);
+
+// Pin the ML model revision to load (the encoder and head engines share one
+// version).
+XPCOMUtils.defineLazyPreferenceGetter(
+  FormAutofill,
+  "mlModelVersion",
+  "extensions.formautofill.useml.modelVersion",
+  ""
 );

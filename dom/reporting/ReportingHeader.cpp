@@ -10,6 +10,7 @@
 #include "js/GCAPI.h"
 #include "js/JSON.h"
 #include "js/PropertyAndElement.h"  // JS_GetElement
+#include "mozilla/BasePrincipal.h"
 #include "mozilla/OriginAttributes.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_dom.h"
@@ -28,6 +29,7 @@
 #include "nsIPrincipal.h"
 #include "nsIRandomGenerator.h"
 #include "nsIScriptError.h"
+#include "nsMixedContentBlocker.h"
 #include "nsNetUtil.h"
 #include "nsXULAppAPI.h"
 
@@ -160,7 +162,7 @@ void ReportingHeader::ReportingFromChannel(nsIHttpChannel* aChannel) {
     return;
   }
 
-  if (!IsSecureURI(uri)) {
+  if (!nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(uri)) {
     return;
   }
 
@@ -191,9 +193,10 @@ void ReportingHeader::ReportingFromChannel(nsIHttpChannel* aChannel) {
 
   if (NS_SUCCEEDED(
           aChannel->GetResponseHeader("Reporting-Endpoints"_ns, header))) {
-    client = MakeUnique<Client>();
+    client = std::make_unique<Client>();
     size_t parsedItems = ParseReportingEndpointsHeader(
-        header, uri, [&](const nsAString& aKey, nsCOMPtr<nsIURI> aEndpointUrl) {
+        header, uri,
+        [&](const nsACString& aKey, nsCOMPtr<nsIURI> aEndpointUrl) {
           Group* group = client->mGroups.AppendElement();
           group->mCreationTime = TimeStamp::Now();
           group->mTTL = std::numeric_limits<int32_t>::max();
@@ -236,7 +239,7 @@ EndpointsList ReportingHeader::ProcessReportingEndpointsListFromResponse(
     return {};
   }
 
-  if (!IsSecureURI(uri)) {
+  if (!nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(uri)) {
     return {};
   }
 
@@ -252,7 +255,8 @@ EndpointsList ReportingHeader::ProcessReportingEndpointsListFromResponse(
   if (NS_SUCCEEDED(
           aChannel->GetResponseHeader("Reporting-Endpoints"_ns, header))) {
     (void)ParseReportingEndpointsHeader(
-        header, uri, [&](const nsAString& aKey, nsCOMPtr<nsIURI> aEndpointURL) {
+        header, uri,
+        [&](const nsACString& aKey, nsCOMPtr<nsIURI> aEndpointURL) {
           result.mData.EmplaceBack(
               Endpoint::Create(aEndpointURL.forget(), aKey));
         });
@@ -263,7 +267,7 @@ EndpointsList ReportingHeader::ProcessReportingEndpointsListFromResponse(
 /* static */
 size_t ReportingHeader::ParseReportingEndpointsHeader(
     const nsACString& aHeaderValue, nsIURI* aURI,
-    std::function<void(const nsAString&, nsCOMPtr<nsIURI>)>&&
+    std::function<void(const nsACString&, nsCOMPtr<nsIURI>)>&&
         aOnParsedItemCallback) {
   nsAutoCString uriSpec;
   aURI->GetSpec(uriSpec);
@@ -285,7 +289,7 @@ size_t ReportingHeader::ParseReportingEndpointsHeader(
 
   size_t itemsParsed = 0;
 
-  if (!IsSecureURI(aURI)) {
+  if (!nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(aURI)) {
     return 0;
   }
 
@@ -321,12 +325,12 @@ size_t ReportingHeader::ParseReportingEndpointsHeader(
       continue;
     }
 
-    if (!IsSecureURI(endpointURL)) {
+    if (!nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(endpointURL)) {
       continue;
     }
 
     ++itemsParsed;
-    aOnParsedItemCallback(NS_ConvertUTF8toUTF16(key), std::move(endpointURL));
+    aOnParsedItemCallback(key, std::move(endpointURL));
   }
 
   return itemsParsed;
@@ -381,10 +385,10 @@ ReportingHeader::ParseReportToHeader(nsIHttpChannel* aChannel, nsIURI* aURI,
     return nullptr;
   }
 
-  UniquePtr<Client> client = MakeUnique<Client>();
+  auto client = std::make_unique<Client>();
 
   for (const dom::ReportingItem& item : data.mItems.Value()) {
-    nsAutoString groupName;
+    nsAutoCString groupName;
 
     if (item.mGroup.isUndefined()) {
       groupName.AssignLiteral("default");
@@ -395,7 +399,7 @@ ReportingHeader::ParseReportToHeader(nsIHttpChannel* aChannel, nsIURI* aURI,
       JS::Rooted<JSString*> groupStr(cx, item.mGroup.toString());
       MOZ_ASSERT(groupStr);
 
-      nsAutoJSString string;
+      nsAutoJSCString string;
       if (NS_WARN_IF(!string.init(cx, groupStr))) {
         continue;
       }
@@ -494,20 +498,6 @@ ReportingHeader::ParseReportToHeader(nsIHttpChannel* aChannel, nsIURI* aURI,
 }
 
 /* static */
-bool ReportingHeader::IsSecureURI(nsIURI* aURI) {
-  MOZ_ASSERT(aURI);
-
-  bool prioriAuthenticated = false;
-  if (NS_WARN_IF(NS_FAILED(NS_URIChainHasFlags(
-          aURI, nsIProtocolHandler::URI_IS_POTENTIALLY_TRUSTWORTHY,
-          &prioriAuthenticated)))) {
-    return false;
-  }
-
-  return prioriAuthenticated;
-}
-
-/* static */
 void ReportingHeader::LogToConsoleInvalidJSON(nsIHttpChannel* aChannel,
                                               nsIURI* aURI) {
   nsTArray<nsString> params;
@@ -517,9 +507,9 @@ void ReportingHeader::LogToConsoleInvalidJSON(nsIHttpChannel* aChannel,
 /* static */
 void ReportingHeader::LogToConsoleDuplicateGroup(nsIHttpChannel* aChannel,
                                                  nsIURI* aURI,
-                                                 const nsAString& aName) {
+                                                 const nsACString& aName) {
   nsTArray<nsString> params;
-  params.AppendElement(aName);
+  params.AppendElement(NS_ConvertUTF8toUTF16(aName));
 
   LogToConsoleInternal(aChannel, aURI, "ReportingHeaderDuplicateGroup", params);
 }
@@ -535,9 +525,9 @@ void ReportingHeader::LogToConsoleInvalidNameItem(nsIHttpChannel* aChannel,
 /* static */
 void ReportingHeader::LogToConsoleIncompleteItem(nsIHttpChannel* aChannel,
                                                  nsIURI* aURI,
-                                                 const nsAString& aName) {
+                                                 const nsACString& aName) {
   nsTArray<nsString> params;
-  params.AppendElement(aName);
+  params.AppendElement(NS_ConvertUTF8toUTF16(aName));
 
   LogToConsoleInternal(aChannel, aURI, "ReportingHeaderInvalidItem", params);
 }
@@ -545,9 +535,9 @@ void ReportingHeader::LogToConsoleIncompleteItem(nsIHttpChannel* aChannel,
 /* static */
 void ReportingHeader::LogToConsoleIncompleteEndpoint(nsIHttpChannel* aChannel,
                                                      nsIURI* aURI,
-                                                     const nsAString& aName) {
+                                                     const nsACString& aName) {
   nsTArray<nsString> params;
-  params.AppendElement(aName);
+  params.AppendElement(NS_ConvertUTF8toUTF16(aName));
 
   LogToConsoleInternal(aChannel, aURI, "ReportingHeaderInvalidEndpoint",
                        params);
@@ -556,11 +546,11 @@ void ReportingHeader::LogToConsoleIncompleteEndpoint(nsIHttpChannel* aChannel,
 /* static */
 void ReportingHeader::LogToConsoleInvalidURLEndpoint(nsIHttpChannel* aChannel,
                                                      nsIURI* aURI,
-                                                     const nsAString& aName,
+                                                     const nsACString& aName,
                                                      const nsAString& aURL) {
   nsTArray<nsString> params;
   params.AppendElement(aURL);
-  params.AppendElement(aName);
+  params.AppendElement(NS_ConvertUTF8toUTF16(aName));
 
   LogToConsoleInternal(aChannel, aURI, "ReportingHeaderInvalidURLEndpoint",
                        params);
@@ -611,7 +601,7 @@ void ReportingHeader::LogToConsoleInternal(nsIHttpChannel* aChannel,
 
 /* static */
 void ReportingHeader::GetEndpointForReport(
-    const nsAString& aGroupName,
+    const nsACString& aGroupName,
     const mozilla::ipc::PrincipalInfo& aPrincipalInfo,
     nsACString& aEndpointURI) {
   auto principalOrErr = PrincipalInfoToPrincipal(aPrincipalInfo);
@@ -624,7 +614,7 @@ void ReportingHeader::GetEndpointForReport(
 }
 
 /* static */
-void ReportingHeader::GetEndpointForReport(const nsAString& aGroupName,
+void ReportingHeader::GetEndpointForReport(const nsACString& aGroupName,
                                            nsIPrincipal* aPrincipal,
                                            nsACString& aEndpointURI) {
   return GetEndpointForReportIncludeSubdomains(
@@ -632,7 +622,7 @@ void ReportingHeader::GetEndpointForReport(const nsAString& aGroupName,
 }
 /* static */
 void ReportingHeader::GetEndpointForReportIncludeSubdomains(
-    const nsAString& aGroupName, nsIPrincipal* aPrincipal,
+    const nsACString& aGroupName, nsIPrincipal* aPrincipal,
     bool aIncludeSubdomains, nsACString& aEndpointURI) {
   MOZ_ASSERT(aEndpointURI.IsEmpty());
 
@@ -726,7 +716,7 @@ void ReportingHeader::GetEndpointForReportInternal(
 }
 
 /* static */
-void ReportingHeader::RemoveEndpoint(const nsAString& aGroupName,
+void ReportingHeader::RemoveEndpoint(const nsACString& aGroupName,
                                      const nsACString& aEndpointURL,
                                      nsIPrincipal* aPrincipal) {
   if (!gReporting) {
@@ -807,8 +797,21 @@ void ReportingHeader::RemoveOriginsFromHost(const nsAString& aHost) {
   NS_ConvertUTF16toUTF8 host(aHost);
 
   for (auto iter = mOrigins.Iter(); !iter.Done(); iter.Next()) {
+    // The key is an origin, but HasRootDomain() expects a host.
+    RefPtr<BasePrincipal> principal =
+        BasePrincipal::CreateContentPrincipal(iter.Key());
+    if (NS_WARN_IF(!principal)) {
+      continue;
+    }
+
+    nsAutoCString originHost;
+    nsresult rv = principal->GetHost(originHost);
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      continue;
+    }
+
     bool hasRootDomain = false;
-    nsresult rv = tldService->HasRootDomain(iter.Key(), host, &hasRootDomain);
+    rv = tldService->HasRootDomain(originHost, host, &hasRootDomain);
     if (NS_WARN_IF(NS_FAILED(rv)) || !hasRootDomain) {
       continue;
     }
@@ -867,7 +870,7 @@ void ReportingHeader::RemoveOriginsForTTL() {
 }
 
 ReportingHeader::Endpoint* EndpointsList::GetEndpointWithName(
-    const nsAString& aEndpointName) {
+    const nsACString& aEndpointName) {
   for (auto& endpoint : mData) {
     if (endpoint.mEndpointName == aEndpointName) {
       return &endpoint;
@@ -876,7 +879,7 @@ ReportingHeader::Endpoint* EndpointsList::GetEndpointWithName(
   return nullptr;
 }
 
-void EndpointsList::RemoveEndpoint(const nsAString& aEndpointName) {
+void EndpointsList::RemoveEndpoint(const nsACString& aEndpointName) {
   const auto it = std::ranges::find_if(
       mData, [&aEndpointName](const ReportingHeader::Endpoint& aEndpoint) {
         return aEndpoint.mEndpointName == aEndpointName;

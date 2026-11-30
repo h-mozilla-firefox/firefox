@@ -4,8 +4,8 @@
 
 #include "CheckerboardReportService.h"
 
-#include "jsapi.h"                    // for JS_Now
 #include "MainThreadUtils.h"          // for NS_IsMainThread
+#include "jsapi.h"                    // for JS_Now
 #include "mozilla/Assertions.h"       // for MOZ_ASSERT
 #include "mozilla/ClearOnShutdown.h"  // for ClearOnShutdown
 #include "mozilla/Preferences.h"
@@ -29,9 +29,9 @@ already_AddRefed<CheckerboardEventStorage>
 CheckerboardEventStorage::GetInstance() {
   // The instance in the parent process does all the work, so if this is getting
   // called in the child process something is likely wrong.
-  MOZ_ASSERT(XRE_IsParentProcess());
+  MOZ_RELEASE_ASSERT(XRE_IsParentProcess());
 
-  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_RELEASE_ASSERT(NS_IsMainThread());
   if (!sInstance) {
     sInstance = new CheckerboardEventStorage();
     ClearOnShutdown(&sInstance);
@@ -66,7 +66,7 @@ void CheckerboardEventStorage::Report(uint32_t aSeverity,
 
 void CheckerboardEventStorage::ReportCheckerboard(uint32_t aSeverity,
                                                   const std::string& aLog) {
-  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_RELEASE_ASSERT(NS_IsMainThread());
 
   if (aSeverity == 0) {
     // This code assumes all checkerboard reports have a nonzero severity.
@@ -101,7 +101,7 @@ void CheckerboardEventStorage::ReportCheckerboard(uint32_t aSeverity,
   // list.
   if (severe.mSeverity) {
     MOZ_ASSERT(recent.mSeverity == 0, "recent should be empty here");
-    recent = severe;
+    recent = std::move(severe);
   }  // else |recent| may hold a report that got knocked out of the severe list.
 
   if (recent.mSeverity == 0) {
@@ -119,14 +119,14 @@ void CheckerboardEventStorage::ReportCheckerboard(uint32_t aSeverity,
     for (int j = RECENT_MAX_INDEX - 1; j > i; j--) {
       mCheckerboardReports[j] = mCheckerboardReports[j - 1];
     }
-    mCheckerboardReports[i] = recent;
+    mCheckerboardReports[i] = std::move(recent);
     break;
   }
 }
 
 void CheckerboardEventStorage::GetReports(
     nsTArray<dom::CheckerboardReport>& aOutReports) {
-  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_RELEASE_ASSERT(NS_IsMainThread());
 
   for (int i = 0; i < RECENT_MAX_INDEX; i++) {
     CheckerboardReport& r = mCheckerboardReports[i];
@@ -165,8 +165,7 @@ bool CheckerboardReportService::IsEnabled(JSContext* aCtx, JSObject* aGlobal) {
 /*static*/
 already_AddRefed<CheckerboardReportService>
 CheckerboardReportService::Constructor(const dom::GlobalObject& aGlobal) {
-  RefPtr<CheckerboardReportService> ces =
-      new CheckerboardReportService(aGlobal.GetAsSupports());
+  RefPtr ces = MakeRefPtr<CheckerboardReportService>(aGlobal.GetAsSupports());
   return ces.forget();
 }
 
@@ -197,7 +196,7 @@ void CheckerboardReportService::SetRecordingEnabled(bool aEnabled) {
 }
 
 void CheckerboardReportService::FlushActiveReports() {
-  MOZ_ASSERT(XRE_IsParentProcess());
+  MOZ_RELEASE_ASSERT(XRE_IsParentProcess());
   gfx::GPUProcessManager* gpm = gfx::GPUProcessManager::Get();
   if (gpm && gpm->FlushActiveCheckerboardReports()) {
     return;

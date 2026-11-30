@@ -121,7 +121,7 @@ impl ChildMetricMeta {
         }
     }
 
-    pub fn get_identifiers<'a>(&'a self) -> (&'a str, &'a str, Option<&'a str>) {
+    pub fn get_identifiers<'a>(&'a self) -> (&'a str, &'a str, Option<String>) {
         (&self.category, &self.name, None)
     }
 }
@@ -237,6 +237,18 @@ pub(crate) mod profiler_utils {
                         }
                     },
                 }
+            }
+            // A contended map lock is expected and routine (a concurrent writer
+            // registering a submetric), not a lookup failure, so emit a neutral
+            // id rather than a diagnostic "Error looking up ..." string.
+            Err(
+                crate::private::LookupError::FOGSubmetricMapLockWouldBlock
+                | crate::private::LookupError::JOGMetricMapLockWouldBlock,
+            ) => {
+                json_writer.unique_string_property(
+                    "id",
+                    &format!("metric {} (metadata unavailable)", **id),
+                );
             }
             Err(e) => {
                 let error_string = format!("Error looking up {:?}: {:?}", id, e);

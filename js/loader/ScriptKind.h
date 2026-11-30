@@ -5,6 +5,8 @@
 #ifndef js_loader_ScriptKind_h
 #define js_loader_ScriptKind_h
 
+#include <cstdint>
+
 namespace JS::loader {
 
 // A kind of script, used by LoadedScript and its subclasses, and
@@ -30,6 +32,10 @@ enum class ScriptKind : uint8_t {
 
   // This is a import map JSON loaded by <script type="importmap">.
   eImportMap,
+
+  // This is a speculation rules JSON loaded by
+  // <script type="speculationrules">.
+  eSpeculationRules,
 };
 
 }  // namespace JS::loader

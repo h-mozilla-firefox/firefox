@@ -5,24 +5,25 @@
 #include "nsMenuUtilsX.h"
 #include <unordered_set>
 
+#include "NativeMenuMac.h"
+#include "gfxPlatform.h"
 #include "mozilla/EventForwards.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/DocumentInlines.h"
 #include "mozilla/dom/Event.h"
 #include "mozilla/dom/XULCommandEvent.h"
-#include "nsMenuBarX.h"
-#include "nsMenuX.h"
-#include "nsMenuItemX.h"
-#include "NativeMenuMac.h"
-#include "nsObjCExceptions.h"
 #include "nsCocoaUtils.h"
 #include "nsCocoaWindow.h"
 #include "nsComputedDOMStyle.h"
 #include "nsGkAtoms.h"
 #include "nsGlobalWindowInner.h"
+#include "nsMenuBarX.h"
+#include "nsMenuItemX.h"
+#include "nsMenuX.h"
+#include "nsObjCExceptions.h"
 #include "nsPIDOMWindow.h"
+#include "nsPresContext.h"
 #include "nsQueryObject.h"
-#include "gfxPlatform.h"
 
 using namespace mozilla;
 
@@ -34,8 +35,8 @@ void nsMenuUtilsX::DispatchCommandTo(nsIContent* aTargetContent,
   MOZ_ASSERT(aTargetContent, "null ptr");
 
   dom::Document* doc = aTargetContent->OwnerDoc();
-  RefPtr<dom::XULCommandEvent> event =
-      new dom::XULCommandEvent(doc, doc->GetPresContext(), nullptr);
+  auto event =
+      MakeRefPtr<dom::XULCommandEvent>(doc, doc->GetPresContext(), nullptr);
 
   bool ctrlKey = aModifierFlags & NSEventModifierFlagControl;
   bool altKey = aModifierFlags & NSEventModifierFlagOption;
@@ -53,16 +54,64 @@ void nsMenuUtilsX::DispatchCommandTo(nsIContent* aTargetContent,
   }
 }
 
-NSString* nsMenuUtilsX::GetTruncatedCocoaLabel(const nsString& itemLabel) {
+NSString* nsMenuUtilsX::TruncateLabelToWidth(NSString* aLabel, NSFont* aFont,
+                                             CGFloat aMaxWidth) {
   NS_OBJC_BEGIN_TRY_ABORT_BLOCK;
 
-  // We want to truncate long strings to some reasonable pixel length but there
-  // is no good API for doing that which works for all OS versions and
-  // architectures. For now we'll do nothing for consistency and depend on good
-  // user interface design to limit string lengths.
-  return [NSString
-      stringWithCharacters:reinterpret_cast<const unichar*>(itemLabel.get())
-                    length:itemLabel.Length()];
+  NSDictionary* attrs = @{NSFontAttributeName : aFont};
+  if ([aLabel sizeWithAttributes:attrs].width <= aMaxWidth) {
+    return aLabel;
+  }
+
+  NSString* ellipsis = @"…";
+  NSUInteger low = 0;
+  NSUInteger high = aLabel.length;
+  while (low < high) {
+    NSUInteger mid = (low + high + 1) / 2;
+    NSString* candidate =
+        [[aLabel substringToIndex:mid] stringByAppendingString:ellipsis];
+    if ([candidate sizeWithAttributes:attrs].width <= aMaxWidth) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (low < aLabel.length) {
+    low = [aLabel rangeOfComposedCharacterSequenceAtIndex:low].location;
+  }
+  return [[aLabel substringToIndex:low] stringByAppendingString:ellipsis];
+
+  NS_OBJC_END_TRY_ABORT_BLOCK;
+}
+
+NSString* nsMenuUtilsX::GetTruncatedCocoaLabel(const nsString& aLabel,
+                                               nsIContent* aContent) {
+  NS_OBJC_BEGIN_TRY_ABORT_BLOCK;
+
+  NSString* label = nsCocoaUtils::ToNSString(aLabel);
+  if (!aContent || !aContent->IsElement()) {
+    return label;
+  }
+
+  RefPtr<const ComputedStyle> style =
+      nsComputedDOMStyle::GetComputedStyleNoFlush(aContent->AsElement());
+  if (!style) {
+    return label;
+  }
+
+  // Native menu items usually have no frame and never use anchor positioning.
+  const AnchorPosResolutionParams params{
+      nullptr, style->StyleDisplay()->mPosition, nullptr, {}};
+  const auto maxWidth = style->StylePosition()->GetMaxWidth(params);
+  if (!maxWidth->ConvertsToLength()) {
+    return label;
+  }
+  const CGFloat maxWidthPx =
+      nsPresContext::AppUnitsToFloatCSSPixels(maxWidth->ToLength());
+
+  return TruncateLabelToWidth(
+      label, [NSFont menuFontOfSize:style->StyleFont()->mSize.ToCSSPixels()],
+      maxWidthPx);
 
   NS_OBJC_END_TRY_ABORT_BLOCK;
 }
@@ -110,14 +159,14 @@ unsigned int nsMenuUtilsX::MacModifiersForGeckoModifiers(
   return macModifiers;
 }
 
-nsMenuBarX* nsMenuUtilsX::GetHiddenWindowMenuBar() {
+already_AddRefed<nsMenuBarX> nsMenuUtilsX::GetHiddenWindowMenuBar() {
   if (gfxPlatform::IsHeadless()) {
     return nullptr;
   }
-  nsIWidget* hiddenWindowWidgetNoCOMPtr = nsCocoaUtils::GetHiddenWindowWidget();
-  if (hiddenWindowWidgetNoCOMPtr) {
-    return static_cast<nsCocoaWindow*>(hiddenWindowWidgetNoCOMPtr)
-        ->GetMenuBar();
+  nsCOMPtr<nsIWidget> hiddenWindowWidget =
+      nsCocoaUtils::GetHiddenWindowWidget();
+  if (hiddenWindowWidget) {
+    return static_cast<nsCocoaWindow*>(hiddenWindowWidget.get())->GetMenuBar();
   }
   return nullptr;
 }
@@ -196,7 +245,19 @@ NSAttributedString* nsMenuUtilsX::AttributedStringForContent(
   }
 
   NSFont* font = [NSFont menuFontOfSize:zoom * fontSize];
-  NSDictionary* attrs = @{NSFontAttributeName : font};
+  NSMutableParagraphStyle* paragraphStyle =
+      [[[NSMutableParagraphStyle alloc] init] autorelease];
+  if (style->StyleVisibility()->mDirection == StyleDirection::Rtl) {
+    paragraphStyle.alignment = NSTextAlignmentRight;
+  } else {
+    paragraphStyle.alignment = NSTextAlignmentLeft;
+  }
+  paragraphStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+
+  NSDictionary* attrs = @{
+    NSFontAttributeName : font,
+    NSParagraphStyleAttributeName : paragraphStyle
+  };
 
   return [[[NSAttributedString alloc] initWithString:aLabel
                                           attributes:attrs] autorelease];

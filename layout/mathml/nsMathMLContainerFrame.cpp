@@ -656,7 +656,7 @@ nsresult nsMathMLContainerFrame::ReLayoutChildren(nsIFrame* aParentFrame) {
 
   // walk-up to the first frame that is a MathML frame, stop if we reach <math>
   nsIFrame* frame = aParentFrame;
-  while (1) {
+  while (true) {
     nsIFrame* parent = frame->GetParent();
     if (!parent || !parent->GetContent()) {
       break;
@@ -791,10 +791,8 @@ void nsMathMLContainerFrame::ReflowChild(nsIFrame* aChildFrame,
   // most frames may be reflowed generically, but nsInlineFrames need extra
   // care.
 
-#ifdef DEBUG
-  nsInlineFrame* inlineFrame = do_QueryFrame(aChildFrame);
-  NS_ASSERTION(!inlineFrame, "Inline frames should be wrapped in blocks");
-#endif
+  NS_ASSERTION(!aChildFrame->IsInlineFrameOrSubclass(),
+               "Inline frames should be wrapped in blocks");
 
   nsContainerFrame::ReflowChild(aChildFrame, aPresContext, aDesiredSize,
                                 aReflowInput, 0, 0,
@@ -1197,7 +1195,7 @@ class nsMathMLContainerFrame::RowChildFrameIterator {
   bool mAddOperatorSpacing;
   nsMargin mMargin;
 
-  nscoord mItalicCorrection;
+  nscoord mItalicCorrection = 0;
   MathMLFrameType mChildFrameType;
   int32_t mCarrySpace;
   MathMLFrameType mFromFrameType;
@@ -1528,8 +1526,8 @@ nsresult nsMathMLContainerFrame::ReportInvalidChildError(nsAtom* aChildTag) {
 
 nsContainerFrame* NS_NewMathMLmathBlockFrame(PresShell* aPresShell,
                                              ComputedStyle* aStyle) {
-  auto newFrame = new (aPresShell)
-      nsMathMLmathBlockFrame(aStyle, aPresShell->GetPresContext());
+  auto newFrame =
+      new nsMathMLmathBlockFrame(aStyle, aPresShell->GetPresContext());
   return newFrame;
 }
 
@@ -1541,8 +1539,7 @@ NS_QUERYFRAME_TAIL_INHERITING(nsBlockFrame)
 
 nsContainerFrame* NS_NewMathMLmathInlineFrame(PresShell* aPresShell,
                                               ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsMathMLmathInlineFrame(aStyle, aPresShell->GetPresContext());
+  return new nsMathMLmathInlineFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsMathMLmathInlineFrame)

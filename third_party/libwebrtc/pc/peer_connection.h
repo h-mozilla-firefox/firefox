@@ -67,6 +67,7 @@
 #include "p2p/base/ice_transport_internal.h"
 #include "p2p/base/port.h"
 #include "p2p/base/port_allocator.h"
+#include "p2p/base/transport_description.h"
 #include "p2p/dtls/dtls_transport_factory.h"
 #include "pc/channel_interface.h"
 #include "pc/codec_vendor.h"
@@ -82,6 +83,7 @@
 #include "pc/rtp_transceiver.h"
 #include "pc/rtp_transmission_manager.h"
 #include "pc/rtp_transport_internal.h"
+#include "pc/scoped_operations_batcher.h"
 #include "pc/sdp_offer_answer.h"
 #include "pc/sdp_state_provider.h"
 #include "pc/session_description.h"
@@ -96,9 +98,10 @@
 #include "rtc_base/system/plan_b_only.h"
 #include "rtc_base/thread.h"
 #include "rtc_base/thread_annotations.h"
-#include "rtc_base/weak_ptr.h"
 
 namespace webrtc {
+
+class ScopedOperationsBatcher;
 
 // PeerConnection is the implementation of the PeerConnection object as defined
 // by the PeerConnectionInterface API surface.
@@ -242,6 +245,10 @@ class PeerConnection : public PeerConnectionInternal,
   bool AddIceCandidate(const IceCandidate* candidate) override;
   void AddIceCandidate(std::unique_ptr<IceCandidate> candidate,
                        std::function<void(RTCError)> callback) override;
+  void AddIceCandidate(
+      std::unique_ptr<IceCandidate> candidate,
+      absl::AnyInvocable<void(RTCError, absl::AnyInvocable<void() &&>) &&>
+          callback) override;
   bool RemoveIceCandidate(const IceCandidate* candidate) override;
 
   RTCError SetBitrate(const BitrateSettings& bitrate) override;
@@ -332,8 +339,6 @@ class PeerConnection : public PeerConnectionInternal,
     return !sdp_handler_ ||
            sdp_handler_->signaling_state() == PeerConnectionInterface::kClosed;
   }
-  // Get current SSL role used by SCTP's underlying transport.
-  std::optional<SSLRole> GetSctpSslRole_n() override;
 
   void OnSctpDataChannelStateChanged(
       int channel_id,
@@ -381,6 +386,16 @@ class PeerConnection : public PeerConnectionInternal,
   Call* call_ptr() override { return call_ptr_; }
 
   ConnectionContext* context() { return context_.get(); }
+
+  PeerConnectionTracerInterface* tracer() override {
+    RTC_DCHECK_RUN_ON(signaling_thread());
+    return tracer_.get();
+  }
+  const PeerConnectionTracerInterface* tracer() const override {
+    RTC_DCHECK_RUN_ON(signaling_thread());
+    return tracer_.get();
+  }
+
   const PeerConnectionFactoryInterface::Options* options() const override {
     return &options_;
   }
@@ -466,6 +481,7 @@ class PeerConnection : public PeerConnectionInternal,
     RTC_DCHECK_RUN_ON(signaling_thread());
     sdp_handler_->DisableSdpMungingChecksForTesting();
   }
+  bool CanAttemptDtlsStunPiggybacking() const override;
 
  protected:
   // Available for webrtc::scoped_refptr creation
@@ -487,11 +503,11 @@ class PeerConnection : public PeerConnectionInternal,
   // network thread and initialize network thread related state (see
   // InitializeTransportController_n). The return value of this function is used
   // to set the initial value of `transport_controller_copy_`.
-  JsepTransportController* InitializeNetworkThread(
-      const ServerAddresses& stun_servers,
-      const std::vector<RelayServerConfig>& turn_servers);
-  void CloseOnNetworkThread(
-      std::vector<absl::AnyInvocable<void() &&>>& network_tasks);
+  std::pair<JsepTransportController*, std::vector<IceParameters>>
+  InitializeNetworkThread(const ServerAddresses& stun_servers,
+                          const std::vector<RelayServerConfig>& turn_servers);
+  ScopedOperationsBatcher::BatchTaskWithFinalizer
+  MakeCloseOnNetworkThreadTask();
   JsepTransportController* InitializeTransportController_n(
       std::unique_ptr<JsepTransportController> controller,
       const RTCConfiguration& configuration) RTC_RUN_ON(network_thread());
@@ -584,7 +600,6 @@ class PeerConnection : public PeerConnectionInternal,
       const std::vector<Candidate>& candidates) RTC_RUN_ON(signaling_thread());
   void OnTransportControllerCandidateChanged(
       const CandidatePairChangeEvent& event) RTC_RUN_ON(signaling_thread());
-  void OnTransportControllerDtlsHandshakeError(SSLHandshakeError error);
 
   // Invoked when TransportController connection completion is signaled.
   // Reports stats for all transports in use.
@@ -628,8 +643,6 @@ class PeerConnection : public PeerConnectionInternal,
 
   absl::AnyInvocable<void(const RtpPacketReceived& parsed_packet) const>
   InitializeUnDemuxablePacketHandler();
-
-  bool CanAttemptDtlsStunPiggybacking();
 
   // Runs a task on the signaling thread. If the current thread is the signaling
   // thread, the task will run immediately. Otherwise it will be posted to the
@@ -734,6 +747,11 @@ class PeerConnection : public PeerConnectionInternal,
   JsepTransportController* transport_controller_copy_
       RTC_GUARDED_BY(signaling_thread()) = nullptr;
 
+  // Embedder-supplied tracer; null if none was attached. Declared before
+  // `sdp_handler_` so that it outlives its users.
+  const std::unique_ptr<PeerConnectionTracerInterface> tracer_
+      RTC_GUARDED_BY(signaling_thread()) RTC_PT_GUARDED_BY(signaling_thread());
+
   // The machinery for handling offers and answers. Const after initialization.
   std::unique_ptr<SdpOfferAnswerHandler> sdp_handler_
       RTC_GUARDED_BY(signaling_thread()) RTC_PT_GUARDED_BY(signaling_thread());
@@ -776,9 +794,6 @@ class PeerConnection : public PeerConnectionInternal,
       pending_local_description_clone_;
   mutable std::unique_ptr<SessionDescriptionInterface>
       pending_remote_description_clone_;
-
-  // This variable needs to be the last one in the class.
-  WeakPtrFactory<PeerConnection> weak_factory_;
 };
 
 }  // namespace webrtc

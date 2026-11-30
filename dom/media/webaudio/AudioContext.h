@@ -146,8 +146,6 @@ class AudioContext final : public DOMEventTargetHelper,
 
   nsIGlobalObject* GetParentObject() const { return GetRelevantGlobal(); }
 
-  nsISerialEventTarget* GetMainThread() const;
-
   void DisconnectFromOwner() override;
 
   void OnWindowDestroy();  // idempotent
@@ -182,6 +180,13 @@ class AudioContext final : public DOMEventTargetHelper,
 
   bool ShouldSuspendNewTrack() const {
     return mTracksAreSuspended || mCloseCalled;
+  }
+  // Whether the page and media control want the context to run, even while its
+  // window is suspended. Unlike State(), this changes as soon as a suspend or
+  // resume is requested.
+  bool IsRunningOrResuming() const {
+    return mWasAllowedToStart && !mSuspendedByContent &&
+           !mSuspendedByMediaControl && !mCloseCalled && !mIsShutDown;
   }
   double CurrentTime();
 
@@ -229,7 +234,15 @@ class AudioContext final : public DOMEventTargetHelper,
 
   // Suspend from media-control infrastructure (e.g. audio focus loss). Fires
   // a statechange event so the page can observe and call resume().
-  void SuspendByMediaControl();
+  void SuspendFromMediaControl();
+  // Resume a media-control suspend (e.g. audio focus restored). Mirrors
+  // SuspendFromMediaControl by clearing the same suspended-by-content
+  // bookkeeping and firing a statechange event. Returns whether it released the
+  // media-control suspend.
+  bool ResumeFromMediaControl();
+  // Make a suspend media control caused count as one the page asked for,
+  // without resuming, so a page resume() can restart the context.
+  void TransferSuspendToContent();
   // Called on completion of offline rendering:
   void OfflineClose();
 
@@ -336,6 +349,7 @@ class AudioContext final : public DOMEventTargetHelper,
   void RegisterNode(AudioNode* aNode);
   void UnregisterNode(AudioNode* aNode);
 
+  void QueueOnStateChanged(void* aPromise, AudioContextState aNewState);
   void OnStateChanged(void* aPromise, AudioContextState aNewState);
 
   BasicWaveFormCache* GetBasicWaveFormCache();
@@ -349,7 +363,7 @@ class AudioContext final : public DOMEventTargetHelper,
     return mWorkletParamDescriptors.Lookup(aName).DataPtrOrNull();
   }
 
-  void Dispatch(already_AddRefed<nsIRunnable>&& aRunnable);
+  void Dispatch(already_AddRefed<nsIRunnable> aRunnable);
 
  private:
   void DisconnectFromWindow();
@@ -430,12 +444,18 @@ class AudioContext final : public DOMEventTargetHelper,
   // This flag stores the value of previous status of `allowed-to-start`.
   // true if offline.
   bool mWasAllowedToStart;
-  // Whether this AudioContext is suspended because the page called suspend().
+  // Whether this AudioContext is in a suspend the page owns: one it asked for
+  // with suspend(), or one handed to it after a permanent audio-focus loss.
   // Unused if offline.
   bool mSuspendedByContent;
   // Whether this AudioContext is suspended because the Window is suspended.
   // Unused if offline.
   bool mSuspendedByChrome;
+  // Whether the current suspend was started by an audio-focus interruption and
+  // the page has not since taken over with its own suspend()/resume(). Only
+  // such a suspend is auto-resumed when the interruption ends. Unused if
+  // offline.
+  bool mSuspendedByMediaControl;
 
   // Whether we have set the page awake reqeust when non-offline audio context
   // is running. That will keep the audio context being able to continue running

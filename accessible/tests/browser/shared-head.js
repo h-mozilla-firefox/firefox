@@ -6,14 +6,16 @@
 
 /* import-globals-from ../mochitest/common.js */
 /* import-globals-from ../mochitest/layout.js */
-/* import-globals-from ../mochitest/promisified-events.js */
+/* import-globals-from ../mochitest/events.js */
 
 /* exported Logger, MOCHITESTS_DIR, invokeSetAttribute, invokeFocus,
             invokeSetStyle, getAccessibleDOMNodeID, getAccessibleTagName,
             addAccessibleTask, findAccessibleChildByID, isDefunct,
             CURRENT_CONTENT_DIR, loadScripts, loadContentScripts, snippetToURL,
             Cc, Cu, arrayFromChildren, forceGC, contentSpawnMutation,
-            DEFAULT_IFRAME_ID, DEFAULT_IFRAME_DOC_BODY_ID, invokeContentTask,
+            DEFAULT_CONTENT_DOC_ID, DEFAULT_CONTENT_DOC_BODY_ID,
+            DEFAULT_IFRAME_ID, DEFAULT_IFRAME_DOC_ID,
+            DEFAULT_IFRAME_DOC_BODY_ID, invokeContentTask,
             matchContentDoc, currentContentDoc, getContentDPR,
             waitForImageMap, getContentBoundsForDOMElm, untilCacheIs,
             untilCacheOk, testBoundsWithContent, waitForContentPaint,
@@ -34,13 +36,15 @@ const MOCHITESTS_DIR =
 /**
  * A base URL for test files used in content.
  */
-// eslint-disable-next-line @microsoft/sdl/no-insecure-url
+// eslint-disable-next-line sdl/no-insecure-url
 const CURRENT_CONTENT_DIR = `https://example.com${CURRENT_FILE_DIR}`;
 
 const LOADED_CONTENT_SCRIPTS = new Map();
 
+const DEFAULT_CONTENT_DOC_ID = "default-content-doc-id";
 const DEFAULT_CONTENT_DOC_BODY_ID = "body";
 const DEFAULT_IFRAME_ID = "default-iframe-id";
+const DEFAULT_IFRAME_DOC_ID = "default-iframe-doc-id";
 const DEFAULT_IFRAME_DOC_BODY_ID = "default-iframe-body-id";
 
 const HTML_MIME_TYPE = "text/html";
@@ -72,7 +76,7 @@ let gIsIframe = false;
 let gIsRemoteIframe = false;
 
 function currentContentDoc() {
-  return gIsIframe ? DEFAULT_IFRAME_DOC_BODY_ID : DEFAULT_CONTENT_DOC_BODY_ID;
+  return gIsIframe ? DEFAULT_IFRAME_DOC_ID : DEFAULT_CONTENT_DOC_ID;
 }
 
 /**
@@ -364,7 +368,7 @@ function wrapWithIFrame(doc, options = {}) {
     iframeDocBodyAttrs.hidden = true;
   }
   if (options.remoteIframe) {
-    // eslint-disable-next-line @microsoft/sdl/no-insecure-url
+    // eslint-disable-next-line sdl/no-insecure-url
     const srcURL = new URL(`http://example.net/document-builder.sjs`);
     if (doc.endsWith("html")) {
       srcURL.searchParams.append("file", `${CURRENT_FILE_DIR}${doc}`);
@@ -375,7 +379,7 @@ function wrapWithIFrame(doc, options = {}) {
       srcURL.searchParams.append(
         "html",
         `<!doctype html>
-        <html>
+        <html id="${DEFAULT_IFRAME_DOC_ID}">
           <head>
             <meta charset="utf-8"/>
             <title>Accessibility Fission Test</title>
@@ -390,12 +394,18 @@ function wrapWithIFrame(doc, options = {}) {
     if (doc.endsWith("html")) {
       doc = loadHTMLFromFile(`${CURRENT_FILE_DIR}${doc}`);
       doc = doc.replace(
+        `id="${DEFAULT_CONTENT_DOC_ID}"`,
+        `id="${DEFAULT_IFRAME_DOC_ID}"`
+      );
+      doc = doc.replace(
         /<body[.\s\S]*?>/,
         `<body ${attrsToString(iframeDocBodyAttrs)}>`
       );
     } else {
       doc = `<!doctype html>
-      <body ${attrsToString(iframeDocBodyAttrs)}>${doc}</body>`;
+      <html id="${DEFAULT_IFRAME_DOC_ID}">
+        <body ${attrsToString(iframeDocBodyAttrs)}>${doc}</body>
+      </html>`;
     }
 
     src = `data:${mimeType};charset=utf-8,${encodeURIComponent(doc)}`;
@@ -426,13 +436,18 @@ function wrapWithIFrame(doc, options = {}) {
  *        a base64 encoded data url of the document container the snippet.
  */
 function snippetToURL(doc, options = {}) {
-  const { contentDocBodyAttrs = {} } = options;
+  const { contentDocAttrs = {}, contentDocBodyAttrs = {} } = options;
+  const isIframe = options.iframe || options.remoteIframe;
+  const docAttrs = {
+    id: DEFAULT_CONTENT_DOC_ID,
+    ...contentDocAttrs,
+  };
   const attrs = {
     id: DEFAULT_CONTENT_DOC_BODY_ID,
     ...contentDocBodyAttrs,
   };
 
-  if (gIsIframe) {
+  if (isIframe) {
     doc = wrapWithIFrame(doc, options);
   } else if (options.contentSetup) {
     // Hide the body initially so we can ensure that any changes made by
@@ -444,7 +459,7 @@ function snippetToURL(doc, options = {}) {
 
   const encodedDoc = encodeURIComponent(
     `<!doctype html>
-    <html>
+    <html ${attrsToString(docAttrs)}>
       <head>
         <meta charset="utf-8"/>
         <title>Accessibility Test</title>
@@ -454,7 +469,7 @@ function snippetToURL(doc, options = {}) {
   );
 
   let url = `data:text/html;charset=utf-8,${encodedDoc}`;
-  if (!gIsIframe && options.urlSuffix) {
+  if (!isIframe && options.urlSuffix) {
     url += options.urlSuffix;
   }
   return url;
@@ -538,7 +553,7 @@ function accessibleTask(doc, task, options = {}) {
     if (!options.chrome) {
       onContentDocLoad = waitForEvent(
         EVENT_DOCUMENT_LOAD_COMPLETE,
-        DEFAULT_CONTENT_DOC_BODY_ID
+        DEFAULT_CONTENT_DOC_ID
       );
     }
 
@@ -546,7 +561,7 @@ function accessibleTask(doc, task, options = {}) {
     if (options.remoteIframe && !options.skipFissionDocLoad) {
       onIframeDocLoad = waitForEvent(
         EVENT_DOCUMENT_LOAD_COMPLETE,
-        DEFAULT_IFRAME_DOC_BODY_ID
+        DEFAULT_IFRAME_DOC_ID
       );
     }
 
@@ -604,7 +619,7 @@ function accessibleTask(doc, task, options = {}) {
           // Chrome documents don't fire DOCUMENT_LOAD_COMPLETE. Instead, wait
           // until we can get the DocAccessible and it doesn't have the busy
           // state.
-          await BrowserTestUtils.waitForCondition(() => {
+          await TestUtils.waitForCondition(() => {
             docAccessible = getAccessible(browser.contentWindow.document);
             if (!docAccessible) {
               return false;
@@ -619,6 +634,9 @@ function accessibleTask(doc, task, options = {}) {
         // The test may want to access document methods/attributes such as URL
         // and browsingContext.
         docAccessible.QueryInterface(nsIAccessibleDocument);
+        if (browser.isRemoteBrowser && cacheDomains & CacheDomain.Bounds) {
+          await untilDocumentHasBrowserSize(browser, docAccessible);
+        }
         let iframeDocAccessible;
         if (gIsIframe) {
           if (!options.skipFissionDocLoad) {
@@ -723,6 +741,11 @@ function accessibleTask(doc, task, options = {}) {
  *         - {Boolean} skipFissionDocLoad
  *           If true, the test will not wait for iframe document document
  *           loaded event (useful for when IFRAME is initially hidden).
+ *         - {Object} contentDocAttrs
+ *           a set of attributes to be applied to the root element (<html>) of
+ *           a top level content document.
+ *           The id defaults to DEFAULT_CONTENT_DOC_ID, the ID used by the
+ *           content document's DocAccessible.
  *         - {Object} contentDocBodyAttrs
  *           a set of attributes to be applied to a top level content document
  *           body
@@ -1024,6 +1047,27 @@ function untilCacheOk(conditionFunc, message) {
     (v, _unusedMessage) => v,
     () => [conditionFunc(), message]
   ).then(([v, msg]) => ok(v, msg));
+}
+
+/**
+ * Wait until the cached bounds of a remote top level document match the size
+ * of its browser. The document can load, and be cached, before the browser
+ * sends it its size.
+ */
+async function untilDocumentHasBrowserSize(browser, docAcc) {
+  // openNewForegroundTab waited until the browser was laid out and its size
+  // sent to the content process.
+  const rect = browser.getBoundingClientRect();
+  const dpr = window.devicePixelRatio;
+  const width = rect.width * dpr;
+  const height = rect.height * dpr;
+  const w = {};
+  const h = {};
+  await untilCacheOk(() => {
+    docAcc.getBounds({}, {}, w, h);
+    return Math.abs(w.value - width) <= 1 && Math.abs(h.value - height) <= 1;
+  }, `Document bounds match the ${width}x${height} browser`);
+  info(`Document bounds: ${w.value}x${h.value}`);
 }
 
 function untilCacheIs(retrievalFunc, expected, message) {

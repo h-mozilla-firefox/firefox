@@ -22,9 +22,6 @@ def with_gradle(value):
             "see https://bugzilla.mozilla.org/show_bug.cgi?id=1414415."
         )
 
-    if value:
-        return True
-
 
 @depends(host, "--with-gradle", build_environment)
 @imports(_from="os.path", _import="isfile")
@@ -80,8 +77,8 @@ def gradle_android_build_config():
 
 
 @depends(gradle_android_build_config)
-def gradle_android_intermediates_folder(build_config):
-    """Path to intermediates classes folder."""
+def gradle_android_apilint_folder(build_config):
+    """Path to the apilint plugin's output folder."""
 
     def uncapitalize(s):
         if s:
@@ -89,23 +86,14 @@ def gradle_android_intermediates_folder(build_config):
         else:
             return s
 
-    def capitalize(s):
-        # str.capitalize lower cases trailing letters.
-        if s:
-            return s[0].upper() + s[1:]
-        else:
-            return s
-
     buildType = uncapitalize(build_config.geckoview.variant.buildType)
 
-    return "gradle/build/mobile/android/geckoview/intermediates/javac/{}".format(
+    return "gradle/build/mobile/android/geckoview/apilint/{}".format(
         buildType,
     )
 
 
-set_config(
-    "GRADLE_ANDROID_GECKOVIEW_APILINT_FOLDER", gradle_android_intermediates_folder
-)
+set_config("GRADLE_ANDROID_GECKOVIEW_APILINT_FOLDER", gradle_android_apilint_folder)
 
 
 @depends(gradle_android_build_config)
@@ -241,6 +229,12 @@ def gradle_android_lint_tasks(build_config):
         "geckoview:lint{geckoview.variant.name}".format(
             geckoview=build_config.geckoview
         ),
+        # Lint the included Gradle plugin builds, which carry the AndroidX
+        # lint-gradle checks for our build logic.
+        ":conventions:lint",
+        ":dependencies:lint",
+        ":publicsuffixlist:lint",
+        ":apksize:lint",
     ]
 
 
@@ -365,8 +359,8 @@ option(
 imply_option("--disable-android-bundle", False, when="--enable-address-sanitizer")
 
 
-@depends(gradle_android_build_config)
-def gradle_android_archive_geckoview_tasks(build_config):
+@depends(gradle_android_build_config, enable_appservices_in_tree)
+def gradle_android_archive_geckoview_tasks(build_config, appservices_in_tree):
     """Gradle tasks run by |mach android archive-geckoview|."""
     tasks = [
         "geckoview:assemble{geckoview.variant.name}".format(
@@ -385,6 +379,11 @@ def gradle_android_archive_geckoview_tasks(build_config):
             geckoview=build_config.geckoview
         ),
     ]
+
+    if appservices_in_tree:
+        tasks.extend([
+            ":publishAppServicesAndroid",
+        ])
     return tasks
 
 
@@ -420,45 +419,6 @@ def gradle_android_archive_geckoview_subproject_tasks(build_config, aab_enabled)
 set_config(
     "GRADLE_ANDROID_ARCHIVE_GECKOVIEW_SUBPROJECT_TASKS",
     gradle_android_archive_geckoview_subproject_tasks,
-)
-
-
-@depends(gradle_android_build_config, "--disable-android-bundle")
-def gradle_android_archive_fenix_subproject_tasks(build_config, aab_enabled):
-    """Gradle tasks run by |mach android archive-geckoview| if just building fenix."""
-    tasks = [
-        "fenix:assemble{fenix.variant.name}".format(fenix=build_config.fenix),
-    ]
-
-    if aab_enabled:
-        tasks += [
-            "fenix:bundle{fenix.variant.name}".format(fenix=build_config.fenix),
-        ]
-    return tasks
-
-
-set_config(
-    "GRADLE_ANDROID_ARCHIVE_FENIX_SUBPROJECT_TASKS",
-    gradle_android_archive_fenix_subproject_tasks,
-)
-
-
-@depends(gradle_android_build_config, "--disable-android-bundle")
-def gradle_android_archive_focus_subproject_tasks(build_config, aab_enabled):
-    """Gradle tasks run by |mach android archive-geckoview| if just building focus."""
-    tasks = [
-        "focus-android:assemble{focus.variant.name}".format(focus=build_config.focus),
-    ]
-    if aab_enabled:
-        tasks += [
-            "focus-android:bundle{focus.variant.name}".format(focus=build_config.focus),
-        ]
-    return tasks
-
-
-set_config(
-    "GRADLE_ANDROID_ARCHIVE_FOCUS_SUBPROJECT_TASKS",
-    gradle_android_archive_focus_subproject_tasks,
 )
 
 
@@ -513,23 +473,6 @@ def gradle_android_geckoview_docs_output_files(build_config):
 set_config(
     "GRADLE_ANDROID_GECKOVIEW_DOCS_OUTPUT_FILES",
     gradle_android_geckoview_docs_output_files,
-)
-
-
-@depends(gradle_android_build_config)
-def gradle_android_archive_coverage_artifacts_tasks(build_config):
-    """Gradle tasks run by |mach android archive-coverage-artifacts|."""
-    return [
-        "geckoview:archiveClassfiles{geckoview.variant.name}".format(
-            geckoview=build_config.geckoview
-        ),
-        "geckoview:copyCoverageDependencies",
-    ]
-
-
-set_config(
-    "GRADLE_ANDROID_ARCHIVE_COVERAGE_ARTIFACTS_TASKS",
-    gradle_android_archive_coverage_artifacts_tasks,
 )
 
 
@@ -674,25 +617,7 @@ set_config(
 )
 
 
-@depends(
-    gradle_android_api_lint_tasks,
-    gradle_android_format_lint_check_tasks,
-    gradle_android_checkstyle_tasks,
-)
-@imports(_from="itertools", _import="chain")
-def gradle_android_dependencies_tasks(*tasks):
-    """Gradle tasks run by |mach android dependencies|."""
-
-    # The union, plus a bit more, of all of the Gradle tasks
-    # invoked by the android-* automation jobs.
-    return list(t for t in chain(*tasks))
-
-
-set_config("GRADLE_ANDROID_DEPENDENCIES_TASKS", gradle_android_dependencies_tasks)
-
-
-# Automation uses this to change log levels, not use the daemon, and use
-# offline mode.
+# Automation uses this to pass the daemon and offline mode flags.
 option(env="GRADLE_FLAGS", default="", help="Flags to pass to Gradle")
 
 

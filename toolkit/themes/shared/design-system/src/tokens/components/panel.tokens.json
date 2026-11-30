@@ -5,37 +5,18 @@
         "value": {
           "light": "{color.white.@base}",
           "dark": "rgb(66, 65, 77)",
-          "nativeTheme": "Field"
-        }
-      },
-      "dimmed": {
-        "@base": {
-          "value": {
-            "light": "color-mix(in srgb, currentColor 12%, transparent)",
-            "dark": "color-mix(in srgb, currentColor 17%, transparent)",
-            "nativeTheme": "color-mix(in srgb, currentColor 17%, transparent)"
-          }
-        },
-        "further": {
-          "value": {
-            "light": "color-mix(in srgb, currentColor 20%, transparent)",
-            "dark": "color-mix(in srgb, currentColor 14%, transparent)",
-            "nativeTheme": "color-mix(in srgb, currentColor 30%, transparent)"
-          }
+          "nativeTheme": "Field",
+          "forcedColors": "Menu"
         }
       }
     }
   },
   "border": {
     "color": {
-      "value": {
-        "light": "rgb(240, 240, 244)",
-        "dark": "rgb(82, 82, 94)",
-        "nativeTheme": "ThreeDShadow"
-      }
+      "value": "{popup.border.color}"
     },
     "radius": {
-      "value": "{border.radius.medium}"
+      "value": "{popup.border.radius}"
     }
   },
   "box": {
@@ -48,6 +29,46 @@
       }
     }
   },
+  "footer": {
+    "background": {
+      "color": {
+        "value": {
+          "light": "color-mix(in srgb, currentColor 12%, transparent)",
+          "dark": "color-mix(in srgb, currentColor 17%, transparent)",
+          "nativeTheme": "color-mix(in srgb, currentColor 17%, transparent)"
+        }
+      }
+    },
+    "text": {
+      "color": {
+        "value": "inherit"
+      }
+    }
+  },
+  "motion": {
+    "duration": {
+      "enter": {
+        "value": "150ms"
+      },
+      "exit": {
+        "value": "120ms"
+      },
+      "fade": {
+        "value": "120ms"
+      }
+    },
+    "easing": {
+      "value": "{motion.easing.emphasized}"
+    },
+    "scale": {
+      "value": "0.96"
+    },
+    "translate": {
+      "y": {
+        "value": "-4px"
+      }
+    }
+  },
   "padding": {
     "@base": {
       "value": "16px"
@@ -56,12 +77,36 @@
       "value": "4px"
     }
   },
+  "separator": {
+    "color": {
+      "ignoreFigma": "color-mix with currentColor cannot be expressed in Figma",
+      "value": {
+        "default": "color-mix(in srgb, currentColor 25%, transparent)",
+        "prefersContrast": "currentColor",
+        "forcedColors": "{border.color.@base}"
+      }
+    },
+    "padding": {
+      "@base": {
+        "value": "{panel.separator.padding.block} {panel.separator.padding.inline}"
+      },
+      "block": {
+        "value": "4px"
+      },
+      "inline": {
+        "value": "8px"
+      }
+    }
+  },
   "text": {
     "color": {
-      "value": {
-        "light": "{color.black.@base}",
-        "dark": "rgb(251, 251, 254)",
-        "nativeTheme": "FieldText"
+      "@base": {
+        "value": {
+          "light": "{color.black.@base}",
+          "dark": "rgb(251, 251, 254)",
+          "nativeTheme": "FieldText",
+          "forcedColors": "MenuText"
+        }
       }
     }
   },

@@ -191,7 +191,7 @@ add_task(
     const browser = win.gBrowser.selectedBrowser;
 
     await typeInSmartbar(browser, "test");
-    await stubLoadURL(browser);
+    await stubOpenSERP(browser);
 
     await SpecialPowers.spawn(browser, [], async () => {
       const aiWindow = content.document.querySelector("ai-window");
@@ -211,6 +211,10 @@ add_task(
       const searchItem = panelList.querySelector('panel-item[icon="search"]');
       searchItem.click();
     });
+
+    // Picking the action only locks the button; submit it to run the search.
+    await waitForSmartbarAction(browser, "search");
+    await submitSmartbar(browser, { useButton: true });
 
     const previewEvents = Glean.smartWindow.intentChangePreview.testGetValue();
     Assert.equal(
@@ -334,6 +338,87 @@ add_task(async function test_smartbar_telemetry_chat_submit_keyboard() {
   await BrowserTestUtils.closeWindow(win);
 });
 
+add_task(async function test_smartbar_telemetry_chat_submit_tab_group() {
+  await resetTelemetry();
+
+  const win = await openAIWindow();
+  const browser = win.gBrowser.selectedBrowser;
+  const group = await addTabsInNewGroup(
+    win,
+    ["https://example.com/one", "https://example.com/two"],
+    { label: "Group one", color: "blue" }
+  );
+
+  await SpecialPowers.spawn(browser, [group.id], async groupId => {
+    content.document
+      .querySelector("ai-window")
+      .shadowRoot.querySelector("#ai-window-smartbar")
+      .addContextMention({
+        type: "tabGroup",
+        groupId,
+        label: "Group one",
+        color: "blue",
+      });
+  });
+  await typeInSmartbar(browser, "summarize these");
+  await waitForSmartbarAction(browser, "chat");
+  await submitSmartbar(browser);
+
+  const events = Glean.smartWindow.chatSubmit.testGetValue();
+  Assert.equal(events.length, 1, "Should have one chat_submit event");
+  Assert.equal(
+    events[0].extra.tabs,
+    "1",
+    "chat_submit counts the mentioned tab group once"
+  );
+
+  await BrowserTestUtils.closeWindow(win);
+});
+
+add_task(
+  async function test_smartbar_telemetry_chat_submit_locked_over_guess() {
+    await resetTelemetry();
+
+    const win = await openAIWindow();
+    const browser = win.gBrowser.selectedBrowser;
+
+    await stubLoadURL(browser, { captureURL: true });
+
+    // The live guess is "navigate" for URL-shaped input, but locking "chat"
+    // overrides it. The submit must still record chat_submit telemetry and must
+    // not navigate.
+    await typeInSmartbar(browser, "https://example.com");
+    await waitForSmartbarAction(browser, "navigate");
+    await selectExplicitSmartbarAction(browser, "chat");
+    await waitForSmartbarAction(browser, "chat");
+    await submitSmartbar(browser);
+
+    const events = Glean.smartWindow.chatSubmit.testGetValue();
+    Assert.equal(
+      events.length,
+      1,
+      "Locking chat over a navigate guess should still record chat_submit"
+    );
+
+    const extra = events[0].extra;
+    Assert.equal(
+      extra.detected_intent,
+      "navigate",
+      "chat_submit preserves the live detected_intent even when chat is locked"
+    );
+    Assert.equal(
+      extra.submit_type,
+      "enter",
+      "chat_submit has correct submit_type for enter key"
+    );
+
+    const { called } = await getStubLoadURLResult(browser);
+    Assert.ok(!called, "A locked chat submit should not navigate");
+
+    await BrowserTestUtils.closeWindow(win);
+  }
+);
+
 add_task(async function test_smartbar_telemetry_engagement_extra_keys() {
   await resetTelemetry();
   const sb = this.sinon.createSandbox();
@@ -363,6 +448,11 @@ add_task(async function test_smartbar_telemetry_engagement_extra_keys() {
     );
     Assert.equal(extra.location, "fullpage", "engagement has correct location");
     Assert.equal(extra.model, expectedModel, "engagement has correct model");
+    Assert.equal(
+      extra.selected_result,
+      "ai_chat",
+      "engagement has correct selected_result"
+    );
 
     await BrowserTestUtils.closeWindow(win);
   } finally {
@@ -370,12 +460,65 @@ add_task(async function test_smartbar_telemetry_engagement_extra_keys() {
   }
 });
 
+add_task(
+  async function test_smartbar_telemetry_engagement_ai_search_fallback() {
+    await resetTelemetry();
+
+    const win = await openAIWindow();
+    const browser = win.gBrowser.selectedBrowser;
+    await stubLoadURL(browser);
+
+    await promiseSmartbarSuggestionsOpen(browser, () =>
+      typeInSmartbar(browser, "tell me a joke")
+    );
+    await waitForSmartbarAction(browser, "chat");
+
+    // Pick the AiChat search fallback row
+    await SpecialPowers.spawn(
+      browser,
+      [UrlbarShared.RESULT_TYPE.SEARCH],
+      async searchResultType => {
+        const smartbar = content.document
+          .querySelector("ai-window")
+          .shadowRoot.querySelector("#ai-window-smartbar");
+        const fallbackRow = await ContentTaskUtils.waitForCondition(
+          () =>
+            [...smartbar.querySelectorAll(".urlbarView-row")].find(
+              row =>
+                row.result?.providerName == "UrlbarProviderAiChat" &&
+                row.result.type == searchResultType
+            ),
+          "Wait for the AiChat search fallback row to render"
+        );
+        EventUtils.synthesizeMouseAtCenter(fallbackRow, {}, content);
+      }
+    );
+
+    const events = Glean.urlbar.engagement.testGetValue() ?? [];
+    const smartbarEvent = events.find(e => e.extra.sap === "smartbar");
+    Assert.ok(smartbarEvent, "Should have a smartbar engagement event");
+    Assert.equal(
+      smartbarEvent.extra.selected_result,
+      "ai_search_fallback",
+      "engagement has correct selected_result"
+    );
+    Assert.equal(
+      smartbarEvent.extra.results,
+      "ai_chat,ai_search_fallback",
+      "smartbar lists the correct results"
+    );
+
+    await BrowserTestUtils.closeWindow(win);
+  }
+);
+
 add_task(async function test_smartbar_telemetry_abandonment_extra_keys() {
   await resetTelemetry();
 
   const { win, sidebarBrowser } = await openAIWindowWithSidebar();
 
   await typeInSmartbar(sidebarBrowser, "test");
+  await waitForSmartbarAction(sidebarBrowser, "chat");
   await SpecialPowers.spawn(sidebarBrowser, [], async () => {
     const aiWindow = content.document.querySelector("ai-window");
     const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
@@ -452,6 +595,11 @@ add_task(async function test_smartbar_telemetry_mention_start_inline() {
   await resetTelemetry();
 
   const win = await openAIWindow();
+  await BrowserTestUtils.openNewForegroundTab(
+    win.gBrowser,
+    "https://example.com/"
+  );
+  await BrowserTestUtils.switchTab(win.gBrowser, win.gBrowser.tabs[0]);
   const browser = win.gBrowser.selectedBrowser;
 
   await typeInSmartbar(browser, "@");
@@ -481,6 +629,11 @@ add_task(async function test_smartbar_telemetry_add_tabs_click() {
   await resetTelemetry();
 
   const win = await openAIWindow();
+  await BrowserTestUtils.openNewForegroundTab(
+    win.gBrowser,
+    "https://example.com/"
+  );
+  await BrowserTestUtils.switchTab(win.gBrowser, win.gBrowser.tabs[0]);
   const browser = win.gBrowser.selectedBrowser;
 
   await SpecialPowers.spawn(browser, [], async () => {
@@ -524,6 +677,11 @@ add_task(async function test_smartbar_telemetry_mention_select_inline() {
   await resetTelemetry();
 
   const win = await openAIWindow();
+  await BrowserTestUtils.openNewForegroundTab(
+    win.gBrowser,
+    "https://example.com/"
+  );
+  await BrowserTestUtils.switchTab(win.gBrowser, win.gBrowser.tabs[0]);
   const browser = win.gBrowser.selectedBrowser;
 
   await typeInSmartbar(browser, "@");
@@ -566,6 +724,11 @@ add_task(async function test_smartbar_telemetry_mention_select_inline() {
     "mention_select has correct mentions_available"
   );
   Assert.equal(
+    extra.mention_type,
+    "tab",
+    "mention_select reports a tab selection"
+  );
+  Assert.equal(
     extra.message_seq,
     "0",
     "mention_select has correct message_seq"
@@ -574,10 +737,277 @@ add_task(async function test_smartbar_telemetry_mention_select_inline() {
   await BrowserTestUtils.closeWindow(win);
 });
 
+/**
+ * Waits for the "/" command palette to render at least one command item.
+ *
+ * @param {MozBrowser} browser - The browser element
+ */
+async function waitForCommandPaletteOpen(browser) {
+  await SpecialPowers.spawn(browser, [], async () => {
+    const aiWindow = content.document.querySelector("ai-window");
+    const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
+    const panelList = smartbar.querySelector("smartwindow-panel-list");
+    const panel = panelList.shadowRoot.querySelector("panel-list");
+    await ContentTaskUtils.waitForMutationCondition(
+      panel,
+      { childList: true, subtree: true },
+      () => panel.querySelector("panel-item:not(.panel-section-header)")
+    );
+  });
+}
+
+add_task(async function test_smartbar_telemetry_agent_command_start() {
+  await resetTelemetry();
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.smartwindow.agent.enabled", true],
+      ["browser.smartwindow.agent.supportedRegions", "US"],
+    ],
+  });
+  const originalRegion = Region.home;
+  Region._setHomeRegion("US", false);
+
+  const win = await openAIWindow();
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+
+    // Type more than just "/" so we also cover that agent_command_start fires once
+    await typeInSmartbar(browser, "/watc");
+    await waitForCommandPaletteOpen(browser);
+
+    const events = Glean.smartWindow.agentCommandStart.testGetValue();
+    Assert.equal(
+      events.length,
+      1,
+      "agent_command_start fires once when '/' opens the palette"
+    );
+
+    const extra = events[0].extra;
+    Assert.ok(extra.chat_id, "agent_command_start has chat_id");
+    Assert.equal(
+      extra.location,
+      "fullpage",
+      "agent_command_start has correct location"
+    );
+    Assert.greater(
+      Number(extra.commands_available),
+      0,
+      "agent_command_start has commands_available"
+    );
+    Assert.equal(
+      extra.message_seq,
+      "0",
+      "agent_command_start has correct message_seq"
+    );
+    Assert.equal(
+      extra.source,
+      "manual",
+      "agent_command_start has manual source"
+    );
+  } finally {
+    Region._setHomeRegion(originalRegion, false);
+    await BrowserTestUtils.closeWindow(win);
+    await SpecialPowers.popPrefEnv();
+  }
+});
+
+add_task(async function test_smartbar_telemetry_agent_command_select() {
+  await resetTelemetry();
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.smartwindow.agent.enabled", true],
+      ["browser.smartwindow.agent.supportedRegions", "US"],
+    ],
+  });
+  const originalRegion = Region.home;
+  Region._setHomeRegion("US", false);
+
+  const win = await openAIWindow();
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+
+    await typeInSmartbar(browser, "/");
+    await waitForCommandPaletteOpen(browser);
+
+    await SpecialPowers.spawn(browser, [], async () => {
+      const aiWindow = content.document.querySelector("ai-window");
+      const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
+      const panelList = smartbar.querySelector("smartwindow-panel-list");
+      const panel = panelList.shadowRoot.querySelector("panel-list");
+      const firstItem = panel.querySelector(
+        "panel-item:not(.panel-section-header)"
+      );
+      firstItem.click();
+    });
+
+    const events = Glean.smartWindow.agentCommandSelect.testGetValue();
+    Assert.equal(events.length, 1, "Should have agent_command_select events");
+
+    const extra = events[0].extra;
+    Assert.ok(extra.chat_id, "agent_command_select has chat_id");
+    Assert.equal(
+      extra.agent,
+      "watch",
+      "agent_command_select records the agent"
+    );
+    Assert.equal(
+      extra.source,
+      "manual",
+      "agent_command_select has manual source"
+    );
+    Assert.equal(
+      extra.location,
+      "fullpage",
+      "agent_command_select has correct location"
+    );
+    Assert.greater(
+      Number(extra.commands_available),
+      0,
+      "agent_command_select has commands_available"
+    );
+    Assert.equal(
+      extra.message_seq,
+      "0",
+      "agent_command_select has correct message_seq"
+    );
+  } finally {
+    Region._setHomeRegion(originalRegion, false);
+    await BrowserTestUtils.closeWindow(win);
+    await SpecialPowers.popPrefEnv();
+  }
+});
+
+add_task(async function test_smartbar_telemetry_agent_command_select_typed() {
+  await resetTelemetry();
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.smartwindow.agent.enabled", true],
+      ["browser.smartwindow.agent.supportedRegions", "US"],
+    ],
+  });
+  const originalRegion = Region.home;
+  Region._setHomeRegion("US", false);
+
+  const win = await openAIWindow();
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+
+    await typeInSmartbar(browser, "/watch check this page");
+    await submitSmartbar(browser);
+
+    const events = Glean.smartWindow.agentCommandSelect.testGetValue();
+    Assert.equal(
+      events.length,
+      1,
+      "Should have one agent_command_select event"
+    );
+
+    const extra = events[0].extra;
+    Assert.ok(extra.chat_id, "agent_command_select has chat_id");
+    Assert.equal(
+      extra.agent,
+      "watch",
+      "agent_command_select records the typed agent"
+    );
+    Assert.equal(
+      extra.source,
+      "manual",
+      "agent_command_select has manual source"
+    );
+    Assert.equal(
+      extra.location,
+      "fullpage",
+      "agent_command_select has correct location"
+    );
+    Assert.equal(
+      extra.message_seq,
+      "0",
+      "agent_command_select has correct message_seq"
+    );
+  } finally {
+    Region._setHomeRegion(originalRegion, false);
+    await BrowserTestUtils.closeWindow(win);
+    await SpecialPowers.popPrefEnv();
+  }
+});
+
+add_task(async function test_smartbar_telemetry_agent_command_remove() {
+  await resetTelemetry();
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.smartwindow.agent.enabled", true],
+      ["browser.smartwindow.agent.supportedRegions", "US"],
+    ],
+  });
+  const originalRegion = Region.home;
+  Region._setHomeRegion("US", false);
+
+  const win = await openAIWindow();
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+
+    await typeInSmartbar(browser, "/watch");
+    await waitForCommandPaletteOpen(browser);
+
+    await SpecialPowers.spawn(browser, [], async () => {
+      const aiWindow = content.document.querySelector("ai-window");
+      const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
+      smartbar.inputField.focus();
+      // Backspace the leading command back out of the input.
+      for (let i = 0; i < "/watch".length; i++) {
+        EventUtils.synthesizeKey("KEY_Backspace", {}, content);
+      }
+      await ContentTaskUtils.waitForCondition(
+        () => !smartbar.untrimmedValue,
+        "Wait for the command to be cleared from the input"
+      );
+    });
+
+    const events = Glean.smartWindow.agentCommandRemove.testGetValue();
+    Assert.equal(
+      events.length,
+      1,
+      "Should have one agent_command_remove event"
+    );
+
+    const extra = events[0].extra;
+    Assert.ok(extra.chat_id, "agent_command_remove has chat_id");
+    Assert.equal(
+      extra.agent,
+      "watch",
+      "agent_command_remove records the removed agent"
+    );
+    Assert.equal(
+      extra.location,
+      "fullpage",
+      "agent_command_remove has correct location"
+    );
+    Assert.equal(
+      extra.message_seq,
+      "0",
+      "agent_command_remove has correct message_seq"
+    );
+    Assert.equal(
+      extra.source,
+      "manual",
+      "agent_command_remove has manual source"
+    );
+  } finally {
+    Region._setHomeRegion(originalRegion, false);
+    await BrowserTestUtils.closeWindow(win);
+    await SpecialPowers.popPrefEnv();
+  }
+});
+
 add_task(async function test_smartbar_telemetry_add_tabs_selection() {
   await resetTelemetry();
 
   const win = await openAIWindow();
+  await BrowserTestUtils.openNewForegroundTab(
+    win.gBrowser,
+    "https://example.com/"
+  );
+  await BrowserTestUtils.switchTab(win.gBrowser, win.gBrowser.tabs[0]);
   const browser = win.gBrowser.selectedBrowser;
 
   await SpecialPowers.spawn(browser, [], async () => {
@@ -630,6 +1060,11 @@ add_task(async function test_smartbar_telemetry_add_tabs_selection() {
     "1",
     "add_tabs_selection has correct tabs_selected"
   );
+  Assert.equal(
+    extra.mention_type,
+    "tab",
+    "add_tabs_selection reports a tab selection"
+  );
 
   await BrowserTestUtils.closeWindow(win);
 });
@@ -638,6 +1073,11 @@ add_task(async function test_smartbar_telemetry_mention_remove_inline() {
   await resetTelemetry();
 
   const win = await openAIWindow();
+  await BrowserTestUtils.openNewForegroundTab(
+    win.gBrowser,
+    "https://example.com/"
+  );
+  await BrowserTestUtils.switchTab(win.gBrowser, win.gBrowser.tabs[0]);
   const browser = win.gBrowser.selectedBrowser;
 
   await typeInSmartbar(browser, "@");
@@ -693,6 +1133,11 @@ add_task(async function test_smartbar_telemetry_remove_tab() {
   await resetTelemetry();
 
   const win = await openAIWindow();
+  await BrowserTestUtils.openNewForegroundTab(
+    win.gBrowser,
+    "https://example.com/"
+  );
+  await BrowserTestUtils.switchTab(win.gBrowser, win.gBrowser.tabs[0]);
   const browser = win.gBrowser.selectedBrowser;
 
   await SpecialPowers.spawn(browser, [], async () => {
@@ -721,7 +1166,7 @@ add_task(async function test_smartbar_telemetry_remove_tab() {
     const aiWindow = content.document.querySelector("ai-window");
     const smartbar = aiWindow.shadowRoot.querySelector("#ai-window-smartbar");
     const chipContainer = smartbar.querySelector("website-chip-container");
-    const chip = chipContainer.shadowRoot.querySelector("ai-website-chip");
+    const chip = chipContainer.shadowRoot.querySelector("smartwindow-chip");
     const removeButton = chip.shadowRoot.querySelector(".chip-remove");
     removeButton.click();
   });
@@ -747,6 +1192,15 @@ add_task(
     await resetTelemetry();
 
     const win = await openAIWindow();
+    await BrowserTestUtils.openNewForegroundTab(
+      win.gBrowser,
+      "https://example.com/"
+    );
+    await BrowserTestUtils.openNewForegroundTab(
+      win.gBrowser,
+      "https://example.org/"
+    );
+    await BrowserTestUtils.switchTab(win.gBrowser, win.gBrowser.tabs[0]);
     const browser = win.gBrowser.selectedBrowser;
 
     await typeInSmartbar(browser, "@");
@@ -797,7 +1251,8 @@ add_task(
       await ContentTaskUtils.waitForMutationCondition(
         editor.shadowRoot,
         { childList: true, subtree: true },
-        () => editor.shadowRoot.querySelectorAll("ai-website-chip").length === 2
+        () =>
+          editor.shadowRoot.querySelectorAll("smartwindow-chip").length === 2
       );
     });
 
@@ -819,7 +1274,9 @@ add_task(
 );
 
 add_task(async function test_smartbar_telemetry_mention_start_sidebar() {
-  const { win, sidebarBrowser } = await openAIWindowWithSidebar();
+  const { win, sidebarBrowser } = await openAIWindowWithSidebar(
+    "https://example.com/"
+  );
   await resetTelemetry();
 
   await typeInSmartbar(sidebarBrowser, "@");

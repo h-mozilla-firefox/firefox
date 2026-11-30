@@ -13,11 +13,9 @@
 #include "js/Value.h"
 #include "js/Wrapper.h"
 #include "jsapi.h"
-#include "mozilla/CheckedInt.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/Span.h"
-#include "mozilla/UniquePtr.h"
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/BlobImpl.h"
 #include "mozilla/dom/StructuredCloneHolderBinding.h"
@@ -121,7 +119,7 @@ void StructuredCloneBlob::Deserialize(JSContext* aCx,
   }
 
   if (!JS_WrapValue(aCx, aResult)) {
-    aResult.set(JS::UndefinedValue());
+    aResult.setUndefined();
     aRv.NoteJSContextException(aCx);
   }
 }
@@ -154,6 +152,8 @@ bool StructuredCloneBlob::Holder::ReadStructuredCloneInternal(
     JSContext* aCx, JSStructuredCloneReader* aReader,
     StructuredCloneHolder* aHolder) {
   uint32_t length;
+  // The written version is no longer used, but is still read to preserve the
+  // on-wire format of already-persisted data.
   uint32_t version;
   if (!JS_ReadUint32Pair(aReader, &length, &version)) {
     return false;
@@ -187,9 +187,9 @@ bool StructuredCloneBlob::Holder::ReadStructuredCloneInternal(
     length -= size;
   }
 
-  mBuffer = MakeUnique<JSAutoStructuredCloneBuffer>(
-      mStructuredCloneScope, &StructuredCloneHolder::sCallbacks, this);
-  mBuffer->adopt(std::move(data), version, &StructuredCloneHolder::sCallbacks);
+  mData.emplace(std::move(data));
+  mData->setCallbacks(&StructuredCloneHolder::sCallbacks, nullptr,
+                      OwnTransferablePolicy::OwnsTransferablesIfAny);
 
   return true;
 }
@@ -213,12 +213,7 @@ bool StructuredCloneBlob::WriteStructuredClone(JSContext* aCx,
 bool StructuredCloneBlob::Holder::WriteStructuredClone(
     JSContext* aCx, JSStructuredCloneWriter* aWriter,
     StructuredCloneHolder* aHolder) {
-  const auto& data = mBuffer->data();
-  CheckedUint32 dataSize(data.Size());
-  if (!dataSize.isValid()) {
-    return false;
-  }
-  if (!JS_WriteUint32Pair(aWriter, dataSize.value(),
+  if (!JS_WriteUint32Pair(aWriter, mData->Size(),
                           JS_STRUCTURED_CLONE_VERSION) ||
       !JS_WriteUint32Pair(aWriter, aHolder->BlobImpls().Length(),
                           BlobImpls().Length())) {
@@ -227,7 +222,7 @@ bool StructuredCloneBlob::Holder::WriteStructuredClone(
 
   aHolder->BlobImpls().AppendElements(BlobImpls());
 
-  return data.ForEachDataChunk([&](const char* aData, size_t aSize) {
+  return mData->ForEachDataChunk([&](const char* aData, size_t aSize) {
     return JS_WriteBytes(aWriter, aData, aSize);
   });
 }

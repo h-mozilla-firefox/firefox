@@ -79,19 +79,6 @@ class TextProperty {
     this.updateIsUnusedVariable();
   }
 
-  get computedProperties() {
-    return this.computed
-      .filter(computed => computed.name !== this.name)
-      .map(computed => {
-        return {
-          isOverridden: computed.overridden,
-          name: computed.name,
-          priority: computed.priority,
-          value: computed.value,
-        };
-      });
-  }
-
   /**
    * Returns whether or not the declaration's name is known.
    *
@@ -208,15 +195,28 @@ class TextProperty {
     }
   }
 
-  async setValue(value, priority, force = false) {
-    if (value !== this.value || force) {
+  /**
+   * Called to update the value and priority of this rule.
+   *
+   * @param {string} value
+   * @param {string} priority
+   * @param {object} options
+   * @param {boolean} options.reverting
+   *        To be set to true if the change relates to reverting to page's value,
+   *        and so the property should no longer be considerd as modified by the user..
+   */
+  async setValue(value, priority, { reverting = false } = {}) {
+    if (value === this.value && priority === this.priority && !reverting) {
+      return;
+    }
+
+    if (reverting) {
+      this.userProperties.clearProperty(this.rule.domRule, this.name);
+    } else if (value !== this.value || priority !== this.priority) {
       this.userProperties.setProperty(this.rule.domRule, this.name, value);
     }
 
     await this.rule.setPropertyValue(this, value, priority);
-
-    this.updateUsedVariables();
-    this.updateEditor();
   }
 
   /**

@@ -7,7 +7,8 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   TabGroupTestUtils: "resource://testing-common/TabGroupTestUtils.sys.mjs",
-  TabStateFlusher: "resource:///modules/sessionstore/TabStateFlusher.sys.mjs",
+  TabStateFlusher:
+    "moz-src:///browser/components/sessionstore/TabStateFlusher.sys.mjs",
 });
 
 // Context menu tests
@@ -397,13 +398,13 @@ add_task(async function test_tabGroupContextMenuMoveTabToGroupBasics() {
       Assert.ok(
         group2Item.style
           .getPropertyValue("--tab-group-color")
-          .includes("--tab-group-color-blue"),
+          .includes("--tab-group-blue"),
         "group2 menu item chicklet has correct color"
       );
       Assert.ok(
         group2Item.style
           .getPropertyValue("--tab-group-color-invert")
-          .includes("--tab-group-color-blue-invert"),
+          .includes("--tab-group-blue-invert"),
         "group2 menu item chicklet has correct inverted color"
       );
 
@@ -421,13 +422,13 @@ add_task(async function test_tabGroupContextMenuMoveTabToGroupBasics() {
       Assert.ok(
         group1Item.style
           .getPropertyValue("--tab-group-color")
-          .includes("--tab-group-color-red"),
+          .includes("--tab-group-red"),
         "group1 menu item chicklet has correct color"
       );
       Assert.ok(
         group1Item.style
           .getPropertyValue("--tab-group-color-invert")
-          .includes("--tab-group-color-red-invert"),
+          .includes("--tab-group-red-invert"),
         "group1 menu item chicklet has correct inverted color"
       );
 
@@ -507,8 +508,8 @@ add_task(async function test_tabGroupContextMenuMovePinnedTabToNewGroup() {
   Assert.ok(!pinnedTab.pinned, "first pinned tab is no longer pinned");
   Assert.ok(pinnedTab.group, "first pinned tab is grouped");
   Assert.greater(
-    pinnedTab._tPos,
-    pinnedUngroupedTab._tPos,
+    pinnedTab.index,
+    pinnedUngroupedTab.index,
     "pinned tab's group appears after the list of pinned tabs"
   );
   await removeTabGroup(pinnedTab.group);
@@ -882,18 +883,58 @@ add_task(async function test_tabGroupContextMenuSavedGroupsAndNoOpenGroups() {
     Assert.ok(
       savedGroupMenuItem.style
         .getPropertyValue("--tab-group-color")
-        .includes("--tab-group-color-blue"),
+        .includes("--tab-group-blue"),
       "Saved group icon has correct color"
     );
     Assert.ok(
       savedGroupMenuItem.style
         .getPropertyValue("--tab-group-color-invert")
-        .includes("--tab-group-color-blue-invert"),
+        .includes("--tab-group-blue-invert"),
       "Saved group icon has correct inverted color"
     );
   });
 
   BrowserTestUtils.removeTab(tab);
+  lazy.TabGroupTestUtils.forgetSavedTabGroups();
+});
+
+/*
+ * Tests that moving the last open tab into a saved tab group does not close
+ * the browser window
+ */
+add_task(async function test_movingLastTabToSavedTabGroup() {
+  let tab = BrowserTestUtils.addTab(gBrowser, "https://example.com");
+  let group = gBrowser.addTabGroup([tab], {
+    label: "Test group",
+  });
+
+  await BrowserTestUtils.browserLoaded(tab.linkedBrowser);
+  await lazy.TabGroupTestUtils.saveAndCloseTabGroup(group);
+  Assert.equal(
+    SessionStore.getSavedTabGroups().length,
+    1,
+    "The group was saved"
+  );
+
+  openTrustedLinkIn("https://example.com", "current");
+  await BrowserTestUtils.browserLoaded(gBrowser.selectedBrowser);
+
+  await lazy.TabStateFlusher.flush(gBrowser.selectedTab);
+
+  let onUnload = () => ok(false, "Window should not have closed");
+  window.addEventListener("unload", onUnload);
+
+  await withTabMenu(gBrowser.selectedTab, async () => {
+    // Actually opening the menu popups results in an AccessKeyConflictError
+    TabContextMenu.addTabsToSavedGroup(group.id);
+  });
+
+  await TestUtils.waitForTick();
+
+  Assert.ok(true, "Window didn't close");
+
+  window.removeEventListener("unload", onUnload);
+
   lazy.TabGroupTestUtils.forgetSavedTabGroups();
 });
 
@@ -1228,7 +1269,7 @@ add_task(
     );
 
     // Use waitForCondition instead of assert because the TabClose event fires before the tab is fully removed from the DOM
-    await BrowserTestUtils.waitForCondition(
+    await TestUtils.waitForCondition(
       () => gBrowser.tabs.length == 1,
       "Only one tab remains on the tab strip"
     );

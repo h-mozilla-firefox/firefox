@@ -10,7 +10,6 @@
 #include "TextEventDispatcher.h"
 #include "TextEvents.h"
 #include "TouchEvents.h"
-
 #include "mozilla/EventForwards.h"
 #include "mozilla/EventStateManager.h"
 #include "mozilla/Maybe.h"
@@ -18,6 +17,7 @@
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_mousewheel.h"
 #include "mozilla/StaticPrefs_ui.h"
+#include "mozilla/Utf16.h"
 #include "mozilla/WritingModes.h"
 #include "mozilla/dom/CSSAnimation.h"
 #include "mozilla/dom/CSSTransition.h"
@@ -33,10 +33,10 @@
 #include "nsPrintfCString.h"
 
 #if defined(XP_WIN)
+#  include "WinUtils.h"
+#  include "npapi.h"
 #  include "windef.h"
 #  include "winnetwk.h"
-#  include "npapi.h"
-#  include "WinUtils.h"
 #endif  // #if defined (XP_WIN)
 
 #if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX)
@@ -55,7 +55,7 @@ const char* ToChar(EventMessage aEventMessage) {
   case aMessage:                   \
     return #aMessage;
 
-#include "mozilla/EventMessageList.h"
+#include "mozilla/EventMessageList.inc"
 
 #undef NS_EVENT_MESSAGE
     default:
@@ -111,7 +111,6 @@ bool IsForbiddenDispatchingToNonElementContent(EventMessage aMessage) {
     case eMouseLeave:
     case eMouseTouchDrag:
     case eMouseLongTap:
-    case eMouseExploreByTouch:
     // Pointer event target should be an Element node
     case ePointerClick:
     case ePointerAuxClick:
@@ -122,7 +121,6 @@ bool IsForbiddenDispatchingToNonElementContent(EventMessage aMessage) {
     case ePointerOut:
     case ePointerEnter:
     case ePointerLeave:
-    case ePointerRawUpdate:
     case ePointerCancel:
     case ePointerGotCapture:
     case ePointerLostCapture:
@@ -174,10 +172,14 @@ bool IsForbiddenDispatchingToNonElementContent(EventMessage aMessage) {
     case eTouchPointerCancel:
       return true;
 
+    case ePointerRawUpdate:
+    // eMouseRawUpdate and eTouchRawUpdate are internal event messages to
+    // dispatch ePointerRawUpdate. However, somebody may use this method to
+    // consider the event target before converting the event to
+    // ePointerRawUpdate. Therefore, we need to return the same value as
+    // ePointerRawUpdate for them.
     case eMouseRawUpdate:
     case eTouchRawUpdate:
-      MOZ_ASSERT_UNREACHABLE(
-          "Internal raw update events shouldn't be dispatched to the DOM");
       return true;
 
     default:
@@ -205,7 +207,6 @@ bool IsValidMessageForIPC(EventMessage aMessage, EventClassID aClassID) {
     case eMouseLeave:
     case eMouseTouchDrag:
     case eMouseLongTap:
-    case eMouseExploreByTouch:
       return aClassID == eMouseEventClass;
     case eWheel:
     case eWheelOperationStart:
@@ -559,7 +560,6 @@ bool WidgetEvent::CanBeSentToRemoteProcess() const {
     case eMouseDown:
     case eMouseUp:
     case eMouseMove:
-    case eMouseExploreByTouch:
     case eContextMenu:
     case eMouseEnterIntoWidget:
     case eMouseExitFromWidget:
@@ -1405,14 +1405,14 @@ static bool HasASCIIDigit(const ShortcutKeyCandidateArray& aCandidates) {
 }
 
 static bool CharsCaseInsensitiveEqual(uint32_t aChar1, uint32_t aChar2) {
-  return aChar1 == aChar2 || (IS_IN_BMP(aChar1) && IS_IN_BMP(aChar2) &&
+  return aChar1 == aChar2 || (IsInBMP(aChar1) && IsInBMP(aChar2) &&
                               ToLowerCase(static_cast<char16_t>(aChar1)) ==
                                   ToLowerCase(static_cast<char16_t>(aChar2)));
 }
 
 static bool IsCaseChangeableChar(uint32_t aChar) {
-  return IS_IN_BMP(aChar) && ToLowerCase(static_cast<char16_t>(aChar)) !=
-                                 ToUpperCase(static_cast<char16_t>(aChar));
+  return IsInBMP(aChar) && ToLowerCase(static_cast<char16_t>(aChar)) !=
+                               ToUpperCase(static_cast<char16_t>(aChar));
 }
 
 void WidgetKeyboardEvent::GetShortcutKeyCandidates(
@@ -1535,7 +1535,7 @@ void WidgetKeyboardEvent::GetAccessKeyCandidates(
   uint32_t pseudoCharCode = PseudoCharCode();
   if (pseudoCharCode) {
     uint32_t ch = pseudoCharCode;
-    if (IS_IN_BMP(ch)) {
+    if (mozilla::IsInBMP(ch)) {
       ch = ToLowerCase(static_cast<char16_t>(ch));
     }
     aCandidates.AppendElement(ch);
@@ -1547,7 +1547,7 @@ void WidgetKeyboardEvent::GetAccessKeyCandidates(
       if (!c) {
         continue;
       }
-      if (IS_IN_BMP(c)) {
+      if (mozilla::IsInBMP(c)) {
         c = ToLowerCase(static_cast<char16_t>(c));
       }
       // Don't append the charcode that was already appended.
@@ -2367,6 +2367,7 @@ bool WidgetKeyboardEvent::IsLockableModifier(KeyNameIndex aKeyNameIndex) {
 #define NS_DEFINE_INPUTTYPE(aCPPName, aDOMName) (u"" aDOMName),
 const char16_t* const InternalEditorInputEvent::kInputTypeNames[] = {
 #include "mozilla/InputTypeList.inc"
+#include "mozilla/Utf16.h"
 };
 #undef NS_DEFINE_INPUTTYPE
 

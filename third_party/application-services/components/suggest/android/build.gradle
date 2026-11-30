@@ -1,8 +1,8 @@
 apply from: "$appServicesRootDir/build-scripts/component-common.gradle"
-apply from: "$appServicesRootDir/publish.gradle"
+apply from: "$publishDir/publish.gradle"
 
 android {
-    namespace 'org.mozilla.appservices.suggest'
+    namespace = 'org.mozilla.appservices.suggest'
 }
 
 dependencies {
@@ -11,4 +11,4 @@ dependencies {
 
 ext.configureUniFFIBindgen("suggest")
 ext.dependsOnTheMegazord()
-ext.configurePublish()
+ext.configurePublish(appServicesGroupId, project.name, project.ext.description)

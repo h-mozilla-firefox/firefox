@@ -45,7 +45,7 @@ class HTMLFormSubmission {
                               FormData* aFormData,
                               HTMLFormSubmission** aFormSubmission);
 
-  MOZ_COUNTED_DTOR_VIRTUAL(HTMLFormSubmission)
+  MOZ_COUNTED_DTOR_VIRTUAL_DECL(HTMLFormSubmission)
 
   /**
    * Submit a name/value pair
@@ -110,6 +110,8 @@ class HTMLFormSubmission {
   virtual DialogFormSubmission* GetAsDialogSubmission() { return nullptr; }
 
   FormData* GetFormData() const { return mFormData; }
+
+  virtual Element* GetSubmitterElement() const;
 
  protected:
   /**

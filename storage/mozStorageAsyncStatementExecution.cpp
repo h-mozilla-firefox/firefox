@@ -17,10 +17,8 @@
 
 #include "mozilla/DebugOnly.h"
 
-#ifndef MOZ_STORAGE_SORTWARNING_SQL_DUMP
-#  include "mozilla/Logging.h"
+#include "mozilla/Logging.h"
 extern mozilla::LazyLogModule gStorageLog;
-#endif
 
 namespace mozilla {
 namespace storage {
@@ -202,10 +200,7 @@ bool AsyncExecuteStatements::executeAndProcessStatement(StatementData& aData,
     }
   } while (hasResults);
 
-#ifndef MOZ_STORAGE_SORTWARNING_SQL_DUMP
-  if (MOZ_LOG_TEST(gStorageLog, LogLevel::Warning))
-#endif
-  {
+  if (MOZ_LOG_TEST(gStorageLog, LogLevel::Warning)) {
     // Check to make sure that this statement was smart about what it did.
     checkAndLogStatementPerformance(aStatement);
   }
@@ -230,8 +225,6 @@ bool AsyncExecuteStatements::executeStatement(StatementData& aData) {
   bool busyRetry = false;
   while (true) {
     if (busyRetry) {
-      busyRetry = false;
-
       // Yield, and try again
       (void)PR_Sleep(PR_INTERVAL_NO_WAIT);
 
@@ -248,10 +241,19 @@ bool AsyncExecuteStatements::executeStatement(StatementData& aData) {
     // lock the sqlite mutex so sqlite3_errmsg cannot change
     SQLiteMutexAutoLock lockedScope(mDBMutex);
 
+    // Stepping clears an interrupt requested while we were retrying, so check
+    // for it before retrying.
+    if (busyRetry && ::sqlite3_is_interrupted(mNativeConnection)) {
+      mState = CANCELED;
+      return false;
+    }
+
     int rc = mConnection->stepStatement(mNativeConnection, aStatement);
 
-    // Some errors are not fatal, and we can handle them and continue.
-    if (rc == SQLITE_BUSY) {
+    // Retry on SQLITE_BUSY, unless the transaction snapshot is stale. In that
+    // case retrying can never succeed, and the transaction must be rolled back.
+    if (rc == SQLITE_BUSY &&
+        ::sqlite3_extended_errcode(mNativeConnection) != SQLITE_BUSY_SNAPSHOT) {
       ::sqlite3_reset(aStatement);
       busyRetry = true;
       continue;

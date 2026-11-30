@@ -5,11 +5,6 @@
 tabbrowser-empty-tab-title = New Tab
 tabbrowser-empty-private-tab-title = New Private Tab
 
-tabbrowser-menuitem-close-tab =
-    .label = Close Tab
-tabbrowser-menuitem-close =
-    .label = Close
-
 # Displayed within the tooltip on tabs inside of a tab group.
 # Variables:
 #   $tabGroupName (String): the user-defined name of the current tab group.
@@ -175,8 +170,14 @@ tabbrowser-customizemode-tab-title = Customize { -brand-short-name }
 tabbrowser-context-mute-tab =
     .label = Mute Tab
     .accesskey = M
+tabbrowser-context-mute-tab2 =
+    .label = Mute
+    .accesskey = M
 tabbrowser-context-unmute-tab =
     .label = Unmute Tab
+    .accesskey = m
+tabbrowser-context-unmute-tab2 =
+    .label = Unmute
     .accesskey = m
 # The accesskey should match the accesskey for tabbrowser-context-mute-tab
 tabbrowser-context-mute-selected-tabs =
@@ -305,6 +306,13 @@ tab-context-move-tab-to-new-group =
            *[other] Add Tabs to New Group
         }
     .accesskey = G
+tab-context-add-tab-to-group =
+    .label =
+        { $tabCount ->
+            [1] Add to Group
+           *[other] Add { $tabCount } Tabs to Group
+        }
+    .accesskey = G
 tab-context-move-tab-to-group =
     .label =
         { $tabCount ->
@@ -329,8 +337,16 @@ tab-context-move-split-view-to-group =
 
 ##
 
+# Used for the "Add to Group" submenu when opened on a split view.
+# The split view's two tabs are added to the group together.
+tab-context-add-split-view-to-group =
+    .label = Add Tabs to Group
+    .accesskey = G
+
 tab-splitview-splitter =
     .aria-label = Resize split view tabs
+tab-devtools-splitter =
+    .aria-label = Resize Developer Tools panel
 
 tab-context-move-tab-to-group-saved-groups =
     .label = Closed Groups
@@ -356,8 +372,8 @@ tab-group-editor-done =
     .label = Done
     .accessKey = D
 # Share is a verb here. Meaning to "Share" the "tab group"
-tab-group-editor-action-share-tab-group =
-    .label = Share tab group
+tab-group-editor-action-share-group =
+    .label = Share group
 
 tab-context-reopen-tab-group =
     .label = Reopen tab group
@@ -371,6 +387,17 @@ tab-context-ungroup-tab =
            *[other] Remove from Groups
         }
     .accesskey = R
+
+## The tab groups list provides a list of all open tab groups and saved tab
+## groups in one place. When the user has no tab groups, the list instead
+## recommends that the user create a tab group.
+
+# Text for a button that, when clicked, creates a new tab group
+tab-groups-list-create-group-button = New Group
+
+tab-groups-list-empty-header = Tidy up your tabs
+tab-groups-list-empty-description = Drag one tab onto another or right-click a tab to start organizing. We’ll save your groups here so they’re easy to find later.
+tab-groups-list-empty-button = Create a tab group
 
 ## Open/saved tab group context menu
 
@@ -388,6 +415,13 @@ tab-group-context-move-to-new-window =
 # user's current window.
 tab-group-context-move-to-this-window =
     .label = Move Group to This Window
+
+# For a tab group that is open in any window, build a shareable link for the
+# tab group and open the content sharing dialog. Share is a verb here.
+# .badge labels this menu item as a newly introduced feature.
+tab-group-context-share-group =
+    .label = Share Group
+    .badge = New
 
 # For a tab group that is open in any window, close the tab group and
 # do not save it. For a tab group that is closed but saved by the user, clicking
@@ -479,11 +513,17 @@ tab-context-open-in-split-view =
 tab-context-separate-split-view =
     .label = Separate Split View
     .accesskey = t
+# Separate the two split view tabs and display the tabs and their contents as normal
+tab-context-separate-split-view-alt =
+    .label = Separate Tabs
+    .accesskey = t
 # Reverse the order of the two tabs in the split view
 tab-context-reverse-split-view =
     .label = Reverse Tabs
     .accesskey = r
 tab-context-badge-new = New
+# The label of a badge shown in menu items to call out features that are in beta.
+tab-context-badge-beta = Beta
 
 ## Manage Split View (icon in the address bar & three-dot menu in the footer)
 

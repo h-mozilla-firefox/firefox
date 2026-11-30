@@ -116,6 +116,9 @@ nsAtom* Gecko_Element_ImportedPart(const nsAttrValue*, nsAtom*);
 nsAtom** Gecko_Element_ExportedParts(const nsAttrValue*, nsAtom*,
                                      size_t* aOutLength);
 uint64_t Gecko_Element_GetSubtreeBloomFilter(const mozilla::dom::Element*);
+uint64_t Gecko_Element_GetRandomSeed(const mozilla::dom::Element*);
+void Gecko_Document_GetRandomHasherKey(const mozilla::dom::Document*,
+                                       uint64_t* aK0, uint64_t* aK1);
 
 NS_DECL_THREADSAFE_FFI_REFCOUNTING(mozilla::css::SheetLoadDataHolder,
                                    SheetLoadDataHolder);
@@ -151,8 +154,6 @@ bool Gecko_MatchLang(const mozilla::dom::Element*, nsAtom* override_lang,
 
 bool Gecko_MatchViewTransitionClass(const mozilla::dom::Element*,
                                     const nsTArray<mozilla::StyleAtom>*);
-
-nsAtom* Gecko_GetXMLLangValue(const mozilla::dom::Element*);
 
 const mozilla::PreferenceSheet::Prefs* Gecko_GetPrefSheetPrefs(
     const mozilla::dom::Document*);
@@ -196,8 +197,7 @@ const mozilla::StyleLockedDeclarationBlock* Gecko_GetViewTransitionDynamicRule(
     const mozilla::dom::Element* element);
 
 const mozilla::StyleLockedDeclarationBlock*
-Gecko_GetHTMLPresentationAttrDeclarationBlock(
-    const mozilla::dom::Element* element);
+Gecko_GetMappedAttributeDeclarations(const mozilla::dom::Element* element);
 
 const mozilla::StyleLockedDeclarationBlock*
 Gecko_GetExtraContentStyleDeclarations(const mozilla::dom::Element* element);
@@ -239,6 +239,11 @@ void Gecko_UpdateAnimations(const mozilla::dom::Element* aElementOrPseudo,
                             const mozilla::ComputedStyle* aOldComputedValues,
                             const mozilla::ComputedStyle* aComputedValues,
                             mozilla::UpdateAnimationsTasks aTasks);
+
+// Runs the named timeline lookups that Gecko_UpdateAnimations() deferred.
+// Called by the traversal of aRoot's subtree once its sequential tasks have
+// run, so every element of the traversal has registered its timelines.
+void Gecko_FlushPendingNamedTimelineUpdates(const mozilla::dom::Element* aRoot);
 
 size_t Gecko_GetAnimationEffectCount(
     const mozilla::dom::Element* aElementOrPseudo);
@@ -373,6 +378,10 @@ nscoord Gecko_CalcLineHeight(const mozilla::StyleLineHeight*,
                              const nsStyleFont* aAgainstFont,
                              const mozilla::dom::Element* aElement);
 
+// Given a font size (i.e. the em unit) in CSS px, return the value to use for
+// text-decoration-inset:auto.
+float Gecko_CalcAutoDecorationInset(float aFontSize);
+
 // Get an element snapshot for a given element from the table.
 const mozilla::ServoElementSnapshot* Gecko_GetElementSnapshot(
     const mozilla::ServoElementSnapshotTable* table,
@@ -389,13 +398,12 @@ void Gecko_EnsureStyleTransitionArrayLength(void* array, size_t len);
 void Gecko_EnsureStyleScrollTimelineArrayLength(void* array, size_t len);
 void Gecko_EnsureStyleViewTimelineArrayLength(void* array, size_t len);
 
-// Searches from the beginning of |keyframes| for a Keyframe object with the
-// specified offset and timing function. If none is found, a new Keyframe object
-// with the specified |offset| and |timingFunction| will be prepended to
-// |keyframes|.
+// Searches from the end of |keyframes| for a Keyframe object with the specified
+// offset and timing function. If none is found, a new Keyframe object with the
+// specified |offset| and |timingFunction| will be appended to |keyframes|.
 //
-// @param keyframes  An array of Keyframe objects, sorted by offset.
-//                   The first Keyframe in the array, if any, MUST have an
+// @param keyframes  An array of Keyframe objects, sorted by descending offset.
+//                   The last Keyframe in the array, if any, MUST have an
 //                   offset greater than or equal to |offset|.
 // @param offset  The offset to search for, or, if no suitable Keyframe is
 //                found, the offset to use for the created Keyframe.
@@ -406,7 +414,7 @@ void Gecko_EnsureStyleViewTimelineArrayLength(void* array, size_t len);
 //                     found, to set on the created Keyframe.
 //
 // @returns  The matching or created Keyframe.
-mozilla::Keyframe* Gecko_GetOrCreateKeyframeAtStart(
+mozilla::Keyframe* Gecko_GetOrCreateKeyframeForPercentageOffset(
     nsTArray<mozilla::Keyframe>* keyframes, float offset,
     const mozilla::StyleComputedTimingFunction* timingFunction,
     const mozilla::dom::CompositeOperationOrAuto composition);
@@ -414,31 +422,12 @@ mozilla::Keyframe* Gecko_GetOrCreateKeyframeAtStart(
 // The variant of the above method but this is specialized for the keyframe
 // offset with the timeline range name.
 // @param aRangeName The timeline range name to search for.
-mozilla::Keyframe* Gecko_GetOrCreateKeyframeWithRangeName(
+mozilla::Keyframe* Gecko_GetOrCreateKeyframeForTimelineRangeOffset(
     nsTArray<mozilla::Keyframe>* aKeyframes,
     const mozilla::StyleTimelineRangeName aRangeName, float aOffset,
     const mozilla::StyleComputedTimingFunction* aTimingFunction,
     const mozilla::dom::CompositeOperationOrAuto aComposition,
     size_t* aMatchedIdx);
-
-// As with Gecko_GetOrCreateKeyframeAtStart except that this method will search
-// from the beginning of |keyframes| for a Keyframe with matching timing
-// function, composition, and an offset of 0.0.
-// Furthermore, if a matching Keyframe is not found, a new Keyframe will be
-// inserted after the *last* Keyframe in |keyframes| with offset 0.0.
-mozilla::Keyframe* Gecko_GetOrCreateInitialKeyframe(
-    nsTArray<mozilla::Keyframe>* keyframes,
-    const mozilla::StyleComputedTimingFunction* timingFunction,
-    const mozilla::dom::CompositeOperationOrAuto composition);
-
-// As with Gecko_GetOrCreateKeyframeAtStart except that this method will search
-// from the *end* of |keyframes| for a Keyframe with matching timing function,
-// composition, and an offset of 1.0. If a matching Keyframe is not found, a new
-// Keyframe will be appended to the end of |keyframes|.
-mozilla::Keyframe* Gecko_GetOrCreateFinalKeyframe(
-    nsTArray<mozilla::Keyframe>* keyframes,
-    const mozilla::StyleComputedTimingFunction* timingFunction,
-    const mozilla::dom::CompositeOperationOrAuto composition);
 
 void Gecko_ResetFilters(nsStyleEffects* effects, size_t new_len);
 
@@ -477,11 +466,6 @@ bool Gecko_IsURIInList(const mozilla::URLExtraData* aData,
 void Gecko_FillAllImageLayers(nsStyleImageLayers* layers, uint32_t max_len);
 
 void Gecko_LoadData_Drop(mozilla::StyleLoadData*);
-
-void Gecko_nsStyleFont_SetLang(nsStyleFont* font, nsAtom* atom);
-
-void Gecko_nsStyleFont_CopyLangFrom(nsStyleFont* aFont,
-                                    const nsStyleFont* aSource);
 
 mozilla::Length Gecko_nsStyleFont_ComputeMinSize(const nsStyleFont*,
                                                  const mozilla::dom::Document*);
@@ -608,6 +592,7 @@ int32_t Gecko_GetNumStyleThreads();
 mozilla::StyleDisplayMode Gecko_MediaFeatures_GetDisplayMode(
     const mozilla::dom::Document*);
 
+void Gecko_GetSubmitString(const mozilla::dom::Document*, nsAString*);
 bool Gecko_MediaFeatures_UseOverlayScrollbars(const mozilla::dom::Document*);
 int32_t Gecko_MediaFeatures_GetColorDepth(const mozilla::dom::Document*);
 int32_t Gecko_MediaFeatures_GetMonochromeBitsPerPixel(

@@ -100,7 +100,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "SPV_KHR_fragment_shader_barycentric",
 ];
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct Instruction {
     op: spirv::Op,
     wc: u16,
@@ -608,6 +608,7 @@ enum SignAnchor {
     Operand,
 }
 
+#[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct Frontend<I> {
     data: I,
     data_offset: usize,
@@ -1664,6 +1665,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 }
                 S::WorkGroupUniformLoad { .. } => unreachable!(),
                 S::CooperativeStore { .. } => unreachable!(),
+                // TODO: the SPIR-V frontend does not read `NonSemantic.DebugPrintf` extended
+                // instructions yet, so this statement is never produced here.
+                S::DebugPrintf { .. } => unreachable!(),
             }
             i += 1;
         }
@@ -1816,7 +1820,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             let mut nodes = petgraph::algo::toposort(&self.function_call_graph, None)
                 .map_err(|cycle| Error::FunctionCallCycle(cycle.node_id()))?;
             nodes.reverse(); // we need dominated first
-            let mut functions = mem::take(&mut module.functions);
+            let mut functions = module.functions.take();
             for fun_id in nodes {
                 if fun_id > !(functions.len() as u32) {
                     // skip all the fake IDs registered for the entry points
@@ -3041,7 +3045,8 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         | crate::BuiltIn::SampleIndex
                         | crate::BuiltIn::VertexIndex
                         | crate::BuiltIn::PrimitiveIndex
-                        | crate::BuiltIn::LocalInvocationIndex => {
+                        | crate::BuiltIn::LocalInvocationIndex
+                        | crate::BuiltIn::ViewIndex => {
                             Some(crate::TypeInner::Scalar(crate::Scalar::U32))
                         }
                         crate::BuiltIn::GlobalInvocationId

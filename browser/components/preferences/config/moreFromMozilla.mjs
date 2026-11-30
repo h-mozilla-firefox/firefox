@@ -131,13 +131,13 @@ function getProducts() {
       },
     },
     {
-      id: "solo-ai",
-      l10nId: "more-from-moz-solo-card-1",
+      id: "firefox-enterprise",
+      l10nId: "more-from-moz-firefox-enterprise-card",
       region: "global",
       link: {
-        l10nId: "more-from-moz-solo-box-link",
-        iconSrc: "chrome://browser/skin/preferences/solo-ai-logo.svg",
-        actionURL: "https://soloist.ai/?utm_type=more_from_mozilla",
+        l10nId: "more-from-moz-firefox-enterprise-box-link",
+        iconSrc: "chrome://browser/content/logos/firefox-enterprise.svg",
+        actionURL: "https://www.firefox.com/enterprise/",
       },
     },
     {
@@ -170,10 +170,10 @@ Preferences.addSetting({
 Preferences.addSetting({
   id: "promoGroupLink",
   getControlConfig: config => {
-    let actionURL = lazy.BrowserUtils.isChinaRepack()
-      ? "https://www.firefox.com.cn/browsers/mobile/"
-      : "https://www.mozilla.org/firefox/browsers/mobile/";
-    let href = getURL({ url: actionURL, region: "global" });
+    let href = getURL({
+      url: "https://www.mozilla.org/firefox/browsers/mobile/",
+      region: "global",
+    });
     return {
       ...config,
       controlAttrs: {
@@ -190,15 +190,10 @@ Preferences.addSetting({
     let option =
       lazy.NimbusFeatures.moreFromMozilla.getVariable("template") || "default";
     let templateName = option === "default" ? "simple" : option;
-    let cnSuffix =
-      lazy.BrowserUtils.isChinaRepack() && templateName.includes("simple")
-        ? "-cn"
-        : "";
-    let imagesrc = `chrome://browser/content/preferences/more-from-mozilla-qr-code-${templateName}${cnSuffix}.svg`;
     return {
       ...config,
       controlAttrs: {
-        imagesrc,
+        imagesrc: `chrome://browser/content/preferences/more-from-mozilla-qr-code-${templateName}.svg`,
         imagealignment: "start",
       },
     };
@@ -209,10 +204,11 @@ Preferences.addSetting({
   id: "firefoxMobilePromoLink",
   visible: () => lazy.BrowserUtils.sendToDeviceEmailsSupported(),
   getControlConfig: config => {
-    let actionURL = lazy.BrowserUtils.isChinaRepack()
-      ? "https://www.firefox.com.cn/mobile/get-app/"
-      : "https://www.mozilla.org/firefox/mobile/get-app/?v=mfm";
-    let href = getURL({ url: actionURL, region: "global", hasEmail: true });
+    let href = getURL({
+      url: "https://www.mozilla.org/firefox/mobile/get-app/?v=mfm",
+      region: "global",
+      hasEmail: true,
+    });
     return {
       ...config,
       controlAttrs: {
@@ -231,9 +227,7 @@ SettingGroupManager.registerGroups({
         control: "moz-fieldset",
         l10nId: "more-from-moz-firefox-mobile",
         iconSrc: "chrome://branding/content/about-logo.svg",
-        controlAttrs: {
-          ".headingLevel": 2,
-        },
+        headingLevel: 2,
         items: [
           {
             id: "promoGroupLink",
@@ -276,9 +270,7 @@ SettingGroupManager.registerGroups({
             {
               control: "moz-fieldset",
               l10nId: product.l10nId,
-              controlAttrs: {
-                headinglevel: 2,
-              },
+              headingLevel: 2,
             },
             {
               l10nId: product.link.l10nId,

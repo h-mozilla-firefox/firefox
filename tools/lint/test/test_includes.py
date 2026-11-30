@@ -5,6 +5,7 @@ import mozunit
 import yaml
 
 LINTER = "includes"
+fixed = 0
 
 topsrcdir = os.path.join(os.path.dirname(__file__), "..", "..", "..")
 api_yaml = os.path.join(topsrcdir, "mfbt", "api.yml")
@@ -32,7 +33,7 @@ def test_lint_api_yml(lint):
         "functions": r"\b{}\b",
         "macros": r"\b{}\b",
         "types": r"\b{}\b",
-        "literal": r'\boperator""{}\b',
+        "literals": r'\boperator""{}\b',
     }
 
     # Ensure all listed file exist and contain the described symbols
@@ -46,10 +47,12 @@ def test_lint_api_yml(lint):
         with open(header_path) as fd:
             header_content = fd.read()
 
+        unknown = set(categories) - category_re.keys()
+        assert not unknown, f"{header} has unknown categories in {api_yaml}: {unknown}"
+
         # NOTE: This detects removal of symbols in mfbt/* not reflected in
         # api.yml, but not addition of symbols.
-        for category in ("variables", "functions", "macros", "types", "literal"):
-            symbols = categories.get(category, [])
+        for category, symbols in categories.items():
             check_symbols_unicity(symbols)
             for symbol in symbols:
                 symbol_found = re.search(
@@ -109,6 +112,18 @@ def test_lint_c_std_includes(lint, paths):
     assert results[0].message.endswith(
         "incorrect_cstdio.h includes <cstdio> but does not reference any of its API"
     )
+
+
+def test_lint_fix_mfbt_and_std_includes(lint, create_temp_file):
+    """Test diskarzhan does not overwrite fixes written by lint_mfbt_headers"""
+    contents = '#include "mozilla/Assertions.h"\n#include <tuple>\n\nvoid foo() {}\n'
+    path = create_temp_file(contents, "incorrect_mfbt_and_std.h")
+    lint([path], fix=True)
+    assert fixed == 2
+    with open(path) as f:
+        fixed_content = f.read()
+    assert '#include "mozilla/Assertions.h"' not in fixed_content
+    assert "#include <tuple>" not in fixed_content
 
 
 if __name__ == "__main__":

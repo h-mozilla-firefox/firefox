@@ -11,6 +11,7 @@
 #include "PerformanceRecorder.h"
 #include "VideoEngine.h"
 #include "VideoFrameUtils.h"
+#include "api/video/i420_buffer.h"
 #include "api/video/video_frame_buffer.h"
 #include "common/browser_logging/WebRtcLog.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
@@ -41,12 +42,12 @@
 
 mozilla::LazyLogModule gCamerasParentLog("CamerasParent");
 #define LOG(...) \
-  MOZ_LOG(gCamerasParentLog, mozilla::LogLevel::Debug, (__VA_ARGS__))
-#define LOG_FUNCTION()                                 \
-  MOZ_LOG(gCamerasParentLog, mozilla::LogLevel::Debug, \
-          ("CamerasParent(%p)::%s", this, __func__))
+  MOZ_LOG_FMT(gCamerasParentLog, mozilla::LogLevel::Debug, __VA_ARGS__)
+#define LOG_FUNCTION()                                     \
+  MOZ_LOG_FMT(gCamerasParentLog, mozilla::LogLevel::Debug, \
+              "CamerasParent({})::{}", fmt::ptr(this), __func__)
 #define LOG_VERBOSE(...) \
-  MOZ_LOG(gCamerasParentLog, mozilla::LogLevel::Verbose, (__VA_ARGS__))
+  MOZ_LOG_FMT(gCamerasParentLog, mozilla::LogLevel::Verbose, __VA_ARGS__)
 #define LOG_ENABLED() MOZ_LOG_TEST(gCamerasParentLog, mozilla::LogLevel::Debug)
 
 namespace mozilla {
@@ -93,9 +94,6 @@ uint32_t FeasibilityDistance(int32_t candidate, int32_t requested) {
   return std::abs(candidate - requested) * 1000 /
          std::max(candidate, requested);
 }
-
-class CamerasParent::VideoEngineArray
-    : public media::Refcountable<nsTArray<RefPtr<VideoEngine>>> {};
 
 // Singleton video engines. The sEngines RefPtr is IPC background thread only
 // and outlives the CamerasParent instances. The array elements are video
@@ -519,8 +517,8 @@ int32_t AggregateCapturer::StartStream(
       };
       stream->mActive = true;
 
-      LOG("AggregateCapturer::%s id=%d: Starting stream %d for capability "
-          "%dx%d@%d",
+      LOG("AggregateCapturer::{} id={}: Starting stream {} for capability "
+          "{}x{}@{}",
           __func__, mCaptureId, aStreamId, aCapability.width,
           aCapability.height, aCapability.maxFPS);
       break;
@@ -535,7 +533,7 @@ int32_t AggregateCapturer::StartStream(
 
   int32_t err = UpdateDevice(newCapability);
   if (err) {
-    LOG("AggregateCapturer::%s id=%d, stream=%d: Failed to start", __func__,
+    LOG("AggregateCapturer::{} id={}, stream={}: Failed to start", __func__,
         mCaptureId, aStreamId);
     {
       auto streamsGuard = mStreams.Lock();
@@ -549,13 +547,13 @@ int32_t AggregateCapturer::StartStream(
       MOZ_ASSERT(oldCapability == CombinedCapability(streamsGuard));
     }
     if (UpdateDevice(oldCapability)) {
-      LOG("AggregateCapturer::%s id=%d, stream=%d: Failed to restore "
+      LOG("AggregateCapturer::{} id={}, stream={}: Failed to restore "
           "previous combined capability",
           __func__, mCaptureId, aStreamId);
     }
   } else {
-    LOG("AggregateCapturer::%s id=%d: Started for new combined capability "
-        "%dx%d@%d",
+    LOG("AggregateCapturer::{} id={}: Started for new combined capability "
+        "{}x{}@{}",
         __func__, mCaptureId, newCapability->width, newCapability->height,
         newCapability->maxFPS);
   }
@@ -574,8 +572,8 @@ int32_t AggregateCapturer::StopStream(int aStreamId) {
       if (stream->mId != aStreamId) {
         continue;
       }
-      LOG("AggregateCapturer::%s id=%d: Stopping stream %d with capability "
-          "%dx%d@%d",
+      LOG("AggregateCapturer::{} id={}: Stopping stream {} with capability "
+          "{}x{}@{}",
           __func__, mCaptureId, aStreamId,
           stream->mConfiguration.mCapability.width,
           stream->mConfiguration.mCapability.height,
@@ -595,7 +593,7 @@ int32_t AggregateCapturer::StopStream(int aStreamId) {
 
   int32_t err = UpdateDevice(newCapability);
   if (err) {
-    LOG("AggregateCapturer::%s id=%d, stream=%d: Failed to stop", __func__,
+    LOG("AggregateCapturer::{} id={}, stream={}: Failed to stop", __func__,
         mCaptureId, aStreamId);
     {
       auto streamsGuard = mStreams.Lock();
@@ -609,7 +607,7 @@ int32_t AggregateCapturer::StopStream(int aStreamId) {
       MOZ_ASSERT(oldCapability == CombinedCapability(streamsGuard));
     }
     if (UpdateDevice(oldCapability)) {
-      LOG("AggregateCapturer::%s id=%d, stream=%d: Failed to restore "
+      LOG("AggregateCapturer::{} id={}, stream={}: Failed to restore "
           "previous combined capability",
           __func__, mCaptureId, aStreamId);
     }
@@ -682,15 +680,15 @@ int32_t AggregateCapturer::UpdateDevice(
   int32_t err = 0;
   if (aState) {
     err = mCapturer->StartCapture(*aState);
-    LOG("AggregateCapturer::%s id=%d, %s device with new combined capability "
-        "(%dx%d@%d) (err=%d)",
+    LOG("AggregateCapturer::{} id={}, {} device with new combined capability "
+        "({}x{}@{}) (err={})",
         __func__, mCaptureId,
         err == 0 ? "Started or updated" : "Failed to start or update",
         aState->width, aState->height, aState->maxFPS, err);
   } else {
     err = mCapturer->StopCapture();
     if (err) {
-      LOG("AggregateCapturer::%s id=%d, Failed to stop device (err=%d)",
+      LOG("AggregateCapturer::{} id={}, Failed to stop device (err={})",
           __func__, mCaptureId, err);
     }
   }
@@ -743,19 +741,21 @@ void AggregateCapturer::OnFrame(const webrtc::VideoFrame& aVideoFrame) {
               : maxFramerate;
       const double targetFramerate = std::clamp(desiredFramerate, 0.01, 120.);
 
-      // Allow 5% higher fps than configured as frame time sampling is timing
-      // dependent.
-      const auto minInterval =
-          media::TimeUnit(1000, static_cast<int64_t>(1050 * targetFramerate));
+      const auto targetInterval =
+          media::TimeUnit(1000, static_cast<int64_t>(1000 * targetFramerate));
       const auto frameTime =
           media::TimeUnit::FromMicroseconds(aVideoFrame.timestamp_us());
-      const auto frameInterval = frameTime - stream->mLastFrameTime;
-      if (frameInterval < minInterval) {
+      if (frameTime < stream->mNextFrameTime) {
         continue;
       }
-      stream->mLastFrameTime = frameTime;
-      LOG_VERBOSE("CamerasParent::%s parent=%p, id=%d.", __func__,
-                  stream->mParent, stream->mId);
+      if (stream->mNextFrameTime + targetInterval <= frameTime) {
+        // First frame, or source gap — reset to avoid burst catch-up.
+        stream->mNextFrameTime = frameTime + targetInterval;
+      } else {
+        stream->mNextFrameTime += targetInterval;
+      }
+      LOG_VERBOSE("CamerasParent::{} parent={}, id={}.", __func__,
+                  fmt::ptr(stream->mParent), stream->mId);
       parentsAndIds.insert({stream->mParent, stream->mId});
     }
   }
@@ -770,9 +770,58 @@ void AggregateCapturer::OnFrame(const webrtc::VideoFrame& aVideoFrame) {
         MEDIA_RT);
   }
 
+  if (parentsAndIds.empty()) {
+    // No consumer wants this frame, so don't pay for rotating it or for the
+    // ToI420() in InitFrameBufferProperties.
+    return;
+  }
+
+  // Straighten the frame here rather than in the backends. Some of them
+  // deliver straight to DeliverCapturedFrame and so never reach
+  // VideoCaptureImpl::IncomingFrame, which is where libwebrtc would have
+  // applied SetApplyRotation for us, and IncomingFrame allocates a full buffer
+  // per frame regardless. Doing it once here covers every backend and every
+  // consumer of this capturer.
+  const webrtc::VideoRotation originalRotationRequired = aVideoFrame.rotation();
+  bool rotationApplied = false;
+  webrtc::VideoFrame frame = aVideoFrame;
+  if (originalRotationRequired != webrtc::kVideoRotation_0 &&
+      StaticPrefs::media_webrtc_capture_apply_rotation()) {
+    PerformanceRecorder<CopyVideoStage> rec(
+        "AggregateCapturer::ApplyRotation"_ns, mTrackingId, aVideoFrame.width(),
+        aVideoFrame.height());
+    // Convert explicitly rather than letting I420Buffer::Rotate do it: its
+    // VideoFrameBuffer overload dereferences GetI420(), which is a downcast
+    // and returns null for any buffer that is not already I420, such as the
+    // native buffers the fake and macOS backends deliver.
+    webrtc::scoped_refptr<webrtc::I420BufferInterface> i420 =
+        aVideoFrame.video_frame_buffer()->ToI420();
+    MOZ_DIAGNOSTIC_ASSERT(i420,
+                          "Capture backends are expected to deliver a buffer "
+                          "we can convert to I420; without one we cannot "
+                          "straighten the frame and the consumer gets it "
+                          "sideways.");
+    if (webrtc::scoped_refptr<webrtc::I420Buffer> rotated =
+            i420 ? webrtc::I420Buffer::Rotate(*i420, originalRotationRequired)
+                 : nullptr) {
+      frame = webrtc::VideoFrame::Builder()
+                  .set_video_frame_buffer(std::move(rotated))
+                  .set_rotation(webrtc::kVideoRotation_0)
+                  .set_timestamp_us(aVideoFrame.timestamp_us())
+                  .set_rtp_timestamp(aVideoFrame.rtp_timestamp())
+                  .set_ntp_time_ms(aVideoFrame.ntp_time_ms())
+                  .build();
+      rotationApplied = true;
+      rec.Record();
+    }
+    // On allocation failure the frame goes out unrotated, with rotationApplied
+    // still telling the consumer what is left to do.
+  }
+
   // Get frame properties
   camera::VideoFrameProperties properties;
-  VideoFrameUtils::InitFrameBufferProperties(aVideoFrame, properties);
+  VideoFrameUtils::InitFrameBufferProperties(frame, originalRotationRequired,
+                                             rotationApplied, properties);
 
   for (auto it = parentsAndIds.begin(); it != parentsAndIds.end();) {
     const auto& parent = it->first;
@@ -784,7 +833,7 @@ void AggregateCapturer::OnFrame(const webrtc::VideoFrame& aVideoFrame) {
       ++it;
     }
 
-    LOG_VERBOSE("CamerasParent(%p)::%s", parent.get(), __func__);
+    LOG_VERBOSE("CamerasParent({})::{}", fmt::ptr(parent.get()), __func__);
     RefPtr<DeliverFrameRunnable> runnable = nullptr;
     // Get a shared memory buffer to copy the frame data into
     ShmemBuffer shMemBuffer =
@@ -798,10 +847,10 @@ void AggregateCapturer::OnFrame(const webrtc::VideoFrame& aVideoFrame) {
       // Shared memory buffers of the right size are available, do the copy
       // here.
       PerformanceRecorder<CopyVideoStage> rec(
-          "CamerasParent::VideoFrameToShmem"_ns, mTrackingId,
-          aVideoFrame.width(), aVideoFrame.height());
-      VideoFrameUtils::CopyVideoFrameBuffers(
-          shMemBuffer.GetBytes(), properties.bufferSize(), aVideoFrame);
+          "CamerasParent::VideoFrameToShmem"_ns, mTrackingId, frame.width(),
+          frame.height());
+      VideoFrameUtils::CopyVideoFrameBuffers(shMemBuffer.GetBytes(),
+                                             properties.bufferSize(), frame);
       rec.Record();
       runnable = new DeliverFrameRunnable(
           do_AddRef(parent), mCapEngine, mCaptureId, std::move(ids),
@@ -810,7 +859,7 @@ void AggregateCapturer::OnFrame(const webrtc::VideoFrame& aVideoFrame) {
     if (!runnable) {
       runnable = new DeliverFrameRunnable(do_AddRef(parent), mCapEngine,
                                           mCaptureId, std::move(ids),
-                                          mTrackingId, aVideoFrame, properties);
+                                          mTrackingId, frame, properties);
     }
     nsIEventTarget* target = parent->GetBackgroundEventTarget();
     target->Dispatch(runnable, NS_DISPATCH_NORMAL);
@@ -846,7 +895,8 @@ void CamerasParent::CloseEngines() {
       auto captureId = aggregator->mCaptureId;
       size_t idx = mAggregators->LastIndexOf(aggregator);
       mAggregators->RemoveElementAtUnsafe(idx);
-      LOG("Forcing shutdown of engine %d, capturer %d", capEngine, captureId);
+      LOG("Forcing shutdown of engine {}, capturer {}",
+          static_cast<int>(capEngine), captureId);
     }
   }
 
@@ -858,7 +908,7 @@ void CamerasParent::CloseEngines() {
 std::shared_ptr<webrtc::VideoCaptureModule::DeviceInfo>
 CamerasParent::GetDeviceInfo(CaptureEngine aEngine) {
   mVideoCaptureThread->AssertOnCurrentThread();
-  LOG_VERBOSE("CamerasParent(%p)::%s", this, __func__);
+  LOG_VERBOSE("CamerasParent({})::{}", fmt::ptr(this), __func__);
 
   auto* engine = EnsureInitialized(aEngine);
   if (!engine) {
@@ -878,7 +928,7 @@ CamerasParent::GetDeviceInfo(CaptureEngine aEngine) {
 
 VideoEngine* CamerasParent::EnsureInitialized(CaptureEngine aEngine) {
   mVideoCaptureThread->AssertOnCurrentThread();
-  LOG_VERBOSE("CamerasParent(%p)::%s", this, __func__);
+  LOG_VERBOSE("CamerasParent({})::{}", fmt::ptr(this), __func__);
   if (mDestroyedCaptureThread) {
     return nullptr;
   }
@@ -927,7 +977,7 @@ ipc::IPCResult CamerasParent::RecvNumberOfCaptureDevices(
   MOZ_ASSERT(!mDestroyed);
 
   LOG_FUNCTION();
-  LOG("CaptureEngine=%d", aCapEngine);
+  LOG("CaptureEngine={}", static_cast<int>(aCapEngine));
 
   using Promise = MozPromise<int, bool, true>;
   InvokeAsync(mVideoCaptureThread->GetEventTarget(), __func__,
@@ -958,7 +1008,7 @@ ipc::IPCResult CamerasParent::RecvNumberOfCaptureDevices(
               return;
             }
 
-            LOG("RecvNumberOfCaptureDevices: %d", nrDevices);
+            LOG("RecvNumberOfCaptureDevices: {}", nrDevices);
             (void)SendReplyNumberOfCaptureDevices(nrDevices);
           });
   return IPC_OK();
@@ -1008,7 +1058,7 @@ ipc::IPCResult CamerasParent::RecvNumberOfCapabilities(
   MOZ_ASSERT(!mDestroyed);
 
   LOG_FUNCTION();
-  LOG("Getting caps for %s", PromiseFlatCString(aUniqueId).get());
+  LOG("Getting caps for {}", PromiseFlatCString(aUniqueId).get());
 
   using Promise = MozPromise<int, bool, true>;
   InvokeAsync(
@@ -1039,7 +1089,7 @@ ipc::IPCResult CamerasParent::RecvNumberOfCapabilities(
               return;
             }
 
-            LOG("RecvNumberOfCapabilities: %d", aNrCapabilities);
+            LOG("RecvNumberOfCapabilities: {}", aNrCapabilities);
             (void)SendReplyNumberOfCapabilities(aNrCapabilities);
           });
   return IPC_OK();
@@ -1052,7 +1102,7 @@ ipc::IPCResult CamerasParent::RecvGetCaptureCapability(
   MOZ_ASSERT(!mDestroyed);
 
   LOG_FUNCTION();
-  LOG("RecvGetCaptureCapability: %s %d", PromiseFlatCString(aUniqueId).get(),
+  LOG("RecvGetCaptureCapability: {} {}", PromiseFlatCString(aUniqueId).get(),
       aIndex);
 
   using Promise = MozPromise<webrtc::VideoCaptureCapability, int, true>;
@@ -1095,7 +1145,7 @@ ipc::IPCResult CamerasParent::RecvGetCaptureCapability(
             VideoCaptureCapability capCap(
                 webrtcCaps.width, webrtcCaps.height, webrtcCaps.maxFPS,
                 webrtcCaps.videoType, webrtcCaps.interlaced);
-            LOG("Capability: %u %u %u %d %d", webrtcCaps.width,
+            LOG("Capability: {} {} {} {} {}", webrtcCaps.width,
                 webrtcCaps.height, webrtcCaps.maxFPS,
                 static_cast<int>(webrtcCaps.videoType), webrtcCaps.interlaced);
             (void)SendReplyGetCaptureCapability(capCap);
@@ -1148,16 +1198,36 @@ ipc::IPCResult CamerasParent::RecvGetCaptureDevice(
               return;
             }
             if (error != 0) {
-              LOG("GetCaptureDevice failed: %d", error);
+              LOG("GetCaptureDevice failed: {}", error);
               (void)SendReplyFailure();
               return;
             }
             bool scary = (devicePid == getpid());
 
-            LOG("Returning %s name %s id (pid = %d)%s", name.get(),
+            LOG("Returning {} name {} id (pid = {}){}", name.get(),
                 uniqueId.get(), devicePid, (scary ? " (scary)" : ""));
             (void)SendReplyGetCaptureDevice(name, uniqueId, scary);
           });
+  return IPC_OK();
+}
+
+ipc::IPCResult CamerasParent::RecvInvalidateDesktopCaptureDeviceCache(
+    const CaptureEngine& aCapEngine) {
+  mPBackgroundEventTarget.AssertOnCurrentThread();
+  MOZ_ASSERT(!mDestroyed);
+
+  LOG("Invalidating desktop capture device cache for capture engine {}",
+      static_cast<int>(aCapEngine));
+
+  MOZ_ALWAYS_SUCCEEDS(mVideoCaptureThread->Dispatch(
+      NS_NewRunnableFunction(__func__, [this, self = RefPtr(this), aCapEngine] {
+        mVideoCaptureThread->AssertOnCurrentThread();
+        if (VideoEngine* engine = mEngines->ElementAt(aCapEngine)) {
+          engine->ClearVideoCaptureDeviceInfo();
+        }
+      })));
+  (void)SendReplySuccess();
+
   return IPC_OK();
 }
 
@@ -1228,7 +1298,7 @@ ipc::IPCResult CamerasParent::RecvAllocateCapture(
   mPBackgroundEventTarget.AssertOnCurrentThread();
   MOZ_ASSERT(!mDestroyed);
 
-  LOG("CamerasParent(%p)::%s: Verifying permissions", this, __func__);
+  LOG("CamerasParent({})::{}: Verifying permissions", fmt::ptr(this), __func__);
 
   PBackgroundParent* manager = Manager();
   MOZ_ASSERT_IF(!manager, RunningGTest());
@@ -1324,7 +1394,7 @@ ipc::IPCResult CamerasParent::RecvAllocateCapture(
               return;
             }
 
-            LOG("Allocated device nr %d", *captureId);
+            LOG("Allocated device nr {}", *captureId);
             (void)SendReplyAllocateCapture(*captureId);
           });
   return IPC_OK();
@@ -1336,7 +1406,7 @@ ipc::IPCResult CamerasParent::RecvReleaseCapture(
   MOZ_ASSERT(!mDestroyed);
 
   LOG_FUNCTION();
-  LOG("RecvReleaseCapture stream nr %d", aStreamId);
+  LOG("RecvReleaseCapture stream nr {}", aStreamId);
 
   using Promise = MozPromise<int, bool, true>;
   InvokeAsync(mVideoCaptureThread->GetEventTarget(), __func__,
@@ -1359,13 +1429,13 @@ ipc::IPCResult CamerasParent::RecvReleaseCapture(
 
                if (error != 0) {
                  (void)SendReplyFailure();
-                 LOG("RecvReleaseCapture: Failed to free stream nr %d",
+                 LOG("RecvReleaseCapture: Failed to free stream nr {}",
                      aStreamId);
                  return;
                }
 
                (void)SendReplySuccess();
-               LOG("Freed stream nr %d", aStreamId);
+               LOG("Freed stream nr {}", aStreamId);
              });
   return IPC_OK();
 }
@@ -1635,7 +1705,7 @@ void CamerasParent::ActorDestroy(ActorDestroyReason aWhy) {
 
 void CamerasParent::OnShutdown() {
   ipc::AssertIsOnBackgroundThread();
-  LOG("CamerasParent(%p) ShutdownEvent", this);
+  LOG("CamerasParent({}) ShutdownEvent", fmt::ptr(this));
   mShutdownRequest.Complete();
   (void)Send__delete__(this);
 }
@@ -1659,7 +1729,7 @@ CamerasParent::CamerasParent()
   MOZ_ASSERT(mPBackgroundEventTarget.GetEventTarget() != nullptr,
              "GetCurrentThreadEventTarget failed");
   MOZ_ASSERT_IF(mVideoCaptureThread, mEngines);
-  LOG("CamerasParent: %p", this);
+  LOG("CamerasParent: {}", fmt::ptr(this));
 
   // Don't dispatch from the constructor a runnable that may toggle the
   // reference count, because the IPC thread does not get a reference until
@@ -1679,7 +1749,7 @@ auto CamerasParent::RequestCameraAccess(bool aAllowPermissionRequest)
         "CamerasParent::RequestCameraAccess update camera availability",
         [](const VideoCaptureFactory::UpdateCameraAvailabilityPromise::
                ResolveOrRejectValue& aValue) {
-          LOG("Camera availability updated to %s",
+          LOG("Camera availability updated to {}",
               aValue.IsResolve()
                   ? aValue.ResolveValue() ==
                             VideoCaptureFactory::CameraAvailability::Available
@@ -1753,9 +1823,9 @@ ipc::IPCResult CamerasParent::RecvPCamerasConstructor() {
   // up with a null mShutdownBlocker.
 
   if (!mShutdownBlocker) {
-    LOG("CamerasParent(%p) Got no ShutdownBlockingTicket. We are already in "
+    LOG("CamerasParent({}) Got no ShutdownBlockingTicket. We are already in "
         "shutdown. Deleting.",
-        this);
+        fmt::ptr(this));
     return Send__delete__(this) ? IPC_OK() : IPC_FAIL(this, "Failed to send");
   }
 

@@ -3,17 +3,17 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /**
- * @typedef {import("../aiwindow/ui/actors/AISmartBarParent.sys.mjs").AISmartBarParent} AISmartBarParent
+ * @import {AISmartBarParent} from "moz-src:///browser/components/aiwindow/ui/actors/AISmartBarParent.sys.mjs"
+ * @import {SmartbarInput} from "chrome://browser/content/urlbar/SmartbarInput.mjs"
  */
 import {
   SkippableTimer,
   UrlbarProvider,
   UrlbarUtils,
 } from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   AIWindow:
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
   AIWindowUI:
@@ -22,7 +22,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
   IntentClassifier:
     "moz-src:///browser/components/aiwindow/models/IntentClassifier.sys.mjs",
-  UrlbarResult: "moz-src:///browser/components/urlbar/UrlbarResult.sys.mjs",
+  UrlbarResult: "chrome://browser/content/urlbar/UrlbarResult.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
   UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
   UrlbarProviderHeuristicFallback:
     "moz-src:///browser/components/urlbar/UrlbarProviderHeuristicFallback.sys.mjs",
@@ -68,12 +69,12 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
   static MIN_CHARS_FOR_CHAT = 3;
 
   /**
-   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
+   * @returns {Values<typeof lazy.UrlbarShared.PROVIDER_TYPE>}
    */
   get type() {
     // The behavior depends on the SAP and the user intent, thus we treat this
     // as an immediate heuristic provider and eventually delay later.
-    return UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
+    return lazy.UrlbarShared.PROVIDER_TYPE.HEURISTIC;
   }
 
   /**
@@ -82,7 +83,7 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @param {UrlbarController} [controller] The current controller.
+   * @param {UrlbarParentController} [controller] The current controller.
    * @returns {Promise<boolean>} True if the provider should be invoked.
    */
   async isActive(queryContext, controller) {
@@ -90,7 +91,7 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
       lazy.AIWindow.isAIWindowActiveAndEnabled(controller.browserWindow) &&
       queryContext.trimmedSearchString.length >=
         UrlbarProviderAiChat.MIN_CHARS_FOR_CHAT &&
-      !queryContext.searchMode
+      !queryContext.restrictInSearchMode()
     );
   }
 
@@ -104,10 +105,11 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
    *   The query context object
    * @param {(provider: UrlbarProvider, result: UrlbarResult) => void} addCallback
    *   Callback invoked by the provider to add a new result.
+   * @param {UrlbarParentController} controller The controller instance.
    * @returns {Promise<void>}
    * @abstract
    */
-  async startQuery(queryContext, addCallback) {
+  async startQuery(queryContext, addCallback, controller) {
     let instance = this.queryInstance;
     let canReturnHeuristicResult = queryContext.sapName != "urlbar";
 
@@ -138,8 +140,8 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
     let heuristic = canReturnHeuristicResult && intent == "chat";
     let result = new lazy.UrlbarResult({
       heuristic,
-      type: UrlbarUtils.RESULT_TYPE.AI_CHAT,
-      source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+      type: lazy.UrlbarShared.RESULT_TYPE.AI_CHAT,
+      source: lazy.UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
       suggestedIndex: heuristic ? undefined : 1,
       payload: {
         icon: UrlbarProviderAiChat.CHAT_ICON_URL,
@@ -155,14 +157,16 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
       let engine = lazy.UrlbarSearchUtils.getDefaultEngine(
         queryContext.isPrivate
       );
-      let icon = await engine.getIconURL();
+      let icon = await UrlbarUtils.getEngineIconUrl(engine, controller);
       if (instance != this.queryInstance) {
         return;
       }
 
       let searchResult = new lazy.UrlbarResult({
-        type: UrlbarUtils.RESULT_TYPE.SEARCH,
-        source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+        type: lazy.UrlbarShared.RESULT_TYPE.SEARCH,
+        source: lazy.UrlbarShared.RESULT_SOURCE.SEARCH,
+        // Pin below the heuristic result.
+        suggestedIndex: 1,
         payload: {
           engine: engine.name,
           query: queryContext.searchString,
@@ -170,26 +174,43 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
           icon,
         },
         highlights: {
-          engine: UrlbarUtils.HIGHLIGHT.TYPED,
+          engine: lazy.UrlbarShared.HIGHLIGHT.TYPED,
         },
       });
       addCallback(this, searchResult);
     }
   }
 
+  /**
+   * @param {UrlbarQueryContext} queryContext
+   * @param {UrlbarParentController & {input: SmartbarInput}} controller
+   * @param {object} details
+   */
   async onEngagement(queryContext, controller, details) {
     let win = controller.input.inputField.documentGlobal;
     /** @type {AISmartBarParent} */
     let actor;
     if (queryContext.sapName == "urlbar") {
-      let browser = await this.#getSidebarBrowser(win);
-      if (win.closed) {
-        return;
+      let selectedBrowser = win.gBrowser?.selectedBrowser;
+      if (
+        selectedBrowser &&
+        lazy.AIWindow.isAIWindowNewTabPage(selectedBrowser.currentURI)
+      ) {
+        actor =
+          selectedBrowser.browsingContext?.currentWindowGlobal?.getActor(
+            "AISmartBar"
+          );
+      } else {
+        let browser = await this.#getSidebarBrowser(win);
+        if (win.closed) {
+          return;
+        }
+        actor =
+          browser.browsingContext?.currentWindowGlobal?.getActor("AISmartBar");
       }
-      actor =
-        browser.browsingContext?.currentWindowGlobal.getActor("AISmartBar");
     } else {
-      actor = win.browsingContext?.currentWindowGlobal.getActor("AISmartBar");
+      // @ts-expect-error bug 1957626
+      actor = win.browsingContext?.currentWindowGlobal?.getActor("AISmartBar");
     }
     if (!actor) {
       this.logger.error("AISmartBar actor not found");
@@ -201,7 +222,7 @@ export class UrlbarProviderAiChat extends UrlbarProvider {
     );
     actor.ask({
       contextMentions: controller.input.getResolvedContextWebsites?.() ?? [],
-      contextPageUrl: controller.input.getContextPageUrl?.() ?? null,
+      contextPageUrl: controller.input.getContextPageUrl?.()?.href ?? null,
       detectedIntent: this.#lastIntentEvaluation.intent ?? "chat",
       location: controller.input.sapLocation ?? "urlbar",
       submitType: isCtaButtonClick ? "button" : "enter",

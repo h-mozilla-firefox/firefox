@@ -47,12 +47,15 @@ linux64-cctools-port:
     run:
         script: build-cctools-port.sh
         resources:
+            - taskcluster/scripts/misc/cctools-ld64-dead-strip-compiler-builtins.patch
+            - taskcluster/scripts/misc/cctools-llvm-c-headers.patch
+            - taskcluster/scripts/misc/libdispatch-unused-but-set-global.patch
             - taskcluster/scripts/misc/libtapi.patch
         toolchain-artifact: public/build/cctools.tar.zst
     fetches:
         toolchain:
             - linux64-clang-toolchain
-            - linux64-toolchain-sysroot-gcc10
+            - linux64-toolchain-sysroot-gcc11
         fetch:
             - cctools-port
             - libtapi
@@ -75,6 +78,7 @@ linux64-hfsplus:
             - hfsplus-tools
         toolchain:
             - linux64-clang-toolchain
+            - linux64-toolchain-sysroot-gcc11
 
 linux64-libdmg:
     description: "libdmg-hfsplus toolchain build"
@@ -92,6 +96,48 @@ linux64-libdmg:
         toolchain:
             - linux64-clang-toolchain
             - linux64-toolchain-sysroot
+
+macosx64-libdmg:
+    description: "libdmg-hfsplus toolchain build"
+    attributes:
+        local-toolchain: true
+    treeherder:
+        symbol: TM(libdmg-hfs+)
+    run:
+        script: build-dmg-hfsplus-macosx.sh
+        arguments: ['x86_64-apple-darwin']
+        resources:
+            - 'taskcluster/scripts/misc/macos-setup.sh'
+        toolchain-artifact: public/build/dmg.tar.zst
+        toolchain-alias: macosx64-dmg
+    fetches:
+        fetch:
+            - libdmg-hfsplus
+            - xz
+        toolchain:
+            - linux64-clang-toolchain
+            - macosx64-sdk-toolchain
+
+macosx64-aarch64-libdmg:
+    description: "libdmg-hfsplus toolchain build"
+    attributes:
+        local-toolchain: true
+    treeherder:
+        symbol: TMA64(libdmg-hfs+)
+    run:
+        script: build-dmg-hfsplus-macosx.sh
+        arguments: ['aarch64-apple-darwin']
+        resources:
+            - 'taskcluster/scripts/misc/macos-setup.sh'
+        toolchain-artifact: public/build/dmg.tar.zst
+        toolchain-alias: macosx64-aarch64-dmg
+    fetches:
+        fetch:
+            - libdmg-hfsplus
+            - xz
+        toolchain:
+            - linux64-clang-toolchain
+            - macosx64-sdk-toolchain
 
 linux64-mkbom:
     description: "mkbom toolchain build"
@@ -132,6 +178,7 @@ linux64-mar-tools:
     fetches:
         toolchain:
             - linux64-clang-toolchain
+            - sysroot-x86_64-linux-gnu
     run:
         script: build-mar-tools.sh
         sparse-profile: null
@@ -152,6 +199,7 @@ linux64-zucchini-bin:
     fetches:
         toolchain:
             - linux64-clang-toolchain
+            - sysroot-x86_64-linux-gnu
     run:
         script: build-zucchini.sh
         sparse-profile: null
@@ -202,7 +250,7 @@ linux64-marannon:
     fetches:
         toolchain:
             - linux64-clang-toolchain
-            - linux64-rust
+            - linux64-rust-toolchain
             - sysroot-x86_64-linux-gnu
     run:
         script: build-rust-based-toolchain.sh
@@ -218,7 +266,6 @@ linux64-marannon:
 
 macosx64-xz:
     description: "xz development library"
-    worker-type: b-osx-1015
     treeherder:
         symbol: TM(xz)
     worker:
@@ -226,186 +273,50 @@ macosx64-xz:
     use-python: system  # dependency of taskcluster python
     run:
         script: build-xz.sh
+        arguments: ['x86_64-apple-darwin']
         toolchain-artifact: public/build/xz.tar.zst
     fetches:
         fetch:
             - xz
         toolchain:
-            - macosx64-clang-toolchain
+            - linux64-clang-toolchain
             - macosx64-sdk-toolchain
 
-macosx-custom-car:
-    description: "Custom chromium-as-release build for mac (x64, cross compiled on arm)"
-    worker-type: b-osx-arm64
-    attributes:
-        cached_task: false
+macosx64-aarch64-xz:
+    description: "xz development library"
     treeherder:
-        symbol: TM(custom-car)
-        tier: 2
+        symbol: TMA64(xz)
     worker:
-        max-run-time: 15000
-    use-python: "3.11"
-    run-on-projects: []
-    run:
-        script: build-custom-car.sh
-        arguments: [
-            car_macosx.tar.zst,
-            blink_symbol_level=0,
-            chrome_pgo_phase=2,
-            dcheck_always_on=false,
-            enable_nacl=false,
-            enable_resource_allowlist_generation=false,
-            is_chrome_branded=false,
-            is_clang=true,
-            is_component_build=false,
-            is_debug=false,
-            is_official_build=true,
-            symbol_level=0,
-            target_cpu="x64",
-            use_v8_context_snapshot=false,
-            v8_symbol_level=0
-        ]
-        toolchain-artifact: public/build/car_macosx.tar.zst
-    fetches:
-        toolchain:
-            - MacOSX26.4.sdk
-
-macosx-arm64-custom-car:
-    description: "Custom chromium-as-release build for mac (apple silicon)"
-    worker-type: b-osx-arm64
-    attributes:
-        cached_task: false
-    treeherder:
-        symbol: TM(custom-car-arm)
-        tier: 2
-    worker:
-        max-run-time: 15000
-    use-python: "3.11"
-    run-on-projects: []
-    run:
-        script: build-custom-car.sh
-        arguments: [
-            car_macosx_arm.tar.zst,
-            blink_symbol_level=0,
-            chrome_pgo_phase=2,
-            dcheck_always_on=false,
-            enable_nacl=false,
-            enable_resource_allowlist_generation=false,
-            is_chrome_branded=false,
-            is_clang=true,
-            is_component_build=false,
-            is_debug=false,
-            is_official_build=true,
-            symbol_level=0,
-            target_cpu="arm64",
-            use_v8_context_snapshot=false,
-            v8_symbol_level=0
-        ]
-        toolchain-artifact: public/build/car_macosx_arm.tar.zst
-    fetches:
-        toolchain:
-            - MacOSX26.4.sdk
-
-android-custom-car:
-    description: "Custom chromium-as-release build for Android"
-    worker-type: b-linux-docker-xlarge-amd
-    attributes:
-        cached_task: false
-    treeherder:
-        symbol: TL(custom-car-android)
-    worker:
-        docker-image: {in-tree: custom-car-android}
         max-run-time: 30000
-    use-python: "3.11"
-    run-on-projects: []
+    use-python: system  # dependency of taskcluster python
     run:
-        script: build-custom-car.sh
-        arguments: [
-            car_android.tar.zst,
-            chrome_pgo_phase=2,
-            dcheck_always_on=false,
-            enable_nacl=false,
-            enable_resource_allowlist_generation=false,
-            is_chrome_branded=false,
-            is_clang=true,
-            is_component_build=false,
-            is_debug=false,
-            is_official_build=true,
-            symbol_level=2,
-            target_cpu="arm64",
-            target_os="android",
-            is_android=true,
-            is_high_end_android=true
-        ]
-        toolchain-artifact: public/build/car_android.tar.zst
-
-linux64-custom-car:
-    description: "Custom chromium-as-release build for Linux"
-    worker-type: b-linux-docker-xlarge-amd
-    attributes:
-        cached_task: false
-    treeherder:
-        symbol: TL(custom-car)
-    worker:
-        docker-image: {in-tree: custom-car-linux}
-        max-run-time: 25000
-    use-python: "3.11"
-    run-on-projects: []
-    run:
-        script: build-custom-car.sh
-        arguments: [
-            car_linux.tar.zst,
-            blink_symbol_level=0,
-            chrome_pgo_phase=2,
-            dcheck_always_on=false,
-            enable_nacl=false,
-            enable_resource_allowlist_generation=false,
-            is_chrome_branded=false,
-            is_clang=true,
-            is_component_build=false,
-            is_debug=false,
-            is_official_build=true,
-            symbol_level=0,
-            target_cpu="x64",
-            use_v8_context_snapshot=false,
-            v8_symbol_level=0
-        ]
-        toolchain-artifact: public/build/car_linux.tar.zst
-
-win64-custom-car:
-    description: "Custom chromium-as-release build for Windows"
-    attributes:
-        cached_task: false
-    treeherder:
-        symbol: TW64(custom-car)
-    worker-type: b-win2022-xxlarge
-    worker:
-        max-run-time: 10000
-        env:
-            MSYSTEM: "MINGW64"
-    use-python: "3.11"
-    run-on-projects: []
-    run:
-        script: build-custom-car.sh
-        arguments: [
-            car_win64.tar.zst,
-            chrome_pgo_phase=2,
-            dcheck_always_on=false,
-            enable_nacl=false,
-            enable_resource_allowlist_generation=false,
-            is_chrome_branded=false,
-            is_clang=true,
-            is_component_build=false,
-            is_debug=false,
-            is_official_build=true,
-            symbol_level=2,
-            target_cpu=\"x64\",
-            use_v8_context_snapshot=false
-        ]
-        toolchain-artifact: public/build/car_win64.tar.zst
+        script: build-xz.sh
+        arguments: ['aarch64-apple-darwin']
+        toolchain-artifact: public/build/xz.tar.zst
     fetches:
+        fetch:
+            - xz
         toolchain:
-            - win64-vs2026
+            - linux64-clang-toolchain
+            - macosx64-sdk-toolchain
+
+macosx64-aarch64-openssl:
+    description: "openssl development library"
+    treeherder:
+        symbol: TMA64(openssl)
+    worker:
+        max-run-time: 30000
+    use-python: system  # dependency of taskcluster python
+    run:
+        script: build-openssl.sh
+        arguments: ['aarch64-apple-darwin']
+        toolchain-artifact: public/build/openssl.tar.zst
+    fetches:
+        fetch:
+            - openssl-1.1.1w
+        toolchain:
+            - linux64-clang-toolchain
+            - macosx64-sdk-toolchain
 
 browsertime:
     description: "npm install browsertime node_modules"
@@ -583,6 +494,9 @@ linux64-wine:
     fetches:
         fetch:
             - wine
+        toolchain:
+            - linux64-gcc-11
+            - linux64-toolchain-sysroot-gcc11
 
 linux64-winchecksec:
     description: "winchecksec"
@@ -598,6 +512,9 @@ linux64-winchecksec:
     fetches:
         fetch:
             - winchecksec
+        toolchain:
+            - linux64-clang-toolchain
+            - linux64-toolchain-sysroot
 
 win64-winchecksec:
     description: "winchecksec"
@@ -635,86 +552,6 @@ linux64-makecab:
             - linux64-clang-toolchain
             - linux64-rust-toolchain
             - sysroot-x86_64-linux-gnu
-
-linux64-samply:
-    description: "samply toolchain build for x86_64 Linux"
-    treeherder:
-        symbol: TL(samply)
-    worker:
-        env:
-            FETCH: samply/samply
-    run:
-        script: build-rust-based-toolchain.sh
-        arguments: ['x86_64-unknown-linux-gnu']
-        toolchain-artifact: public/build/samply.tar.zst
-    run-on-projects: []
-    fetches:
-        fetch:
-            - samply
-        toolchain:
-            - linux64-clang-toolchain
-            - linux64-rust
-            - sysroot-x86_64-linux-gnu
-
-macosx64-samply:
-    description: "samply toolchain build for x86_64 macOS"
-    treeherder:
-        symbol: TM(samply)
-    worker:
-        env:
-            FETCH: samply/samply
-    run:
-        script: build-rust-based-toolchain.sh
-        arguments: ['x86_64-apple-darwin']
-        toolchain-artifact: public/build/samply.tar.zst
-    run-on-projects: []
-    fetches:
-        fetch:
-            - samply
-        toolchain:
-            - linux64-clang-toolchain
-            - linux64-rust-macos
-            - macosx64-sdk-toolchain
-
-macosx64-aarch64-samply:
-    description: "samply toolchain build for aarch64 macOS"
-    treeherder:
-        symbol: TMA64(samply)
-    worker:
-        env:
-            FETCH: samply/samply
-    run:
-        script: build-rust-based-toolchain.sh
-        arguments: ['aarch64-apple-darwin']
-        toolchain-artifact: public/build/samply.tar.zst
-    run-on-projects: []
-    fetches:
-        fetch:
-            - samply
-        toolchain:
-            - linux64-clang-toolchain
-            - linux64-rust-macos
-            - macosx64-sdk-toolchain
-
-win64-samply:
-    description: "samply toolchain build for Windows"
-    treeherder:
-        symbol: TW64(samply)
-    worker:
-        env:
-            FETCH: samply/samply
-    run:
-        script: build-rust-based-toolchain.sh
-        arguments: ['x86_64-pc-windows-msvc']
-        toolchain-artifact: public/build/samply.tar.zst
-    run-on-projects: []
-    fetches:
-        fetch:
-            - samply
-        toolchain:
-            - linux64-clang-toolchain
-            - linux64-rust-windows
-            - vs-toolchain
 
 win64-mozmake:
     description: "mozmake for Windows"
@@ -795,7 +632,7 @@ win64-WindowsAppSDK:
         symbol: TW64(WindowsAppSDK)
     run:
         script: build-WindowsAppSDK.sh
-        arguments: ['x64', '1.8']
+        arguments: ['x64', '2']
         toolchain-artifact: public/build/winappsdk-x86_64-pc-windows-msvc.tar.zst
         toolchain-alias: winappsdk-x86_64-pc-windows-msvc
     fetches:
@@ -806,12 +643,11 @@ win32-WindowsAppSDK:
     description: "WindowsAppSDK headers and libraries (x86)"
     attributes:
         local-toolchain: true
-    worker-type: b-win2022
     treeherder:
         symbol: TW32(WindowsAppSDK)
     run:
         script: build-WindowsAppSDK.sh
-        arguments: ['x86', '1.8']
+        arguments: ['x86', '2']
         toolchain-artifact: public/build/winappsdk-x86-pc-windows-msvc.tar.zst
         toolchain-alias: winappsdk-x86-pc-windows-msvc
     fetches:
@@ -822,12 +658,11 @@ win64-aarch64-WindowsAppSDK:
     description: "WindowsAppSDK headers and libraries (aarch64)"
     attributes:
         local-toolchain: true
-    worker-type: b-win2022
     treeherder:
         symbol: TWA64(WindowsAppSDK)
     run:
         script: build-WindowsAppSDK.sh
-        arguments: ['arm64', '1.8']
+        arguments: ['arm64', '2']
         toolchain-artifact: public/build/winappsdk-aarch64-pc-windows-msvc.tar.zst
         toolchain-alias: winappsdk-aarch64-pc-windows-msvc
     fetches:
@@ -852,7 +687,7 @@ win64-aarch64-vs2026:
         toolchain-artifact: project/gecko/vs/vs.tar.zst
         toolchain-alias: win64-aarch64-vs
 
-linux64-afl-instrumentation-4.0:
+linux64-afl-instrumentation:
     description: "AFL++ instrumentation toolchain build"
     treeherder:
         symbol: TL(afl++)
@@ -863,10 +698,9 @@ linux64-afl-instrumentation-4.0:
         resources:
             - taskcluster/scripts/misc/afl-nyx.patch
         toolchain-artifact: public/build/afl-instrumentation.tar.zst
-        toolchain-alias: linux64-afl-instrumentation
     fetches:
         fetch:
-            - afl-plus-plus-4.0
+            - afl-plus-plus
         toolchain:
             - linux64-clang
             - linux64-toolchain-sysroot
@@ -908,8 +742,6 @@ win64-cmake:
 
 talos-pdfs:
     description: "Gathers all the PDFs needed for the pdfpaint test"
-    attributes:
-        local-toolchain: true
     treeherder:
         symbol: TL(talos-pdfs)
     worker:
@@ -919,21 +751,8 @@ talos-pdfs:
         sparse-profile: null
         resources:
             - 'taskcluster/scripts/misc/fetch-talos-pdfs.py'
-        toolchain-artifact: public/build/talos-pdfs.tar.zst
+        toolchain-artifact: project/gecko/talos-pdfs/talos-pdfs.tar.zst
     fetches:
         fetch:
             - mozilla-pdf.js
-
-profiler-node-tools:
-    description: "profiler node tools from firefox profiler"
-    treeherder:
-        symbol: TL(profiler-node-tools)
-    run:
-        script: build-profiler-node-tools.sh
-        toolchain-artifact: public/build/profiler-node-tools.tar.zst
-    run-on-projects: []
-    fetches:
-        fetch:
-            - firefox-profiler
-        toolchain:
-            - linux64-node-24
+            - mozilla-pdf.js.pdfs

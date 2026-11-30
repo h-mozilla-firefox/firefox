@@ -162,7 +162,7 @@ struct PipelineCacheHeader {
     ///
     /// This should e.g. contain driver version and/or intermediate compiler versions
     validation_key: [u8; 16],
-    /// The length of the data which is sent to/recieved from the backend
+    /// The length of the data which is sent to/received from the backend
     data_size: u64,
     /// Space reserved for a hash of the data in future
     ///
@@ -325,7 +325,7 @@ mod tests {
         backend: wgt::Backend::Vulkan,
         subgroup_min_size: 32,
         subgroup_max_size: 32,
-        transient_saves_memory: true,
+        transient_saves_memory: Some(true),
         limit_bucket: None,
     };
 

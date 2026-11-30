@@ -45,6 +45,7 @@
 #include "cairoint.h"
 
 #include "cairo-array-private.h"
+#include "cairo-compiler-private.h"
 #include "cairo-error-private.h"
 
 #if CAIRO_HAS_FONT_SUBSET
@@ -339,13 +340,17 @@ decode_number (unsigned char *p, double *number)
     return p;
 }
 
+/* return null if the operator would go past the end pointer */
 static unsigned char *
-decode_operator (unsigned char *p, unsigned short *operator)
+decode_operator (unsigned char *p, unsigned char* end, unsigned short *operator)
 {
     unsigned short op = 0;
 
     op = *p++;
     if (op == 12) {
+        if (p == end) {
+            return NULL;
+        }
         op <<= 8;
         op |= *p++;
     }
@@ -355,7 +360,7 @@ decode_operator (unsigned char *p, unsigned short *operator)
 
 /* return 0 if not an operand */
 static int
-operand_length (unsigned char *p)
+operand_length (unsigned char *p, unsigned char* end)
 {
     unsigned char *begin = p;
 
@@ -372,7 +377,7 @@ operand_length (unsigned char *p)
         return 2;
 
     if (*p == 30) {
-        while ((*p & 0x0f) != 0x0f)
+        while (p < end && (*p & 0x0f) != 0x0f)
             p++;
         return p - begin + 1;
     }
@@ -649,28 +654,36 @@ cff_dict_create_operator (int            operator,
     return CAIRO_STATUS_SUCCESS;
 }
 
-static cairo_status_t
+static cairo_int_status_t
 cff_dict_read (cairo_hash_table_t *dict, unsigned char *p, int dict_size)
 {
     unsigned char *end;
     cairo_array_t operands;
     cff_dict_operator_t *op;
     unsigned short operator;
-    cairo_status_t status = CAIRO_STATUS_SUCCESS;
+    cairo_int_status_t status = CAIRO_STATUS_SUCCESS;
     int size;
 
     end = p + dict_size;
     _cairo_array_init (&operands, 1);
     while (p < end) {
-        size = operand_length (p);
+        size = operand_length (p, end);
         if (size != 0) {
+            if (unlikely(size > end - p)) {
+                status = CAIRO_INT_STATUS_UNSUPPORTED;
+                goto fail;
+            }
             status = _cairo_array_append_multiple (&operands, p, size);
             if (unlikely (status))
                 goto fail;
 
             p += size;
         } else {
-            p = decode_operator (p, &operator);
+            p = decode_operator (p, end, &operator);
+            if (unlikely (!p)) {
+                status = CAIRO_INT_STATUS_UNSUPPORTED;
+                goto fail;
+            }
             status = cff_dict_create_operator (operator,
                                           _cairo_array_index (&operands, 0),
                                           _cairo_array_num_elements (&operands),
@@ -984,11 +997,17 @@ cairo_cff_font_read_fdselect (cairo_cff_font_t *font, unsigned char *p)
     type = *p++;
     if (type == 0)
     {
+        if (p + font->num_glyphs > font->data_end)
+            return CAIRO_INT_STATUS_UNSUPPORTED;
         for (i = 0; i < font->num_glyphs; i++)
             font->fdselect[i] = *p++;
     } else if (type == 3) {
+        if (p + 2 > font->data_end)
+            return CAIRO_INT_STATUS_UNSUPPORTED;
         num_ranges = get_unaligned_be16 (p);
         p += 2;
+        if (p + (3 * num_ranges) + 2 > font->data_end)
+            return CAIRO_INT_STATUS_UNSUPPORTED;
         for  (i = 0; i < num_ranges; i++)
         {
             first = get_unaligned_be16 (p);
@@ -1019,6 +1038,7 @@ cairo_cff_font_read_cid_fontdict (cairo_cff_font_t *font, unsigned char *ptr)
     cairo_int_status_t status;
     unsigned char buf[100];
     unsigned char *end_buf;
+    size_t end_offset;
 
     cff_index_init (&index);
     status = cff_index_read (&index, &ptr, font->data_end);
@@ -1085,8 +1105,20 @@ cairo_cff_font_read_cid_fontdict (cairo_cff_font_t *font, unsigned char *ptr)
             goto fail;
         }
         operand = decode_integer (operand, &size);
+        if (unlikely (size < 0)) {
+            status = CAIRO_INT_STATUS_UNSUPPORTED;
+            goto fail;
+        }
         decode_integer (operand, &offset);
-        if (unlikely (offset < 0 || (unsigned long)offset > font->data_length)) {
+        if (unlikely (offset < 0)) {
+            status = CAIRO_INT_STATUS_UNSUPPORTED;
+            goto fail;
+        }
+        if (unlikely (_cairo_add_size_t_overflow (size, offset, &end_offset))) {
+            status = CAIRO_INT_STATUS_UNSUPPORTED;
+            goto fail;
+        }
+        if (unlikely (end_offset > font->data_length)) {
             status = CAIRO_INT_STATUS_UNSUPPORTED;
             goto fail;
         }
@@ -1251,9 +1283,11 @@ cairo_cff_font_read_top_dict (cairo_cff_font_t *font)
     } else {
         operand = cff_dict_get_operands (font->top_dict, PRIVATE_OP, &size);
         operand = decode_integer (operand, &size);
+        if (unlikely (size < 0))
+            return CAIRO_INT_STATUS_UNSUPPORTED;
         decode_integer (operand, &offset);
         p = font->data + offset;
-        if (unlikely (p < font->data || p > font->data_end))
+        if (unlikely (p < font->data || p + size > font->data_end))
             return CAIRO_INT_STATUS_UNSUPPORTED;
         status = cairo_cff_font_read_private_dict (font,
                                                    font->private_dict,
@@ -1484,26 +1518,36 @@ cairo_cff_font_subset_dict_strings (cairo_cff_font_t   *font,
     return CAIRO_STATUS_SUCCESS;
 }
 
-static unsigned char *
-type2_decode_integer (unsigned char *p, int *integer)
+static cairo_status_t
+type2_decode_integer (unsigned char **pp, unsigned char *end, int *integer)
 {
+    unsigned char *p = *pp;
     if (*p == 28) {
+	if (p + 3 > end)
+	    return CAIRO_INT_STATUS_UNSUPPORTED;
 	*integer = p[1] << 8 | p[2];
-	p += 3;
+	*pp += 3;
     } else if (*p <= 246) {
-        *integer = *p++ - 139;
+        *integer = *p - 139;
+	*pp += 1;
     } else if (*p <= 250) {
+	if (p + 2 > end)
+	    return CAIRO_INT_STATUS_UNSUPPORTED;
         *integer = (p[0] - 247) * 256 + p[1] + 108;
-        p += 2;
+        *pp += 2;
     } else if (*p <= 254) {
+	if (p + 2 > end)
+	    return CAIRO_INT_STATUS_UNSUPPORTED;
         *integer = -(p[0] - 251) * 256 - p[1] - 108;
-        p += 2;
+        *pp += 2;
     } else { /* *p == 255 */
-	 /* 16.16 fixed-point number. The fraction is ignored. */
-	 *integer = (int16_t)((p[1] << 8) | p[2]);
-        p += 5;
+	if (p + 5 > end)
+	    return CAIRO_INT_STATUS_UNSUPPORTED;
+	/* 16.16 fixed-point number. The fraction is ignored. */
+	*integer = (int16_t)((p[1] << 8) | p[2]);
+        *pp += 5;
     }
-    return p;
+    return CAIRO_STATUS_SUCCESS;
 }
 
 /* Type 2 charstring parser for finding calls to local or global
@@ -1543,11 +1587,14 @@ cairo_cff_parse_charstring (cairo_cff_font_t *font,
     int sub_num;
     cff_index_element_t *element;
     int fd;
+    cairo_status_t status;
 
     while (p < end) {
         if (*p == 28 || *p >= 32) {
             /* Integer value */
-            p = type2_decode_integer (p, &integer);
+            status = type2_decode_integer (&p, end, &integer);
+	    if (unlikely (status))
+		return status;
             font->type2_stack_size++;
             font->type2_stack_top_value = integer;
             font->type2_stack_top_is_int = TRUE;
@@ -1627,6 +1674,8 @@ cairo_cff_parse_charstring (cairo_cff_font_t *font,
 
             if (font->is_cid) {
                 fd = font->fdselect[glyph_id];
+                if (fd < 0 || (unsigned int) fd >= font->num_fontdicts)
+		    return CAIRO_INT_STATUS_UNSUPPORTED;
 		sub_num = font->type2_stack_top_value + font->fd_local_sub_bias[fd];
 		if (sub_num < 0 || sub_num >= (int)_cairo_array_num_elements(&font->fd_local_sub_index[fd]))
 		    return CAIRO_INT_STATUS_UNSUPPORTED;
@@ -1722,6 +1771,8 @@ cairo_cff_find_width_and_subroutines_used (cairo_cff_font_t  *font,
     if (!font->is_opentype) {
         if (font->is_cid) {
             fd = font->fdselect[glyph_id];
+            if (fd < 0 || (unsigned int) fd >= font->num_fontdicts)
+                return CAIRO_INT_STATUS_UNSUPPORTED;
             if (font->type2_found_width)
                 width = font->fd_nominal_width[fd] + font->type2_width;
             else
@@ -1824,6 +1875,8 @@ cairo_cff_font_subset_charstrings_and_subroutines (cairo_cff_font_t  *font)
 	} else {
 	    glyph = font->scaled_font_subset->glyphs[i];
 	}
+	if (unlikely (glyph >= (unsigned long) font->num_glyphs))
+	    return CAIRO_INT_STATUS_UNSUPPORTED;
         element = _cairo_array_index (&font->charstrings_index, glyph);
         status = cff_index_append (&font->charstrings_subset_index,
                                    element->data,
@@ -1892,6 +1945,10 @@ cairo_cff_font_subset_fontdict (cairo_cff_font_t  *font)
 		free (reverse_map);
 		return status;
 	    }
+	}
+	if (unlikely (gid >= (unsigned long) font->num_glyphs)) {
+	    free (reverse_map);
+	    return CAIRO_INT_STATUS_UNSUPPORTED;
 	}
 
         fd = font->fdselect[gid];

@@ -13,7 +13,7 @@ class HTMLTableElement;
 class HTMLTableCellElement final : public nsGenericHTMLElement {
  public:
   explicit HTMLTableCellElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+      already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
       : nsGenericHTMLElement(std::move(aNodeInfo)) {
     SetHasWeirdParserInsertionMode();
   }
@@ -98,7 +98,7 @@ class HTMLTableCellElement final : public nsGenericHTMLElement {
                       nsIPrincipal* aMaybeScriptedPrincipal,
                       nsAttrValue& aResult) override;
   nsMapRuleToAttributesFunc GetAttributeMappingFunction() const override;
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* aAttribute) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const override;
   // Get mapped attributes of ancestor table, if any
   StyleLockedDeclarationBlock* GetMappedAttributesInheritedFromTable() const;
 

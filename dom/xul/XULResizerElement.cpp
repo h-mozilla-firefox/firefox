@@ -4,6 +4,8 @@
 
 #include "mozilla/dom/XULResizerElement.h"
 
+#include <memory>
+
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/PresShell.h"
@@ -20,7 +22,7 @@
 namespace mozilla::dom {
 
 nsXULElement* NS_NewXULResizerElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo) {
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo) {
   RefPtr<mozilla::dom::NodeInfo> nodeInfo(aNodeInfo);
   auto* nim = nodeInfo->NodeInfoManager();
   return new (nim) XULResizerElement(nodeInfo.forget());
@@ -324,7 +326,7 @@ void XULResizerElement::MaybePersistOriginalSize(nsIContent* aContent,
     return;
   }
 
-  UniquePtr<SizeInfo> sizeInfo(new SizeInfo(aSizeInfo));
+  auto sizeInfo = std::make_unique<SizeInfo>(aSizeInfo);
   rv = aContent->SetProperty(
       nsGkAtoms::_moz_original_size, sizeInfo.get(),
       nsINode::DeleteProperty<XULResizerElement::SizeInfo>);

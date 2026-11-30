@@ -28,14 +28,14 @@ class StringOrOpenPopupOptions;
 struct ActivateMenuItemOptions;
 
 nsXULElement* NS_NewXULPopupElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
 
 class XULPopupElement : public XULMenuParentElement {
  private:
   nsMenuPopupFrame* GetFrame(FlushType);
 
  public:
-  explicit XULPopupElement(already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+  explicit XULPopupElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
       : XULMenuParentElement(std::move(aNodeInfo)) {}
 
   void GetLabel(DOMString& aValue) const { GetAttr(nsGkAtoms::label, aValue); }
@@ -70,6 +70,9 @@ class XULPopupElement : public XULMenuParentElement {
   MOZ_CAN_RUN_SCRIPT void ActivateItem(Element& aItemElement,
                                        const ActivateMenuItemOptions& aOptions,
                                        ErrorResult& aRv);
+
+  void GetMenuItems(const GetMenuItemsOptions& aOptions,
+                    nsTArray<RefPtr<Element>>& aItems);
 
   void GetState(nsString& aState);
 

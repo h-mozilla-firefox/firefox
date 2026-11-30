@@ -1,16 +1,19 @@
-use objc2::rc::autoreleasepool;
+use block2::StackBlock;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{available, sel};
-use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+use objc2_foundation::{NSError, NSOperatingSystemVersion, NSProcessInfo, NSString};
 use objc2_metal::{
-    MTLArgumentBuffersTier, MTLCounterSamplingPoint, MTLDevice, MTLFeatureSet, MTLGPUFamily,
-    MTLIndirectAccelerationStructureInstanceDescriptor, MTLLanguageVersion, MTLPixelFormat,
+    MTLArgumentBuffersTier, MTLCommandQueueDescriptor, MTLCounterSamplingPoint, MTLDevice,
+    MTLFeatureSet, MTLGPUFamily, MTLIndirectAccelerationStructureInstanceDescriptor,
+    MTLLanguageVersion, MTLLogLevel, MTLLogState, MTLLogStateDescriptor, MTLPixelFormat,
     MTLReadWriteTextureTier,
 };
 use wgt::{AstcBlock, AstcChannel};
 
 use alloc::{string::ToString as _, sync::Arc, vec::Vec};
-use core::sync::atomic;
+use core::ptr::NonNull;
+use wgpu_sync::{atomic, Mutex, OnceCell};
 
 use crate::metal::QueueShared;
 
@@ -45,29 +48,46 @@ fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) ->
 /// [new command buffer]: https://developer.apple.com/documentation/metal/mtlcommandqueue/makecommandbuffer()?language=objc
 pub(super) const MAX_COMMAND_BUFFERS: usize = 4096;
 
-// Metal has a single buffer limit that we must split across 3 WebGPU limits:
-// The Metal limit is: 31 "Maximum number of entries in the buffer argument table, per graphics or kernel function".
-// We must split it across:
-//  - maxStorageBuffersPerShaderStage; must be at least 8
-//  - maxUniformBuffersPerShaderStage; must be at least 12
-//  - maxVertexBuffers; must be at least 8
-// We require 2 additional internal buffers:
-//  - one for immediate data
-//  - one for sizes of other buffers
-// We use the last buffer for an acceleration structure.
-const MAX_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 8;
-const MAX_UNIFORM_BUFFERS_PER_SHADER_STAGE: u32 = 12;
-const MAX_VERTEX_BUFFERS: u32 = 8;
-const MAX_ACCELERATION_STRUCTURES_PER_SHADER_STAGE: u32 = 1;
-// Use the end of the range for vertex buffers.
-pub const VERTEX_BUFFER_SLOT_START: u32 = 31 - 8;
+/// "Maximum number of entries in the buffer argument table, per graphics or kernel function"
+///
+/// Vertex buffers are placed at the end of the table (highest indices),
+/// counting down from MAX_BUFFERS - 1.
+pub const MAX_BUFFERS: u32 = 31;
 
-unsafe impl Send for super::Adapter {}
-unsafe impl Sync for super::Adapter {}
+/// Create an `MTLLogState` that forwards shader `debugPrintf` messages to the
+/// `log` crate, or the error reported by Metal if the log state could not be
+/// created.
+fn create_debug_printf_log_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<Retained<ProtocolObject<dyn MTLLogState>>, Retained<NSError>> {
+    let log_desc = MTLLogStateDescriptor::new();
+    log_desc.setLevel(MTLLogLevel::Debug);
+
+    let log_state = device.newLogStateWithDescriptor_error(&log_desc)?;
+
+    let handler = StackBlock::new(
+        |_subsystem: *mut NSString,
+         _category: *mut NSString,
+         _level: MTLLogLevel,
+         message: NonNull<NSString>| {
+            // SAFETY: message is NonNull<NSString>.
+            let message = unsafe { message.as_ref() }.to_string();
+            log::info!("[shader debugPrintf] {message}");
+        },
+    );
+
+    // SAFETY: addLogHandler copies the block, so we don't need to keep it alive.
+    unsafe { log_state.addLogHandler(&handler) };
+
+    Ok(log_state)
+}
 
 impl super::Adapter {
     pub(super) fn new(shared: Arc<super::AdapterShared>) -> Self {
         Self { shared }
+    }
+    pub fn raw_device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.shared.device
     }
 }
 
@@ -81,11 +101,30 @@ impl crate::Adapter for super::Adapter {
         _memory_hints: &wgt::MemoryHints,
     ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
         autoreleasepool(|_| {
-            let queue = self
-                .shared
-                .device
-                .newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS)
-                .unwrap();
+            let device = &self.shared.device;
+
+            let cq_desc = MTLCommandQueueDescriptor::new();
+            // SAFETY: MAX_COMMAND_BUFFERS is a reasonable number of buffers.
+            unsafe {
+                cq_desc.setMaxCommandBufferCount(MAX_COMMAND_BUFFERS);
+            }
+
+            let use_debug_printf = features.contains(wgt::Features::DEBUG_PRINTF)
+                && self.shared.private_caps.supports_debug_printf;
+            self.shared
+                .use_debug_printf
+                .store(use_debug_printf, atomic::Ordering::Relaxed);
+
+            if use_debug_printf {
+                match create_debug_printf_log_state(device) {
+                    Ok(log_state) => cq_desc.setLogState(Some(&log_state)),
+                    Err(err) => log::warn!(
+                        "Failed to create an MTLLogState, debugPrintf output will not be captured: {err:?}"
+                    ),
+                }
+            }
+
+            let queue = device.newCommandQueueWithDescriptor(&cq_desc).unwrap();
 
             // Acquiring the meaning of timestamp ticks is hard with Metal!
             // The only thing there is a method correlating cpu & gpu timestamps (`device.sample_timestamps`).
@@ -124,6 +163,9 @@ impl crate::Adapter for super::Adapter {
                     shared: Arc::new(QueueShared {
                         raw: queue,
                         command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
+                        pending_waits: Mutex::new(Vec::new()),
+                        pending_signals: Mutex::new(Vec::new()),
+                        relay: OnceCell::new(),
                     }),
                     timestamp_period,
                 },
@@ -405,17 +447,52 @@ impl crate::Adapter for super::Adapter {
         &self,
         surface: &super::Surface,
     ) -> Option<crate::SurfaceCapabilities> {
+        // `CAMetalLayer` color-matches layer contents to whatever display the
+        // window is on, with the compositor tone-mapping where needed, so
+        // Display-P3 and HDR (PQ/HLG) color spaces work regardless of the
+        // physical display's gamut and are not gated on it here.
+        let format_caps = |format: wgt::TextureFormat| {
+            let mut color_spaces =
+                wgt::SurfaceColorSpaces::SRGB | wgt::SurfaceColorSpaces::DISPLAY_P3;
+            if format == wgt::TextureFormat::Rgba16Float {
+                // `Rgba16Float` enables Metal's extended dynamic range, in both
+                // linear (scRGB) and encoded (extended nonlinear sRGB) form,
+                // for the BT.709 and Display-P3 gamuts.
+                color_spaces |= wgt::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
+                    | wgt::SurfaceColorSpaces::EXTENDED_SRGB;
+                // `kCGColorSpaceExtendedDisplayP3` only exists on macOS 11.0+/
+                // iOS 14.0+, so gate it like the BT.2100 spaces below.
+                if available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
+                    color_spaces |= wgt::SurfaceColorSpaces::EXTENDED_DISPLAY_P3;
+                }
+            }
+            // PQ/HLG only on the >=10-bit formats: 8-bit PQ would result in unusable
+            // banding. The ITUR_2100 color space constants require
+            // macOS 11.0/iOS 14.0.
+            if matches!(
+                format,
+                wgt::TextureFormat::Rgba16Float | wgt::TextureFormat::Rgb10a2Unorm
+            ) && available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
+            {
+                color_spaces |=
+                    wgt::SurfaceColorSpaces::BT2100_PQ | wgt::SurfaceColorSpaces::BT2100_HLG;
+            }
+            wgt::SurfaceFormatCapabilities {
+                format,
+                color_spaces,
+            }
+        };
         let mut formats = vec![
-            wgt::TextureFormat::Bgra8Unorm,
-            wgt::TextureFormat::Bgra8UnormSrgb,
-            wgt::TextureFormat::Rgba16Float,
+            format_caps(wgt::TextureFormat::Bgra8Unorm),
+            format_caps(wgt::TextureFormat::Bgra8UnormSrgb),
+            format_caps(wgt::TextureFormat::Rgba16Float),
         ];
         if self
             .shared
             .private_texture_format_caps
             .format_rgb10a2_unorm_all
         {
-            formats.push(wgt::TextureFormat::Rgb10a2Unorm);
+            formats.push(format_caps(wgt::TextureFormat::Rgb10a2Unorm));
         }
 
         Some(crate::SurfaceCapabilities {
@@ -442,7 +519,7 @@ impl crate::Adapter for super::Adapter {
             },
             composite_alpha_modes: vec![
                 wgt::CompositeAlphaMode::Opaque,
-                wgt::CompositeAlphaMode::PostMultiplied,
+                wgt::CompositeAlphaMode::PreMultiplied,
             ],
 
             current_extent: Some(surface.dimensions()),
@@ -453,6 +530,13 @@ impl crate::Adapter for super::Adapter {
                 | wgt::TextureUses::STORAGE_WRITE_ONLY
                 | wgt::TextureUses::STORAGE_READ_WRITE,
         })
+    }
+
+    unsafe fn surface_display_hdr_info(
+        &self,
+        surface: &super::Surface,
+    ) -> Option<wgt::DisplayHdrInfo> {
+        surface.display_hdr_info()
     }
 
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp {
@@ -469,7 +553,8 @@ impl crate::Adapter for super::Adapter {
     fn get_ordered_texture_usages(&self) -> wgt::TextureUses {
         wgt::TextureUses::INCLUSIVE
             | wgt::TextureUses::COLOR_TARGET
-            | wgt::TextureUses::DEPTH_STENCIL_WRITE
+            | wgt::TextureUses::DEPTH_WRITE
+            | wgt::TextureUses::STENCIL_WRITE
     }
 }
 
@@ -596,7 +681,7 @@ impl super::CapabilitiesQuery {
         //
         // Along with the different OSes, there is also two other modes that
         // applications can run in: the Simulator, and Mac Catalyst. This can
-        // be detected using `cfg!(target_env = "sim")` or
+        // be detected using `cfg!(target_abi = "sim")` or
         // `cfg!(target_env = "macabi")`.
         //
         // Finally, iOS applications can be run on macOS and visionOS directly
@@ -714,7 +799,8 @@ impl super::CapabilitiesQuery {
                 MUTABLE_COMPARISON_SAMPLER_SUPPORT,
             ),
             sampler_clamp_to_border: Self::supports_any(device, SAMPLER_CLAMP_TO_BORDER_SUPPORT),
-            indirect_draw_dispatch: Self::supports_any(device, INDIRECT_DRAW_DISPATCH_SUPPORT),
+            indirect_draw_dispatch: Self::supports_any(device, INDIRECT_DRAW_DISPATCH_SUPPORT)
+                || cfg!(target_abi = "sim"),
             base_vertex_first_instance_drawing: Self::supports_any(
                 device,
                 BASE_VERTEX_FIRST_INSTANCE_SUPPORT,
@@ -740,7 +826,10 @@ impl super::CapabilitiesQuery {
                 1
             },
             format_b5: os_type != super::OsType::Macos,
-            format_bc: os_type == super::OsType::Macos,
+            format_bc: os_type == super::OsType::Macos
+                || (available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
+                    && device_class_responds_to(device, sel!(supportsBCTextureCompression))
+                    && device.supportsBCTextureCompression()),
             format_eac_etc: os_type != super::OsType::Macos
                 // M1 in macOS supports EAC/ETC2
                 || (family_check && device.supportsFamily(MTLGPUFamily::Apple7)),
@@ -834,7 +923,10 @@ impl super::CapabilitiesQuery {
                 && (device.supportsFamily(MTLGPUFamily::Apple7)
                     || device.supportsFamily(MTLGPUFamily::Mac2))
             {
-                1024
+                // This was 1024 for Apple7, Apple8, and Mac2 in older versions of the document.
+                // In new versions of the document, it is 996 for Apple7 and Apple8, with Mac2
+                // values no longer listed.
+                996
             } else if family_check && device.supportsFamily(MTLGPUFamily::Apple6) {
                 128
             } else {
@@ -849,10 +941,11 @@ impl super::CapabilitiesQuery {
                 64
             },
             // "Minimum constant buffer offset alignment"
-            constant_buffer_offset_alignment: if matches!(
-                os_type,
-                super::OsType::Macos | super::OsType::VisionOs
-            ) {
+            // The iOS Simulator requires 256-byte constant buffer offsets, like macOS
+            // (Apple: "Developing Metal apps that run in Simulator").
+            constant_buffer_offset_alignment: if cfg!(target_abi = "sim")
+                || matches!(os_type, super::OsType::Macos | super::OsType::VisionOs)
+            {
                 256
             } else if device.supportsFeatureSet(MTLFeatureSet::macOS_GPUFamily2_v1) {
                 32
@@ -1095,7 +1188,7 @@ impl super::CapabilitiesQuery {
             // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf#page=4
             mesh_shaders,
             max_task_workgroup_count: if mesh_shaders
-                && (metal4 || device.supportsFamily(MTLGPUFamily::Apple2))
+                && (metal4 || device.supportsFamily(MTLGPUFamily::Apple7))
             {
                 u32::MAX
             } else if mesh_shaders {
@@ -1141,6 +1234,11 @@ impl super::CapabilitiesQuery {
                 tvos = 16.0,
                 visionos = 1.0
             ),
+            supports_debug_printf: msl_version >= MTLLanguageVersion::Version3_2,
+            texture_component_swizzle: family_check
+                && (metal3
+                    || device.supportsFamily(MTLGPUFamily::Mac2)
+                    || device.supportsFamily(MTLGPUFamily::Apple2)),
         }
     }
 
@@ -1148,34 +1246,41 @@ impl super::CapabilitiesQuery {
         use wgt::Features as F;
 
         let mut features = F::empty()
-            | F::MAPPABLE_PRIMARY_BUFFERS
-            | F::VERTEX_WRITABLE_STORAGE
-            | F::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-            | F::IMMEDIATES
-            | F::POLYGON_MODE_LINE
+            | F::ADDRESS_MODE_CLAMP_TO_ZERO
+            | F::BGRA8UNORM_STORAGE
             | F::CLEAR_TEXTURE
-            | F::TEXTURE_FORMAT_16BIT_NORM
+            | F::CLIP_DISTANCES
+            | F::DEPTH32FLOAT_STENCIL8
+            | F::EXTERNAL_TEXTURE
+            | F::FLOAT32_BLENDABLE
+            | F::IMMEDIATES
+            | F::MAPPABLE_PRIMARY_BUFFERS
+            | F::PASSTHROUGH_SHADERS
+            | F::POLYGON_MODE_LINE
             | F::SHADER_F16
             | F::SHADER_I16
-            | F::DEPTH32FLOAT_STENCIL8
-            | F::BGRA8UNORM_STORAGE
-            | F::PASSTHROUGH_SHADERS
-            | F::EXTERNAL_TEXTURE;
+            | F::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            | F::TEXTURE_FORMAT_16BIT_NORM
+            | F::VERTEX_WRITABLE_STORAGE;
 
+        features.set(F::TEXTURE_COMPONENT_SWIZZLE, self.texture_component_swizzle);
         features.set(F::FLOAT32_FILTERABLE, self.supports_float_filtering);
-        features.set(F::FLOAT32_BLENDABLE, true);
         features.set(F::INDIRECT_FIRST_INSTANCE, self.indirect_draw_dispatch);
         features.set(
-            F::TIMESTAMP_QUERY | F::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            F::TIMESTAMP_QUERY,
             self.timestamp_query_support
                 .contains(TimestampQuerySupport::STAGE_BOUNDARIES),
+        );
+        features.set(
+            F::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            self.timestamp_query_support
+                .contains(TimestampQuerySupport::ON_BLIT_ENCODER),
         );
         features.set(
             F::TIMESTAMP_QUERY_INSIDE_PASSES,
             self.timestamp_query_support
                 .contains(TimestampQuerySupport::INSIDE_WGPU_PASSES),
         );
-        features.set(F::CLIP_DISTANCES, true);
         features.set(
             F::DUAL_SOURCE_BLENDING,
             self.msl_version >= MTLLanguageVersion::Version1_2 && self.dual_source_blending,
@@ -1197,6 +1302,14 @@ impl super::CapabilitiesQuery {
                 | F::PARTIALLY_BOUND_BINDING_ARRAY,
             self.msl_version >= MTLLanguageVersion::Version3_0
                 && self.supports_arrays_of_textures
+                && self
+                    .argument_buffers
+                    .unwrap_or(MTLArgumentBuffersTier::Tier1)
+                    >= MTLArgumentBuffersTier::Tier2,
+        );
+        features.set(
+            F::BUFFER_BINDING_ARRAY,
+            self.msl_version >= MTLLanguageVersion::Version2_0
                 && self
                     .argument_buffers
                     .unwrap_or(MTLArgumentBuffersTier::Tier1)
@@ -1241,7 +1354,6 @@ impl super::CapabilitiesQuery {
             F::ADDRESS_MODE_CLAMP_TO_BORDER,
             self.sampler_clamp_to_border,
         );
-        features.set(F::ADDRESS_MODE_CLAMP_TO_ZERO, true);
 
         features.set(F::RG11B10UFLOAT_RENDERABLE, self.format_rg11b10_all);
 
@@ -1278,11 +1390,12 @@ impl super::CapabilitiesQuery {
         features.set(F::EXPERIMENTAL_RAY_QUERY, self.supports_raytracing);
 
         features.set(F::MULTISAMPLE_ARRAY, self.supports_multisample_array);
+        features.set(F::DEBUG_PRINTF, self.supports_debug_printf);
 
         features
     }
 
-    pub fn capabilities(&self) -> crate::Capabilities {
+    pub fn capabilities(&self, instance_flags: wgt::InstanceFlags) -> crate::Capabilities {
         let mut downlevel = wgt::DownlevelCapabilities::default();
         downlevel.flags.set(
             wgt::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE,
@@ -1306,15 +1419,45 @@ impl super::CapabilitiesQuery {
             wgt::DownlevelFlags::BASE_VERTEX,
             self.base_vertex_first_instance_drawing,
         );
-        downlevel
-            .flags
-            .set(wgt::DownlevelFlags::ANISOTROPIC_FILTERING, true);
-
         downlevel.flags.set(
             wgt::DownlevelFlags::MSL2_1,
             self.msl_version >= MTLLanguageVersion::Version2_1,
         );
+        downlevel.flags.set(
+            wgt::DownlevelFlags::TEXTURE_COMPRESSION,
+            self.format_bc || (self.format_eac_etc && self.format_astc),
+        );
 
+        let max_storage_buffers_per_shader_stage;
+        let max_uniform_buffers_per_shader_stage;
+        let max_vertex_buffers;
+        let max_acceleration_structures_per_shader_stage;
+        let max_buffers_and_acceleration_structures_per_shader_stage;
+
+        // Metal has a single buffer limit that we must split across 3 WebGPU limits:
+        //  - maxStorageBuffersPerShaderStage; must be at least 8
+        //  - maxUniformBuffersPerShaderStage; must be at least 12
+        //  - maxVertexBuffers; must be at least 8
+        // We also have to reserve 2 additional internal buffers:
+        //  - one for immediate data
+        //  - one for sizes of other buffers
+        if instance_flags.contains(wgt::InstanceFlags::STRICT_WEBGPU_COMPLIANCE) {
+            max_storage_buffers_per_shader_stage = 9;
+            max_uniform_buffers_per_shader_stage = 12;
+            max_vertex_buffers = 8;
+            max_acceleration_structures_per_shader_stage = 0;
+            max_buffers_and_acceleration_structures_per_shader_stage = u32::MAX;
+        } else {
+            const MAX_USABLE_BUFFERS: u32 = MAX_BUFFERS - 2;
+            max_storage_buffers_per_shader_stage = MAX_USABLE_BUFFERS;
+            max_uniform_buffers_per_shader_stage = MAX_USABLE_BUFFERS;
+            max_vertex_buffers = MAX_USABLE_BUFFERS;
+            max_acceleration_structures_per_shader_stage = MAX_USABLE_BUFFERS;
+            max_buffers_and_acceleration_structures_per_shader_stage = MAX_USABLE_BUFFERS;
+        }
+
+        let (max_sampled_textures_per_shader_stage, max_storage_textures_per_shader_stage) =
+            self.max_textures_per_stage;
         let limits = crate::auxil::adjust_raw_limits(wgt::Limits {
             //
             // WebGPU LIMITS:
@@ -1331,21 +1474,27 @@ impl super::CapabilitiesQuery {
             // No limit.
             max_bindings_per_bind_group: u32::MAX,
             // No limit, use maxUniformBuffersPerShaderStage.
-            max_dynamic_uniform_buffers_per_pipeline_layout: MAX_UNIFORM_BUFFERS_PER_SHADER_STAGE,
+            max_dynamic_uniform_buffers_per_pipeline_layout: max_uniform_buffers_per_shader_stage,
             // No limit, use maxStorageBuffersPerShaderStage.
-            max_dynamic_storage_buffers_per_pipeline_layout: MAX_STORAGE_BUFFERS_PER_SHADER_STAGE,
+            max_dynamic_storage_buffers_per_pipeline_layout: max_storage_buffers_per_shader_stage,
             // "Maximum number of entries in the sampler state argument table, per graphics or kernel function"
             max_samplers_per_shader_stage: 16,
-            max_sampled_textures_per_shader_stage: self.max_textures_per_stage.0,
-            max_storage_textures_per_shader_stage: self.max_textures_per_stage.1,
-            max_storage_buffers_per_shader_stage: MAX_STORAGE_BUFFERS_PER_SHADER_STAGE,
-            max_uniform_buffers_per_shader_stage: MAX_UNIFORM_BUFFERS_PER_SHADER_STAGE,
-            max_vertex_buffers: MAX_VERTEX_BUFFERS,
+            max_sampled_textures_per_shader_stage,
+            max_storage_buffers_per_shader_stage,
+            max_storage_buffers_in_vertex_stage: 0,
+            max_storage_buffers_in_fragment_stage: 0,
+            max_storage_textures_per_shader_stage,
+            max_storage_textures_in_vertex_stage: 0,
+            max_storage_textures_in_fragment_stage: 0,
+            max_uniform_buffers_per_shader_stage,
+            max_vertex_buffers,
             max_buffer_size: self.max_buffer_size,
             // No limit, use maxBufferSize.
             max_uniform_buffer_binding_size: self.max_buffer_size,
-            // No limit, use maxBufferSize.
-            max_storage_buffer_binding_size: self.max_buffer_size,
+            // naga bounds-checks use `uint`. Limit to `u32::MAX` if enabled.
+            max_storage_buffer_binding_size: self
+                .max_buffer_size
+                .min(u64::from(u32::MAX) & !(wgt::STORAGE_BINDING_SIZE_ALIGNMENT as u64 - 1)),
             min_uniform_buffer_offset_alignment: self.constant_buffer_offset_alignment,
             // No documented limit. Use 32, which is the lowest allowed value.
             min_storage_buffer_offset_alignment: 32,
@@ -1382,8 +1531,8 @@ impl super::CapabilitiesQuery {
             // From 2.17.7 in https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
             // > [Acceleration structures] are opaque objects that can be bound directly using
             // buffer binding points or via argument buffers
-            max_acceleration_structures_per_shader_stage:
-                MAX_ACCELERATION_STRUCTURES_PER_SHADER_STAGE,
+            max_acceleration_structures_per_shader_stage,
+            max_buffers_and_acceleration_structures_per_shader_stage,
 
             max_multiview_view_count: if self.supported_vertex_amplification_factor > 1 {
                 self.supported_vertex_amplification_factor
@@ -1406,6 +1555,9 @@ impl super::CapabilitiesQuery {
             max_mesh_output_primitives: 256,
             max_mesh_output_layers: self.max_texture_layers as u32,
             max_mesh_multiview_view_count: 0,
+            // unimplemented
+            max_ray_dispatch_count: 0,
+            max_ray_recursion_depth: 0,
         });
 
         crate::Capabilities {
@@ -1422,6 +1574,10 @@ impl super::CapabilitiesQuery {
                 >())
                 .unwrap(),
                 ray_tracing_scratch_buffer_alignment: 1,
+                // Not yet supported
+                ray_tracing_pipeline_group_data_size: 0,
+                ray_tracing_pipeline_group_data_alignment: 0,
+                ray_tracing_pipeline_data_offset_alignment: 0,
             },
             downlevel,
             cooperative_matrix_properties: self.cooperative_matrix_properties(),
@@ -1476,6 +1632,8 @@ impl super::CapabilitiesQuery {
             timestamp_query_support: self.timestamp_query_support,
             supports_memoryless_storage: self.supports_memoryless_storage,
             mesh_shaders: self.mesh_shaders,
+            supports_debug_printf: self.supports_debug_printf,
+            texture_component_swizzle: self.texture_component_swizzle,
         }
     }
 

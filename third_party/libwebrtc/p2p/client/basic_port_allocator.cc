@@ -32,6 +32,7 @@
 #include "api/packet_socket_factory.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
+#include "api/task_queue/task_queue_base.h"
 #include "api/transport/enums.h"
 #include "api/units/time_delta.h"
 #include "p2p/base/port.h"
@@ -52,7 +53,6 @@
 #include "rtc_base/network_constants.h"
 #include "rtc_base/socket_address.h"
 #include "rtc_base/strings/string_builder.h"
-#include "rtc_base/thread.h"
 #include "rtc_base/trace_event.h"
 
 namespace webrtc {
@@ -109,16 +109,18 @@ int ComparePort(const Port* a, const Port* b) {
 struct NetworkFilter {
   using Predicate = std::function<bool(const Network*)>;
   NetworkFilter(Predicate pred, absl::string_view description)
-      : predRemain([pred](const Network* network) { return !pred(network); }),
+      : predRemain([pred = std::move(pred)](const Network* network) {
+          return !pred(network);
+        }),
         description(description) {}
   Predicate predRemain;
   const std::string description;
 };
 
 void FilterNetworks(std::vector<const Network*>* networks,
-                    NetworkFilter filter) {
-  auto start_to_remove =
-      std::partition(networks->begin(), networks->end(), filter.predRemain);
+                    const NetworkFilter& filter) {
+  auto start_to_remove = std::partition(networks->begin(), networks->end(),
+                                        std::ref(filter.predRemain));
   if (start_to_remove == networks->end()) {
     return;
   }
@@ -260,7 +262,7 @@ BasicPortAllocatorSession::BasicPortAllocatorSession(
                            ice_pwd,
                            allocator->flags()),
       allocator_(allocator),
-      network_thread_(Thread::Current()),
+      network_thread_(TaskQueueBase::Current()),
       socket_factory_(allocator->socket_factory()),
       allocation_started_(false),
       network_manager_started_(false),
@@ -477,7 +479,7 @@ void BasicPortAllocatorSession::GetCandidateStatsFromReadyPorts(
     CandidateStatsList* candidate_stats_list) const {
   auto ports = ReadyPorts();
   for (auto* port : ports) {
-    auto candidates = port->Candidates();
+    const auto& candidates = port->Candidates();
     for (const auto& candidate : candidates) {
       std::optional<StunStats> stun_stats;
       port->GetStunStats(&stun_stats);
@@ -1320,18 +1322,14 @@ void AllocationSequence::DisableEquivalentPhases(const Network* network,
   // already have a port of the corresponding type. Look for a port that
   // matches this AllocationSequence's network, is the right protocol, and
   // hasn't encountered an error.
-  // TODO(deadbeef): This doesn't take into account that there may be another
-  // AllocationSequence that's ABOUT to allocate a UDP port, but hasn't yet.
-  // This can happen if, say, there's a network change event right before an
-  // application-triggered ICE restart. Hopefully this problem will just go
-  // away if we get rid of the gathering "phases" though, which is planned.
-  //
   //
   // PORTALLOCATOR_DISABLE_UDP is used to disable a Port from gathering the host
   // candidate (and srflx candidate if Port::SharedSocket()), and we do not want
   // to disable the gathering of these candidates just becaue of an existing
   // Port over PROTO_UDP, namely a TurnPort over UDP.
-  if (absl::c_any_of(session_->ports_,
+  if ((state_ == kRunning && phase_ == PHASE_UDP &&
+       !IsFlagSet(PORTALLOCATOR_DISABLE_UDP)) ||
+      absl::c_any_of(session_->ports_,
                      [this](const BasicPortAllocatorSession::PortData& p) {
                        return !p.pruned() && p.port()->Network() == network_ &&
                               p.port()->GetProtocol() == PROTO_UDP &&
@@ -1340,9 +1338,10 @@ void AllocationSequence::DisableEquivalentPhases(const Network* network,
                      })) {
     *flags |= PORTALLOCATOR_DISABLE_UDP;
   }
-  // Similarly we need to check both the protocol used by an existing Port and
-  // its type.
-  if (absl::c_any_of(session_->ports_,
+  // TCP is the final phase, so a running sequence with TCP enabled also
+  // covers this work even before its port exists.
+  if ((state_ == kRunning && !IsFlagSet(PORTALLOCATOR_DISABLE_TCP)) ||
+      absl::c_any_of(session_->ports_,
                      [this](const BasicPortAllocatorSession::PortData& p) {
                        return !p.pruned() && p.port()->Network() == network_ &&
                               p.port()->GetProtocol() == PROTO_TCP &&
@@ -1394,7 +1393,7 @@ void AllocationSequence::Stop() {
 }
 
 void AllocationSequence::Process(int epoch) {
-  RTC_DCHECK(Thread::Current() == session_->network_thread());
+  RTC_DCHECK(TaskQueueBase::Current() == session_->network_thread());
   const char* const PHASE_NAMES[kNumPhases] = {"Udp", "Relay", "Tcp"};
 
   if (epoch != epoch_)
@@ -1458,7 +1457,8 @@ void AllocationSequence::CreateUDPPorts() {
          .ice_password = session_->password(),
          .content_name = session_->content_name(),
          .lna_permission_factory =
-             session_->allocator()->lna_permission_factory()},
+             session_->allocator()->lna_permission_factory(),
+         .ice_tiebreaker = session_->allocator()->ice_tiebreaker()},
         udp_socket_.get(), emit_local_candidate_for_anyaddress,
         session_->allocator()->stun_candidate_keepalive_interval());
   } else {
@@ -1471,14 +1471,14 @@ void AllocationSequence::CreateUDPPorts() {
          .ice_password = session_->password(),
          .content_name = session_->content_name(),
          .lna_permission_factory =
-             session_->allocator()->lna_permission_factory()},
+             session_->allocator()->lna_permission_factory(),
+         .ice_tiebreaker = session_->allocator()->ice_tiebreaker()},
         session_->allocator()->min_port(), session_->allocator()->max_port(),
         emit_local_candidate_for_anyaddress,
         session_->allocator()->stun_candidate_keepalive_interval());
   }
 
   if (port) {
-    port->SetIceTiebreaker(session_->allocator()->ice_tiebreaker());
     // If shared socket is enabled, STUN candidate will be allocated by the
     // UDPPort.
     if (IsFlagSet(PORTALLOCATOR_ENABLE_SHARED_SOCKET)) {
@@ -1513,11 +1513,11 @@ void AllocationSequence::CreateTCPPorts() {
        .network = network_,
        .ice_username_fragment = session_->username(),
        .ice_password = session_->password(),
-       .content_name = session_->content_name()},
+       .content_name = session_->content_name(),
+       .ice_tiebreaker = session_->allocator()->ice_tiebreaker()},
       session_->allocator()->min_port(), session_->allocator()->max_port(),
       session_->allocator()->allow_tcp_listen());
   if (port) {
-    port->SetIceTiebreaker(session_->allocator()->ice_tiebreaker());
     session_->AddAllocatedPort(port.release(), this);
     // Since TCPPort is not created using shared socket, `port` will not be
     // added to the dequeue.
@@ -1549,12 +1549,12 @@ void AllocationSequence::CreateStunPorts() {
        .ice_password = session_->password(),
        .content_name = session_->content_name(),
        .lna_permission_factory =
-           session_->allocator()->lna_permission_factory()},
+           session_->allocator()->lna_permission_factory(),
+       .ice_tiebreaker = session_->allocator()->ice_tiebreaker()},
       session_->allocator()->min_port(), session_->allocator()->max_port(),
       config_->StunServers(),
       session_->allocator()->stun_candidate_keepalive_interval());
   if (port) {
-    port->SetIceTiebreaker(session_->allocator()->ice_tiebreaker());
     session_->AddAllocatedPort(port.release(), this);
     // Since StunPort is not created using shared socket, `port` will not be
     // added to the dequeue.
@@ -1624,6 +1624,7 @@ void AllocationSequence::CreateTurnPort(const RelayServerConfig& config,
     args.relative_priority = relative_priority;
     args.lna_permission_factory =
         session_->allocator()->lna_permission_factory();
+    args.ice_tiebreaker = session_->allocator()->ice_tiebreaker();
 
     std::unique_ptr<Port> port;
     // Shared socket mode must be enabled only for UDP based ports. Hence
@@ -1658,7 +1659,6 @@ void AllocationSequence::CreateTurnPort(const RelayServerConfig& config,
       }
     }
     RTC_DCHECK(port != nullptr);
-    port->SetIceTiebreaker(session_->allocator()->ice_tiebreaker());
     session_->AddAllocatedPort(port.release(), this);
   }
 }

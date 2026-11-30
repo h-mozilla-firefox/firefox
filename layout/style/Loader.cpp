@@ -32,6 +32,7 @@
 #include "mozilla/css/StreamLoader.h"
 #include "mozilla/dom/DocGroup.h"
 #include "mozilla/dom/Document.h"
+#include "mozilla/dom/Element.h"
 #include "mozilla/dom/FetchPriority.h"
 #include "mozilla/dom/MediaList.h"
 #include "mozilla/dom/SRICheck.h"
@@ -141,9 +142,11 @@ SheetLoadDataHashKey::SheetLoadDataHashKey(const css::SheetLoadData& aLoadData)
       mPartitionPrincipal(aLoadData.mLoader->PartitionedPrincipal()),
       mEncodingGuess(aLoadData.mGuessedEncoding),
       mCORSMode(aLoadData.mSheet->GetCORSMode()),
-      mParsingMode(aLoadData.mSheet->ParsingMode()),
+      mOrigin(aLoadData.mSheet->GetOrigin()),
       mCompatMode(aLoadData.mCompatMode),
-      mIsLinkRelPreloadOrEarlyHint(aLoadData.IsLinkRelPreloadOrEarlyHint()) {
+      mIsLinkRelPreloadOrEarlyHint(aLoadData.IsLinkRelPreloadOrEarlyHint()),
+      mLoadedAsImage(aLoadData.mLoader->GetDocument() &&
+                     aLoadData.mLoader->GetDocument()->IsBeingUsedAsImage()) {
   MOZ_COUNT_CTOR(SheetLoadDataHashKey);
   MOZ_ASSERT(mURI);
   MOZ_ASSERT(mLoaderPrincipal);
@@ -161,8 +164,8 @@ bool SheetLoadDataHashKey::KeyEquals(const SheetLoadDataHashKey& aKey) const {
 
   LOG_URI("KeyEquals(%s)\n", mURI);
 
-  if (mParsingMode != aKey.mParsingMode) {
-    LOG((" > Parsing mode mismatch\n"));
+  if (mOrigin != aKey.mOrigin) {
+    LOG((" > Cascade origin mismatch\n"));
     return false;
   }
 
@@ -183,6 +186,11 @@ bool SheetLoadDataHashKey::KeyEquals(const SheetLoadDataHashKey& aKey) const {
 
   if (mCompatMode != aKey.mCompatMode) {
     LOG((" > Quirks mismatch\n"));
+    return false;
+  }
+
+  if (mLoadedAsImage != aKey.mLoadedAsImage) {
+    LOG((" > Loaded as image mismatch\n"));
     return false;
   }
 
@@ -257,7 +265,7 @@ SheetLoadData::SheetLoadData(
     StylePreloadKind aPreloadKind, nsICSSLoaderObserver* aObserver,
     nsIPrincipal* aTriggeringPrincipal, nsIReferrerInfo* aReferrerInfo,
     const nsAString& aNonce, FetchPriority aFetchPriority,
-    already_AddRefed<SubResourceNetworkMetadataHolder>&& aNetworkMetadata)
+    already_AddRefed<SubResourceNetworkMetadataHolder> aNetworkMetadata)
     : mLoader(aLoader),
       mTitle(aTitle),
       mEncoding(nullptr),
@@ -278,6 +286,9 @@ SheetLoadData::SheetLoadData(
       mSheetAlreadyComplete(false),
       mLoadFailed(false),
       mShouldEmulateNotificationsForCachedLoad(false),
+      mRecordErrors(
+          aLoader->GetDocument() &&
+          css::ErrorReporter::ShouldReportErrors(*aLoader->GetDocument())),
       mPreloadKind(aPreloadKind),
       mObserver(aObserver),
       mTriggeringPrincipal(aTriggeringPrincipal),
@@ -286,9 +297,6 @@ SheetLoadData::SheetLoadData(
       mFetchPriority{aFetchPriority},
       mGuessedEncoding(GetFallbackEncoding(*aLoader, aOwningNode, nullptr)),
       mCompatMode(aLoader->CompatMode(aPreloadKind)),
-      mRecordErrors(
-          aLoader && aLoader->GetDocument() &&
-          css::ErrorReporter::ShouldReportErrors(*aLoader->GetDocument())),
       mNetworkMetadata(std::move(aNetworkMetadata)) {
   MOZ_ASSERT(!aOwningNode || dom::LinkStyle::FromNode(*aOwningNode),
              "Must implement LinkStyle");
@@ -300,7 +308,7 @@ SheetLoadData::SheetLoadData(
     css::Loader* aLoader, nsIURI* aURI, StyleSheet* aSheet,
     SheetLoadData* aParentData, nsICSSLoaderObserver* aObserver,
     nsIPrincipal* aTriggeringPrincipal, nsIReferrerInfo* aReferrerInfo,
-    already_AddRefed<SubResourceNetworkMetadataHolder>&& aNetworkMetadata)
+    already_AddRefed<SubResourceNetworkMetadataHolder> aNetworkMetadata)
     : mLoader(aLoader),
       mEncoding(nullptr),
       mURI(aURI),
@@ -321,6 +329,9 @@ SheetLoadData::SheetLoadData(
       mSheetAlreadyComplete(false),
       mLoadFailed(false),
       mShouldEmulateNotificationsForCachedLoad(false),
+      mRecordErrors(
+          aLoader->GetDocument() &&
+          css::ErrorReporter::ShouldReportErrors(*aLoader->GetDocument())),
       mPreloadKind(StylePreloadKind::None),
       mObserver(aObserver),
       mTriggeringPrincipal(aTriggeringPrincipal),
@@ -330,9 +341,6 @@ SheetLoadData::SheetLoadData(
       mGuessedEncoding(GetFallbackEncoding(
           *aLoader, nullptr, aParentData ? aParentData->mEncoding : nullptr)),
       mCompatMode(aLoader->CompatMode(mPreloadKind)),
-      mRecordErrors(
-          aLoader && aLoader->GetDocument() &&
-          css::ErrorReporter::ShouldReportErrors(*aLoader->GetDocument())),
       mNetworkMetadata(std::move(aNetworkMetadata)) {
   MOZ_ASSERT(mLoader, "Must have a loader!");
   MOZ_ASSERT(mTriggeringPrincipal);
@@ -347,7 +355,7 @@ SheetLoadData::SheetLoadData(
     const Encoding* aPreloadEncoding, nsICSSLoaderObserver* aObserver,
     nsIPrincipal* aTriggeringPrincipal, nsIReferrerInfo* aReferrerInfo,
     const nsAString& aNonce, FetchPriority aFetchPriority,
-    already_AddRefed<SubResourceNetworkMetadataHolder>&& aNetworkMetadata)
+    already_AddRefed<SubResourceNetworkMetadataHolder> aNetworkMetadata)
     : mLoader(aLoader),
       mEncoding(nullptr),
       mURI(aURI),
@@ -367,6 +375,9 @@ SheetLoadData::SheetLoadData(
       mSheetAlreadyComplete(false),
       mLoadFailed(false),
       mShouldEmulateNotificationsForCachedLoad(false),
+      mRecordErrors(
+          aLoader->GetDocument() &&
+          css::ErrorReporter::ShouldReportErrors(*aLoader->GetDocument())),
       mPreloadKind(aPreloadKind),
       mObserver(aObserver),
       mTriggeringPrincipal(aTriggeringPrincipal),
@@ -376,9 +387,6 @@ SheetLoadData::SheetLoadData(
       mGuessedEncoding(
           GetFallbackEncoding(*aLoader, nullptr, aPreloadEncoding)),
       mCompatMode(aLoader->CompatMode(aPreloadKind)),
-      mRecordErrors(
-          aLoader && aLoader->GetDocument() &&
-          css::ErrorReporter::ShouldReportErrors(*aLoader->GetDocument())),
       mNetworkMetadata(std::move(aNetworkMetadata)) {
   MOZ_ASSERT(mTriggeringPrincipal);
   MOZ_ASSERT(mLoader, "Must have a loader!");
@@ -430,7 +438,7 @@ void SheetLoadData::PrioritizeAsPreload(nsIChannel* aChannel) {
 
 void SheetLoadData::StartPendingLoad() {
   mLoader->LoadSheet(*this, Loader::SheetState::NeedsParser, 0,
-                     Loader::PendingLoad::Yes);
+                     Loader::TriggeringPendingLoad::Yes);
 }
 
 already_AddRefed<AsyncEventDispatcher>
@@ -462,9 +470,11 @@ nsINode* SheetLoadData::GetRequestingNode() const {
   return mLoader->GetDocument();
 }
 
-/*********************
- * Style sheet reuse *
- *********************/
+LoaderReusableStyleSheets::~LoaderReusableStyleSheets() = default;
+
+void LoaderReusableStyleSheets::AddReusableSheet(StyleSheet* aSheet) {
+  mReusableSheets.AppendElement(aSheet);
+}
 
 bool LoaderReusableStyleSheets::FindReusableStyleSheet(
     nsIURI* aURL, RefPtr<StyleSheet>& aResult) {
@@ -678,7 +688,7 @@ void SheetLoadData::OnStartRequest(nsIRequest* aRequest) {
     if (nsCOMPtr<nsITimedChannel> timedChannel = do_QueryInterface(channel)) {
       bool allRedirectsSameOrigin = false;
       bool hadCrossOriginRedirects =
-          NS_SUCCEEDED(timedChannel->GetAllRedirectsSameOrigin(
+          NS_SUCCEEDED(timedChannel->GetAllRedirectsSameOriginIgnoringInternal(
               &allRedirectsSameOrigin)) &&
           !allRedirectsSameOrigin;
       if (hadCrossOriginRedirects) {
@@ -687,6 +697,7 @@ void SheetLoadData::OnStartRequest(nsIRequest* aRequest) {
     }
     return true;
   }());
+  mFinalURISameOrigin = mLoader->LoaderPrincipal()->IsSameOrigin(finalURI);
   if (nsCOMPtr<nsIHttpChannel> httpChannel = do_QueryInterface(channel)) {
     nsCString sourceMapURL;
     if (nsContentUtils::GetSourceMapURL(httpChannel, sourceMapURL)) {
@@ -739,24 +750,30 @@ nsresult SheetLoadData::VerifySheetReadyToParse(nsresult aStatus,
                          contentType.EqualsLiteral(UNKNOWN_CONTENT_TYPE) ||
                          contentType.IsEmpty();
   if (!validType) {
-    const bool sameOrigin = mSheet->IsOriginClean();
-    const auto flag = sameOrigin && mCompatMode == eCompatibility_NavQuirks
-                          ? nsIScriptError::warningFlag
-                          : nsIScriptError::errorFlag;
-    const auto errorMessage = flag == nsIScriptError::errorFlag
-                                  ? "MimeNotCss"_ns
-                                  : "MimeNotCssWarn"_ns;
-    NS_ConvertUTF8toUTF16 sheetUri(mURI->GetSpecOrDefault());
-    NS_ConvertUTF8toUTF16 contentType16(contentType);
-
+    const bool shouldAllow = [&] {
+      if (mCompatMode != eCompatibility_NavQuirks) {
+        return false;
+      }
+      if (!mSheet->IsOriginClean()) {
+        return false;
+      }
+      if (StaticPrefs::layout_css_quirks_final_uri_check() &&
+          !mFinalURISameOrigin) {
+        return false;
+      }
+      return true;
+    }();
     nsAutoCString referrerSpec;
     if (nsCOMPtr<nsIURI> referrer = ReferrerInfo()->GetOriginalReferrer()) {
       referrer->GetSpec(referrerSpec);
     }
     mLoader->mReporter->AddConsoleReport(
-        flag, "CSS Loader"_ns, PropertiesFile::CSS_PROPERTIES, referrerSpec, 0,
-        0, errorMessage, {sheetUri, contentType16});
-    if (flag == nsIScriptError::errorFlag) {
+        shouldAllow ? nsIScriptError::warningFlag : nsIScriptError::errorFlag,
+        "CSS Loader"_ns, PropertiesFile::CSS_PROPERTIES, referrerSpec, 0, 0,
+        shouldAllow ? "MimeNotCssWarn"_ns : "MimeNotCss"_ns,
+        {NS_ConvertUTF8toUTF16(mURI->GetSpecOrDefault()),
+         NS_ConvertUTF8toUTF16(contentType)});
+    if (!shouldAllow) {
       LOG_WARN(
           ("  Ignoring sheet with improper MIME type %s", contentType.get()));
       return NS_ERROR_NOT_AVAILABLE;
@@ -901,9 +918,22 @@ bool Loader::MaybePutIntoLoadsPerformed(SheetLoadData& aLoadData) {
  */
 std::tuple<RefPtr<StyleSheet>, Loader::SheetState,
            RefPtr<SubResourceNetworkMetadataHolder>>
+Loader::CreateSheet(const SheetInfo& aInfo, StyleOrigin aOrigin, bool aSyncLoad,
+                    css::StylePreloadKind aPreloadKind) {
+  nsIPrincipal* triggeringPrincipal = aInfo.mTriggeringPrincipal
+                                          ? aInfo.mTriggeringPrincipal.get()
+                                          : LoaderPrincipal();
+  return CreateSheet(aInfo.mURI, aInfo.mContent, triggeringPrincipal, aOrigin,
+                     aInfo.mCORSMode,
+                     /* aPreloadOrParentDataEncoding = */ nullptr,
+                     aInfo.mIntegrity, aSyncLoad, aPreloadKind);
+}
+
+std::tuple<RefPtr<StyleSheet>, Loader::SheetState,
+           RefPtr<SubResourceNetworkMetadataHolder>>
 Loader::CreateSheet(nsIURI* aURI, nsIContent* aLinkingContent,
-                    nsIPrincipal* aTriggeringPrincipal,
-                    css::SheetParsingMode aParsingMode, CORSMode aCORSMode,
+                    nsIPrincipal* aTriggeringPrincipal, StyleOrigin aOrigin,
+                    CORSMode aCORSMode,
                     const Encoding* aPreloadOrParentDataEncoding,
                     const nsAString& aIntegrity, bool aSyncLoad,
                     StylePreloadKind aPreloadKind) {
@@ -926,8 +956,9 @@ Loader::CreateSheet(nsIURI* aURI, nsIContent* aLinkingContent,
     SheetLoadDataHashKey key(aURI, LoaderPrincipal(), PartitionedPrincipal(),
                              GetFallbackEncoding(*this, aLinkingContent,
                                                  aPreloadOrParentDataEncoding),
-                             aCORSMode, aParsingMode, CompatMode(aPreloadKind),
-                             sriMetadata, aPreloadKind);
+                             aCORSMode, aOrigin, CompatMode(aPreloadKind),
+                             mDocument && mDocument->IsBeingUsedAsImage(),
+                             aPreloadKind, sriMetadata);
     auto cacheResult = mSheets->Lookup(*this, key, aSyncLoad);
     if (cacheResult.mState != CachedSubResourceState::Miss) {
       SheetState sheetState = SheetState::Complete;
@@ -948,7 +979,7 @@ Loader::CreateSheet(nsIURI* aURI, nsIContent* aLinkingContent,
       return {std::move(sheet), sheetState, std::move(networkMetadata)};
     }
   }
-  auto sheet = MakeRefPtr<StyleSheet>(aParsingMode, aCORSMode, sriMetadata);
+  auto sheet = MakeRefPtr<StyleSheet>(aOrigin, aCORSMode, sriMetadata);
   nsCOMPtr<nsIReferrerInfo> referrerInfo =
       ReferrerInfo::CreateForExternalCSSResources(sheet, aURI);
   // NOTE: If the sheet is loaded, then SetURIs gets called again with the right
@@ -1061,7 +1092,6 @@ void Loader::InsertChildSheet(StyleSheet& aSheet, StyleSheet& aParentSheet) {
 }
 
 nsresult Loader::NewStyleSheetChannel(SheetLoadData& aLoadData,
-                                      CORSMode aCorsMode,
                                       UsePreload aUsePreload,
                                       UseLoadGroup aUseLoadGroup,
                                       nsIChannel** aOutChannel) {
@@ -1085,7 +1115,8 @@ nsresult Loader::NewStyleSheetChannel(SheetLoadData& aLoadData,
     triggeringClassificationFlags = mDocument->GetScriptTrackingFlags();
   }
 
-  nsSecurityFlags securityFlags = ComputeSecurityFlags(aCorsMode);
+  nsSecurityFlags securityFlags =
+      ComputeSecurityFlags(aLoadData.mSheet->GetCORSMode());
 
   nsContentPolicyType contentPolicyType =
       ComputeContentPolicyType(aLoadData.mPreloadKind);
@@ -1146,16 +1177,13 @@ nsresult Loader::LoadSheetSyncInternal(SheetLoadData& aLoadData,
   // channel to make error recovery simpler.
   auto streamLoader = MakeRefPtr<StreamLoader>(aLoadData);
 
-  // Synchronous loads should only be used internally. Therefore no CORS
-  // policy is needed.
   nsCOMPtr<nsIChannel> channel;
-  nsresult rv =
-      NewStyleSheetChannel(aLoadData, CORSMode::CORS_NONE, UsePreload::Yes,
-                           UseLoadGroup::No, getter_AddRefs(channel));
+  nsresult rv = NewStyleSheetChannel(aLoadData, UsePreload::Yes,
+                                     UseLoadGroup::No, getter_AddRefs(channel));
   if (NS_FAILED(rv)) {
     LOG_ERROR(("  Failed to create channel"));
     streamLoader->ChannelOpenFailed(rv);
-    SheetComplete(aLoadData, rv);
+    SheetComplete(aLoadData, rv, TriggeringPendingLoad::No);
     return rv;
   }
 
@@ -1178,7 +1206,7 @@ nsresult Loader::LoadSheetSyncInternal(SheetLoadData& aLoadData,
     LOG_ERROR(("  Failed to open URI synchronously"));
     streamLoader->ChannelOpenFailed(rv);
     channel->SetNotificationCallbacks(nullptr);
-    SheetComplete(aLoadData, rv);
+    SheetComplete(aLoadData, rv, TriggeringPendingLoad::No);
     return rv;
   }
 
@@ -1196,14 +1224,14 @@ nsresult Loader::LoadSheetSyncInternal(SheetLoadData& aLoadData,
 }
 
 bool Loader::MaybeDeferLoad(SheetLoadData& aLoadData, SheetState aSheetState,
-                            PendingLoad aPendingLoad,
+                            TriggeringPendingLoad aPendingLoad,
                             const SheetLoadDataHashKey& aKey) {
   MOZ_ASSERT(mSheets);
 
   // If we have at least one other load ongoing, then we can defer it until
   // all non-pending loads are done.
   if (aSheetState == SheetState::NeedsParser &&
-      aPendingLoad == PendingLoad::No && aLoadData.ShouldDefer() &&
+      aPendingLoad == TriggeringPendingLoad::No && aLoadData.ShouldDefer() &&
       mOngoingLoadCount > mPendingLoadCount + 1) {
     LOG(("  Deferring sheet load"));
     ++mPendingLoadCount;
@@ -1255,7 +1283,7 @@ bool Loader::MaybeCoalesceLoadAndNotifyOpen(SheetLoadData& aLoadData,
  */
 nsresult Loader::LoadSheet(SheetLoadData& aLoadData, SheetState aSheetState,
                            uint64_t aEarlyHintPreloaderId,
-                           PendingLoad aPendingLoad) {
+                           TriggeringPendingLoad aPendingLoad) {
   LOG(("css::Loader::LoadSheet"));
   MOZ_ASSERT(aLoadData.mURI, "Need a URI to load");
   MOZ_ASSERT(aLoadData.mSheet, "Need a sheet to load into");
@@ -1267,7 +1295,7 @@ nsresult Loader::LoadSheet(SheetLoadData& aLoadData, SheetState aSheetState,
 
   // If we're firing a pending load, this load is already accounted for the
   // first time it went through this function.
-  if (aPendingLoad == PendingLoad::No) {
+  if (aPendingLoad == TriggeringPendingLoad::No) {
     if (aLoadData.BlocksLoadEvent()) {
       IncrementOngoingLoadCountAndMaybeBlockOnload();
     }
@@ -1282,7 +1310,7 @@ nsresult Loader::LoadSheet(SheetLoadData& aLoadData, SheetState aSheetState,
   if (!mDocument && !aLoadData.mIsNonDocumentSheet) {
     // No point starting the load; just release all the data and such.
     LOG_WARN(("  No document and not non-document sheet; pre-dropping load"));
-    SheetComplete(aLoadData, NS_BINDING_ABORTED);
+    SheetComplete(aLoadData, NS_BINDING_ABORTED, aPendingLoad);
     return NS_BINDING_ABORTED;
   }
 
@@ -1309,7 +1337,8 @@ nsresult Loader::LoadSheet(SheetLoadData& aLoadData, SheetState aSheetState,
   aLoadData.NotifyOpen(preloadKey, mDocument,
                        aLoadData.IsLinkRelPreloadOrEarlyHint());
 
-  return LoadSheetAsyncInternal(aLoadData, aEarlyHintPreloaderId, key);
+  return LoadSheetAsyncInternal(aLoadData, aEarlyHintPreloaderId, key,
+                                aPendingLoad);
 }
 
 void Loader::AdjustPriority(const SheetLoadData& aLoadData,
@@ -1357,7 +1386,8 @@ void Loader::AdjustPriority(const SheetLoadData& aLoadData,
 
 nsresult Loader::LoadSheetAsyncInternal(SheetLoadData& aLoadData,
                                         uint64_t aEarlyHintPreloaderId,
-                                        const SheetLoadDataHashKey& aKey) {
+                                        const SheetLoadDataHashKey& aKey,
+                                        TriggeringPendingLoad aPendingLoad) {
   SRIMetadata sriMetadata;
   aLoadData.mSheet->GetIntegrity(sriMetadata);
 
@@ -1367,12 +1397,11 @@ nsresult Loader::LoadSheetAsyncInternal(SheetLoadData& aLoadData,
 #endif
 
   nsCOMPtr<nsIChannel> channel;
-  nsresult rv = NewStyleSheetChannel(aLoadData, aLoadData.mSheet->GetCORSMode(),
-                                     UsePreload::No, UseLoadGroup::Yes,
-                                     getter_AddRefs(channel));
+  nsresult rv = NewStyleSheetChannel(
+      aLoadData, UsePreload::No, UseLoadGroup::Yes, getter_AddRefs(channel));
   if (NS_FAILED(rv)) {
     LOG_ERROR(("  Failed to create channel"));
-    SheetComplete(aLoadData, rv);
+    SheetComplete(aLoadData, rv, aPendingLoad);
     return rv;
   }
 
@@ -1456,7 +1485,7 @@ nsresult Loader::LoadSheetAsyncInternal(SheetLoadData& aLoadData,
     channel->SetNotificationCallbacks(nullptr);
     // NOTE: NotifyStop will be done in SheetComplete -> NotifyObservers.
     aLoadData.NotifyStart(channel);
-    SheetComplete(aLoadData, rv);
+    SheetComplete(aLoadData, rv, aPendingLoad);
     return rv;
   }
 
@@ -1503,7 +1532,7 @@ Loader::Completed Loader::ParseSheet(
     bool noPendingChildren = loadData->mPendingChildren == 0;
     MOZ_ASSERT_IF(loadData->mSyncLoad, noPendingChildren);
     if (noPendingChildren) {
-      SheetComplete(*loadData, NS_OK);
+      SheetComplete(*loadData, NS_OK, TriggeringPendingLoad::No);
       return Completed::Yes;
     }
     return Completed::No;
@@ -1527,14 +1556,13 @@ Loader::Completed Loader::ParseSheet(
 
 void Loader::AddPerformanceEntryForCachedSheet(SheetLoadData& aLoadData) {
   MOZ_ASSERT(aLoadData.mURI);
-
-  if (!aLoadData.mNetworkMetadata) {
+  if (!mDocument || !aLoadData.mNetworkMetadata) {
     return;
   }
-  if (!mDocument) {
+  if (aLoadData.mParentData &&
+      !aLoadData.mParentData->mSheet->IsOriginClean()) {
     return;
   }
-
   nsAutoCString name;
   aLoadData.mURI->GetSpec(name);
   NS_ConvertUTF8toUTF16 entryName(name);
@@ -1550,8 +1578,17 @@ void Loader::AddPerformanceEntryForCachedSheet(SheetLoadData& aLoadData) {
       start, end, mDocument);
 }
 
-void Loader::NotifyObservers(SheetLoadData& aData, nsresult aStatus) {
+void Loader::NotifyObservers(SheetLoadData& aData, nsresult aStatus,
+                             bool aCanFireEvents) {
   aData.mSheet->PropagateUseCountersTo(mDocument);
+
+  // https://html.spec.whatwg.org/#render-blocking-mechanism
+  // Unblock rendering once the sheet loads or fails.
+  if (nsINode* owner = aData.mSheet->GetOwnerNode();
+      mDocument && owner && owner->IsElement()) {
+    mDocument->UnblockRendering(*owner->AsElement());
+  }
+
   if (MaybePutIntoLoadsPerformed(aData) &&
       aData.mShouldEmulateNotificationsForCachedLoad) {
     NotifyObserversForCachedSheet(aData);
@@ -1561,19 +1598,24 @@ void Loader::NotifyObservers(SheetLoadData& aData, nsresult aStatus) {
   RefPtr loadDispatcher = aData.PrepareLoadEventIfNeeded();
   if (aData.mURI) {
     aData.NotifyStop(aStatus);
-    // NOTE(emilio): This needs to happen before notifying observers, as
-    // FontFaceSet for example checks for pending sheet loads from the
-    // StyleSheetLoaded callback.
+    // NOTE(emilio): DecrementOngoingLoadCountAndMaybeUnblockOnload() needs to
+    // happen before notifying observers, as FontFaceSet for example checks for
+    // pending sheet loads from the StyleSheetLoaded callback.
     if (aData.BlocksLoadEvent()) {
       DecrementOngoingLoadCountAndMaybeUnblockOnload();
       if (mPendingLoadCount && mPendingLoadCount == mOngoingLoadCount) {
         LOG(("  No more loading sheets; starting deferred loads"));
-        StartDeferredLoads();
+        if (aCanFireEvents) {
+          StartDeferredLoads();
+        } else {
+          NS_DispatchToMainThread(NewRunnableMethod(
+              "Loader::StartDeferredLoads", this, &Loader::StartDeferredLoads));
+        }
       }
     }
   }
   if (!aData.mTitle.IsEmpty() && NS_SUCCEEDED(aStatus)) {
-    nsContentUtils::AddScriptRunner(NS_NewRunnableFunction(
+    NS_DispatchToMainThread(NS_NewRunnableFunction(
         "Loader::NotifyObservers - Create PageStyle actor",
         [doc = RefPtr{mDocument}] {
           // Force creating the page style actor, if available.
@@ -1591,17 +1633,19 @@ void Loader::NotifyObservers(SheetLoadData& aData, nsresult aStatus) {
       observer->StyleSheetLoaded(aData.mSheet, aData.ShouldDefer(), aStatus);
     }
 
-    for (nsCOMPtr<nsICSSLoaderObserver> obs : mObservers.ForwardRange()) {
+    for (const auto& obsRef : mObservers.ForwardRange()) {
+      nsCOMPtr<nsICSSLoaderObserver> obs{obsRef};
       LOG(("  Notifying global observer %p for data %p.  deferred: %d",
            obs.get(), &aData, aData.ShouldDefer()));
       obs->StyleSheetLoaded(aData.mSheet, aData.ShouldDefer(), aStatus);
     }
-
-    if (loadDispatcher) {
+  }
+  if (loadDispatcher) {
+    if (aCanFireEvents) {
       loadDispatcher->RunDOMEventWhenSafe();
+    } else {
+      loadDispatcher->PostDOMEvent();
     }
-  } else if (loadDispatcher) {
-    loadDispatcher->PostDOMEvent();
   }
 }
 
@@ -1613,13 +1657,15 @@ void Loader::NotifyObservers(SheetLoadData& aData, nsresult aStatus) {
  * blocked parent loads as needed, and most importantly calls
  * NS_RELEASE on the load data to destroy the whole mess.
  */
-void Loader::SheetComplete(SheetLoadData& aLoadData, nsresult aStatus) {
-  LOG(("css::Loader::SheetComplete, status: 0x%" PRIx32,
-       static_cast<uint32_t>(aStatus)));
+void Loader::SheetComplete(SheetLoadData& aLoadData, nsresult aStatus,
+                           TriggeringPendingLoad aPendingLoad) {
+  LOG(("css::Loader::SheetComplete, status: 0x%" PRIx32 " pending=%d",
+       uint32_t(aStatus), int(aPendingLoad)));
   if (aLoadData.mURI) {
     mReporter->FlushConsoleReports(mDocument);
   }
-  SharedStyleSheetCache::LoadCompleted(mSheets.get(), aLoadData, aStatus);
+  SharedStyleSheetCache::LoadCompleted(mSheets.get(), aLoadData, aStatus,
+                                       aPendingLoad);
 }
 
 // static
@@ -1675,15 +1721,15 @@ static bool BaseURIsArePathCompatible(nsIURI* aA, nsIURI* aB) {
 static bool CanReuseInlineSheet(SharedStyleSheetCache::InlineSheetEntry& aEntry,
                                 nsIURI* aNewBaseURI, bool aIsImage) {
   auto dependency = aEntry.mSheet->OriginalContentsUriDependency();
+  if (aIsImage != aEntry.mWasLoadedAsImage) {
+    // If the document was loaded as an image on one document, but wasn't on
+    // another, we can't cache the sheet. Non-local URIs should not load in
+    // those, see bug 1982344 and bug 2081280.
+    return false;
+  }
   if (dependency == StyleNonLocalUriDependency::No) {
     // If there are no non-local uris, then we can reuse.
     return true;
-  }
-  if (aIsImage != aEntry.mWasLoadedAsImage) {
-    // Even with the same base uri, if the document was loaded as an image on
-    // one document, but wasn't on another, we can't cache the sheet, since
-    // non-local URIs should not load in those, see bug 1982344.
-    return false;
   }
   if (dependency == StyleNonLocalUriDependency::Absolute) {
     // If there are only absolute uris, then we don't need to worry about the
@@ -1711,33 +1757,6 @@ static bool CanReuseInlineSheet(SharedStyleSheetCache::InlineSheetEntry& aEntry,
   return true;
 }
 
-RefPtr<StyleSheet> Loader::LookupInlineSheetInCache(
-    const nsAString& aBuffer, nsIPrincipal* aSheetPrincipal, nsIURI* aBaseURI) {
-  MOZ_ASSERT(mDocument);
-  MOZ_ASSERT(mSheets, "Document associated loader should have sheet cache");
-  auto result = mSheets->LookupInline(LoaderPrincipal(), aBuffer);
-  if (!result) {
-    return nullptr;
-  }
-  MOZ_ASSERT(!result.Data().IsEmpty());
-  const bool asImage = mDocument->IsBeingUsedAsImage();
-  for (auto& candidate : result.Data()) {
-    auto* sheet = candidate.mSheet.get();
-    MOZ_ASSERT(!sheet->HasModifiedRules(),
-               "How did we end up with a dirty sheet?");
-    if (NS_WARN_IF(!sheet->Principal()->Equals(aSheetPrincipal))) {
-      // If the sheet is going to have different access rights, don't return it
-      // from the cache. XXX can this happen now that we eagerly clone?
-      continue;
-    }
-    if (!CanReuseInlineSheet(candidate, aBaseURI, asImage)) {
-      continue;
-    }
-    return sheet->Clone(nullptr, nullptr);
-  }
-  return nullptr;
-}
-
 void Loader::MaybeNotifyPreloadUsed(SheetLoadData& aData) {
   if (!mDocument) {
     return;
@@ -1753,7 +1772,7 @@ void Loader::MaybeNotifyPreloadUsed(SheetLoadData& aData) {
 }
 
 Result<Loader::LoadSheetResult, nsresult> Loader::LoadInlineStyle(
-    const SheetInfo& aInfo, const nsAString& aBuffer,
+    const SheetInfo& aInfo, const nsACString& aBuffer,
     nsICSSLoaderObserver* aObserver) {
   LOG(("css::Loader::LoadInlineStyle"));
   MOZ_ASSERT(aInfo.mContent);
@@ -1799,65 +1818,81 @@ Result<Loader::LoadSheetResult, nsresult> Loader::LoadInlineStyle(
     return LoaderPrincipal();
   }();
 
-  RefPtr<StyleSheet> sheet =
-      LookupInlineSheetInCache(aBuffer, sheetPrincipal, baseURI);
-  const bool isSheetFromCache = !!sheet;
-  if (!isSheetFromCache) {
-    sheet = MakeRefPtr<StyleSheet>(eAuthorSheetFeatures, aInfo.mCORSMode,
-                                   SRIMetadata{});
-    // If an extension creates an inline stylesheet, we don't want to consider
-    // it same-origin with the page.
-    // FIXME(emilio): That's rather odd.
-    sheet->SetOriginClean(LoaderPrincipal()->Subsumes(sheetPrincipal));
-  }
-  // We allow sharing inline sheets with e.g. different base URIs, iff there's
-  // no dependency on that base URI. However, we still need to keep track of the
-  // right URIs in case the sheet is then mutated. EnsureUniqueInner will make
-  // sure the StylesheetContents get fixed up.
-  nsIReferrerInfo* referrerInfo =
-      aInfo.mContent->OwnerDoc()->ReferrerInfoForInternalCSSAndSVGResources();
-  sheet->SetURIs(nullptr, baseURI, referrerInfo, sheetPrincipal);
-
-  auto matched = PrepareSheet(*sheet, aInfo.mTitle, aInfo.mMedia, nullptr,
-                              isAlternate, aInfo.mIsExplicitlyEnabled);
-  if (auto* linkStyle = LinkStyle::FromNode(*aInfo.mContent)) {
-    linkStyle->SetStyleSheet(sheet);
-  }
-  MOZ_ASSERT(sheet->IsComplete() == isSheetFromCache);
-
+  RefPtr<StyleSheet> sheet;
   Completed completed;
-  auto data = MakeRefPtr<SheetLoadData>(
-      this, aInfo.mTitle, /* aURI = */ nullptr, sheet, SyncLoad::No,
-      aInfo.mContent, isAlternate, matched, StylePreloadKind::None, aObserver,
-      principal, aInfo.mReferrerInfo, aInfo.mNonce, aInfo.mFetchPriority,
-      nullptr);
-  MOZ_ASSERT(data->GetRequestingNode() == aInfo.mContent);
-  if (isSheetFromCache) {
-    MOZ_ASSERT(sheet->IsComplete());
-    MOZ_ASSERT(sheet->GetOwnerNode() == aInfo.mContent);
-    completed = Completed::Yes;
-    InsertSheetInTree(*sheet);
-    NotifyOfCachedLoad(std::move(data));
-  } else {
-    // Parse completion releases the load data.
-    //
-    // Note that we need to parse synchronously, since the web expects that the
-    // effects of inline stylesheets are visible immediately (aside from
-    // @imports).
-    NS_ConvertUTF16toUTF8 utf8(aBuffer);
-    RefPtr<SheetLoadDataHolder> holder(
-        new nsMainThreadPtrHolder<css::SheetLoadData>(__func__, data.get(),
-                                                      true));
-    completed = ParseSheet(utf8, holder, AllowAsyncParse::No);
-    if (completed == Completed::Yes) {
-      mSheets->InsertInline(
-          LoaderPrincipal(), aBuffer,
-          {data->ValueForCache(), mDocument->IsBeingUsedAsImage()});
-    } else {
-      data->mMustNotify = true;
+  MediaMatched matched;
+  mSheets->WithInlineEntryHandle(loadingPrincipal, aBuffer, [&](auto aHandle) {
+    const bool asImage = mDocument->IsBeingUsedAsImage();
+    if (aHandle) {
+      for (auto& candidate : aHandle.Data()) {
+        auto* cachedSheet = candidate.mSheet.get();
+        MOZ_ASSERT(!cachedSheet->HasModifiedRules(),
+                   "How did we end up with a dirty sheet?");
+        if (NS_WARN_IF(!cachedSheet->Principal()->Equals(sheetPrincipal))) {
+          // If the sheet is going to have different access rights, don't return
+          // it from the cache. XXX can this happen now that we eagerly clone?
+          continue;
+        }
+        if (!CanReuseInlineSheet(candidate, baseURI, asImage)) {
+          continue;
+        }
+        sheet = cachedSheet->Clone(nullptr, nullptr);
+        break;
+      }
     }
-  }
-
+    const bool isSheetFromCache = !!sheet;
+    if (!isSheetFromCache) {
+      sheet = MakeRefPtr<StyleSheet>(StyleOrigin::Author, aInfo.mCORSMode,
+                                     SRIMetadata{});
+      // If an extension creates an inline stylesheet, we don't want to consider
+      // it same-origin with the page.
+      // FIXME(emilio): That's rather odd.
+      sheet->SetOriginClean(LoaderPrincipal()->Subsumes(sheetPrincipal));
+    }
+    // We allow sharing inline sheets with e.g. different base URIs, iff there's
+    // no dependency on that base URI. However, we still need to keep track of
+    // the right URIs in case the sheet is then mutated. EnsureUniqueInner will
+    // make sure the StylesheetContents get fixed up.
+    nsIReferrerInfo* referrerInfo =
+        aInfo.mContent->OwnerDoc()->ReferrerInfoForInternalCSSAndSVGResources();
+    sheet->SetURIs(nullptr, baseURI, referrerInfo, sheetPrincipal);
+    matched = PrepareSheet(*sheet, aInfo.mTitle, aInfo.mMedia, nullptr,
+                           isAlternate, aInfo.mIsExplicitlyEnabled);
+    if (auto* linkStyle = LinkStyle::FromNode(*aInfo.mContent)) {
+      linkStyle->SetStyleSheet(sheet);
+    }
+    MOZ_ASSERT(sheet->IsComplete() == isSheetFromCache);
+    auto data = MakeRefPtr<SheetLoadData>(
+        this, aInfo.mTitle, /* aURI = */ nullptr, sheet, SyncLoad::No,
+        aInfo.mContent, isAlternate, matched, StylePreloadKind::None, aObserver,
+        principal, aInfo.mReferrerInfo, aInfo.mNonce, aInfo.mFetchPriority,
+        nullptr);
+    MOZ_ASSERT(data->GetRequestingNode() == aInfo.mContent);
+    if (isSheetFromCache) {
+      MOZ_ASSERT(sheet->IsComplete());
+      MOZ_ASSERT(sheet->GetOwnerNode() == aInfo.mContent);
+      completed = Completed::Yes;
+      InsertSheetInTree(*sheet);
+      NotifyOfCachedLoad(std::move(data));
+    } else {
+      // Parse completion releases the load data.
+      //
+      // Note that we need to parse synchronously, since the web expects that
+      // the effects of inline stylesheets are visible immediately (aside from
+      // @imports).
+      RefPtr<SheetLoadDataHolder> holder(
+          new nsMainThreadPtrHolder<css::SheetLoadData>(__func__, data.get(),
+                                                        true));
+      completed = ParseSheet(aBuffer, holder, AllowAsyncParse::No);
+      if (completed == Completed::Yes) {
+        aHandle.OrInsert().AppendElement(
+            SharedStyleSheetCache::InlineSheetEntry{data->ValueForCache(),
+                                                    asImage});
+      } else {
+        data->mMustNotify = true;
+      }
+    }
+  });
   return LoadSheetResult{completed, isAlternate, matched};
 }
 
@@ -1948,8 +1983,8 @@ Result<Loader::LoadSheetResult, nsresult> Loader::LoadStyleLink(
   // Check IsAlternateSheet now, since it can mutate our document and make
   // pending sheets go to the non-pending state.
   auto isAlternate = IsAlternateSheet(aInfo.mTitle, aInfo.mHasAlternateRel);
-  auto [sheet, state, networkMetadata] = CreateSheet(
-      aInfo, eAuthorSheetFeatures, syncLoad, StylePreloadKind::None);
+  auto [sheet, state, networkMetadata] =
+      CreateSheet(aInfo, StyleOrigin::Author, syncLoad, StylePreloadKind::None);
 
   LOG(("  Sheet is alternate: %d", static_cast<int>(isAlternate)));
 
@@ -2095,7 +2130,7 @@ nsresult Loader::LoadChildSheet(StyleSheet& aParentSheet,
   } else {
     // For now, use CORS_NONE for child sheets
     std::tie(sheet, state, networkMetadata) = CreateSheet(
-        aURL, nullptr, principal, aParentSheet.ParsingMode(), CORS_NONE,
+        aURL, nullptr, principal, aParentSheet.GetOrigin(), CORS_NONE,
         aParentData ? aParentData->mEncoding : nullptr,
         u""_ns,  // integrity is only checked on main sheet
         aParentData && aParentData->mSyncLoad, StylePreloadKind::None);
@@ -2144,23 +2179,22 @@ nsresult Loader::LoadChildSheet(StyleSheet& aParentSheet,
 }
 
 Result<RefPtr<StyleSheet>, nsresult> Loader::LoadSheetSync(
-    nsIURI* aURL, SheetParsingMode aParsingMode,
-    UseSystemPrincipal aUseSystemPrincipal) {
+    nsIURI* aURL, StyleOrigin aOrigin, UseSystemPrincipal aUseSystemPrincipal) {
   LOG(("css::Loader::LoadSheetSync"));
   nsCOMPtr<nsIReferrerInfo> referrerInfo = MakeAndAddRef<ReferrerInfo>(nullptr);
   return InternalLoadNonDocumentSheet(
-      aURL, StylePreloadKind::None, aParsingMode, aUseSystemPrincipal, nullptr,
+      aURL, StylePreloadKind::None, aOrigin, aUseSystemPrincipal, nullptr,
       referrerInfo, nullptr, CORS_NONE, u""_ns, u""_ns, 0, FetchPriority::Auto);
 }
 
 Result<RefPtr<StyleSheet>, nsresult> Loader::LoadSheet(
-    nsIURI* aURI, SheetParsingMode aParsingMode,
-    UseSystemPrincipal aUseSystemPrincipal, nsICSSLoaderObserver* aObserver) {
+    nsIURI* aURI, StyleOrigin aOrigin, UseSystemPrincipal aUseSystemPrincipal,
+    nsICSSLoaderObserver* aObserver) {
   nsCOMPtr<nsIReferrerInfo> referrerInfo = MakeAndAddRef<ReferrerInfo>(nullptr);
-  return InternalLoadNonDocumentSheet(
-      aURI, StylePreloadKind::None, aParsingMode, aUseSystemPrincipal, nullptr,
-      referrerInfo, aObserver, CORS_NONE, u""_ns, u""_ns, 0,
-      FetchPriority::Auto);
+  return InternalLoadNonDocumentSheet(aURI, StylePreloadKind::None, aOrigin,
+                                      aUseSystemPrincipal, nullptr,
+                                      referrerInfo, aObserver, CORS_NONE,
+                                      u""_ns, u""_ns, 0, FetchPriority::Auto);
 }
 
 Result<RefPtr<StyleSheet>, nsresult> Loader::LoadSheet(
@@ -2171,13 +2205,13 @@ Result<RefPtr<StyleSheet>, nsresult> Loader::LoadSheet(
     FetchPriority aFetchPriority) {
   LOG(("css::Loader::LoadSheet(aURL, aObserver) api call"));
   return InternalLoadNonDocumentSheet(
-      aURL, aPreloadKind, eAuthorSheetFeatures, UseSystemPrincipal::No,
+      aURL, aPreloadKind, StyleOrigin::Author, UseSystemPrincipal::No,
       aPreloadEncoding, aReferrerInfo, aObserver, aCORSMode, aNonce, aIntegrity,
       aEarlyHintPreloaderId, aFetchPriority);
 }
 
 Result<RefPtr<StyleSheet>, nsresult> Loader::InternalLoadNonDocumentSheet(
-    nsIURI* aURL, StylePreloadKind aPreloadKind, SheetParsingMode aParsingMode,
+    nsIURI* aURL, StylePreloadKind aPreloadKind, StyleOrigin aOrigin,
     UseSystemPrincipal aUseSystemPrincipal, const Encoding* aPreloadEncoding,
     nsIReferrerInfo* aReferrerInfo, nsICSSLoaderObserver* aObserver,
     CORSMode aCORSMode, const nsAString& aNonce, const nsAString& aIntegrity,
@@ -2205,7 +2239,7 @@ Result<RefPtr<StyleSheet>, nsresult> Loader::InternalLoadNonDocumentSheet(
 
   bool syncLoad = !aObserver;
   auto [sheet, state, networkMetadata] =
-      CreateSheet(aURL, nullptr, triggeringPrincipal, aParsingMode, aCORSMode,
+      CreateSheet(aURL, nullptr, triggeringPrincipal, aOrigin, aCORSMode,
                   aPreloadEncoding, aIntegrity, syncLoad, aPreloadKind);
 
   PrepareSheet(*sheet, u""_ns, u""_ns, nullptr, IsAlternate::No,
@@ -2253,7 +2287,7 @@ void Loader::NotifyOfCachedLoad(RefPtr<SheetLoadData> aLoadData) {
   if (aLoadData->mURI && aLoadData->BlocksLoadEvent()) {
     IncrementOngoingLoadCountAndMaybeBlockOnload();
   }
-  SheetComplete(*aLoadData, NS_OK);
+  SheetComplete(*aLoadData, NS_OK, TriggeringPendingLoad::No);
 }
 
 void Loader::NotifyObserversForCachedSheet(SheetLoadData& aLoadData) {
@@ -2264,9 +2298,8 @@ void Loader::NotifyObserversForCachedSheet(SheetLoadData& aLoadData) {
   }
 
   nsCOMPtr<nsIChannel> channel;
-  nsresult rv = NewStyleSheetChannel(aLoadData, aLoadData.mSheet->GetCORSMode(),
-                                     UsePreload::No, UseLoadGroup::No,
-                                     getter_AddRefs(channel));
+  nsresult rv = NewStyleSheetChannel(aLoadData, UsePreload::No,
+                                     UseLoadGroup::No, getter_AddRefs(channel));
   if (NS_FAILED(rv)) {
     return;
   }

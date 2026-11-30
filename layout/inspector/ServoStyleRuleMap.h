@@ -5,7 +5,7 @@
 #ifndef mozilla_ServoStyleRuleMap_h
 #define mozilla_ServoStyleRuleMap_h
 
-#include "mozilla/StyleSheet.h"
+#include "mozilla/WeakPtr.h"
 #include "mozilla/css/Rule.h"
 #include "nsTHashMap.h"
 
@@ -13,10 +13,9 @@ struct StyleLockedStyleRule;
 
 namespace mozilla {
 class ServoCSSRuleList;
+class StyleSheet;
 class ServoStyleSet;
-namespace css {
-class Rule;
-}  // namespace css
+struct StyleLockedDeclarationBlock;
 namespace dom {
 class ShadowRoot;
 }

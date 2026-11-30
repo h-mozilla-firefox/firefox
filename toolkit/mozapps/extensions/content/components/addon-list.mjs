@@ -5,6 +5,7 @@
 import {
   AddonManagerListenerHandler,
   isPending,
+  openAmoInTab,
   shouldSkipAnimations,
 } from "../aboutaddons-utils.mjs";
 
@@ -230,6 +231,7 @@ export class AddonList extends HTMLElement {
       }
     }
 
+    // Empty extensions list message shown when Nova isn't enabled.
     let messageContainer = document.createElement("p");
     messageContainer.id = "empty-addons-message";
     let a = document.createElement("a");
@@ -240,7 +242,35 @@ export class AddonList extends HTMLElement {
       domain: a.hostname,
     });
     messageContainer.appendChild(a);
-    return messageContainer;
+
+    // Empty extensions list promo shown when Nova is enabled.
+    let emptyExtensionsListPromo = document.createElement("addons-promo");
+    emptyExtensionsListPromo.id = "empty-addons-promo";
+    emptyExtensionsListPromo.imageSrc =
+      "chrome://mozapps/skin/extensions/kit-addons.svg";
+    emptyExtensionsListPromo.imageAlignment = "start";
+    emptyExtensionsListPromo.textCentered = true;
+    document.l10n.setAttributes(
+      emptyExtensionsListPromo,
+      "list-empty-get-extensions-promo"
+    );
+    let promoBoxBtn = document.createElement("moz-button");
+    promoBoxBtn.size = "large";
+    promoBoxBtn.slot = "actions";
+    promoBoxBtn.onclick = () =>
+      openAmoInTab(null, {
+        utmContent: "find-more-promo-empty-list",
+      });
+    document.l10n.setAttributes(
+      promoBoxBtn,
+      "list-empty-get-extensions-promo-button"
+    );
+    emptyExtensionsListPromo.append(promoBoxBtn);
+
+    const emptyStateFragment = document.createDocumentFragment();
+    emptyStateFragment.appendChild(messageContainer);
+    emptyStateFragment.appendChild(emptyExtensionsListPromo);
+    return emptyStateFragment;
   }
 
   updateSectionIfEmpty(section) {
@@ -255,7 +285,7 @@ export class AddonList extends HTMLElement {
     let sectionCards = this.getCards(section);
 
     // If this is the first card in the section, create the heading.
-    if (!sectionCards.length) {
+    if (!sectionCards.length && !["mlmodel", "theme"].includes(this.type)) {
       section.appendChild(this.createSectionHeading(sectionIndex));
     }
 
@@ -450,18 +480,34 @@ export class AddonList extends HTMLElement {
   }
 
   renderSection(addons, index) {
-    const { sectionClass } = this.sections[index];
+    const { sectionClass, accordion, headingId } = this.sections[index];
 
-    let section = document.createElement("section");
+    let section = document.createElement(
+      this.type === "theme" ? "moz-card" : "section"
+    );
     section.setAttribute("section", index);
     if (sectionClass) {
       section.setAttribute("class", sectionClass);
     }
+    if (accordion) {
+      section.setAttribute("type", "accordion");
+      if (accordion.expanded) {
+        section.setAttribute("expanded", accordion.expanded);
+      }
+      section.addEventListener("toggle", accordion.ontoggle);
+    }
 
-    // Render the heading and add-ons if there are any, except for mlmodel list
-    // view which only shows installed models.
-    if (this.type != "mlmodel" && addons.length) {
+    // Render the heading and add-ons if there are any, except for:
+    // - mlmodel list view which only shows installed models
+    // - themes list view which wraps the sections in a moz-card
+    //   and so the headings are part of the moz-card attributes.
+    if (!["mlmodel", "theme"].includes(this.type) && addons.length) {
       section.appendChild(this.createSectionHeading(index));
+    }
+
+    if (this.type === "theme") {
+      section.setAttribute("data-l10n-attrs", "heading");
+      section.setAttribute("data-l10n-id", headingId);
     }
 
     for (let addon of addons) {
@@ -496,6 +542,9 @@ export class AddonList extends HTMLElement {
     for (let i = 0; i < sectionedAddons.length; i++) {
       this.sections[i].node = this.renderSection(sectionedAddons[i], i);
       frag.appendChild(this.sections[i].node);
+      if (this.type == "theme" && i == 0) {
+        frag.appendChild(document.createElement("aboutaddons-themes-pickers"));
+      }
     }
 
     // Add the "empty list message" elements (but omit it in the list view

@@ -5,22 +5,22 @@
 #ifndef HttpConnectionBase_h_
 #define HttpConnectionBase_h_
 
-#include "nsHttpConnectionInfo.h"
+#include "ARefBase.h"
+#include "HttpTrafficAnalyzer.h"
+#include "TimingStruct.h"
+#include "mozilla/Mutex.h"
+#include "mozilla/WeakPtr.h"
+#include "mozilla/net/DNS.h"
 #include "nsAHttpTransaction.h"
 #include "nsCOMPtr.h"
-#include "nsProxyRelease.h"
-#include "prinrval.h"
-#include "mozilla/Mutex.h"
-#include "ARefBase.h"
-#include "TimingStruct.h"
-#include "HttpTrafficAnalyzer.h"
-
-#include "mozilla/net/DNS.h"
-#include "mozilla/WeakPtr.h"
+#include "nsHttpConnectionInfo.h"
+#include "nsHttpResponseHead.h"
 #include "nsIAsyncInputStream.h"
 #include "nsIAsyncOutputStream.h"
 #include "nsIInterfaceRequestor.h"
 #include "nsITimer.h"
+#include "nsProxyRelease.h"
+#include "prinrval.h"
 
 class nsISocketTransport;
 class nsITLSSocketControl;
@@ -32,7 +32,6 @@ class ConnectionEntry;
 class nsHttpHandler;
 class ASpdySession;
 class WebTransportSessionBase;
-class nsHttpResponseHead;
 
 enum class ConnectionState : uint32_t {
   HALF_OPEN = 0,
@@ -85,6 +84,13 @@ class HttpConnectionBase : public nsSupportsWeakReference {
 
   virtual nsAHttpTransaction* Transaction() = 0;
   nsHttpConnectionInfo* ConnectionInfo() { return mConnInfo; }
+
+  // Re-point this connection at the wildcard proxy connection info when Happy
+  // Eyeballs re-homes an outer proxy connection onto the wildcard proxy entry.
+  void SetWildCardConnInfo(nsHttpConnectionInfo* aConnInfo) {
+    MOZ_ASSERT(aConnInfo && aConnInfo->IsWildCard());
+    mConnInfo = aConnInfo;
+  }
 
   virtual void CloseTransaction(nsAHttpTransaction*, nsresult,
                                 bool aIsShutdown = false) = 0;
@@ -160,6 +166,9 @@ class HttpConnectionBase : public nsSupportsWeakReference {
                                   TimeStamp tcpConnectEnd,
                                   TimeStamp secureConnectionStart = TimeStamp(),
                                   TimeStamp connectEnd = TimeStamp());
+  // Gives aTrans, which is being activated on this connection, the connect
+  // phase of this connection, and hands it out only once.
+  void HandOffConnectPhase(nsAHttpTransaction* aTrans);
 
   virtual bool IsPersistent() = 0;
   virtual bool IsReused() = 0;
@@ -195,6 +204,9 @@ class HttpConnectionBase : public nsSupportsWeakReference {
                                       HttpConnectionBase** aHttpConnection,
                                       bool aIsExtendedCONNECT = false) = 0;
   virtual void SetInTunnel() {};
+  const RefPtr<ProxyConnectResponseHead>& GetProxyConnectResponseHead() const {
+    return mProxyConnectResponseHead;
+  }
 
   void SetOwner(ConnectionEntry* aEntry);
   ConnectionEntry* OwnerEntry() const;
@@ -216,8 +228,11 @@ class HttpConnectionBase : public nsSupportsWeakReference {
   // Used to track whether this connection is serving the first request.
   bool mHasFirstHttpTransaction{false};
 
-  bool mBootstrappedTimingsSet{false};
+  // The connect phase of this connection, handed to the transaction it was
+  // established for when that transaction is activated. Set once afterwards,
+  // so that no other transaction can claim the same connect phase.
   TimingStruct mBootstrappedTimings;
+  bool mConnectPhaseHandedOff{false};
 
   Mutex mCallbacksLock{"nsHttpConnection::mCallbacksLock"};
   nsMainThreadPtrHandle<nsIInterfaceRequestor> mCallbacks
@@ -239,7 +254,7 @@ class HttpConnectionBase : public nsSupportsWeakReference {
 
   bool mIsRacing{false};
 
-  // Tunnel retated functions:
+  // Tunnel related functions:
   enum HttpConnectionState {
     UNINITIALIZED,
     SETTING_UP_TUNNEL,
@@ -250,6 +265,9 @@ class HttpConnectionBase : public nsSupportsWeakReference {
   virtual void SetTunnelSetupDone() {}
   virtual nsresult SetupProxyConnectStream() { return NS_OK; }
   nsresult CheckTunnelIsNeeded(nsAHttpTransaction* aTransaction);
+  // Built once when the CONNECT tunnel is established and then shared by
+  // pointer with the transaction and channel. See bug 2045419.
+  RefPtr<ProxyConnectResponseHead> mProxyConnectResponseHead;
 };
 
 #define NS_DECL_HTTPCONNECTIONBASE                                             \

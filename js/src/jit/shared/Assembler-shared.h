@@ -43,7 +43,7 @@
 #  define JS_CODELABEL_LINKMODE
 #endif
 
-using js::wasm::FaultingCodeOffset;
+using js::wasm::FaultingCodeRange;
 
 namespace js {
 namespace jit {
@@ -255,7 +255,7 @@ class ImmGCPtr {
   explicit ImmGCPtr(const JSOffThreadAtom* atom) : ImmGCPtr(atom->raw()) {}
 
  private:
-  ImmGCPtr() : value(0) {}
+  ImmGCPtr() : value(nullptr) {}
 };
 
 // Pointer to trampoline code. Trampoline code is kept alive until the runtime
@@ -521,6 +521,41 @@ class CodeLocationLabel {
   uint8_t* raw() const { return raw_; }
 };
 
+// Specifies how an indirect target may be reached, so that backends can emit
+// the appropriate control-flow integrity landing pad. We distinguish Call from
+// Jump because ARM64 BTI has separate landing pads for each (bti c and bti j).
+enum class TargetKind {
+  // Not reached indirectly, so no landing pad is needed.
+  None,
+
+  // Code entered with a return address in place (on the stack or in the link
+  // register). This includes code reached by indirect tail jumps.
+  Call,
+
+  // All other indirect jump targets.
+  Jump,
+
+// The remaining kinds are aliases for the above target kinds. They are for
+// targets that are reached directly on some architectures but indirectly on
+// others. If in doubt, or if a target is reached in more than one way, just use
+// TargetKind::Call or TargetKind::Jump. Marking a target that is never reached
+// indirectly only costs an unneeded landing pad, but when IBT or BTI is
+// enabled, reaching an unmarked indirect target will fault.
+
+// An ImmCall/ImmJump target is reached by a call or jump to an immediate
+// address given as a TrampolinePtr or ImmPtr, e.g. call(TrampolinePtr) or
+// jump(ImmPtr). On x86/x64, all JIT code is in a single reservation smaller
+// than 2GB, so these are direct rel32 branches. On other architectures, they
+// may be indirect (e.g. BLR, or an extended jump table entry on ARM64).
+#if defined(JS_CODEGEN_X86) || defined(JS_CODEGEN_X64)
+  ImmCall = None,
+  ImmJump = None,
+#else
+  ImmCall = Call,
+  ImmJump = Jump,
+#endif
+};
+
 }  // namespace jit
 
 namespace wasm {
@@ -539,7 +574,7 @@ struct SymbolicAccess {
 
 using SymbolicAccessVector = Vector<SymbolicAccess, 0, SystemAllocPolicy>;
 
-// Describes a single wasm or asm.js memory access for the purpose of generating
+// Describes a single wasm memory access for the purpose of generating
 // code and metadata.
 
 class MemoryAccessDesc {
@@ -640,6 +675,14 @@ class MemoryAccessDesc {
   }
 };
 
+// Zero-extend an index from signed Int32 to Int64.
+//
+// Describes when an index register must be zero-extended to 64-bit before
+// performing memory accesses. Used for architectures which implicitly
+// sign-extend registers to 64-bit when performing 32-bit operations, e.g.
+// MIPS64/LOONG64/RISCV64.
+enum class ZeroExtendIndex : bool { No, Yes };
+
 }  // namespace wasm
 
 namespace jit {
@@ -709,19 +752,19 @@ class AssemblerShared {
     enoughMemory_ &= callSites_.append(desc, retAddr.offset());
     enoughMemory_ &= callSiteTargets_.emplaceBack(std::forward<Args>(args)...);
   }
-  void append(wasm::Trap trap, wasm::TrapMachineInsn insn, uint32_t pcOffset,
-              const wasm::TrapSiteDesc& desc) {
-    enoughMemory_ &= trapSites_.append(trap, insn, pcOffset, desc);
+  // Append the specified trap to our collection thereof; make no attempt to
+  // verify that `fcr` or `insn` is correct.  Don't call this directly; use
+  // MacroAssembler::appendAndVerify instead.
+  void appendNoVerify(wasm::Trap trap, wasm::TrapMachineInsn insn,
+                      FaultingCodeRange fcr, const wasm::TrapSiteDesc& desc) {
+    enoughMemory_ &= trapSites_.append(trap, insn, fcr, desc);
 #ifdef JS_JITSPEW
     if (JitSpewEnabled(JitSpew_Codegen)) {
-      JitSpew(jit::JitSpew_Codegen, "%06x  # <-- @ w::TrapSiteDesc, kind = %s",
-              pcOffset, NameOfTrap(trap));
+      JitSpew(
+          jit::JitSpew_Codegen, "%06x,%06x  # <-- @ w::TrapSiteDesc, kind = %s",
+          fcr.offsetUnchecked(), fcr.resumeOffsetUnchecked(), NameOfTrap(trap));
     }
 #endif
-  }
-  void append(const wasm::MemoryAccessDesc& access, wasm::TrapMachineInsn insn,
-              FaultingCodeOffset pcOffset) {
-    append(wasm::Trap::OutOfBounds, insn, pcOffset.get(), access.trapDesc());
   }
   void append(wasm::SymbolicAccess access) {
     enoughMemory_ &= symbolicAccesses_.append(access);
@@ -752,6 +795,7 @@ class AssemblerShared {
   wasm::CallSites& callSites() { return callSites_; }
   wasm::CallSiteTargetVector& callSiteTargets() { return callSiteTargets_; }
   wasm::TrapSites& trapSites() { return trapSites_; }
+  const wasm::TrapSites& trapSites() const { return trapSites_; }
   wasm::SymbolicAccessVector& symbolicAccesses() { return symbolicAccesses_; }
   wasm::TryNoteVector& tryNotes() { return tryNotes_; }
   wasm::CodeRangeUnwindInfoVector& codeRangeUnwindInfos() {

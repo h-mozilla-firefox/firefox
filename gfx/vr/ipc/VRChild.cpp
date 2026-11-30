@@ -3,15 +3,15 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "VRChild.h"
+
 #include "VRProcessManager.h"
 #include "VRProcessParent.h"
 #include "gfxConfig.h"
-
-#include "mozilla/gfx/gfxVars.h"
 #include "mozilla/ClearOnShutdown.h"
-#include "mozilla/glean/IpcMetrics.h"
 #include "mozilla/VsyncDispatcher.h"
 #include "mozilla/dom/MemoryReportRequest.h"
+#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/glean/IpcMetrics.h"
 
 namespace mozilla {
 namespace gfx {
@@ -69,7 +69,7 @@ class OpenVRControllerManifestManager {
 StaticRefPtr<OpenVRControllerManifestManager> sOpenVRControllerManifestManager;
 
 VRChild::VRChild(VRProcessParent* aHost) : mHost(aHost), mVRReady(false) {
-  MOZ_ASSERT(XRE_IsParentProcess());
+  MOZ_RELEASE_ASSERT(XRE_IsParentProcess());
 }
 
 VRChild::~VRChild() = default;
@@ -93,6 +93,7 @@ void VRChild::ActorDestroy(ActorDestroyReason aWhy) {
   }
   gfxVars::RemoveReceiver(this);
   mHost->OnChannelClosed();
+  mHost = nullptr;
 }
 
 void VRChild::Init() {
@@ -164,7 +165,7 @@ bool VRChild::SendRequestMemoryReport(const uint32_t& aGeneration,
                                       const bool& aAnonymize,
                                       const bool& aMinimizeMemoryUsage,
                                       const Maybe<FileDescriptor>& aDMDFile) {
-  mMemoryReportRequest = MakeUnique<MemoryReportRequestHost>(aGeneration);
+  mMemoryReportRequest = std::make_unique<MemoryReportRequestHost>(aGeneration);
 
   PVRChild::SendRequestMemoryReport(aGeneration, aAnonymize,
                                     aMinimizeMemoryUsage, aDMDFile)

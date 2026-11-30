@@ -2,30 +2,27 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use api::{LineStyle, LineOrientation, ColorF, FilterOpGraphPictureBufferId};
-use api::{MAX_RENDER_TASK_SIZE, SVGFE_GRAPH_MAX};
+use api::{BorderRadius, ClipMode, LineStyle, LineOrientation, ColorF, FilterOpGraphPictureBufferId};
+use api::{MAX_RENDER_TASK_SIZE, SVGFE_GRAPH_MAX, FillRule, Path};
 use api::units::*;
 use std::time::Duration;
 use crate::box_shadow::BLUR_SAMPLE_SCALE;
 use crate::render_task_graph::SubTaskRange;
-use crate::clip::ClipNodeRange;
+use crate::path_tiler::PathTransform;
 use crate::command_buffer::{CommandBufferIndex, QuadFlags};
 use crate::pattern::{PatternKind, PatternShaderInput};
 use crate::profiler::{add_text_marker};
 use crate::spatial_tree::SpatialNodeIndex;
-use crate::frame_builder::FrameBuilderConfig;
 use crate::gpu_types::{BorderInstance, UvRectKind, BlurEdgeMode, ClipSpace};
 use crate::internal_types::{CacheTextureId, FastHashMap, TextureSource, Swizzle};
 use crate::svg_filter::{FilterGraphNode, FilterGraphOp, FilterGraphPictureReference, SVGFE_CONVOLVE_VALUES_LIMIT};
 use crate::picture::ResolvedSurfaceTexture;
 use crate::tile_cache::MAX_SURFACE_SIZE;
 use crate::transform::GpuTransformId;
-use crate::prim_store::ClipData;
 use crate::resource_cache::ImageRequest;
-use std::{usize, f32, i32, u32};
 use crate::renderer::{GpuBufferAddress, GpuBufferBuilder, GpuBufferBuilderF};
 use crate::render_backend::DataStores;
-use crate::render_target::{ResolveOp, RenderTargetKind};
+use crate::render_target::RenderTargetKind;
 use crate::render_task_graph::{PassId, RenderTaskId, RenderTaskGraphBuilder};
 use crate::render_task_cache::RenderTaskCacheEntryHandle;
 use crate::segment::EdgeMask;
@@ -105,12 +102,6 @@ pub enum RenderTaskLocation {
     CacheRequest {
         size: DeviceIntSize,
     },
-    /// Same allocation as an existing task deeper in the dependency graph
-    Existing {
-        parent_task_id: RenderTaskId,
-        /// Requested size of this render task
-        size: DeviceIntSize,
-    },
 
     // Before batching begins, we expect that locations have been resolved to
     // one of the following variants:
@@ -147,7 +138,6 @@ impl RenderTaskLocation {
             RenderTaskLocation::Dynamic { rect, .. } => rect.size(),
             RenderTaskLocation::Static { rect, .. } => rect.size(),
             RenderTaskLocation::CacheRequest { size } => *size,
-            RenderTaskLocation::Existing { size, .. } => *size,
         }
     }
 }
@@ -170,22 +160,12 @@ pub struct ImageRequestTask {
 #[derive(Debug)]
 #[cfg_attr(feature = "capture", derive(Serialize))]
 #[cfg_attr(feature = "replay", derive(Deserialize))]
-pub struct CacheMaskTask {
-    pub actual_rect: DeviceRect,
-    pub root_spatial_node_index: SpatialNodeIndex,
-    pub clip_node_range: ClipNodeRange,
-    pub device_pixel_scale: DevicePixelScale,
-    pub clear_to_one: bool,
-}
-
-#[derive(Debug)]
-#[cfg_attr(feature = "capture", derive(Serialize))]
-#[cfg_attr(feature = "replay", derive(Deserialize))]
 pub struct ClipRegionTask {
-    pub local_pos: LayoutPoint,
+    pub clip_rect: LayoutRect,
+    pub radius: BorderRadius,
+    pub inset: LayoutSideOffsets,
+    pub mode: ClipMode,
     pub device_pixel_scale: DevicePixelScale,
-    pub clip_data: ClipData,
-    pub clear_to_one: bool,
 }
 
 #[cfg_attr(feature = "capture", derive(Serialize))]
@@ -207,17 +187,7 @@ pub struct PrimTask {
     pub edge_flags: EdgeMask,
     pub quad_flags: QuadFlags,
     pub prim_needs_scissor_rect: bool,
-    pub texture_input: RenderTaskId,
-}
-
-#[cfg_attr(feature = "capture", derive(Serialize))]
-#[cfg_attr(feature = "replay", derive(Deserialize))]
-pub struct TileCompositeTask {
-    pub clear_color: ColorF,
-    pub scissor_rect: DeviceIntRect,
-    pub valid_rect: DeviceIntRect,
-    pub task_id: Option<RenderTaskId>,
-    pub sub_rect_offset: DeviceIntVector2D,
+    pub texture_input: [RenderTaskId; 3],
 }
 
 #[cfg_attr(feature = "capture", derive(Serialize))]
@@ -232,30 +202,12 @@ pub struct PictureTask {
     pub scissor_rect: Option<DeviceIntRect>,
     pub valid_rect: Option<DeviceIntRect>,
     pub cmd_buffer_index: CommandBufferIndex,
-    pub resolve_op: Option<ResolveOp>,
     pub content_size: DeviceIntSize,
     pub can_use_shared_surface: bool,
-}
-
-impl PictureTask {
-    /// Copy an existing picture task, but set a new command buffer for it to build in to.
-    /// Used for pictures that are split between render tasks (e.g. pre/post a backdrop
-    /// filter). Subsequent picture tasks never have a clear color as they are by definition
-    /// going to write to an existing target
-    pub fn duplicate(
-        &self,
-        cmd_buffer_index: CommandBufferIndex,
-    ) -> Self {
-        assert_eq!(self.resolve_op, None);
-
-        PictureTask {
-            clear_color: None,
-            cmd_buffer_index,
-            resolve_op: None,
-            can_use_shared_surface: false,
-            ..*self
-        }
-    }
+    /// For the task a backdrop is captured into: the color to clear its content
+    /// area to. Drawing is scissored to the content area, and any padding added
+    /// for a filter is cleared to transparent.
+    pub capture_clear_color: Option<ColorF>,
 }
 
 #[derive(Debug)]
@@ -272,6 +224,24 @@ impl BlurTask {
     // In order to do the blur down-scaling passes without introducing errors, we need the
     // source of each down-scale pass to be a multuple of two. If need be, this inflates
     // the source size so that each down-scale pass will sample correctly.
+    /// The total downscaling factor that `RenderTask::new_blur` applies to a
+    /// source of the given size before blurring it.
+    pub fn downscale_factor(original_size: DeviceSize, mut std_dev: DeviceSize) -> f32 {
+        let mut adjusted_size = original_size;
+        let mut scale_factor = 1.0;
+        while std_dev.width > MAX_BLUR_STD_DEVIATION && std_dev.height > MAX_BLUR_STD_DEVIATION {
+            if adjusted_size.width < MIN_DOWNSCALING_RT_SIZE as f32 ||
+               adjusted_size.height < MIN_DOWNSCALING_RT_SIZE as f32 {
+                break;
+            }
+            std_dev = std_dev * 0.5;
+            scale_factor *= 2.0;
+            adjusted_size = (original_size.to_f32() / scale_factor).ceil();
+        }
+
+        scale_factor
+    }
+
     pub fn adjusted_blur_source_size(original_size: DeviceSize, mut std_dev: DeviceSize) -> DeviceSize {
         let mut adjusted_size = original_size;
         let mut scale_factor = 1.0;
@@ -356,7 +326,6 @@ pub enum RenderTaskKind {
     Image(ImageRequestTask),
     Cached(CachedTask),
     Picture(PictureTask),
-    CacheMask(CacheMaskTask),
     ClipRegion(ClipRegionTask),
     VerticalBlur(BlurTask),
     HorizontalBlur(BlurTask),
@@ -366,7 +335,6 @@ pub enum RenderTaskKind {
     Border(BorderTask),
     LineDecoration(LineDecorationTask),
     SVGFENode(SVGFEFilterTask),
-    TileComposite(TileCompositeTask),
     Prim(PrimTask),
     Empty(EmptyTask),
     #[cfg(test)]
@@ -403,7 +371,6 @@ impl RenderTaskKind {
             RenderTaskKind::Image(..) => "Image",
             RenderTaskKind::Cached(..) => "Cached",
             RenderTaskKind::Picture(..) => "Picture",
-            RenderTaskKind::CacheMask(..) => "CacheMask",
             RenderTaskKind::ClipRegion(..) => "ClipRegion",
             RenderTaskKind::VerticalBlur(..) => "VerticalBlur",
             RenderTaskKind::HorizontalBlur(..) => "HorizontalBlur",
@@ -413,7 +380,6 @@ impl RenderTaskKind {
             RenderTaskKind::Border(..) => "Border",
             RenderTaskKind::LineDecoration(..) => "LineDecoration",
             RenderTaskKind::SVGFENode(..) => "SVGFENode",
-            RenderTaskKind::TileComposite(..) => "TileComposite",
             RenderTaskKind::Prim(..) => "Prim",
             RenderTaskKind::Empty(..) => "Empty",
             #[cfg(test)]
@@ -429,7 +395,6 @@ impl RenderTaskKind {
             RenderTaskKind::Border(..) |
             RenderTaskKind::Picture(..) |
             RenderTaskKind::Blit(..) |
-            RenderTaskKind::TileComposite(..) |
             RenderTaskKind::Prim(..)  => {
                 RenderTargetKind::Color
             }
@@ -438,7 +403,6 @@ impl RenderTaskKind {
             }
 
             RenderTaskKind::ClipRegion(..) |
-            RenderTaskKind::CacheMask(..) |
             RenderTaskKind::Empty(..) => {
                 RenderTargetKind::Alpha
             }
@@ -461,21 +425,6 @@ impl RenderTaskKind {
         }
     }
 
-    pub fn new_tile_composite(
-        sub_rect_offset: DeviceIntVector2D,
-        scissor_rect: DeviceIntRect,
-        valid_rect: DeviceIntRect,
-        clear_color: ColorF,
-    ) -> Self {
-        RenderTaskKind::TileComposite(TileCompositeTask {
-            task_id: None,
-            sub_rect_offset,
-            scissor_rect,
-            valid_rect,
-            clear_color,
-        })
-    }
-
     pub fn new_picture(
         size: DeviceIntSize,
         needs_scissor_rect: bool,
@@ -495,6 +444,7 @@ impl RenderTaskKind {
         RenderTaskKind::Picture(PictureTask {
             content_origin,
             can_merge: !needs_scissor_rect,
+            capture_clear_color: None,
             surface_spatial_node_index,
             raster_spatial_node_index,
             device_pixel_scale,
@@ -502,7 +452,6 @@ impl RenderTaskKind {
             valid_rect,
             clear_color,
             cmd_buffer_index,
-            resolve_op: None,
             can_use_shared_surface,
             content_size: content_size.unwrap_or(size),
         })
@@ -517,7 +466,7 @@ impl RenderTaskKind {
         edge_flags: EdgeMask,
         quad_flags: QuadFlags,
         prim_needs_scissor_rect: bool,
-        texture_input: RenderTaskId,
+        texture_input: [RenderTaskId; 3],
     ) -> Self {
         RenderTaskKind::Prim(PrimTask {
             pattern,
@@ -565,41 +514,19 @@ impl RenderTaskKind {
     }
 
     pub fn new_rounded_rect_mask(
-        local_pos: LayoutPoint,
-        clip_data: ClipData,
+        clip_rect: LayoutRect,
+        radius: BorderRadius,
+        inset: LayoutSideOffsets,
+        mode: ClipMode,
         device_pixel_scale: DevicePixelScale,
-        fb_config: &FrameBuilderConfig,
     ) -> Self {
         RenderTaskKind::ClipRegion(ClipRegionTask {
-            local_pos,
+            clip_rect,
+            radius,
+            inset,
+            mode,
             device_pixel_scale,
-            clip_data,
-            clear_to_one: fb_config.gpu_supports_fast_clears,
         })
-    }
-
-    pub fn new_mask(
-        outer_rect: DeviceIntRect,
-        clip_node_range: ClipNodeRange,
-        root_spatial_node_index: SpatialNodeIndex,
-        rg_builder: &mut RenderTaskGraphBuilder,
-        device_pixel_scale: DevicePixelScale,
-        fb_config: &FrameBuilderConfig,
-    ) -> RenderTaskId {
-        let task_size = outer_rect.size();
-
-        rg_builder.add().init(
-            RenderTask::new_dynamic(
-                task_size,
-                RenderTaskKind::CacheMask(CacheMaskTask {
-                    actual_rect: outer_rect.to_f32(),
-                    clip_node_range,
-                    root_spatial_node_index,
-                    device_pixel_scale,
-                    clear_to_one: fb_config.gpu_supports_fast_clears,
-                }),
-            )
-        )
     }
 
     // Write (up to) 8 floats of data specific to the type
@@ -609,10 +536,10 @@ impl RenderTaskKind {
         &self,
         target_rect: DeviceIntRect,
     ) -> RenderTaskData {
-        // NOTE: The ordering and layout of these structures are
-        //       required to match both the GPU structures declared
-        //       in prim_shared.glsl, and also the uses in submit_batch()
-        //       in renderer.rs.
+        // NOTE: The ordering and layout of these structures are required to
+        //       match the GPU-side RenderTaskData declared in render_task.glsl,
+        //       which is uploaded as `render_task_texture` (renderer/vertex.rs)
+        //       and read through the sRenderTasks sampler.
         // TODO(gw): Maybe there's a way to make this stuff a bit
         //           more type-safe. Although, it will always need
         //           to be kept in sync with the GLSL code anyway.
@@ -645,14 +572,6 @@ impl RenderTaskKind {
                     0.0,
                 ]
             }
-            RenderTaskKind::CacheMask(ref task) => {
-                [
-                    task.device_pixel_scale.0,
-                    task.actual_rect.min.x,
-                    task.actual_rect.min.y,
-                    0.0,
-                ]
-            }
             RenderTaskKind::ClipRegion(ref task) => {
                 [
                     task.device_pixel_scale.0,
@@ -678,7 +597,6 @@ impl RenderTaskKind {
             RenderTaskKind::Scaling(..) |
             RenderTaskKind::Border(..) |
             RenderTaskKind::LineDecoration(..) |
-            RenderTaskKind::TileComposite(..) |
             RenderTaskKind::Blit(..) => {
                 [0.0; 4]
             }
@@ -770,9 +688,9 @@ impl RenderTaskKind {
                     FilterGraphOp::SVGFEDiffuseLightingDistant{..} => {}
                     FilterGraphOp::SVGFEDiffuseLightingPoint{..} => {}
                     FilterGraphOp::SVGFEDiffuseLightingSpot{..} => {}
-                    FilterGraphOp::SVGFEDisplacementMap{scale, x_channel_selector, y_channel_selector} => {
+                    FilterGraphOp::SVGFEDisplacementMap{scale_x, scale_y, x_channel_selector, y_channel_selector} => {
                         let mut writer = gpu_buffer.f32.write_blocks(1);
-                        writer.push_one([x_channel_selector as f32, y_channel_selector as f32, scale, 0.0]);
+                        writer.push_one([x_channel_selector as f32, y_channel_selector as f32, scale_x, scale_y]);
                         filter_task.extra_gpu_data = Some(writer.finish());
                     }
                     FilterGraphOp::SVGFEDropShadow { color, .. } |
@@ -780,7 +698,7 @@ impl RenderTaskKind {
                         let mut writer = gpu_buffer.f32.write_blocks(1);
                         writer.push_one(color.to_array());
                         filter_task.extra_gpu_data = Some(writer.finish());
-                     }
+                    }
                     FilterGraphOp::SVGFEGaussianBlur{..} => {}
                     FilterGraphOp::SVGFEIdentity => {}
                     FilterGraphOp::SVGFEImage {..} => {}
@@ -1138,7 +1056,7 @@ impl RenderTask {
         filter_nodes: &[(FilterGraphNode, FilterGraphOp)],
         rg_builder: &mut RenderTaskGraphBuilder,
         gpu_buffer: &mut GpuBufferBuilderF,
-        data_stores: &mut DataStores,
+        data_stores: &DataStores,
         _uv_rect_kind: UvRectKind,
         original_task_id: RenderTaskId,
         source_subregion: LayoutRect,
@@ -1323,9 +1241,10 @@ impl RenderTask {
                 },
                 FilterGraphOp::SVGFEFlood{..} => op.clone(),
                 FilterGraphOp::SVGFEDisplacementMap{
-                    scale, x_channel_selector, y_channel_selector} => {
+                    scale_x, scale_y, x_channel_selector, y_channel_selector} => {
                     FilterGraphOp::SVGFEDisplacementMap{
-                        scale: scale * subregion_to_device_scale_x,
+                        scale_x: scale_x * subregion_to_device_scale_x,
+                        scale_y: scale_y * subregion_to_device_scale_y,
                         x_channel_selector: *x_channel_selector,
                         y_channel_selector: *y_channel_selector}
                 },
@@ -1742,7 +1661,7 @@ impl RenderTask {
                 .round()
                 .inflate(node_inflate as f32, node_inflate as f32)
                 .cast_unit();
-            let node_task_size = node_task_rect.to_i32().size();
+            let node_task_size = node_task_rect.size().to_i32();
             let node_task_size =
                 if node_task_size.width < 1 || node_task_size.height < 1 {
                     DeviceIntSize::new(1, 1)
@@ -2072,8 +1991,8 @@ impl RenderTask {
                 FilterGraphOp::SVGFEComponentTransferInterned { handle, creates_pixels: _ } => {
                     // FIXME: Doing this in prepare_interned_prim_for_render
                     // doesn't seem to be enough, where should it be done?
-                    let filter_data = &mut data_stores.filter_data[handle];
-                    filter_data.write_gpu_blocks(gpu_buffer);
+                    let filter_data = &data_stores.filter_data[handle];
+                    let filter_data_address = filter_data.data.write_gpu_blocks(gpu_buffer);
                     // ComponentTransfer has a gpu buffer address that we need to
                     // pass along
                     task_id = rg_builder.add().init(RenderTask::new_dynamic(
@@ -2089,7 +2008,7 @@ impl RenderTask {
                                 },
                                 op: op.clone(),
                                 content_origin: node_task_rect.min,
-                                extra_gpu_data: Some(filter_data.gpu_buffer_address),
+                                extra_gpu_data: Some(filter_data_address),
                             }
                         ),
                     ).with_uv_rect_kind(node_uv_rect_kind));
@@ -2156,7 +2075,7 @@ impl RenderTask {
         }
 
         output_task_id
-   }
+    }
 
     pub fn uv_rect_kind(&self) -> UvRectKind {
         self.uv_rect_kind
@@ -2193,7 +2112,6 @@ impl RenderTask {
             RenderTaskLocation::Static { surface: StaticRenderTaskSurface::TextureCache { texture, .. }, .. } => {
                 TextureSource::TextureCache(texture, Swizzle::default())
             }
-            RenderTaskLocation::Existing { .. } |
             RenderTaskLocation::Static { .. } |
             RenderTaskLocation::CacheRequest { .. } |
             RenderTaskLocation::Unallocated { .. } => {
@@ -2220,7 +2138,6 @@ impl RenderTask {
             //           would allow us to restore this debug check.
             RenderTaskLocation::Dynamic { rect, .. } => rect,
             RenderTaskLocation::Static { rect, .. } => rect,
-            RenderTaskLocation::Existing { .. } |
             RenderTaskLocation::CacheRequest { .. } |
             RenderTaskLocation::Unallocated { .. } => {
                 panic!("bug: get_target_rect called before allocating");
@@ -2232,7 +2149,6 @@ impl RenderTask {
         match self.location {
             RenderTaskLocation::Dynamic { rect, .. } => rect.size(),
             RenderTaskLocation::Static { rect, .. } => rect.size(),
-            RenderTaskLocation::Existing { size, .. } => size,
             RenderTaskLocation::CacheRequest { size } => size,
             RenderTaskLocation::Unallocated { size } => size,
         }
@@ -2257,6 +2173,7 @@ impl RenderTask {
 pub enum SubTask {
     RectangleClip(RectangleClipSubTask),
     ImageClip(ImageClipSubTask),
+    PathClip(PathClipSubTask),
 }
 
 /// A (rounded) rectangle clip applied to a render task using the multiply
@@ -2288,6 +2205,7 @@ pub struct RectangleClipSubTask {
     pub quad_flags: QuadFlags,
     pub needs_scissor_rect: bool,
     pub rounded_rect_fast_path: bool,
+    pub rounded_rect_superellipse: bool,
 }
 
 /// An clip applied to a render task using the multiply blend mode on top of
@@ -2304,4 +2222,19 @@ pub struct ImageClipSubTask {
     pub src_task: RenderTaskId,
     pub quad_flags: QuadFlags,
     pub needs_scissor_rect: bool,
+}
+
+/// A path clip applied to a render task using the premultiplied dest-out
+/// blend mode on top of the content being clipped.
+///
+/// The path is rasterized into tiles when the render task is added to its
+/// render target.
+#[derive(Debug)]
+#[cfg_attr(feature = "capture", derive(Serialize))]
+#[cfg_attr(feature = "replay", derive(Deserialize))]
+pub struct PathClipSubTask {
+    pub path: Path,
+    pub fill_rule: FillRule,
+    /// Maps the path to the render task's local device pixels.
+    pub transform: PathTransform,
 }

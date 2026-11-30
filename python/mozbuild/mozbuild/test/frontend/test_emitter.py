@@ -8,25 +8,29 @@ import unittest
 import mozpack.path as mozpath
 from mozunit import main
 
-from mozbuild.frontend.context import ObjDirPath, Path
+from mozbuild.frontend.context import ObjDirPath, SourcePath
 from mozbuild.frontend.data import (
     ComputedFlags,
     ConfigFileSubstitution,
+    DeclaredLicensedPaths,
+    DeclaredLicenseNotice,
     Defines,
     DirectoryTraversal,
     Exports,
+    FinalTargetFiles,
     FinalTargetPreprocessedFiles,
     GeneratedFile,
+    Headers,
     HostProgram,
     HostRustLibrary,
     HostRustProgram,
     HostSources,
     IPDLCollection,
-    JARManifest,
     LocalInclude,
     LocalizedFiles,
     LocalizedPreprocessedFiles,
     MozSrcFiles,
+    PerSourceFlag,
     Program,
     RustLibrary,
     RustProgram,
@@ -41,6 +45,7 @@ from mozbuild.frontend.data import (
     WasmSources,
 )
 from mozbuild.frontend.emitter import TreeMetadataEmitter
+from mozbuild.frontend.l10n_manifest import L10nManifestContext
 from mozbuild.frontend.reader import (
     BuildReader,
     BuildReaderError,
@@ -87,7 +92,9 @@ class TestEmitterBasic(unittest.TestCase):
 
         filtered = []
         for obj in objs:
-            if filter_common and isinstance(obj, DirectoryTraversal):
+            if filter_common and isinstance(
+                obj, (DirectoryTraversal, L10nManifestContext)
+            ):
                 continue
 
             filtered.append(obj)
@@ -216,6 +223,52 @@ class TestEmitterBasic(unittest.TestCase):
         self.assertEqual(flags.flags["WARNINGS_AS_ERRORS"], ["-Werror"])
         self.assertEqual(flags.flags["MOZBUILD_CFLAGS"], ["-Os", "-funroll-loops"])
         self.assertEqual(flags.flags["MOZBUILD_CXXFLAGS"], ["-funroll-loops", "-Os"])
+
+    def test_win32_exe_default_ldflags(self):
+        reader = self.reader(
+            "host-compile-flags",
+            extra_substs={"WIN32_EXE_DEFAULT_LDFLAGS": ["-STACK:8388608"]},
+        )
+        sources, ldflags, host_flags, host_ldflags, lib, target_flags = (
+            self.read_topsrcdir(reader)
+        )
+        link_flags = dict(ldflags.get_flags())
+        self.assertEqual(link_flags["PROGRAM_LDFLAGS"], ["-STACK:8388608"])
+        self.assertNotIn("-STACK:8388608", link_flags.get("LDFLAGS", []))
+        for _, flags in host_ldflags.get_flags():
+            self.assertNotIn("-STACK:8388608", flags)
+
+    def test_macos_program_rpath(self):
+        reader = self.reader(
+            "compile-flags",
+            extra_substs={"OS_ARCH": "Darwin"},
+        )
+        sources, ldflags, lib, flags = self.read_topsrcdir(reader)
+        self.assertEqual(ldflags.flags["MACOS_RPATH"], ["-Wl,-rpath,@executable_path"])
+
+    def test_macos_program_rpath_other_os(self):
+        reader = self.reader("compile-flags")
+        sources, ldflags, lib, flags = self.read_topsrcdir(reader)
+        self.assertEqual(ldflags.flags["MACOS_RPATH"], [])
+
+    def test_per_source_object_deps(self):
+        reader = self.reader("per-source-object-deps")
+        objs = self.read_topsrcdir(reader)
+        flags = [o for o in objs if isinstance(o, PerSourceFlag)]
+        self.assertEqual(len(flags), 1)
+        self.assertEqual(mozpath.basename(flags[0].file_name), "gen.s")
+        generated, source = flags[0].object_deps
+        self.assertIsInstance(generated, ObjDirPath)
+        self.assertEqual(generated, "!include.S")
+        self.assertIsInstance(source, SourcePath)
+        self.assertEqual(source, "included.inc")
+
+    def test_per_source_object_deps_missing(self):
+        reader = self.reader("per-source-object-deps-missing")
+        with self.assertRaisesRegex(
+            SandboxValidationError, "Dependency of gen.s does not exist"
+        ):
+            self.read_topsrcdir(reader)
 
     def test_asflags(self):
         reader = self.reader("asflags", extra_substs={"ASFLAGS": ["-safeseh"]})
@@ -605,6 +658,26 @@ class TestEmitterBasic(unittest.TestCase):
         ):
             self.read_topsrcdir(reader)
 
+    def test_build_static_lib_archive(self):
+        """Test that BUILD_STATIC_LIB_ARCHIVE builds an archive without
+        changing consumer linkage."""
+        reader = self.reader("build-static-lib-archive")
+        objs = self.read_topsrcdir(reader)
+
+        libraries = [o for o in objs if isinstance(o, StaticLibrary)]
+        self.assertEqual(len(libraries), 1)
+        self.assertTrue(libraries[0].build_static_lib_archive)
+        self.assertFalse(libraries[0].no_expand_lib)
+
+    def test_build_static_lib_archive_non_static(self):
+        """Test that BUILD_STATIC_LIB_ARCHIVE requires a static library."""
+        reader = self.reader("build-static-lib-archive-non-static")
+        with self.assertRaisesRegex(
+            SandboxValidationError,
+            "BUILD_STATIC_LIB_ARCHIVE can only be set for static libraries.",
+        ):
+            self.read_topsrcdir(reader)
+
     def test_generated_files_method_names(self):
         reader = self.reader("generated-files-method-names")
         objs = self.read_topsrcdir(reader)
@@ -653,6 +726,29 @@ class TestEmitterBasic(unittest.TestCase):
         reader = self.reader("generated-files-no-python-script")
         with self.assertRaisesRegex(
             SandboxValidationError, "Script for generating bar.c does not end in .py"
+        ):
+            self.read_topsrcdir(reader)
+
+    def test_generated_files_extra_deps(self):
+        """Test that GENERATED_FILES extra_deps is properly parsed."""
+        reader = self.reader("generated-files-extra-deps")
+        objs = self.read_topsrcdir(reader)
+
+        self.assertEqual(len(objs), 1)
+        o = objs[0]
+        self.assertIsInstance(o, GeneratedFile)
+        self.assertEqual(o.outputs, ("foo.c",))
+        self.assertEqual(o.inputs, [])
+        self.assertEqual(len(o.extra_deps), 1)
+        self.assertIsInstance(o.extra_deps[0], ObjDirPath)
+        self.assertEqual(o.extra_deps[0], "!/generated-header.h")
+
+    def test_generated_files_extra_deps_missing(self):
+        """Test that a missing extra_deps source is an error."""
+        reader = self.reader("generated-files-extra-deps-missing")
+        with self.assertRaisesRegex(
+            SandboxValidationError,
+            "extra_dep for generating foo.c does not exist",
         ):
             self.read_topsrcdir(reader)
 
@@ -1159,13 +1255,65 @@ class TestEmitterBasic(unittest.TestCase):
         self.assertEqual(defines, expected)
 
     def test_jar_manifests(self):
+        """An application tree jar manifest becomes ordinary installs."""
         reader = self.reader("jar-manifests")
         objs = self.read_topsrcdir(reader)
 
         self.assertEqual(len(objs), 1)
+        obj = objs[0]
+        self.assertIsInstance(obj, FinalTargetFiles)
+        self.assertEqual(obj.install_target, "dist/bin")
+        self.assertEqual(
+            [dest for dest, _ in obj.files.walk() if dest],
+            ["chrome/test/content/test"],
+        )
+
+    def test_jar_manifests_pp_files_extra_deps(self):
+        """A preprocessed jar entry reads what PP_FILES_EXTRA_DEPS names."""
+        reader = self.reader("jar-manifests-pp-extra-deps")
+        objs = self.read_topsrcdir(reader)
+
+        self.assertEqual(len(objs), 1)
+        obj = objs[0]
+        self.assertIsInstance(obj, FinalTargetPreprocessedFiles)
+        self.assertEqual(
+            [mozpath.basename(d.full_path) for d in obj.extra_deps], ["generated.h"]
+        )
+
+    def test_jar_manifests_non_application(self):
+        """Any install target is expanded, not only the application tree."""
+        reader = self.reader("jar-manifests-non-application")
+        objs = self.read_topsrcdir(reader)
+
+        files = [o for o in objs if isinstance(o, FinalTargetFiles)]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].install_target, "_tests/jar-manifests")
+
+    def test_jar_manifests_pattern_in_subdir(self):
+        """A pattern resolves beside the jar.mn, like a plain source."""
+        reader = self.reader("jar-manifests-subdirectory")
+        objs = self.read_topsrcdir(reader)
+
+        files = [o for o in objs if isinstance(o, FinalTargetFiles)]
+        self.assertEqual(len(files), 1)
+        sources = [f for _, entries in files[0].files.walk() for f in entries]
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(
+            mozpath.normsep(sources[0].full_path),
+            mozpath.join(mozpath.normsep(reader.config.topsrcdir), "sub/assets/**"),
+        )
+
+    def test_jar_manifests_empty(self):
+        """A jar.mn with no section is still a build input."""
+        reader = self.reader("jar-manifests-empty")
+        objs = self.read_topsrcdir(reader, filter_common=False)
+
+        recorded = set()
         for obj in objs:
-            self.assertIsInstance(obj, JARManifest)
-            self.assertIsInstance(obj.path, Path)
+            recorded |= {mozpath.normsep(p) for p in obj.context_all_paths}
+        self.assertIn(
+            mozpath.join(mozpath.normsep(reader.config.topsrcdir), "jar.mn"), recorded
+        )
 
     def test_jar_manifests_multiple_files(self):
         with self.assertRaisesRegex(SandboxValidationError, "limited to one value"):
@@ -1305,6 +1453,45 @@ class TestEmitterBasic(unittest.TestCase):
                     self.assertFalse(obj.cxx_link)
                     got_results += 1
         self.assertEqual(got_results, 2)
+
+    def test_extra_link_deps(self):
+        """Test that EXTRA_LINK_DEPS is properly parsed."""
+        reader = self.reader("extra-link-deps")
+        objs = self.read_topsrcdir(reader)
+        programs = [o for o in objs if isinstance(o, Program)]
+        self.assertEqual(len(programs), 1)
+        deps = programs[0].extra_link_deps
+        self.assertEqual([str(d) for d in deps], ["!generated.txt", "bar.txt"])
+        self.assertIsInstance(deps[0], ObjDirPath)
+        self.assertIsInstance(deps[1], SourcePath)
+
+    def test_extra_link_deps_shared_library(self):
+        """Test that EXTRA_LINK_DEPS is recorded on a shared library."""
+        reader = self.reader("extra-link-deps-shared")
+        objs = self.read_topsrcdir(reader)
+        libs = [o for o in objs if isinstance(o, SharedLibrary)]
+        self.assertEqual(len(libs), 1)
+        deps = libs[0].extra_link_deps
+        self.assertEqual([str(d) for d in deps], ["!generated.rsp"])
+        self.assertIsInstance(deps[0], ObjDirPath)
+
+    def test_extra_link_deps_no_linkable(self):
+        """Test that EXTRA_LINK_DEPS without a linkable is an error."""
+        reader = self.reader("extra-link-deps-no-linkable")
+        with self.assertRaisesRegex(
+            SandboxValidationError,
+            "EXTRA_LINK_DEPS is set but no program or shared library",
+        ):
+            self.read_topsrcdir(reader)
+
+    def test_extra_link_deps_missing(self):
+        """Test that EXTRA_LINK_DEPS srcdir entries must exist."""
+        reader = self.reader("extra-link-deps-missing")
+        with self.assertRaisesRegex(
+            SandboxValidationError,
+            "Path specified in EXTRA_LINK_DEPS does not exist",
+        ):
+            self.read_topsrcdir(reader)
 
     def test_generated_sources(self):
         """Test that GENERATED_SOURCES works properly."""
@@ -1541,6 +1728,14 @@ class TestEmitterBasic(unittest.TestCase):
         ):
             self.read_topsrcdir(reader)
 
+    def test_xpi_pkgname_without_xpi_name(self):
+        """An archive packages a staging area, and only XPI_NAME makes one."""
+        reader = self.reader("xpi-pkgname-without-xpi-name")
+        with self.assertRaisesRegex(
+            SandboxValidationError, "XPI_PKGNAME set but XPI_NAME not set"
+        ):
+            self.read_topsrcdir(reader)
+
     def test_final_target_pp_files(self):
         """Test that FINAL_TARGET_PP_FILES works properly."""
         reader = self.reader("dist-files")
@@ -1574,6 +1769,15 @@ class TestEmitterBasic(unittest.TestCase):
         with self.assertRaisesRegex(
             SandboxValidationError,
             "Only source directory paths allowed in FINAL_TARGET_PP_FILES:",
+        ):
+            self.read_topsrcdir(reader)
+
+    def test_pp_files_extra_deps_without_pp_files(self):
+        """PP_FILES_EXTRA_DEPS without any preprocessed files is an error."""
+        reader = self.reader("pp-files-extra-deps-no-pp-files")
+        with self.assertRaisesRegex(
+            SandboxValidationError,
+            "PP_FILES_EXTRA_DEPS is set but no preprocessed files",
         ):
             self.read_topsrcdir(reader)
 
@@ -1662,7 +1866,15 @@ class TestEmitterBasic(unittest.TestCase):
         """Test that a RustLibrary Cargo.toml has a permitted crate-type."""
         reader = self.reader("rust-library-invalid-crate-type")
         with self.assertRaisesRegex(
-            SandboxValidationError, "crate-type.* is not permitted"
+            SandboxValidationError, "crate-type.* must include 'staticlib'"
+        ):
+            self.read_topsrcdir(reader)
+
+    def test_rust_library_invalid_cargo_crate_type(self):
+        """Test that a RustLibrary is restricted to a static library."""
+        reader = self.reader("rust-library-invalid-cargo-crate-type")
+        with self.assertRaisesRegex(
+            SandboxValidationError, "cargo_crate_type.* must be 'staticlib'"
         ):
             self.read_topsrcdir(reader)
 
@@ -1712,6 +1924,24 @@ class TestEmitterBasic(unittest.TestCase):
         self.assertIsInstance(host_ldflags, ComputedFlags)
         self.assertIsInstance(lib, RustLibrary)
         self.assertEqual(lib.features, ["musthave", "cantlivewithout"])
+        self.assertFalse(lib.no_lto)
+
+    def test_rust_library_no_lto(self):
+        """Test that a RustLibrary LTO opt out is correctly emitted."""
+        reader = self.reader(
+            "rust-library-no-lto",
+            extra_substs=dict(RUST_TARGET="i686-pc-windows-msvc"),
+        )
+        objs = self.read_topsrcdir(reader)
+
+        self.assertEqual(len(objs), 5)
+        ldflags, host_cflags, host_ldflags, lib, cflags = objs
+        self.assertIsInstance(ldflags, ComputedFlags)
+        self.assertIsInstance(cflags, ComputedFlags)
+        self.assertIsInstance(host_cflags, ComputedFlags)
+        self.assertIsInstance(host_ldflags, ComputedFlags)
+        self.assertIsInstance(lib, RustLibrary)
+        self.assertTrue(lib.no_lto)
 
     def test_rust_library_duplicate_features(self):
         """Test that duplicate RustLibrary features are rejected."""
@@ -1933,6 +2163,68 @@ class TestEmitterBasic(unittest.TestCase):
             set(flags.flags["WASM_DEFINES"]),
             set(["-DFOO", '-DBAZ="abcd"', "-UQUX", "-DBAR=7", "-DVALUE=xyz"]),
         )
+
+    def test_source_headers(self):
+        reader = self.reader("reader-source-headers")
+        objs = self.read_topsrcdir(reader)
+        headers = [
+            header for obj in objs if isinstance(obj, Headers) for header in obj.files
+        ]
+        self.assertEqual(
+            headers,
+            [
+                mozpath.join(reader.config.topsrcdir, "exported.h"),
+                mozpath.join(reader.config.topsrcdir, "header.h"),
+                mozpath.join(reader.config.topsrcdir, "installed.h"),
+            ],
+        )
+
+    def test_licenses(self):
+        reader = self.reader("licenses")
+        objs = self.read_topsrcdir(reader)
+
+        notices = {o.id: o for o in objs if isinstance(o, DeclaredLicenseNotice)}
+        coverage = [o for o in objs if isinstance(o, DeclaredLicensedPaths)]
+
+        self.assertEqual(sorted(notices), ["MIT", "mylib"])
+
+        mit = notices["MIT"]
+        self.assertEqual(mit.title, "MIT License")
+        self.assertEqual(mit.spdx, "MIT")
+        self.assertEqual(mozpath.basename(mit.text_path), "mit.txt")
+        self.assertIsNone(mit.notice)
+
+        mylib = notices["mylib"]
+        self.assertEqual(mylib.notice, "Copyright 2026 Somebody.")
+        self.assertEqual(mylib.paths, ["extra/path"])
+        self.assertEqual(mylib.acknowledgement, "Portions are copyright Somebody.")
+        self.assertIsNone(mit.acknowledgement)
+
+        self.assertEqual([o.id for o in coverage], ["MIT"])
+        self.assertEqual(coverage[0].relsrcdir, "lib")
+        # paths are resolved relative to the declaring moz.build
+        self.assertEqual(coverage[0].paths, ["lib/vendor/dep.js", "lib/vendor/other*"])
+
+    def test_licenses_missing_title(self):
+        reader = self.reader("licenses-missing-title")
+        with self.assertRaisesRegex(SandboxValidationError, "requires a title"):
+            self.read_topsrcdir(reader)
+
+    def test_licenses_missing_text_file(self):
+        reader = self.reader("licenses-missing-text-file")
+        with self.assertRaisesRegex(SandboxValidationError, "does not exist"):
+            self.read_topsrcdir(reader)
+
+    def test_licenses_no_text_file_at_all(self):
+        # No `text`, and no moz.yaml above it naming one either.
+        reader = self.reader("licenses-no-text")
+        with self.assertRaisesRegex(SandboxValidationError, "requires a text file"):
+            self.read_topsrcdir(reader)
+
+    def test_licenses_declared_twice_in_one_file(self):
+        reader = self.reader("licenses-declared-twice")
+        with self.assertRaisesRegex(SandboxValidationError, "declared twice here"):
+            self.read_topsrcdir(reader)
 
 
 if __name__ == "__main__":

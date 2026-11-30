@@ -7,6 +7,7 @@
 #include "MemMapSnapshot.h"
 #include "ScriptPreloader-inl.h"
 #include "SharedMapChangeEvent.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/IOBuffers.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/ScriptPreloader.h"
@@ -157,9 +158,13 @@ bool SharedMap::GetValueAtIndex(JSContext* aCx, uint32_t aIndex,
 void SharedMap::Entry::SetData(StructuredCloneData* aHolder) {
   MOZ_ASSERT(!aHolder->SupportsTransferring());
 
+  CheckedInt<uint32_t> size = aHolder->BufferData().Size();
+  MOZ_RELEASE_ASSERT(size.isValid(),
+                     "SharedMap entry size exceeds max allowed size");
+
   mData = AsVariant(RefPtr{aHolder});
 
-  mSize = Holder()->BufferData().Size();
+  mSize = size.value();
   mBlobCount = Holder()->BlobImpls().Length();
 }
 
@@ -203,7 +208,7 @@ Result<Ok, nsresult> SharedMap::MaybeRebuild() {
   }
   mHandle = nullptr;
 
-  Range<const uint8_t> inputRange(mMapping.DataAsSpan<uint8_t>());
+  mozilla::Range<const uint8_t> inputRange(mMapping.DataAsSpan<uint8_t>());
   InputBuffer buffer(inputRange);
 
   uint32_t count;
@@ -212,7 +217,7 @@ Result<Ok, nsresult> SharedMap::MaybeRebuild() {
   MOZ_ASSERT(mEntries.IsEmpty());
   MOZ_ASSERT(mEntryArray.isNothing());
   for (uint32_t i = 0; i < count; i++) {
-    auto entry = MakeUnique<Entry>(*this);
+    auto entry = std::make_unique<Entry>(*this);
     entry->Code(buffer);
 
     // This buffer was created at runtime, during this session, so any errors
@@ -389,6 +394,12 @@ void WritableSharedMap::Set(JSContext* aCx, const nsACString& aName,
 
   holder->Write(aCx, aValue, aRv);
   if (aRv.Failed()) {
+    return;
+  }
+
+  // Cap the maximum size of a value that can be stored inside SharedMap.
+  if (!CheckedInt<uint32_t>(holder->BufferData().Size()).isValid()) {
+    aRv.ThrowRangeError("SharedMap value too large");
     return;
   }
 

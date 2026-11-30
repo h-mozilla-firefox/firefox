@@ -50,6 +50,28 @@ const SAFE_OVERRIDE_OPTIONS = [
 ];
 
 /**
+ * Structured clone keeps only an Error's name, message and stack, so the HTTP
+ * status and service error code a BackendError carries are sent beside the
+ * error and reattached by MLEngineParent.
+ *
+ * @param {any} error
+ * @returns {{status?: number, error?: any} | null}
+ */
+function getErrorDetails(error) {
+  if (!error || typeof error !== "object") {
+    return null;
+  }
+  const details = {};
+  if (typeof error.status === "number") {
+    details.status = error.status;
+  }
+  if (error.error !== undefined && error.error !== null) {
+    details.error = error.error;
+  }
+  return Object.keys(details).length ? details : null;
+}
+
+/**
  * The engine child is responsible for the life cycle and instantiation of the local
  * machine learning inference engine.
  */
@@ -82,6 +104,9 @@ export class MLEngineChild extends JSProcessActorChild {
       }
       case "MLEngine:GetStatusByEngineId": {
         return this.getStatusByEngineId();
+      }
+      case "MLEngine:RequestIsNativeOnnxRuntimeAvailable": {
+        return this.requestIsNativeOnnxRuntimeAvailable();
       }
       case "MLEngine:ForceShutdown": {
         for (const engineDispatcher of this.#engineDispatchers.values()) {
@@ -132,6 +157,7 @@ export class MLEngineChild extends JSProcessActorChild {
           port.postMessage({
             type: "EnginePort:EngineReady",
             error: null,
+            resolvedBackend: currentEngineDispatcher.pipelineOptions?.backend,
           });
           return;
         }
@@ -160,6 +186,9 @@ export class MLEngineChild extends JSProcessActorChild {
       port.postMessage({
         type: "EnginePort:EngineReady",
         error: null,
+        // The parent's requested backend may resolve to a more specific
+        // one, e.g. "best-onnx" will resolve to "onnx" or "onnx-native".
+        resolvedBackend: dispatcher.pipelineOptions?.backend,
       });
     } catch (error) {
       port.postMessage({
@@ -189,14 +218,50 @@ export class MLEngineChild extends JSProcessActorChild {
   }
 
   /**
-   * Selects the most appropriate backend for the current environment.
+   * Resolves to true if the native ONNX runtime is available, otherwise false.
    *
-   * @static
-   * @param {?string} backend - Requested backend or an auto-select sentinel.
+   * @returns {Promise<boolean>}
+   */
+  async requestIsNativeOnnxRuntimeAvailable() {
+    const workerConfig = await this.getWorkerConfig();
+    const worker = new lazy.BasePromiseWorker(
+      workerConfig.url,
+      workerConfig.options
+    );
+
+    try {
+      return await worker.post("isNativeOnnxRuntimeAvailable", []);
+    } finally {
+      worker.terminate();
+    }
+  }
+
+  /**
+   * Resolves a requested backend to a concrete backend identifier. "best-onnx"
+   * asks the parent for native ONNX availability, which is cached once per
+   * parent process in `EngineProcess`, and resolves to onnx-native or onnx
+   * accordingly. A `false` result is taken at face value (native unavailable or
+   * the probe failed) and resolves to wasm onnx. Any other value is already
+   * concrete.
+   *
+   * @param {string} backend - Requested backend or "best-onnx".
    * @returns {Promise<string>} Resolved backend identifier.
    */
-  chooseBestBackend(backend) {
-    return this.sendQuery("MLEngine:ChooseBestBackend", backend);
+  async chooseBestBackend(backend) {
+    if (backend !== lazy.BACKENDS.bestOnnx) {
+      return backend;
+    }
+    const available = await this.#getNativeOnnxRuntimeAvailability();
+    return available ? lazy.BACKENDS.onnxNative : lazy.BACKENDS.onnx;
+  }
+
+  /**
+   * Asks the parent for the shared native ONNX availability value.
+   *
+   * @returns {Promise<boolean>}
+   */
+  #getNativeOnnxRuntimeAvailability() {
+    return this.sendQuery("MLEngine:GetNativeOnnxRuntimeAvailability");
   }
 
   /**
@@ -325,8 +390,18 @@ class EngineDispatcher {
   /** @type {number | null} */
   #keepAliveTimeout = null;
 
+  /**
+   * The request ids of the runs in progress.
+   *
+   * @type {Set<number>}
+   */
+  #runningRequests = new Set();
+
   /** @type {Promise<InferenceEngine>} */
   #engine;
+
+  /** @type {Set<number>} */
+  #pendingRuns = new Set();
 
   /** @type {?string} */
   #taskName;
@@ -387,37 +462,58 @@ class EngineDispatcher {
     lazy.console.debug("Inference engine options:", mergedOptions);
     this.pipelineOptions = mergedOptions;
 
-    this.pipelineOptions.backend = await this.mlEngineChild.chooseBestBackend(
-      pipelineOptions.backend
-    );
+    const requestedBackend = pipelineOptions.backend;
+    this.pipelineOptions.backend =
+      await this.mlEngineChild.chooseBestBackend(requestedBackend);
 
     // Retrigger validation
     this.pipelineOptions = new lazy.PipelineOptions(this.pipelineOptions);
 
-    // load the wasm if required.
-    let wasm = null;
-    if (
-      lazy.WASM_BACKENDS.includes(
-        this.pipelineOptions.backend || lazy.BACKENDS.onnx
-      )
-    ) {
-      wasm = await this.mlEngineChild.getWasmArrayBuffer(
-        this.pipelineOptions.backend
-      );
-    }
-
     const workerConfig = await this.mlEngineChild.getWorkerConfig();
 
-    return InferenceEngine.create({
-      workerUrl: workerConfig.url,
-      workerOptions: workerConfig.options,
-      wasm,
-      pipelineOptions: mergedOptions,
-      notificationsCallback,
-      getModelFileFn: this.mlEngineChild.getModelFile.bind(this.mlEngineChild),
-      notifyModelDownloadCompleteFn:
-        this.mlEngineChild.notifyModelDownloadComplete.bind(this.mlEngineChild),
-    });
+    const tryCreate = async () => {
+      const opts = /** @type {PipelineOptions} */ (this.pipelineOptions);
+      let wasm = null;
+      if (lazy.WASM_BACKENDS.includes(opts.backend || lazy.BACKENDS.onnx)) {
+        wasm = await this.mlEngineChild.getWasmArrayBuffer(opts.backend);
+      }
+      return InferenceEngine.create({
+        workerUrl: workerConfig.url,
+        workerOptions: workerConfig.options,
+        wasm,
+        pipelineOptions: opts,
+        notificationsCallback,
+        getModelFileFn: this.mlEngineChild.getModelFile.bind(
+          this.mlEngineChild
+        ),
+        notifyModelDownloadCompleteFn:
+          this.mlEngineChild.notifyModelDownloadComplete.bind(
+            this.mlEngineChild
+          ),
+      });
+    };
+
+    const triedNativeForBestOnnx =
+      requestedBackend === lazy.BACKENDS.bestOnnx &&
+      this.pipelineOptions.backend === lazy.BACKENDS.onnxNative;
+
+    try {
+      return await tryCreate();
+    } catch (error) {
+      // best-onnx promised the caller a working onnx engine. The availability
+      // gate should keep native creation from being attempted when it can't
+      // load, but if it fails anyway, fall back once to the wasm onnx backend.
+      if (!triedNativeForBestOnnx) {
+        throw error;
+      }
+      lazy.console.warn(
+        "onnx-native engine creation failed; retrying with wasm onnx backend.",
+        error
+      );
+      this.pipelineOptions.backend = lazy.BACKENDS.onnx;
+      this.pipelineOptions = new lazy.PipelineOptions(this.pipelineOptions);
+      return tryCreate();
+    }
   }
 
   /**
@@ -452,9 +548,7 @@ class EngineDispatcher {
 
     this.#engine
       .then(() => {
-        this.#status = "IDLE";
-        // Trigger the keep alive timer.
-        void this.keepAlive();
+        this.#setStatus("IDLE");
       })
       .catch(error => {
         if (
@@ -490,16 +584,35 @@ class EngineDispatcher {
   }
 
   /**
+   * Moves the engine to a new status. A terminating engine only moves to
+   * TERMINATED.
+   *
+   * @param {EngineStatus} status
+   */
+  #setStatus(status) {
+    if (
+      this.#status === "TERMINATED" ||
+      (this.#status === "TERMINATING" && status !== "TERMINATED")
+    ) {
+      return;
+    }
+    this.#status = status;
+    this.#keepAlive();
+  }
+
+  /**
    * The worker will be shutdown automatically after some amount of time of not being used, unless:
    *
    * - timeoutMS is set to -1
+   * - a run is in progress
+   * - the engine is terminating
    */
-  keepAlive() {
+  #keepAlive() {
     if (this.#keepAliveTimeout) {
       // Clear any previous timeout.
       lazy.clearTimeout(this.#keepAliveTimeout);
     }
-    if (this.timeoutMS && this.timeoutMS >= 0) {
+    if (this.#status === "IDLE" && this.timeoutMS > 0) {
       this.#keepAliveTimeout = lazy.setTimeout(
         this.terminate.bind(
           this,
@@ -545,9 +658,11 @@ class EngineDispatcher {
           };
 
           const { requestId, request, engineRunOptions } = data;
+          this.#pendingRuns.add(requestId);
           try {
             await this.isReady();
           } catch (error) {
+            this.#pendingRuns.delete(requestId);
             port.postMessage({
               type: "EnginePort:RunResponse",
               requestId,
@@ -562,14 +677,18 @@ class EngineDispatcher {
             return;
           }
 
-          // Do not run the keepAlive timer until we are certain that the engine loaded,
-          // as the engine shouldn't be killed while it is initializing.
-          this.keepAlive();
-
-          this.#status = "RUNNING";
+          this.#runningRequests.add(requestId);
+          this.#setStatus("RUNNING");
           const engine = await this.#engine;
 
           try {
+            if (!this.#pendingRuns.has(requestId)) {
+              throw new DOMException(
+                "Inference run was canceled before starting",
+                "AbortError"
+              );
+            }
+            this.#pendingRuns.delete(requestId);
             const response = await engine.run(
               request,
               requestId,
@@ -595,9 +714,27 @@ class EngineDispatcher {
               requestId,
               response: null,
               error,
+              errorDetails: getErrorDetails(error),
             });
+          } finally {
+            this.#runningRequests.delete(requestId);
+            if (!this.#runningRequests.size) {
+              this.#setStatus("IDLE");
+            }
           }
-          this.#status = "IDLE";
+          break;
+        }
+        case "EnginePort:Cancel": {
+          if (this.#pendingRuns.has(data.requestId)) {
+            this.#pendingRuns.delete(data.requestId);
+            break;
+          }
+          try {
+            const engine = await this.#engine;
+            await engine.cancel(data.requestId);
+          } catch (error) {
+            lazy.console.error("Failed to cancel the run", error);
+          }
           break;
         }
         default:
@@ -614,23 +751,19 @@ class EngineDispatcher {
    * @param {boolean} replacement - Flag indicating whether the engine is being replaced.
    */
   async terminate(shutDownIfEmpty, replacement) {
-    if (this.#keepAliveTimeout) {
-      lazy.clearTimeout(this.#keepAliveTimeout);
-      this.#keepAliveTimeout = null;
-    }
     if (this.#port) {
       // This call will trigger back an EnginePort:Discard that will close the port
       this.#port.postMessage({ type: "EnginePort:EngineTerminated" });
     }
 
-    this.#status = "TERMINATING";
+    this.#setStatus("TERMINATING");
     try {
       const engine = await this.#engine;
       await engine.terminate();
     } catch (error) {
       lazy.console.error("Failed to get the engine", error);
     }
-    this.#status = "TERMINATED";
+    this.#setStatus("TERMINATED");
 
     await this.mlEngineChild.removeEngine(
       this.#engineId,
@@ -757,12 +890,34 @@ class InferenceEngine {
       workerOptions,
       functions
     );
+    // Rebuilds the BackendError a backend threw (see toMsg in Pipeline.mjs),
+    // keeping the status and error code the service reported.
+    worker.ExceptionHandlers.BackendError = data => {
+      const error = new Error(data.message);
+      error.name = data.name;
+      error.backendName = data.backendName;
+      if (data.stack) {
+        error.stack = data.stack;
+      }
+      if ("status" in data) {
+        error.status = data.status;
+      }
+      if ("error" in data) {
+        error.error = data.error;
+      }
+      return error;
+    };
 
     const startTime = ChromeUtils.now();
     const args = [wasm, pipelineOptions];
     const closure = {};
     const transferables = wasm instanceof ArrayBuffer ? [wasm] : [];
-    await worker.post("initializeEngine", args, closure, transferables);
+    try {
+      await worker.post("initializeEngine", args, closure, transferables);
+    } catch (error) {
+      worker.terminate();
+      throw error;
+    }
     ChromeUtils.addProfilerMarker(
       "MLEngineChild",
       { startTime },
@@ -792,6 +947,17 @@ class InferenceEngine {
       );
     }
     return this.#worker.post("run", [request, requestId, engineRunOptions]);
+  }
+
+  /**
+   * @param {string} requestId - The identifier of the run to cancel.
+   * @returns {Promise<void>}
+   */
+  async cancel(requestId) {
+    if (!this.#worker) {
+      return;
+    }
+    await this.#worker.post("cancel", [requestId]);
   }
 
   async terminate() {

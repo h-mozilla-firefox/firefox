@@ -7,17 +7,25 @@ import {
   nothing,
   repeat,
   styleMap,
+  classMap,
 } from "chrome://global/content/vendor/lit.all.mjs";
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
+// eslint-disable-next-line import-x/no-unassigned-import
+import "chrome://global/content/elements/moz-button.mjs";
 
-const lazy = {};
-ChromeUtils.defineESModuleGetters(lazy, {
+const { XPCOMUtils } = ChromeUtils.importESModule(
+  "resource://gre/modules/XPCOMUtils.sys.mjs"
+);
+const lazy = XPCOMUtils.declareLazy({
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  SessionStore:
+    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   TabMetrics: "moz-src:///browser/components/tabbrowser/TabMetrics.sys.mjs",
 });
 
 class TabGroupsList extends MozLitElement {
   static properties = {
+    rowRole: { type: String, attribute: "row-role" },
     _openGroups: { type: Array, state: true },
     _savedGroups: { type: Array, state: true },
     _defaultGroupName: { type: String, state: true },
@@ -25,6 +33,7 @@ class TabGroupsList extends MozLitElement {
 
   constructor() {
     super();
+    this.rowRole = "";
     this._openGroups = [];
     this._savedGroups = [];
     this._defaultGroupName = "";
@@ -35,7 +44,7 @@ class TabGroupsList extends MozLitElement {
   }
 
   get #win() {
-    return this.documentGlobal;
+    return /** @type {BrowserWindow} */ (this.documentGlobal);
   }
 
   connectedCallback() {
@@ -56,19 +65,19 @@ class TabGroupsList extends MozLitElement {
     });
     this._savedGroups = lazy.PrivateBrowsingUtils.isWindowPrivate(win)
       ? []
-      : win.SessionStore.savedGroups.toSorted(
+      : lazy.SessionStore.savedGroups.toSorted(
           (a, b) => b.closedAt - a.closedAt
         );
   }
 
   #handleGroupClick(group, isOpen) {
-    this.closest("panel")?.hidePopup();
+    /** @type {XULPopupElement} */ (this.closest("panel"))?.hidePopup();
     if (isOpen) {
       group.select();
       group.documentGlobal.focus();
     } else {
-      this.#win.SessionStore.openSavedTabGroup(group.id, this.#win, {
-        source: lazy.TabMetrics.METRIC_SOURCE.TAB_OVERFLOW_MENU,
+      lazy.SessionStore.openSavedTabGroup(group.id, this.#win, {
+        source: lazy.TabMetrics.METRIC_SOURCE.APP_MENU_GROUP_LIST,
       });
     }
   }
@@ -78,21 +87,24 @@ class TabGroupsList extends MozLitElement {
     const menuId = isOpen
       ? "open-tab-group-context-menu"
       : "saved-tab-group-context-menu";
-    const popup = this.ownerDocument.getElementById(menuId);
+    const popup = /** @type {XULPopupElement} */ (
+      this.ownerDocument.getElementById(menuId)
+    );
     popup.openPopupAtScreen(event.screenX, event.screenY, true, event);
   }
 
   #groupRow(group, isOpen) {
     const groupName = group.name || this._defaultGroupName;
     const style = styleMap({
-      "--tab-group-color": `var(--tab-group-color-${group.color})`,
-      "--tab-group-color-invert": `var(--tab-group-color-${group.color}-invert)`,
-      "--tab-group-color-pale": `var(--tab-group-color-${group.color}-pale)`,
+      "--tab-group-color": `var(--tab-group-${group.color})`,
+      "--tab-group-color-invert": `var(--tab-group-${group.color}-invert)`,
+      "--tab-group-color-pale": `var(--tab-group-${group.color}-pale)`,
       "--tab-group-background-color": `var(--tab-group-${group.color})`,
     });
     return html`
       <button
         class="tab-group-row subviewbutton"
+        role=${this.rowRole || nothing}
         data-tab-group-id=${group.id}
         ?data-saved=${!isOpen}
         data-l10n-id=${!isOpen ? "tab-group-menu-closed-tab-group" : nothing}
@@ -104,10 +116,15 @@ class TabGroupsList extends MozLitElement {
         @contextmenu=${e => this.#handleContextMenu(e, isOpen)}
       >
         <img
-          class="tab-group-row-icon${isOpen ? "" : " tab-group-icon-closed"}"
+          class=${classMap({
+            "tab-group-row-icon": true,
+            "tab-group-icon-closed": !isOpen,
+          })}
           src="chrome://browser/skin/tabbrowser/tab-group-chicklet.svg"
           width="16"
           height="16"
+          alt=""
+          role="presentation"
         />
         <span class="tab-group-row-label">${groupName}</span>
       </button>
@@ -115,7 +132,41 @@ class TabGroupsList extends MozLitElement {
   }
 
   #emptyState() {
-    return html`<div class="tab-groups-list-empty-state"></div>`;
+    return html`
+      <div class="tab-groups-list-empty-state">
+        <img
+          class="tab-groups-list-empty-state-image"
+          src="chrome://browser/skin/illustrations/tab-groups.svg"
+          role="presentation"
+          alt=""
+          loading="lazy"
+        />
+        <p
+          class="tab-groups-list-empty-state-header"
+          data-l10n-id="tab-groups-list-empty-header"
+        ></p>
+        <p
+          class="tab-groups-list-empty-state-description"
+          data-l10n-id="tab-groups-list-empty-description"
+        ></p>
+        <moz-button
+          type="primary"
+          data-l10n-id="tab-groups-list-empty-button"
+          @click=${this.#handleCreateTabGroup}
+        ></moz-button>
+      </div>
+    `;
+  }
+
+  #handleCreateTabGroup() {
+    /** @type {XULPopupElement} */ (this.closest("panel"))?.hidePopup();
+    const win = this.#win;
+    const newTab = win.gBrowser.addTrustedTab(win.BROWSER_NEW_TAB_URL);
+    win.gBrowser.addTabGroup([newTab], {
+      metricsContext: win.gBrowser.TabMetrics.userTriggeredContext(
+        win.gBrowser.TabMetrics.METRIC_SOURCE.TAB_OVERFLOW_MENU
+      ),
+    });
   }
 
   render() {
@@ -123,6 +174,13 @@ class TabGroupsList extends MozLitElement {
       return this.#emptyState();
     }
     return html`
+      <button
+        id="tab-groups-list-create-group"
+        class="subviewbutton"
+        data-l10n-id="tab-groups-list-create-group-button"
+        @click=${this.#handleCreateTabGroup}
+      ></button>
+      <hr />
       ${repeat(
         this._openGroups,
         group => group.id,

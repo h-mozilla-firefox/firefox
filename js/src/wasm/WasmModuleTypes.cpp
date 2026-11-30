@@ -113,6 +113,17 @@ bool CacheableName::fromUTF8Chars(const char* utf8Chars, CacheableName* name) {
   return true;
 }
 
+/* static */
+bool CacheableName::fromUTF8Bytes(mozilla::Span<const char> utf8Bytes,
+                                  CacheableName* name) {
+  UTF8Bytes bytes;
+  if (!bytes.append(utf8Bytes.data(), utf8Bytes.Length())) {
+    return false;
+  }
+  *name = CacheableName(std::move(bytes));
+  return true;
+}
+
 MOZ_RUNINIT BranchHintVector BranchHintCollection::invalidVector_;
 
 JSString* CacheableName::toJSString(JSContext* cx) const {
@@ -185,6 +196,85 @@ size_t Export::sizeOfExcludingThis(MallocSizeOf mallocSizeOf) const {
   return fieldName_.sizeOfExcludingThis(mallocSizeOf);
 }
 
+bool Limits::matches(Limits src, Limits dst) {
+  if (src.addressType != dst.addressType || src.shared != dst.shared ||
+      src.pageSize != dst.pageSize) {
+    return false;
+  }
+  if (src.initial < dst.initial) {
+    return false;
+  }
+
+  // If dst has a maximum size, then src.maximum must exist and be <=
+  // dst.maximum.
+  if (dst.maximum.isSome() &&
+      (src.maximum.isNothing() || *src.maximum > *dst.maximum)) {
+    return false;
+  }
+
+  return true;
+}
+
+bool TableType::matches(TableType src, TableType dst) {
+  return src.elemType == dst.elemType &&
+         Limits::matches(src.limits, dst.limits);
+}
+
+bool GlobalType::matches(GlobalType src, GlobalType dst) {
+  if (src.isMutable != dst.isMutable) {
+    return false;
+  }
+  if (src.isMutable) {
+    return src.type == dst.type;
+  }
+  return ValType::isSubTypeOf(src.type, dst.type);
+}
+
+DefinitionKind CoreExternType::kind() const {
+  return payload_.match(
+      [](const SharedTypeDef&) { return DefinitionKind::Function; },
+      [](const TableType&) { return DefinitionKind::Table; },
+      [](const Limits&) { return DefinitionKind::Memory; },
+      [](const GlobalType&) { return DefinitionKind::Global; },
+      [](const SharedTagType&) { return DefinitionKind::Tag; });
+}
+
+bool CoreExternType::matches(const CoreExternType& src,
+                             const CoreExternType& dst) {
+  if (src.kind() != dst.kind()) {
+    return false;
+  }
+  switch (src.kind()) {
+    case DefinitionKind::Function:
+      return TypeDef::isSubTypeOf(&src.asFunc(), &dst.asFunc());
+    case DefinitionKind::Table:
+      return TableType::matches(src.asTable(), dst.asTable());
+    case DefinitionKind::Memory:
+      return Limits::matches(src.asMemory(), dst.asMemory());
+    case DefinitionKind::Global:
+      return GlobalType::matches(src.asGlobal(), dst.asGlobal());
+    case DefinitionKind::Tag:
+      return TagType::matches(src.asTag(), dst.asTag());
+    default:
+      MOZ_CRASH();
+  }
+}
+
+bool CoreInstanceType::addExport(CacheableName&& name, CoreExternType&& type) {
+  auto p = exports_.lookupForAdd(name.utf8Bytes());
+  MOZ_RELEASE_ASSERT(!p, "export names must be unique");
+  return exports_.add(p, std::move(name), std::move(type));
+}
+
+mozilla::Maybe<const CoreExternType&> CoreInstanceType::getExport(
+    const CacheableName& name) const {
+  auto p = exports_.lookup(name.utf8Bytes());
+  if (!p) {
+    return mozilla::Nothing();
+  }
+  return mozilla::SomeRef<const CoreExternType>(p->value());
+}
+
 size_t GlobalDesc::sizeOfExcludingThis(MallocSizeOf mallocSizeOf) const {
   return initial_.sizeOfExcludingThis(mallocSizeOf);
 }
@@ -247,7 +337,7 @@ size_t CustomSection::sizeOfExcludingThis(MallocSizeOf mallocSizeOf) const {
 }
 
 size_t NameSection::sizeOfExcludingThis(MallocSizeOf mallocSizeOf) const {
-  return funcNames.sizeOfExcludingThis(mallocSizeOf);
+  return funcNames.shallowSizeOfExcludingThis(mallocSizeOf);
 }
 
 const char* wasm::ToString(LimitsKind kind) {

@@ -111,7 +111,7 @@ add_task(async function test_updateRecipes_invalidFeatureId() {
   sandbox.spy(manager, "enroll");
   loader.remoteSettingsClients.experiments.get.resolves([badRecipe]);
 
-  await loader.updateRecipes();
+  await loader.updateRecipes("test");
 
   Assert.ok(
     manager.onRecipe.calledOnceWith(badRecipe, "rs-loader", {
@@ -475,7 +475,7 @@ add_task(async function test_updateRecipes_invalidFeatureAfterUpdate() {
   const featureConfig = { featureId: "bogus", value: {} };
 
   const { manager, cleanup } = await setupTest({
-    storePath: await NimbusTestUtils.createStoreWith(store => {
+    populateStore: store => {
       NimbusTestUtils.addEnrollmentForRecipe(
         NimbusTestUtils.factories.recipe.withFeatureConfig(
           "recipe",
@@ -483,7 +483,7 @@ add_task(async function test_updateRecipes_invalidFeatureAfterUpdate() {
         ),
         { store }
       );
-    }),
+    },
     experiments: [
       NimbusTestUtils.factories.recipe.withFeatureConfig(
         "recipe",
@@ -708,7 +708,19 @@ add_task(async function test_updateRecipes_appId() {
   info("Testing updateRecipes() with the default application ID");
 
   loader.remoteSettingsClients.experiments.get.resolves([recipe]);
-  await loader.updateRecipes();
+
+  await GleanPings.nimbusTargetingContext.testSubmission(
+    () => {
+      Assert.deepEqual(
+        Glean.nimbusEvents.enrollmentStatus
+          .testGetValue("nimbus-targeting-context")
+          ?.map(ev => ev.extra) ?? [],
+        [],
+        "No enrollment status events submitted"
+      );
+    },
+    () => loader.updateRecipes()
+  );
 
   Assert.ok(
     manager.onRecipe.calledOnceWith(recipe, "rs-loader", {
@@ -1041,6 +1053,179 @@ add_task(async function test_reenroll_rollout_resized() {
 
   manager.unenroll(rollout.slug);
 
+  await cleanup();
+});
+
+add_task(async function test_rollout_reenroll_recipe_not_seen() {
+  const rollout = NimbusTestUtils.factories.recipe("rollout", {
+    isRollout: true,
+  });
+
+  const { loader, manager, cleanup } = await setupTest();
+
+  loader.remoteSettingsClients.experiments.get.resolves([rollout]);
+  await loader.updateRecipes();
+
+  Assert.equal(
+    manager.store.getRolloutForFeature("testFeature")?.slug,
+    rollout.slug,
+    "Should enroll in rollout"
+  );
+
+  loader.remoteSettingsClients.experiments.get.resolves([]);
+  await loader.updateRecipes();
+
+  Assert.ok(
+    !manager.store.getRolloutForFeature("testFeature"),
+    "Should unenroll from rollout when recipe is no longer seen"
+  );
+
+  const enrollment = manager.store.get(rollout.slug);
+  Assert.equal(
+    enrollment.unenrollReason,
+    NimbusTelemetry.UnenrollReason.RECIPE_NOT_SEEN
+  );
+
+  loader.remoteSettingsClients.experiments.get.resolves([rollout]);
+  await loader.updateRecipes();
+
+  Assert.equal(
+    manager.store.getRolloutForFeature("testFeature")?.slug,
+    rollout.slug,
+    "Should re-enroll in rollout when recipe is seen again"
+  );
+
+  const newEnrollment = manager.store.get(rollout.slug);
+  Assert.strictEqual(
+    typeof newEnrollment.unenrollReason,
+    "undefined",
+    "New enrollment should not have unenroll reason"
+  );
+
+  manager.unenroll(rollout.slug);
+
+  await cleanup();
+});
+
+add_task(async function testRolloutReenrollPrefFlips() {
+  const rollout = NimbusTestUtils.factories.recipe.withFeatureConfig(
+    "rollout",
+    {
+      featureId: "prefFlips",
+      value: {
+        prefs: {
+          "test-pref.please.ignore": {
+            branch: "user",
+            value: "value",
+          },
+        },
+      },
+    },
+    { isRollout: true }
+  );
+
+  const expectedPrefFlips = {
+    originalValues: { "test-pref.please.ignore": null },
+  };
+
+  const { loader, manager, cleanup } = await setupTest({
+    secureExperiments: [rollout],
+  });
+  await NimbusTestUtils.flushStore();
+
+  {
+    const inMemoryEnrollment = manager.store.get("rollout");
+    Assert.ok(inMemoryEnrollment?.active, "enrolled in rollout");
+    Assert.deepEqual(
+      inMemoryEnrollment.prefs,
+      [],
+      "in-memory enrollment has no setPrefs"
+    );
+    Assert.deepEqual(
+      inMemoryEnrollment.prefFlips,
+      expectedPrefFlips,
+      "in-memory enrollment prefFlips are correct"
+    );
+
+    const dbEnrollment = await NimbusTestUtils.queryEnrollment("rollout");
+    Assert.deepEqual(
+      inMemoryEnrollment.prefs,
+      dbEnrollment.setPrefs,
+      "in-memory enrollment setPrefs match db"
+    );
+    Assert.deepEqual(
+      inMemoryEnrollment.prefFlips,
+      dbEnrollment.prefFlips,
+      "in-memory enrollment prefFlips match db"
+    );
+  }
+
+  info("trigger unenrollment...");
+  loader.remoteSettingsClients.secureExperiments.get.resolves([]);
+  await loader.updateRecipes("timer");
+  await NimbusTestUtils.flushStore();
+
+  {
+    const inMemoryEnrollment = manager.store.get("rollout");
+    Assert.ok(!inMemoryEnrollment.active, "unenrolled from rollout");
+    Assert.deepEqual(
+      inMemoryEnrollment.prefs,
+      null,
+      "in-memory enrollment has null setPrefs"
+    );
+    Assert.deepEqual(
+      inMemoryEnrollment.prefFlips,
+      null,
+      "in-memory enrollment prefFlips are null"
+    );
+
+    const dbEnrollment = await NimbusTestUtils.queryEnrollment("rollout");
+    Assert.deepEqual(
+      inMemoryEnrollment.prefs,
+      dbEnrollment.setPrefs,
+      "in-memory enrollment setPrefs match db"
+    );
+    Assert.deepEqual(
+      inMemoryEnrollment.prefFlips,
+      dbEnrollment.prefFlips,
+      "in-memory enrollment prefFlips match db"
+    );
+  }
+
+  info("triggering re-enroll...");
+  loader.remoteSettingsClients.secureExperiments.get.resolves([rollout]);
+  await loader.updateRecipes("timer");
+  await NimbusTestUtils.flushStore();
+
+  {
+    const inMemoryEnrollment = manager.store.get("rollout");
+    Assert.ok(!!inMemoryEnrollment, "in-memory enrollment exists");
+    Assert.ok(inMemoryEnrollment.active, "in-memory enrollment active");
+    Assert.notEqual(
+      inMemoryEnrollment.prefFlips,
+      null,
+      "in-memory prefFlips are not null"
+    );
+    Assert.equal(
+      inMemoryEnrollment.setPrefs,
+      null,
+      "in-memory setPrefs are null"
+    );
+
+    const dbEnrollment = await NimbusTestUtils.queryEnrollment("rollout");
+    Assert.deepEqual(
+      inMemoryEnrollment.prefs,
+      dbEnrollment.setPrefs,
+      "in-memory enrollment setPrefs match db"
+    );
+    Assert.deepEqual(
+      inMemoryEnrollment.prefFlips,
+      dbEnrollment.prefFlips,
+      "in-memory enrollment prefFlips match db"
+    );
+  }
+
+  await NimbusTestUtils.cleanupManager(["rollout"]);
   await cleanup();
 });
 
@@ -1503,13 +1688,12 @@ add_task(async function test_updateRecipes_secure() {
 
   const multiFeatureRecipe = NimbusTestUtils.factories.recipe("multi-feature", {
     branches: [
-      {
-        ...NimbusTestUtils.factories.recipe.branches[0],
+      NimbusTestUtils.factories.branch("control", {
         features: [
           prefFlipRecipe.branches[0].features[0],
           testFeatureRecipe.branches[0].features[0],
         ],
-      },
+      }),
     ],
   });
 
@@ -1583,22 +1767,12 @@ add_task(async function test_updateRecipesClearsOptIns() {
   const recipes = [
     NimbusTestUtils.factories.recipe("opt-in-1", {
       isFirefoxLabsOptIn: true,
-      firefoxLabsTitle: "opt-in-1-title",
-      firefoxLabsDescription: "opt-in-1-desc",
-      firefoxLabsDescriptionLinks: null,
-      firefoxLabsGroup: "group",
-      requiresRestart: false,
       isRollout: true,
       targeting: "true",
       publishedDate: new Date(now).toISOString(),
     }),
     NimbusTestUtils.factories.recipe("opt-in-2", {
       isFirefoxLabsOptIn: true,
-      firefoxLabsTitle: "opt-in-2-title",
-      firefoxLabsDescription: "opt-in-2-desc",
-      firefoxLabsDescriptionLinks: null,
-      firefoxLabsGroup: "group",
-      requiresRestart: false,
       isRollout: true,
       targeting: "false",
       publishedDate: new Date(now + 10000).toISOString(),
@@ -1610,11 +1784,44 @@ add_task(async function test_updateRecipesClearsOptIns() {
 
   await loader.updateRecipes();
 
-  Assert.deepEqual(manager.optInRecipes, recipes);
+  const expectedLabs = recipes.map(recipe => ({ recipe, source: "rs-loader" }));
+  const forceEnroll = NimbusTestUtils.factories.recipe("force-enroll", {
+    isFirefoxLabsOptIn: true,
+    isRollout: true,
+    targeting: "true",
+    publishedDate: new Date(now + 20000).toISOString(),
+  });
+
+  Assert.ok(manager.registerOptIn(forceEnroll, "force-enrollment"));
+  expectedLabs.push({ recipe: forceEnroll, source: "force-enrollment" });
+
+  Assert.deepEqual(manager.optIns, expectedLabs);
 
   await loader.updateRecipes();
 
-  Assert.deepEqual(manager.optInRecipes, recipes);
+  Assert.deepEqual(
+    manager.optIns.toSorted(orderByRecipePublishedDate),
+    expectedLabs
+  );
+
+  recipes.splice(1, 1);
+  expectedLabs.splice(1, 1);
+
+  await loader.updateRecipes();
+
+  Assert.deepEqual(
+    manager.optIns.toSorted(orderByRecipePublishedDate),
+    expectedLabs
+  );
+
+  recipes.splice(0, 1);
+  expectedLabs.splice(0, 1);
+
+  await loader.updateRecipes();
+  Assert.deepEqual(
+    manager.optIns.toSorted(orderByRecipePublishedDate),
+    expectedLabs
+  );
 
   await cleanup();
 });
@@ -1976,10 +2183,9 @@ add_task(async function test_updateRecipes_enrollmentStatus_notEnrolled() {
     },
     {
       ...recipe("targeting-only", "test-feature-2"),
-      bucketConfig: {
-        ...NimbusTestUtils.factories.recipe.bucketConfig,
+      bucketConfig: NimbusTestUtils.factories.bucketConfig({
         count: 0,
-      },
+      }),
     },
     {
       ...recipe("already-enrolled-rollout", "test-feature-3"),
@@ -2097,7 +2303,7 @@ async function doEnrollmentStatusOptOutTest(
   ];
 
   const { cleanup } = await setupTest({
-    storePath: await NimbusTestUtils.createStoreWith(store => {
+    populateStore: store => {
       NimbusTestUtils.addEnrollmentForRecipe(recipes[0], {
         store,
         extra: {
@@ -2113,7 +2319,7 @@ async function doEnrollmentStatusOptOutTest(
           unenrollReason: NimbusTelemetry.UnenrollReason.ROLLOUTS_OPT_OUT,
         },
       });
-    }),
+    },
     migrationState: NimbusTestUtils.migrationState.LATEST,
     experiments: recipes,
     init: false,
@@ -2477,11 +2683,6 @@ add_task(async function testUnenrolledInAnotherProfileBeforeUpdate() {
     profileId: otherProfileId2,
   });
 
-  const resetEnrollmentPrefs = await NimbusTestUtils.enableNimbusEnrollments({
-    read: true,
-    sync: true,
-  });
-
   let cleanup, store;
   await GleanPings.nimbusTargetingContext.testSubmission(
     () => {
@@ -2564,7 +2765,6 @@ add_task(async function testUnenrolledInAnotherProfileBeforeUpdate() {
   ]);
 
   await cleanup();
-  resetEnrollmentPrefs();
 });
 
 add_task(async function testUnenrolledInAnotherProfileBetweenUpdates() {
@@ -2593,10 +2793,6 @@ add_task(async function testUnenrolledInAnotherProfileBetweenUpdates() {
     { isRollout: true }
   );
 
-  const resetEnrollmentPrefs = await NimbusTestUtils.enableNimbusEnrollments({
-    read: true,
-    sync: true,
-  });
   const { cleanup, loader, store } = await setupTest({
     experiments: [e1, e2, e3, r1, r2],
   });
@@ -2731,7 +2927,6 @@ add_task(async function testUnenrolledInAnotherProfileBetweenUpdates() {
   ]);
 
   await cleanup();
-  resetEnrollmentPrefs();
 });
 
 add_task(async function test_remoteSettingsSyncError_backwardsSync() {
@@ -3545,7 +3740,7 @@ add_task(async function testUpdateRecipesOnlyFeatureIdsLabs() {
   });
 
   Assert.deepEqual(
-    manager.optInRecipes.map(r => r.slug),
+    manager.optIns.toSorted(orderByRecipePublishedDate).map(r => r.recipe.slug),
     ["updated-separately", "no-feature-firefox-desktop"]
   );
 
@@ -3554,8 +3749,40 @@ add_task(async function testUpdateRecipesOnlyFeatureIdsLabs() {
   });
 
   Assert.deepEqual(
-    manager.optInRecipes.map(r => r.slug),
+    manager.optIns.toSorted(orderByRecipePublishedDate).map(r => r.recipe.slug),
     ["updated-separately", "no-feature-firefox-desktop"]
+  );
+
+  await cleanup();
+});
+
+add_task(async function testFinishedUpdatingResolvesAfterException() {
+  const { sandbox, loader, cleanup } = await NimbusTestUtils.setupTest();
+
+  // We need just need to trigger an exception inside #updateImpl.
+  sandbox.stub(loader, "_partitionRecipes").throws(new Error("uh oh"));
+
+  // This will only progress to the first await.
+  const updatePromise = loader.updateRecipes("test");
+  // This promise should resolve after updatePromise rejects.
+  const finishedUpdatingPromise = loader.finishedUpdating();
+
+  await Assert.rejects(updatePromise, /uh oh/);
+  await finishedUpdatingPromise;
+
+  Assert.ok(!loader._updating, "No longer updating");
+
+  Assert.deepEqual(
+    Glean.nimbusEvents.updateError
+      .testGetValue("events")
+      ?.map(ev => ev.extra) ?? [],
+    [
+      {
+        error: "Error",
+        trigger: "test",
+        during_shutdown: "false",
+      },
+    ]
   );
 
   await cleanup();

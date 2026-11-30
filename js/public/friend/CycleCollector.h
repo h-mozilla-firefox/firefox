@@ -12,9 +12,11 @@
 #include "jstypes.h"
 
 #include "js/HeapAPI.h"  // JS::GCCellPtr
+#include "js/TraceKind.h"
 
 namespace JS {
-class CallbackTracer;
+class AutoRequireNoGC;
+class SliceBudget;
 }  // namespace JS
 
 /*
@@ -52,12 +54,10 @@ extern JS_PUBLIC_API void JS_SetObjectsTenuredCallback(
  * Used by the cycle collector to trace through a shape and all
  * cycle-participating data it reaches, using bounded stack space.
  */
-extern JS_PUBLIC_API void JS_TraceShapeCycleCollectorChildren(
-    JS::CallbackTracer* trc, JS::GCCellPtr shape);
+extern JS_PUBLIC_API void JS_TraceShapeCycleCollectorChildren(JSTracer* trc,
+                                                              js::Shape* shape);
 
 namespace JS {
-
-class CallbackTracer;
 
 using DoCycleCollectionCallback = void (*)(JSContext* cx);
 
@@ -72,6 +72,12 @@ inline JS_PUBLIC_API bool NeedGrayRootsForZone(Zone* zoneArg) {
   shadow::Zone* zone = shadow::Zone::from(zoneArg);
   return zone->isGCMarkingBlackAndGray() || zone->isGCCompacting();
 }
+
+using NoteWeakRefTargetCallback = void (*)(GCCellPtr ptr, void* data);
+
+extern JS_PUBLIC_API void NoteWeakRefTargets(JSRuntime* runtime,
+                                             NoteWeakRefTargetCallback callback,
+                                             void* data);
 
 using ShouldClearWeakRefTargetCallback = bool (*)(GCCellPtr ptr, void* data);
 
@@ -90,11 +96,14 @@ struct WeakMapTracer {
   // Weak map tracer callback, called once for every binding of every
   // weak map that was live at the time of the last garbage collection.
   //
-  // m will be nullptr if the weak map is not contained in a JS Object.
+  // |map| will be nullptr if the weak map is not contained in a JS Object.
+  // |delegate| will be nullptr if the key has no delegate.
+  // |value| will be nullptr if the binding's value is not a GC thing.
   //
   // The callback should not GC (and will assert in a debug build if it does
-  // so.)
-  virtual void trace(JSObject* m, JS::GCCellPtr key, JS::GCCellPtr value) = 0;
+  // so).
+  virtual void trace(JSObject* map, JS::GCCellPtr key, JS::GCCellPtr delegate,
+                     JS::GCCellPtr value) = 0;
 };
 
 extern JS_PUBLIC_API void TraceWeakMaps(WeakMapTracer* trc);

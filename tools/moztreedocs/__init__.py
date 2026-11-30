@@ -40,6 +40,7 @@ def read_build_config(docdir):
     # Only define the parts we need.
     class fakeconfig:
         topsrcdir = build.topsrcdir
+        substs = {}
 
     variables = ("SPHINX_TREES", "SPHINX_PYTHON_PACKAGE_DIRS")
     reader = BuildReader(fakeconfig())
@@ -86,7 +87,7 @@ class _SphinxManager:
     def __init__(self, topsrcdir, main_path):
         self.topsrcdir = Path(topsrcdir)
         self.conf_py_path = os.path.join(main_path, "conf.py")
-        self.index_path = os.path.join(main_path, "index.rst")
+        self.index_path = os.path.join(main_path, "index.md")
 
         # Instance variables that get set in self.generate_docs()
         self.staging_dir = None
@@ -113,7 +114,19 @@ class _SphinxManager:
     def _generate_python_api_docs(self):
         """Generate Python API doc files."""
         out_dir = os.path.join(self.staging_dir, "python")
-        base_args = ["--no-toc", "-o", out_dir]
+        # apidoc generates reStructuredText by default; point it at the
+        # Markdown templates instead, as the docs are only built from Markdown.
+        # The template file names are the ones apidoc looks up, so they keep
+        # their `.rst.jinja` names even though they emit Markdown.
+        base_args = [
+            "--no-toc",
+            "--suffix",
+            "md",
+            "--templatedir",
+            os.path.join(here, "apidoc_templates"),
+            "-o",
+            out_dir,
+        ]
 
         for p in sorted(self.python_package_dirs):
             full = os.path.join(self.topsrcdir, p)
@@ -183,7 +196,7 @@ class _SphinxManager:
 
         def format_paths(paths):
             source_doc = [f"{p}/index" for p in paths]
-            return "\n   ".join(source_doc)
+            return "\n".join(source_doc)
 
         toplevel_trees = {k: v for k, v in self.trees.items() if is_toplevel(k)}
 
@@ -214,7 +227,7 @@ class _SphinxManager:
 
         data = data.format(**CATEGORIES)
 
-        with open(os.path.join(self.staging_dir, "index.rst"), "w") as fh:
+        with open(os.path.join(self.staging_dir, "index.md"), "w") as fh:
             fh.write(data)
 
 

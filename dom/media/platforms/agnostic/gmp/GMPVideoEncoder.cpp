@@ -4,6 +4,8 @@
 
 #include "GMPVideoEncoder.h"
 
+#include <cmath>
+
 #include "AnnexB.h"
 #include "ErrorList.h"
 #include "GMPLog.h"
@@ -13,7 +15,9 @@
 #include "H264.h"
 #include "ImageContainer.h"
 #include "ImageConversion.h"
+#include "mozilla/Casting.h"
 #include "mozilla/StaticPrefs_media.h"
+#include "mozilla/media/webrtc/GMPH264Utils.h"
 #include "nsServiceManagerUtils.h"
 #include "prsystem.h"
 
@@ -28,63 +32,6 @@ static GMPVideoCodecMode ToGMPVideoCodecMode(Usage aUsage) {
       // ParamValidationExt in OpenH264 rejects all other codec modes besides
       // realtime and screensharing.
       return kGMPScreensharing;
-  }
-}
-
-static GMPProfile ToGMPProfile(H264_PROFILE aProfile) {
-  switch (aProfile) {
-    case H264_PROFILE_MAIN:
-      return kGMPH264ProfileMain;
-    case H264_PROFILE_EXTENDED:
-      return kGMPH264ProfileExtended;
-    case H264_PROFILE_HIGH:
-      return kGMPH264ProfileHigh;
-    case H264_PROFILE_UNKNOWN:
-    default:
-      return kGMPH264ProfileUnknown;
-  }
-}
-
-static GMPLevel ToGMPLevel(H264_LEVEL aLevel) {
-  switch (aLevel) {
-    case H264_LEVEL::H264_LEVEL_1:
-      return kGMPH264Level1_0;
-    case H264_LEVEL::H264_LEVEL_1_1:
-      // H264_LEVEL_1_b has the same value as H264_LEVEL_1_1, while
-      // kGMPH264Level1_B and kGMPH264Level1_1 differ. Since we can't tell the
-      // difference, we just ignore the 1_b case.
-      return kGMPH264Level1_1;
-    case H264_LEVEL::H264_LEVEL_1_2:
-      return kGMPH264Level1_2;
-    case H264_LEVEL::H264_LEVEL_1_3:
-      return kGMPH264Level1_3;
-    case H264_LEVEL::H264_LEVEL_2:
-      return kGMPH264Level2_0;
-    case H264_LEVEL::H264_LEVEL_2_1:
-      return kGMPH264Level2_1;
-    case H264_LEVEL::H264_LEVEL_2_2:
-      return kGMPH264Level2_2;
-    case H264_LEVEL::H264_LEVEL_3:
-      return kGMPH264Level3_0;
-    case H264_LEVEL::H264_LEVEL_3_1:
-      return kGMPH264Level3_1;
-    case H264_LEVEL::H264_LEVEL_3_2:
-      return kGMPH264Level3_2;
-    case H264_LEVEL::H264_LEVEL_4:
-      return kGMPH264Level4_0;
-    case H264_LEVEL::H264_LEVEL_4_1:
-      return kGMPH264Level4_1;
-    case H264_LEVEL::H264_LEVEL_4_2:
-      return kGMPH264Level4_2;
-    case H264_LEVEL::H264_LEVEL_5:
-      return kGMPH264Level5_0;
-    case H264_LEVEL::H264_LEVEL_5_1:
-      return kGMPH264Level5_1;
-    case H264_LEVEL::H264_LEVEL_5_2:
-      return kGMPH264Level5_2;
-    // 6.0 and above isn't supported.
-    default:
-      return kGMPH264LevelUnknown;
   }
 }
 
@@ -103,8 +50,8 @@ RefPtr<MediaDataEncoder::InitPromise> GMPVideoEncoder::Init() {
   UniquePtr<GetGMPVideoEncoderCallback> callback(new InitDoneCallback(this));
   if (NS_FAILED(mMPS->GetGMPVideoEncoder(nullptr, &tags, ""_ns,
                                          std::move(callback)))) {
-    GMP_LOG_ERROR("[%p] GMPVideoEncoder::Init -- failed to request encoder",
-                  this);
+    GMP_LOG_ERROR("[{}] GMPVideoEncoder::Init -- failed to request encoder",
+                  fmt::ptr(this));
     mInitPromise.Reject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
   }
 
@@ -121,8 +68,8 @@ void GMPVideoEncoder::InitComplete(GMPVideoEncoderProxy* aGMP,
   if (NS_WARN_IF(!mGMP) || NS_WARN_IF(!mHost) ||
       NS_WARN_IF(mInitPromise.IsEmpty())) {
     GMP_LOG_ERROR(
-        "[%p] GMPVideoEncoder::InitComplete -- failed to create proxy/host",
-        this);
+        "[{}] GMPVideoEncoder::InitComplete -- failed to create proxy/host",
+        fmt::ptr(this));
     Teardown(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR, "No proxy/host"),
              __func__);
     return;
@@ -182,14 +129,17 @@ void GMPVideoEncoder::InitComplete(GMPVideoEncoderProxy* aGMP,
   GMPErr err = mGMP->InitEncode(codec, codecSpecific, this,
                                 PR_GetNumberOfProcessors(), 0);
   if (NS_WARN_IF(err != GMPNoErr)) {
-    GMP_LOG_ERROR("[%p] GMPVideoEncoder::InitComplete -- failed to init proxy",
-                  this);
+    GMP_LOG_ERROR("[{}] GMPVideoEncoder::InitComplete -- failed to init proxy",
+                  fmt::ptr(this));
     Teardown(ToMediaResult(err, "InitEncode failed"_ns), __func__);
     return;
   }
 
-  GMP_LOG_DEBUG("[%p] GMPVideoEncoder::InitComplete -- encoder initialized",
-                this);
+  GMP_LOG_DEBUG("[{}] GMPVideoEncoder::InitComplete -- encoder initialized",
+                fmt::ptr(this));
+  mBitrateKbps = codec.mStartBitrate;
+  mMaxBitrateKbps = codec.mMaxBitrate;
+  mFramerate = codec.mMaxFramerate;
   mInitPromise.Resolve(true, __func__);
 }
 
@@ -206,8 +156,8 @@ RefPtr<MediaDataEncoder::EncodePromise> GMPVideoEncoder::Encode(
   GMPVideoFrame* ftmp = nullptr;
   GMPErr err = mHost->CreateFrame(kGMPI420VideoFrame, &ftmp);
   if (NS_WARN_IF(err != GMPNoErr)) {
-    GMP_LOG_ERROR("[%p] GMPVideoEncoder::Encode -- failed to create frame",
-                  this);
+    GMP_LOG_ERROR("[{}] GMPVideoEncoder::Encode -- failed to create frame",
+                  fmt::ptr(this));
     return EncodePromise::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                                           __func__);
   }
@@ -223,16 +173,17 @@ RefPtr<MediaDataEncoder::EncodePromise> GMPVideoEncoder::Encode(
   const int32_t cbCrStride = cbCrSize.width;
 
   GMP_LOG_DEBUG(
-      "[%p] GMPVideoEncoder::Encode -- request encode of frame @ %" PRIu64
-      " y %dx%d stride=%d cbCr %dx%d stride=%d",
-      this, timestamp, ySize.width, ySize.height, yStride, cbCrSize.width,
-      cbCrSize.height, cbCrStride);
+      "[{}] GMPVideoEncoder::Encode -- request encode of frame @ {} y {}x{} "
+      "stride={} cbCr {}x{} stride={}",
+      fmt::ptr(this), timestamp, ySize.width, ySize.height, yStride,
+      cbCrSize.width, cbCrSize.height, cbCrStride);
 
   err = frame->CreateEmptyFrame(ySize.width, ySize.height, yStride, cbCrStride,
                                 cbCrStride);
   if (NS_WARN_IF(err != GMPNoErr)) {
     GMP_LOG_ERROR(
-        "[%p] GMPVideoEncoder::Encode -- failed to allocate frame data", this);
+        "[{}] GMPVideoEncoder::Encode -- failed to allocate frame data",
+        fmt::ptr(this));
     return EncodePromise::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                                           __func__);
   }
@@ -244,8 +195,8 @@ RefPtr<MediaDataEncoder::EncodePromise> GMPVideoEncoder::Encode(
   nsresult rv = ConvertToI420(sample->mImage, yDest, yStride, uDest, cbCrStride,
                               vDest, cbCrStride, ySize);
   if (NS_WARN_IF(NS_FAILED(rv))) {
-    GMP_LOG_ERROR("[%p] GMPVideoEncoder::Encode -- failed to convert to I420",
-                  this);
+    GMP_LOG_ERROR("[{}] GMPVideoEncoder::Encode -- failed to convert to I420",
+                  fmt::ptr(this));
     return EncodePromise::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                                           __func__);
   }
@@ -258,8 +209,8 @@ RefPtr<MediaDataEncoder::EncodePromise> GMPVideoEncoder::Encode(
   nsTArray<uint8_t> codecSpecific;
   err = mGMP->Encode(std::move(frame), codecSpecific, frameType);
   if (NS_WARN_IF(err != GMPNoErr)) {
-    GMP_LOG_ERROR("[%p] GMPVideoEncoder::Encode -- failed to queue frame",
-                  this);
+    GMP_LOG_ERROR("[{}] GMPVideoEncoder::Encode -- failed to queue frame",
+                  fmt::ptr(this));
     return EncodePromise::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                                           __func__);
   }
@@ -290,9 +241,69 @@ RefPtr<MediaDataEncoder::EncodePromise> GMPVideoEncoder::Encode(
 
 RefPtr<MediaDataEncoder::ReconfigurationPromise> GMPVideoEncoder::Reconfigure(
     const RefPtr<const EncoderConfigurationChangeList>& aConfigurationChanges) {
-  // General reconfiguration interface not implemented right now
-  return MediaDataEncoder::ReconfigurationPromise::CreateAndReject(
-      NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
+  MOZ_ASSERT(IsOnGMPThread());
+
+  using P = MediaDataEncoder::ReconfigurationPromise;
+  if (NS_WARN_IF(!IsInitialized())) {
+    return P::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
+  }
+
+  // A reconfiguration on the fly succeeds only if all changes can be applied,
+  // so we only apply them once we have validated them all.
+  uint32_t bitrateKbps = mBitrateKbps;
+  uint32_t framerate = mFramerate;
+  bool ok = true;
+  for (const auto& confChange : aConfigurationChanges->mChanges) {
+    ok &= confChange.match(
+        // Not supported yet
+        [&](const DimensionsChange& aChange) -> bool { return false; },
+        [&](const DisplayDimensionsChange& aChange) -> bool { return false; },
+        [&](const BitrateModeChange& aChange) -> bool { return false; },
+        [&](const BitrateChange& aChange) -> bool {
+          if (aChange.get().isNothing() || aChange.get().ref() < 1000) {
+            return false;
+          }
+          // OpenH264 rejects target bitrates above the maximum set at init.
+          const uint32_t kbps = aChange.get().ref() / 1000;
+          if (kbps > mMaxBitrateKbps) {
+            return false;
+          }
+          bitrateKbps = kbps;
+          return true;
+        },
+        [&](const FramerateChange& aChange) -> bool {
+          if (aChange.get().isNothing()) {
+            return false;
+          }
+          const double fps = aChange.get().ref();
+          if (!std::isfinite(fps) || fps < 1) {
+            return false;
+          }
+          framerate = SaturatingCast<uint32_t>(fps);
+          return true;
+        },
+        [&](const UsageChange& aChange) -> bool { return false; },
+        [&](const ContentHintChange& aChange) -> bool { return false; },
+        [&](const SampleRateChange& aChange) -> bool { return false; },
+        [&](const NumberOfChannelsChange& aChange) -> bool { return false; });
+  }
+
+  if (!ok) {
+    return P::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
+  }
+
+  if (bitrateKbps != mBitrateKbps || framerate != mFramerate) {
+    GMP_LOG_DEBUG("[{}] GMPVideoEncoder::Reconfigure -- {} kbps, {} fps",
+                  fmt::ptr(this), bitrateKbps, framerate);
+    GMPErr err = mGMP->SetRates(bitrateKbps, framerate);
+    if (NS_WARN_IF(err != GMPNoErr)) {
+      return P::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
+    }
+    mBitrateKbps = bitrateKbps;
+    mFramerate = framerate;
+  }
+
+  return P::CreateAndResolve(true, __func__);
 }
 
 RefPtr<MediaDataEncoder::EncodePromise> GMPVideoEncoder::Drain() {
@@ -308,13 +319,13 @@ RefPtr<MediaDataEncoder::EncodePromise> GMPVideoEncoder::Drain() {
     return EncodePromise::CreateAndResolve(EncodedData(), __func__);
   }
 
-  GMP_LOG_DEBUG("[%p] GMPVideoEncoder::Drain -- waiting for queue to clear",
-                this);
+  GMP_LOG_DEBUG("[{}] GMPVideoEncoder::Drain -- waiting for queue to clear",
+                fmt::ptr(this));
   return mDrainPromise.Ensure(__func__);
 }
 
 RefPtr<ShutdownPromise> GMPVideoEncoder::Shutdown() {
-  GMP_LOG_DEBUG("[%p] GMPVideoEncoder::Shutdown", this);
+  GMP_LOG_DEBUG("[{}] GMPVideoEncoder::Shutdown", fmt::ptr(this));
   MOZ_ASSERT(IsOnGMPThread());
 
   Teardown(MediaResult(NS_ERROR_DOM_MEDIA_CANCELED, "Shutdown"_ns), __func__);
@@ -322,7 +333,8 @@ RefPtr<ShutdownPromise> GMPVideoEncoder::Shutdown() {
 }
 
 RefPtr<GenericPromise> GMPVideoEncoder::SetBitrate(uint32_t aBitsPerSec) {
-  GMP_LOG_DEBUG("[%p] GMPVideoEncoder::SetBitrate -- %u", this, aBitsPerSec);
+  GMP_LOG_DEBUG("[{}] GMPVideoEncoder::SetBitrate -- {}", fmt::ptr(this),
+                aBitsPerSec);
   MOZ_ASSERT(IsOnGMPThread());
 
   if (NS_WARN_IF(!IsInitialized())) {
@@ -330,12 +342,14 @@ RefPtr<GenericPromise> GMPVideoEncoder::SetBitrate(uint32_t aBitsPerSec) {
                                            __func__);
   }
 
-  GMPErr err = mGMP->SetRates(aBitsPerSec / 1000, mConfig.mFramerate);
+  const uint32_t bitrateKbps = aBitsPerSec / 1000;
+  GMPErr err = mGMP->SetRates(bitrateKbps, mFramerate);
   if (NS_WARN_IF(err != GMPNoErr)) {
     return GenericPromise::CreateAndReject(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                                            __func__);
   }
 
+  mBitrateKbps = bitrateKbps;
   return GenericPromise::CreateAndResolve(true, __func__);
 }
 
@@ -349,8 +363,8 @@ void GMPVideoEncoder::Encoded(GMPVideoEncodedFrame* aEncodedFrame,
   RefPtr<EncodePromise::Private> promise;
   if (!mPendingEncodes.Remove(timestamp, getter_AddRefs(promise))) {
     GMP_LOG_WARNING(
-        "[%p] GMPVideoEncoder::Encoded -- no frame matching timestamp %" PRIu64,
-        this, timestamp);
+        "[{}] GMPVideoEncoder::Encoded -- no frame matching timestamp {}",
+        fmt::ptr(this), timestamp);
     return;
   }
 
@@ -359,7 +373,8 @@ void GMPVideoEncoder::Encoded(GMPVideoEncodedFrame* aEncodedFrame,
 
   if (NS_WARN_IF(encodedSize == 0) || NS_WARN_IF(!encodedData) ||
       NS_WARN_IF(aEncodedFrame->BufferType() != GMP_BufferLength32)) {
-    GMP_LOG_ERROR("[%p] GMPVideoEncoder::Encoded -- bad/empty frame", this);
+    GMP_LOG_ERROR("[{}] GMPVideoEncoder::Encoded -- bad/empty frame",
+                  fmt::ptr(this));
     promise->Reject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
     Teardown(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR, "Bad/empty frame"_ns),
              __func__);
@@ -382,8 +397,8 @@ void GMPVideoEncoder::Encoded(GMPVideoEncodedFrame* aEncodedFrame,
   UniquePtr<MediaRawDataWriter> writer(output->CreateWriter());
   if (NS_WARN_IF(!writer->SetSize(encodedSize))) {
     GMP_LOG_ERROR(
-        "[%p] GMPVideoEncoder::Encoded -- failed to allocate %u buffer", this,
-        encodedSize);
+        "[{}] GMPVideoEncoder::Encoded -- failed to allocate {} buffer",
+        fmt::ptr(this), encodedSize);
     promise->Reject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
     Teardown(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR, "Init writer failed"_ns),
              __func__);
@@ -402,10 +417,11 @@ void GMPVideoEncoder::Encoded(GMPVideoEncodedFrame* aEncodedFrame,
     output->mTemporalLayerId = Some(temporalLayerId.value());
   }
 
-  GMP_LOG_DEBUG("[%p] GMPVideoEncoder::Encoded -- %sframe @ timestamp %" PRIu64
-                ", temporal layer %d",
-                this, output->mKeyframe ? "key" : "", timestamp,
-                maybeTemporalLayerId);
+  GMP_LOG_DEBUG(
+      "[{}] GMPVideoEncoder::Encoded -- {}frame @ timestamp {}, temporal layer "
+      "{}",
+      fmt::ptr(this), output->mKeyframe ? "key" : "", timestamp,
+      maybeTemporalLayerId);
 
   if (mConfig.mCodecSpecific.is<H264Specific>()) {
     const H264Specific& specific = mConfig.mCodecSpecific.as<H264Specific>();
@@ -425,7 +441,8 @@ void GMPVideoEncoder::Encoded(GMPVideoEncodedFrame* aEncodedFrame,
 
       if (NS_WARN_IF(!AnnexB::ConvertSampleToAVCC(output, extraData))) {
         GMP_LOG_ERROR(
-            "[%p] GMPVideoEncoder::Encoded -- failed to convert to AVCC", this);
+            "[{}] GMPVideoEncoder::Encoded -- failed to convert to AVCC",
+            fmt::ptr(this));
         promise->Reject(NS_ERROR_DOM_MEDIA_FATAL_ERR, __func__);
         Teardown(
             MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR, "Convert AVCC failed"_ns),
@@ -450,8 +467,8 @@ void GMPVideoEncoder::Dropped(uint64_t aTimestamp) {
   RefPtr<EncodePromise::Private> promise;
   if (!mPendingEncodes.Remove(aTimestamp, getter_AddRefs(promise))) {
     GMP_LOG_WARNING(
-        "[%p] GMPVideoEncoder::Dropped -- no frame matching timestamp %" PRIu64,
-        this, aTimestamp);
+        "[{}] GMPVideoEncoder::Dropped -- no frame matching timestamp {}",
+        fmt::ptr(this), aTimestamp);
     return;
   }
 
@@ -460,7 +477,7 @@ void GMPVideoEncoder::Dropped(uint64_t aTimestamp) {
 
 void GMPVideoEncoder::Teardown(const MediaResult& aResult,
                                StaticString aCallSite) {
-  GMP_LOG_DEBUG("[%p] GMPVideoEncoder::Teardown", this);
+  GMP_LOG_DEBUG("[{}] GMPVideoEncoder::Teardown", fmt::ptr(this));
   MOZ_ASSERT(IsOnGMPThread());
 
   // Ensure we are kept alive at least until we return.
@@ -486,14 +503,14 @@ void GMPVideoEncoder::Teardown(const MediaResult& aResult,
 }
 
 void GMPVideoEncoder::Error(GMPErr aError) {
-  GMP_LOG_ERROR("[%p] GMPVideoEncoder::Error -- GMPErr(%u)", this,
+  GMP_LOG_ERROR("[{}] GMPVideoEncoder::Error -- GMPErr({})", fmt::ptr(this),
                 uint32_t(aError));
   MOZ_ASSERT(IsOnGMPThread());
   Teardown(ToMediaResult(aError, "Error GMP callback"_ns), __func__);
 }
 
 void GMPVideoEncoder::Terminated() {
-  GMP_LOG_DEBUG("[%p] GMPVideoEncoder::Terminated", this);
+  GMP_LOG_DEBUG("[{}] GMPVideoEncoder::Terminated", fmt::ptr(this));
   MOZ_ASSERT(IsOnGMPThread());
   Teardown(
       MediaResult(NS_ERROR_DOM_MEDIA_ABORT_ERR, "Terminated GMP callback"_ns),
@@ -509,14 +526,14 @@ void GMPVideoEncoder::EncodeNextSample(
   MOZ_ASSERT(!mEncodeBatchRequest.Exists());
 
   if (aInputs.IsEmpty()) {
-    GMP_LOG_VERBOSE("[%p] All samples processed. Resolving the encode promise",
-                    this);
+    GMP_LOG_VERBOSE("[{}] All samples processed. Resolving the encode promise",
+                    fmt::ptr(this));
     mEncodeBatchPromise.Resolve(std::move(aOutputs), __func__);
     return;
   }
 
-  GMP_LOG_VERBOSE("[%p] Processing next sample out of %zu remaining", this,
-                  aInputs.Length());
+  GMP_LOG_VERBOSE("[{}] Processing next sample out of {} remaining",
+                  fmt::ptr(this), aInputs.Length());
   Encode(aInputs[0])
       ->Then(
           GetCurrentSerialEventTarget(), __func__,
@@ -529,9 +546,9 @@ void GMPVideoEncoder::EncodeNextSample(
                     NS_ERROR_DOM_MEDIA_DROPPED_BY_ENCODER_ERR) {
               auto& error = aValue.RejectValue();
               GMP_LOG_ERROR(
-                  "[%p] GMPVideoEncoder::EncodeNextSample -- failed to encode: "
-                  "%s",
-                  self.get(), error.Description().get());
+                  "[{}] GMPVideoEncoder::EncodeNextSample -- failed to encode: "
+                  "{}",
+                  fmt::ptr(self.get()), error.Description().get());
               self->mEncodeBatchPromise.Reject(error, __func__);
               return;
             }
@@ -540,9 +557,10 @@ void GMPVideoEncoder::EncodeNextSample(
               outputs.AppendElements(aValue.ResolveValue());
             } else {
               GMP_LOG_WARNING(
-                  "[%p] GMPVideoEncoder::EncodeNextSample -- dropped by "
-                  "encoder: %s. Continuing.",
-                  self.get(), aValue.RejectValue().Description().get());
+                  "[{}] GMPVideoEncoder::EncodeNextSample -- dropped by "
+                  "encoder: {}. Continuing.",
+                  fmt::ptr(self.get()),
+                  aValue.RejectValue().Description().get());
             }
             self->EncodeNextSample(std::move(inputs), std::move(outputs));
           })

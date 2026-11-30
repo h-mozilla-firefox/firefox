@@ -9,14 +9,14 @@ origin:
   description: nss
   url: https://hg-edge.mozilla.org/projects/nss
 
-  release: 6d1b3049075228f8ab16fad6286544775ad3b2f8 (2026-05-15T14:57:13Z).
-  revision: 6d1b3049075228f8ab16fad6286544775ad3b2f8
+  release: d485b20805d136ce88e658d680fceffa9020d959 (2026-11-04T15:57:58Z).
+  revision: d485b20805d136ce88e658d680fceffa9020d959
 
   license: MPL-2.0
   license-file: COPYING
 
 vendoring:
-  url: https://github.com/nss-dev/nss
+  url: https://github.com/mozilla/nss
   source-hosting: github
   vendor-directory: security/nss/
   skip-vendoring-steps:
@@ -41,5 +41,5 @@ updatebot:
   tasks:
     - type: vendoring
       enabled: true
-      frequency: 1 week
-      blocking: 2039919
+      frequency: 1 day
+      blocking: 2084741

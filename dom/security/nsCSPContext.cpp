@@ -17,6 +17,7 @@
 #include "mozilla/dom/DocGroup.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/LinkStyle.h"
 #include "mozilla/dom/ReportingUtils.h"
 #include "mozilla/dom/WindowGlobalParent.h"
 #include "mozilla/glean/DomSecurityMetrics.h"
@@ -487,6 +488,22 @@ nsCSPContext::AppendPolicy(const nsAString& aPolicyString, bool aReportOnly,
   return NS_OK;
 }
 
+// Bug 2072122: Trusted Types readiness experiment only, to be removed.
+Maybe<nsCSPPolicy::Disposition> nsCSPContext::GetStrictPolicyDisposition() {
+  EnsureIPCPoliciesRead();
+  Maybe<nsCSPPolicy::Disposition> result;
+  for (const nsCSPPolicy* policy : mPolicies) {
+    if (!policy->isStrict()) {
+      continue;
+    }
+    if (policy->getDisposition() == nsCSPPolicy::Disposition::Enforce) {
+      return Some(nsCSPPolicy::Disposition::Enforce);
+    }
+    result = Some(nsCSPPolicy::Disposition::Report);
+  }
+  return result;
+}
+
 NS_IMETHODIMP
 nsCSPContext::GetRequireTrustedTypesForDirectiveState(
     RequireTrustedTypesForDirectiveState*
@@ -687,11 +704,18 @@ nsCSPContext::GetAllowsInline(CSPDirective aDirective, bool aHasUnsafeHash,
     // one policy, so this check may be unnecessary.
     if (content.IsEmpty()) {
       if (aSourceText.IsVoid()) {
-        // Lazily retrieve the text of inline script, see bug 1376651.
-        nsCOMPtr<nsIScriptElement> element =
-            do_QueryInterface(aTriggeringElement);
-        MOZ_ASSERT(element);
-        element->GetScriptText(content);
+        // Lazily retrieve inline script / stylesheets, see bug 1376651.
+        if (nsCOMPtr<nsIScriptElement> element =
+                do_QueryInterface(aTriggeringElement)) {
+          element->GetScriptText(content);
+        } else if (auto* style = LinkStyle::FromNode(*aTriggeringElement)) {
+          if (!style->GetInlineSheetText(content)) {
+            // TODO: Could fall back more reasonably perhaps.
+            MOZ_CRASH("OOM when getting sheet text for CSP reporting");
+          }
+        } else {
+          MOZ_ASSERT_UNREACHABLE("No way to get the actual source text?");
+        }
       } else {
         content = aSourceText;
       }
@@ -987,7 +1011,7 @@ void nsCSPContext::logToConsole(const char* aName,
     nsAutoString msg;
     CSP_GetLocalizedStr(aName, aParams, msg);
     ConsoleMsgQueueElem& elem = *mConsoleMsgQueue.AppendElement();
-    elem.mMsg = msg;
+    elem.mMsg = std::move(msg);
     elem.mSourceName = sourceName;
     elem.mSourceLine = PromiseFlatString(aSourceLine);
     elem.mLineNumber = aLineNumber;
@@ -1125,7 +1149,7 @@ nsresult nsCSPContext::GatherSecurityPolicyViolationEventData(
   rv = this->GetPolicyString(aCSPViolationData.mViolatedPolicyIndex,
                              originalPolicy);
   NS_ENSURE_SUCCESS(rv, rv);
-  aViolationEventInit.mOriginalPolicy = originalPolicy;
+  aViolationEventInit.mOriginalPolicy = std::move(originalPolicy);
 
   // source-file
   if (!aCSPViolationData.mSourceFile.IsEmpty()) {
@@ -1266,8 +1290,10 @@ nsresult nsCSPContext::SendReportsToEndpoints(
   RefPtr<CSPViolationReportBody> body =
       new CSPViolationReportBody(window->AsGlobal(), aViolationEventInit);
 
-  ReportingUtils::Report(window->AsGlobal(), nsGkAtoms::cspViolation,
-                         reportGroup, aViolationEventInit.mDocumentURI, body);
+  ReportingUtils::Report(
+      window->AsGlobal(), nsGkAtoms::cspViolation,
+      NS_ConvertUTF16toUTF8(reportGroup),
+      NS_ConvertUTF16toUTF8(aViolationEventInit.mDocumentURI), body);
   return NS_OK;
 }
 
@@ -1467,12 +1493,22 @@ void nsCSPContext::HandleInternalPageViolation(
     const CSPViolationData& aCSPViolationData,
     const SecurityPolicyViolationEventInit& aInit,
     const nsAString& aViolatedDirectiveNameAndValue) {
-  if (!mSelfURI || !mSelfURI->SchemeIs("chrome")) {
+  nsCOMPtr<nsIURI> selfURI = mSelfURI;
+  if (!selfURI) {
+    return;
+  }
+  if (nsContentUtils::IsPDFJS(mLoadingPrincipal)) {
+    // The pdf.js viewer is loaded via a stream converter that keeps the PDF
+    // URL as the document URI, so mSelfURI is not the internal-page URL.
+    // Use the loading principal's URI (resource://pdf.js/web/viewer.html)
+    // instead.
+    selfURI = mLoadingPrincipal->GetURI();
+  } else if (!selfURI->SchemeIs("chrome")) {
     return;
   }
 
   nsAutoCString selfURISpec;
-  mSelfURI->GetSpec(selfURISpec);
+  selfURI->GetSpec(selfURISpec);
 
   glean::security::CspViolationInternalPageExtra extra;
   extra.directive = Some(NS_ConvertUTF16toUTF8(aInit.mEffectiveDirective));
@@ -1508,6 +1544,10 @@ void nsCSPContext::HandleInternalPageViolation(
     extra.blockeduritype = Some(blocked.first);
     extra.blockeduridetails = blocked.second;
   }
+
+  extra.baseline =
+      Some(aCSPViolationData.mViolatedPolicyIndex == 0 &&
+           aInit.mOriginalPolicy == nsContentSecurityUtils::kBaselineSystemCSP);
 
   glean::security::csp_violation_internal_page.Record(Some(extra));
 
@@ -1807,7 +1847,8 @@ class CSPReportSenderRunnable final : public Runnable {
         }
 
         AutoTArray<nsString, 3> params = {mViolatedDirectiveNameAndValue,
-                                          source, effectiveDirective};
+                                          std::move(source),
+                                          effectiveDirective};
         mCSPContext->logToConsole(
             errorName, params, mCSPViolationData.mSourceFile,
             mCSPViolationData.mSample, mCSPViolationData.mLineNumber,
@@ -2048,7 +2089,7 @@ nsCSPContext::GetCSPSandboxFlags(uint32_t* aOutSandboxFlags) {
            "sandbox in: %s",
            NS_ConvertUTF16toUTF8(policy).get()));
 
-      AutoTArray<nsString, 1> params = {policy};
+      AutoTArray<nsString, 1> params = {std::move(policy)};
       logToConsole("ignoringReportOnlyDirective", params, ""_ns, u""_ns, 0, 1,
                    nsIScriptError::warningFlag);
     }

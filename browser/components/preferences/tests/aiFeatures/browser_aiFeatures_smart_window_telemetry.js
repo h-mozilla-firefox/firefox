@@ -29,7 +29,7 @@ describe("Smart Window telemetry", () => {
     BrowserTestUtils.removeTab(gBrowser.selectedTab);
     Services.prefs.clearUserPref("browser.smartwindow.firstrun.modelChoice");
     Services.prefs.clearUserPref("browser.smartwindow.model");
-    Services.prefs.clearUserPref("browser.smartwindow.preferences.endpoint");
+    Services.prefs.clearUserPref("browser.smartwindow.customEndpoint");
     Services.prefs.clearUserPref("browser.smartwindow.endpoint");
     Services.prefs.clearUserPref("browser.smartwindow.apiKey");
     Services.fog.testResetFOG();
@@ -48,7 +48,7 @@ describe("Smart Window telemetry", () => {
     );
 
     const fastRadio = doc.querySelector(
-      'moz-radio[data-l10n-id="smart-window-model-fast"]'
+      'moz-radio[data-l10n-id="smart-window-model-fast-v2"]'
     );
     const prefChanged = TestUtils.waitForPrefChange(
       "browser.smartwindow.firstrun.modelChoice"
@@ -97,7 +97,7 @@ describe("Smart Window telemetry", () => {
     Assert.equal(modelSelection.value, 2, "Model 2 was previously selected");
 
     const fastRadio = doc.querySelector(
-      'moz-radio[data-l10n-id="smart-window-model-fast"]'
+      'moz-radio[data-l10n-id="smart-window-model-fast-v2"]'
     );
     const prefChanged = TestUtils.waitForPrefChange(
       "browser.smartwindow.firstrun.modelChoice"
@@ -146,7 +146,7 @@ describe("Smart Window telemetry", () => {
     );
     customRadio.click();
 
-    await BrowserTestUtils.waitForCondition(
+    await TestUtils.waitForCondition(
       () => BrowserTestUtils.isVisible(doc.getElementById("customModelName")),
       "Waiting for custom fields to be visible"
     );
@@ -156,7 +156,7 @@ describe("Smart Window telemetry", () => {
     customModelEndpoint.dispatchEvent(new Event("change", { bubbles: true }));
 
     const customModelSaveButton = doc.getElementById("customModelSaveButton");
-    await BrowserTestUtils.waitForCondition(
+    await TestUtils.waitForCondition(
       () => !customModelSaveButton.disabled,
       "Waiting for save button to be enabled"
     );
@@ -206,7 +206,7 @@ describe("Smart Window telemetry", () => {
 
     let { doc } = await openSmartWindowPanel();
 
-    await BrowserTestUtils.waitForCondition(
+    await TestUtils.waitForCondition(
       () => BrowserTestUtils.isVisible(doc.getElementById("customModelName")),
       "Waiting for custom fields to be visible"
     );
@@ -216,7 +216,7 @@ describe("Smart Window telemetry", () => {
     customModelEndpoint.dispatchEvent(new Event("change", { bubbles: true }));
 
     const customModelSaveButton = doc.getElementById("customModelSaveButton");
-    await BrowserTestUtils.waitForCondition(
+    await TestUtils.waitForCondition(
       () => !customModelSaveButton.disabled,
       "Waiting for save button to be enabled"
     );
@@ -396,6 +396,57 @@ describe("Smart Window telemetry", () => {
     );
   });
 
+  it("sends telemetry when open sidebar by default checkbox is updated", async () => {
+    await SpecialPowers.pushPrefEnv({
+      set: [["browser.smartwindow.sidebar.openByDefault", true]],
+    });
+    Services.fog.testResetFOG();
+
+    let { doc, win } = await openSmartWindowPanel();
+
+    const checkbox = doc.getElementById("openSidebarByDefault");
+    Assert.ok(checkbox.checked, "Checkbox is checked initially");
+
+    checkbox.scrollIntoView();
+    EventUtils.synthesizeMouseAtCenter(checkbox.labelEl, {}, win);
+    await checkbox.updateComplete;
+
+    Assert.ok(!checkbox.checked, "Checkbox is now unchecked");
+    Assert.equal(
+      Glean.smartWindow.sidebarOpenByDefault.testGetValue(),
+      false,
+      "sidebarOpenByDefault metric is false after unchecking"
+    );
+
+    checkbox.labelEl.click();
+    await checkbox.updateComplete;
+
+    Assert.ok(checkbox.checked, "Checkbox is checked again");
+    Assert.equal(
+      Glean.smartWindow.sidebarOpenByDefault.testGetValue(),
+      true,
+      "sidebarOpenByDefault metric is true after checking"
+    );
+
+    const changeEvents =
+      Glean.smartWindow.sidebarOpenByDefaultChange.testGetValue();
+    Assert.equal(
+      changeEvents.length,
+      2,
+      "Two sidebarOpenByDefaultChange events were recorded"
+    );
+    Assert.equal(
+      changeEvents[0].extra.enabled,
+      "false",
+      "First event records the sidebar no longer opening by default"
+    );
+    Assert.equal(
+      changeEvents[1].extra.enabled,
+      "true",
+      "Second event records the sidebar opening by default again"
+    );
+  });
+
   it("sends telemetry when memories panel is visible", async () => {
     await SpecialPowers.pushPrefEnv({
       set: [
@@ -450,7 +501,7 @@ describe("Smart Window telemetry", () => {
     deleteAllMemoriesButton.click();
     await dialogPromise;
 
-    await BrowserTestUtils.waitForCondition(
+    await TestUtils.waitForCondition(
       () => Glean.smartWindow.memoriesNuke.testGetValue(),
       "Waiting for memoriesNuke telemetry to be recorded"
     );

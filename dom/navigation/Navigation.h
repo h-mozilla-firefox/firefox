@@ -29,12 +29,13 @@ struct NavigationUpdateCurrentEntryOptions;
 struct NavigationReloadOptions;
 struct NavigationResult;
 class PreviousSessionHistoryInfo;
+class ViewTransition;
 
 class SessionHistoryInfo;
 
 // https://html.spec.whatwg.org/#navigation-api-method-tracker
 struct NavigationAPIMethodTracker final : public nsISupports {
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS(NavigationAPIMethodTracker)
 
   NavigationAPIMethodTracker(Navigation* aNavigationObject,
@@ -110,9 +111,9 @@ class Navigation final : public DOMEventTargetHelper {
            *mCurrentEntryIndex != mEntries.Length() - 1;
   }
 
-  void Navigate(JSContext* aCx, const nsAString& aUrl,
-                const NavigationNavigateOptions& aOptions,
-                NavigationResult& aResult);
+  MOZ_CAN_RUN_SCRIPT void Navigate(JSContext* aCx, const nsAString& aUrl,
+                                   const NavigationNavigateOptions& aOptions,
+                                   NavigationResult& aResult);
 
   MOZ_CAN_RUN_SCRIPT void Reload(JSContext* aCx,
                                  const NavigationReloadOptions& aOptions,
@@ -145,6 +146,8 @@ class Navigation final : public DOMEventTargetHelper {
       SessionHistoryInfo* aDestinationSHE, NavigationType aNavigationType,
       bool aFiredNavigateEvent = true);
 
+  MOZ_CAN_RUN_SCRIPT void TruncateForwardEntries(uint32_t aNewLength);
+
   MOZ_CAN_RUN_SCRIPT
   void RunNavigateEventHandlerSteps(
       NavigateEvent* aNavigateEvent,
@@ -158,12 +161,13 @@ class Navigation final : public DOMEventTargetHelper {
   static bool IsAPIEnabled(JSContext* /* unused */ = nullptr,
                            JSObject* /* unused */ = nullptr);
 
+  enum class FinalStatus : uint8_t { Continue, Intercept, Prevent };
+
   // Wrapper algorithms for firing the navigate event.
   // https://html.spec.whatwg.org/#navigate-event-firing
-
-  MOZ_CAN_RUN_SCRIPT bool FireTraverseNavigateEvent(
-      JSContext* aCx, const SessionHistoryInfo& aDestinationSessionHistoryInfo,
-      Maybe<UserNavigationInvolvement> aUserInvolvement);
+  MOZ_CAN_RUN_SCRIPT FinalStatus
+  FireTraverseNavigateEvent(JSContext* aCx, nsDocShellLoadState* aLoadState,
+                            Maybe<UserNavigationInvolvement> aUserInvolvement);
 
   MOZ_CAN_RUN_SCRIPT bool FirePushReplaceReloadNavigateEvent(
       JSContext* aCx, NavigationType aNavigationType, nsIURI* aDestinationURL,
@@ -188,6 +192,11 @@ class Navigation final : public DOMEventTargetHelper {
   MOZ_CAN_RUN_SCRIPT
   void InnerInformAboutAbortingNavigation(JSContext* aCx);
 
+  // Drops the ongoing navigate event and API method tracker without aborting
+  // them, for when a history step moves away from this document. An
+  // intercepted navigate event is kept, since its handlers still finish it.
+  void ClearOngoingNavigationForHistoryStep();
+
   MOZ_CAN_RUN_SCRIPT
   void AbortOngoingNavigation(
       JSContext* aCx, JS::Handle<JS::Value> aError = JS::UndefinedHandleValue);
@@ -202,6 +211,13 @@ class Navigation final : public DOMEventTargetHelper {
   void CreateNavigationActivationFrom(
       const Maybe<PreviousSessionHistoryInfo>& aPreviousEntryForActivation,
       Maybe<NavigationType> aNavigationType);
+
+  // https://html.spec.whatwg.org/#fire-the-pageswap-event
+  // aCanHaveActivation is false when the activation must be null, for example
+  // for a cross-origin navigation.
+  MOZ_CAN_RUN_SCRIPT void FirePageSwapEvent(
+      const SessionHistoryInfo* aTargetSHInfo, NavigationType aType,
+      bool aCanHaveActivation, ViewTransition* aViewTransition);
 
   void SetSerializedStateIntoOngoingAPIMethodTracker(
       nsIStructuredCloneContainer* aSerializedState);
@@ -225,14 +241,15 @@ class Navigation final : public DOMEventTargetHelper {
                           const ErrorEventInit& aEventInitDict);
 
   // https://html.spec.whatwg.org/#inner-navigate-event-firing-algorithm
-  MOZ_CAN_RUN_SCRIPT bool InnerFireNavigateEvent(
+  MOZ_CAN_RUN_SCRIPT FinalStatus InnerFireNavigateEvent(
       JSContext* aCx, NavigationType aNavigationType,
       NavigationDestination* aDestination,
       UserNavigationInvolvement aUserInvolvement, Element* aSourceElement,
       FormData* aFormDataEntryList,
       nsIStructuredCloneContainer* aClassicHistoryAPIState,
       const nsAString& aDownloadRequestFilename,
-      NavigationAPIMethodTracker* aNavigationAPIMethodTracker = nullptr);
+      NavigationAPIMethodTracker* aNavigationAPIMethodTracker = nullptr,
+      nsDocShellLoadState* aLoadState = nullptr);
 
   NavigationHistoryEntry* FindNavigationHistoryEntry(
       const SessionHistoryInfo& aSessionHistoryInfo) const;

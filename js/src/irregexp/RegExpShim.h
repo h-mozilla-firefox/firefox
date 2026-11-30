@@ -11,7 +11,6 @@
 
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
-#include "mozilla/MathAlgorithms.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/SegmentedVector.h"
 #include "mozilla/Sprintf.h"
@@ -72,6 +71,7 @@ class Handle;
 #define V8_NODISCARD [[nodiscard]]
 #define V8_NOEXCEPT noexcept
 #define V8_LIFETIME_BOUND /* unsupported */
+#define V8_GSL_POINTER    /* [[gsl::Pointer]] unsupported */
 
 #define V8_LIKELY(x) MOZ_LIKELY(x)
 #define V8_UNLIKELY(x) MOZ_UNLIKELY(x)
@@ -147,6 +147,11 @@ class Handle;
 #define MemCopy memcpy
 
 #define PROFILE(isolate, event)
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#  define V8_TARGET_LITTLE_ENDIAN 1
+#endif
 
 // Origin:
 // https://github.com/v8/v8/blob/855591a54d160303349a5f0a32fab15825c708d1/src/base/macros.h#L310-L319
@@ -251,6 +256,11 @@ constexpr T RoundUp(T x) {
   return RoundDown<m, T>(static_cast<T>(x + (m - 1)));
 }
 
+// The USE(x, ...) template is used to silence C++ compiler warnings
+// issued for (yet) unused variables (typically parameters).
+template <typename... Args>
+void USE([[maybe_unused]] Args&&...) {};
+
 namespace base {
 
 // Latin1/UTF-16 constants
@@ -260,21 +270,6 @@ using uc16 = char16_t;
 using uc32 = uint32_t;
 
 constexpr int kUC16Size = sizeof(base::uc16);
-
-// Origin:
-// https://github.com/v8/v8/blob/855591a54d160303349a5f0a32fab15825c708d1/src/base/macros.h#L247-L258
-// The USE(x, ...) template is used to silence C++ compiler warnings
-// issued for (yet) unused variables (typically parameters).
-// The arguments are guaranteed to be evaluated from left to right.
-struct Use {
-  template <typename T>
-  Use(T&&) {}  // NOLINT(runtime/explicit)
-};
-#define USE(...)                                                   \
-  do {                                                             \
-    ::v8::base::Use unused_tmp_array_for_use_macro[]{__VA_ARGS__}; \
-    (void)unused_tmp_array_for_use_macro;                          \
-  } while (false)
 
 // Origin:
 // https://github.com/v8/v8/blob/855591a54d160303349a5f0a32fab15825c708d1/src/base/safe_conversions.h#L35-L39
@@ -303,7 +298,7 @@ inline uint8_t saturated_cast<uint8_t, uint32_t>(uint32_t x) {
 // branch.
 template <typename T, typename U>
 inline constexpr bool IsInRange(T value, U lower_limit, U higher_limit) {
-  using unsigned_T = typename std::make_unsigned<T>::type;
+  using unsigned_T = std::make_unsigned_t<T>;
   // Use static_cast to support enum classes.
   return static_cast<unsigned_T>(static_cast<unsigned_T>(value) -
                                  static_cast<unsigned_T>(lower_limit)) <=
@@ -392,17 +387,16 @@ inline uint64_t CountTrailingZeros(uint64_t value) {
   return std::countr_zero(value);
 }
 
-inline constexpr size_t RoundUpToPowerOfTwo32(size_t value) {
-  return mozilla::RoundUpPow2(value);
-}
-
-inline constexpr size_t RoundUpToPowerOfTwo(size_t value) {
-  return mozilla::RoundUpPow2(value);
+template <typename T>
+inline constexpr unsigned CountLeadingZeros(T value) {
+  static_assert(std::is_unsigned_v<T>);
+  return std::countl_zero(value);
 }
 
 template <typename T>
 constexpr bool IsPowerOfTwo(T value) {
-  return std::has_single_bit(value);
+  static_assert(std::is_integral_v<T>);
+  return value > 0 && (value & (value - 1)) == 0;
 }
 
 constexpr uint32_t CountPopulation(uint32_t value) {
@@ -739,8 +733,8 @@ inline int CompareChars(const lchar* lhs, const rchar* rhs, size_t chars) {
 template <typename lchar, typename rchar>
 inline bool CompareCharsEqualUnsigned(const lchar* lhs, const rchar* rhs,
                                       size_t chars) {
-  STATIC_ASSERT(std::is_unsigned<lchar>::value);
-  STATIC_ASSERT(std::is_unsigned<rchar>::value);
+  STATIC_ASSERT(std::is_unsigned_v<lchar>);
+  STATIC_ASSERT(std::is_unsigned_v<rchar>);
   if (sizeof(*lhs) == sizeof(*rhs)) {
     // memcmp compares byte-by-byte, but for equality it doesn't matter whether
     // two-byte char comparison is little- or big-endian.
@@ -755,8 +749,8 @@ inline bool CompareCharsEqualUnsigned(const lchar* lhs, const rchar* rhs,
 template <typename lchar, typename rchar>
 inline bool CompareCharsEqual(const lchar* lhs, const rchar* rhs,
                               size_t chars) {
-  using ulchar = typename std::make_unsigned<lchar>::type;
-  using urchar = typename std::make_unsigned<rchar>::type;
+  using ulchar = std::make_unsigned_t<lchar>;
+  using urchar = std::make_unsigned_t<rchar>;
   return CompareCharsEqualUnsigned(reinterpret_cast<const ulchar*>(lhs),
                                    reinterpret_cast<const urchar*>(rhs), chars);
 }
@@ -787,7 +781,7 @@ class Object {
 // isolate->stack_guard()->HandleInterrupts(). We want to handle
 // interrupts in the caller, so we return a magic value from
 // HandleInterrupts and check for it here.
-inline bool IsExceptionHole(Object obj, Isolate*) {
+inline bool IsExceptionHole(Object obj) {
   return obj.value().isMagic(JS_INTERRUPT_REGEXP);
 }
 
@@ -965,7 +959,7 @@ inline bool IsByteArray(Object obj) {
 template <typename T>
 class FixedIntegerArray : public ByteArray {
   static_assert(alignof(T) <= alignof(ByteArrayData));
-  static_assert(std::is_integral<T>::value);
+  static_assert(std::is_integral_v<T>);
 
  public:
   static Handle<FixedIntegerArray<T>> New(Isolate* isolate, uint32_t length);
@@ -1105,7 +1099,7 @@ inline Handle<To> CheckedCast(Handle<From> value) {
 template <typename T>
 class MOZ_NONHEAP_CLASS MaybeHandle final {
  public:
-  MaybeHandle() : location_(nullptr) {}
+  MaybeHandle() = default;
 
   // Constructor for handling automatic up casting from Handle.
   // Ex. Handle<JSArray> can be passed when MaybeHandle<Object> is expected.
@@ -1131,7 +1125,7 @@ class MOZ_NONHEAP_CLASS MaybeHandle final {
   }
 
  private:
-  JS::Value* location_;
+  JS::Value* location_{nullptr};
 };
 
 // From v8/src/handles/handles-inl.h
@@ -1162,14 +1156,10 @@ using DisallowGarbageCollection = JS::AutoAssertNoGC;
 
 // V8 uses this inside DisallowGarbageCollection regions to turn
 // allocation back on before throwing a stack overflow exception or
-// handling interrupts. AutoSuppressGC is sufficient for the former
-// case, but not for the latter: handling interrupts can execute
-// arbitrary script code, and V8 jumps through some scary hoops to
-// "manually relocate unhandlified references" afterwards. To keep
-// things sane, we don't try to handle interrupts while regex code is
-// still on the stack. Instead, we return EXCEPTION and handle
-// interrupts in the caller. (See RegExpShared::execute.)
-
+// handling interrupts. We instead arrange to throw exceptions and do
+// any necessary work in the caller. See Isolate::StackOverflow and
+// Isolate::HandleInterrupts. AllowGarbageCollection is therefore a
+// no-op for us.
 class AllowGarbageCollection {
  public:
   AllowGarbageCollection() = default;
@@ -1339,6 +1329,45 @@ class RegExpData : public HeapObject {
 
   Tagged<String> escaped_source() const { return String(inner()->getSource()); }
 
+  static constexpr int kQuickCheckBitsetChars =
+      js::RegExpShared::QuickCheckBitsetChars;
+  static constexpr int kQuickCheckBitsetBitsPerWord =
+      js::RegExpShared::QuickCheckBitsetBitsPerWord;
+  static constexpr int kQuickCheckBitsetWords =
+      js::RegExpShared::QuickCheckBitsetWords;
+
+  enum InternalFlags : uint8_t {
+    kHasQuickCheck =
+        static_cast<uint8_t>(js::RegExpShared::InternalFlag::HasQuickCheck),
+  };
+
+  static constexpr std::pair<int, uint32_t> QuickCheckBitsetBit(uint8_t c) {
+    return js::RegExpShared::quickCheckBitsetBit(c);
+  }
+
+  inline uint32_t quick_check_mask() const { return inner()->quickCheckMask(); }
+  inline void set_quick_check_mask(uint32_t value) {
+    inner()->setQuickCheckMask(value);
+  }
+
+  inline uint32_t quick_check_value() const {
+    return inner()->quickCheckValue();
+  }
+  inline void set_quick_check_value(uint32_t value) {
+    inner()->setQuickCheckValue(value);
+  }
+
+  inline void set_quick_check_reject_bitset_word(int index, uint32_t value) {
+    inner()->setQuickCheckRejectBitsetWord(index, value);
+  }
+
+  inline uint8_t internal_flags() const { return inner()->internalFlags(); }
+  inline void set_internal_flags(uint32_t value) {
+    inner()->setInternalFlags(value);
+  }
+
+  inline void clear_quick_check() { inner()->clearQuickCheck(); }
+
  private:
   js::RegExpShared* inner() const {
     return value().toGCThing()->as<js::RegExpShared>();
@@ -1368,6 +1397,9 @@ inline bool IsSticky(regexp::Flags flags) { return flags.sticky(); }
 inline bool IsUnicodeSets(regexp::Flags flags) { return flags.unicodeSets(); }
 inline bool IsEitherUnicode(regexp::Flags flags) {
   return flags.unicode() || flags.unicodeSets();
+}
+inline bool ShouldOptionallyStepBackToLeadSurrogate(regexp::Flags flags) {
+  return IsEitherUnicode(flags) && (IsGlobal(flags) || IsSticky(flags));
 }
 
 inline std::optional<regexp::Flag> TryFlagFromChar(char c) {
@@ -1430,9 +1462,9 @@ class Isolate {
   js::LifoAlloc* allocator() { return &cx_->tempLifoAlloc(); }
 
   // This is called from inside no-GC code. Instead of suppressing GC
-  // to allocate the error, we return false from Execute and call
-  // ReportOverRecursed in the caller.
-  void StackOverflow() {}
+  // to allocate the error, we set a flag on the context, return false
+  // from Execute and call ReportOverRecursed in the caller.
+  void StackOverflow() { cx_->noteDelayedOverRecursed(); }
 
 #ifndef V8_INTL_SUPPORT
   unibrow::Mapping<unibrow::Ecma262UnCanonicalize>* jsregexp_uncanonicalize() {
@@ -1560,6 +1592,11 @@ class StackLimitCheck {
 
   // Use this to check for interrupt request in C++ code.
   bool InterruptRequested() {
+#ifdef DEBUG
+    if (cx_->isolate->shouldSimulateInterrupt_) {
+      return true;
+    }
+#endif
     return cx_->hasPendingInterrupt(js::InterruptReason::CallbackUrgent);
   }
 
@@ -1576,6 +1613,8 @@ class StackLimitCheck {
 class ExternalReference {
  public:
   static const void* TopOfRegexpStack(Isolate* isolate);
+  static const void* RegexpStackPointer(Isolate* isolate);
+  static const void* RegexpStackLimit(Isolate* isolate);
   static size_t SizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
                                     regexp::Stack* regexpStack);
 };

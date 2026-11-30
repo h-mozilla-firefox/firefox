@@ -20,7 +20,6 @@
 #include "js/ColumnNumber.h"  // JS::TaggedColumnNumberOneOrigin
 #include "js/ProfilingFrameIterator.h"
 #include "js/TypeDecls.h"
-
 #include "wasm/WasmCode.h"          // For CodeBlockKind
 #include "wasm/WasmCodegenTypes.h"  // for BytecodeOffsetSpan
 
@@ -70,13 +69,15 @@ class WasmFrameIter {
   bool isLeavingFrames_ = false;
   bool enableInlinedFrames_ = false;
 
+  Instance* exitInstance_ = nullptr;
+
   //
   // State that is updated for every frame
   //
 
   const Code* code_ = nullptr;
   uint32_t funcIndex_ = UINT32_MAX;
-  uint32_t lineOrBytecode_ = UINT32_MAX;
+  uint32_t bytecodeOffset_ = UINT32_MAX;
   BytecodeOffsetSpan inlinedCallerOffsets_;
   Frame* fp_ = nullptr;
   Instance* instance_ = nullptr;
@@ -89,6 +90,15 @@ class WasmFrameIter {
   bool currentFrameStackSwitched_ = false;
 #ifdef ENABLE_WASM_JSPI
   ContStack* contStack_ = nullptr;
+  // A continuation stack that the trap occurred on but which has no frame in
+  // this iteration (its only frame was torn down by a trapping return_call).
+  // Exception unwinding must free it even though no iterated frame is on it.
+  ContStack* unwoundContStack_ = nullptr;
+  // The initial function's instance, recovered from the continuation base
+  // frame's callee-instance slot when crossing it, so GC traces it even if a
+  // return_call collapsed the initial function's frame. Only set for the frame
+  // reached by crossing the base frame.
+  Instance* contBaseInstance_ = nullptr;
 #endif
 
   //
@@ -109,6 +119,13 @@ class WasmFrameIter {
   // just popped. This is normally equal to `isLeavingFrames_`, but is
   // different for the very first `popFrame` of a wasm exit frame.
   void popFrame(bool isLeavingFrame);
+
+#ifdef ENABLE_WASM_JSPI
+  // Switch iteration from a continuation's base frame (`fp_` must point at the
+  // ContBaseFrame) to the resume target on the parent stack, leaving the
+  // iterator positioned at the resuming frame.
+  void popContBaseFrame();
+#endif
 
  public:
   // See comment above this class definition.
@@ -148,10 +165,8 @@ class WasmFrameIter {
 
   bool hasSourceInfo() const;
   const char* filename() const;
-  const char16_t* displayURL() const;
-  bool mutedErrors() const;
   JSAtom* functionDisplayAtom() const;
-  unsigned lineOrBytecode() const;
+  unsigned bytecodeOffset() const;
   uint32_t funcIndex() const;
   unsigned computeLine(JS::TaggedColumnNumberOneOrigin* column) const;
 
@@ -166,6 +181,13 @@ class WasmFrameIter {
     // inline across instances.
     return instance_;
   }
+
+  // The instance that the wasm exit.
+  Instance* exitInstance() const { return exitInstance_; }
+
+  // Forget the exit instance, so that exitInstance() reports nullptr for the
+  // rest of the iteration. Used by callers that only need to observe it once.
+  void resetExitInstance() { exitInstance_ = nullptr; }
 
   // The wasm function frame pointer.
   Frame* frame() const {
@@ -193,6 +215,13 @@ class WasmFrameIter {
     MOZ_ASSERT(!done());
     return contStack_;
   }
+
+  // See unwoundContStack_. Null in all cases except the trapping return_call
+  // described there.
+  ContStack* unwoundContStack() const { return unwoundContStack_; }
+
+  // See contBaseInstance_.
+  Instance* contBaseInstance() const { return contBaseInstance_; }
 #endif
 
   //
@@ -376,6 +405,59 @@ void SetExitFP(jit::MacroAssembler& masm, ExitReason reason,
                jit::Register activation, jit::Register scratch);
 void ClearExitFP(jit::MacroAssembler& masm, jit::Register activation);
 
+// [SMDOC] Wasm FP environment (denormals)
+//
+// AudioWorklets want to disable denormal FP support for performance reasons on
+// x86/x64 processors.
+//
+// This means changing the FP state to enable:
+//   1. 'flush-to-zero' (FTZ) - instruction outputs don't emit denormals
+//   2. 'denormals-are-zero' (DAZ) - instruction inputs ignore denormals
+//
+// Disabling this across all of SpiderMonkey can lead to surprising results and
+// is difficult to verify for correctness. Instead, we limit the scope of this
+// to just wasm JIT code. Specifically the body of wasm functions after all JS
+// value conversions are done.
+//
+// To make this as efficient as possible, we store on wasm::Instance:
+//   1. hasWasmMxcsr - snapshot of ContextOptions::wasmDisablesDenormals()
+//   2. ieeeMxcsr_ - snapshot of thread's mxcsr
+//   3. wasmMxcsr_ - ieeeMxcsr_ with FTZ/DAZ set iff `wasmDisablesDenormals`
+//
+// Entering wasm code does: `if hasWasmMxcsr: ldmxcsr wasmMxcsr_`.
+// Leaving wasm code does: `if hasWasmMxcsr: ldmxcsr ieeeMxcsr_`.
+//
+// We need to do this on the following locations:
+//   1. Interpreter entry - Handled directly in GenerateInterpEntry.
+//   2. Interpreter exit - Handled by GenerateExitPrologue/Epilogue in
+//        GenerateImportInterpExit.
+//   3. JS JIT entry - Handled directly in GenerateJitEntry.
+//   4. JS JIT 'direct' entry - Handled directly in GenerateDirectCallFromJit.
+//   5. JS JIT exit - Handled by GenerateJitExitPrologue/Epilogue.
+//   6. Calls into the VM - Handled by GenerateExitPrologue/Epilogue
+//      in GenerateBuiltinThunk.
+//   7. Trap exit (signal handler) - Handled directly in GenerateTrapExit.
+//   8. Debug breakpoints - Handled by GenerateExitPrologue/Epilogue in
+//      GenerateDebugStub.
+//   9. Throwing - GenerateThrowStub is always jumped to in the system FP state.
+//   10. Catching - GenerateJumpToCatchHandler handles the switch back to wasm
+//   FP
+//       state.
+//
+// Entering must happen from the system FP state, and that is asserted.
+// Leaving is idempotent and has no such requirement: unwinding reaches some
+// of the locations above with the system FP state already restored.
+//
+// We currently only do this on x86/x64 and not ARM64. ARM64 processors do not
+// exhibit the same performance issues as x86.
+void GenerateEnterWasmFPEnvironment(jit::MacroAssembler& masm,
+                                    jit::Register instance);
+void GenerateLeaveWasmFPEnvironment(jit::MacroAssembler& masm,
+                                    jit::Register instance);
+
+// Debug-only checks that the FP environment has denormals enabled.
+void AssertDenormalsEnabled(jit::MacroAssembler& masm);
+
 #ifdef ENABLE_WASM_JSPI
 // [SMDOC] Wasm dynamic stack switches on 'exit'
 //
@@ -502,10 +584,13 @@ void GenerateJitEntryPrologue(jit::MacroAssembler& masm,
 void GenerateJitEntryEpilogue(jit::MacroAssembler& masm,
                               CallableOffsets* offsets);
 
+// If `badSigTrap` is non-null and a signature check is generated, the
+// location of the IndirectCallBadSig trap instruction is written there.
 void GenerateFunctionPrologue(jit::MacroAssembler& masm,
                               const CallIndirectId& callIndirectId,
                               const mozilla::Maybe<uint32_t>& tier1FuncIndex,
-                              FuncOffsets* offsets);
+                              FuncOffsets* offsets,
+                              FaultingCodeRange* badSigTrap = nullptr);
 void GenerateFunctionEpilogue(jit::MacroAssembler& masm, unsigned framePushed,
                               FuncOffsets* offsets);
 

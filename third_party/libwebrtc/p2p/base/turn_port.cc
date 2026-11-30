@@ -21,8 +21,8 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/memory/memory.h"
-#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "api/candidate.h"
 #include "api/local_network_access_permission.h"
@@ -199,8 +199,7 @@ class TurnEntry {
   void SendChannelBindRequest(int delay);
   // Sends a packet to the given destination address.
   // This will wrap the packet in STUN if necessary.
-  int Send(const void* data,
-           size_t size,
+  int Send(std::span<const uint8_t> data,
            bool payload,
            const AsyncSocketPacketOptions& options);
 
@@ -246,8 +245,8 @@ TurnPort::TurnPort(const PortParametersRef& args,
       stun_dscp_value_(DSCP_NO_CHANGE),
       request_manager_(
           args.network_thread,
-          [this](const void* data, size_t size, StunRequest* request) {
-            OnSendStunPacket(data, size, request);
+          [this](std::span<const uint8_t> data, StunRequest* request) {
+            OnSendStunPacket(data, request);
           }),
       next_channel_number_(TURN_CHANNEL_NUMBER_START),
       state_(STATE_CONNECTING),
@@ -277,8 +276,8 @@ TurnPort::TurnPort(const PortParametersRef& args,
       stun_dscp_value_(DSCP_NO_CHANGE),
       request_manager_(
           args.network_thread,
-          [this](const void* data, size_t size, StunRequest* request) {
-            OnSendStunPacket(data, size, request);
+          [this](std::span<const uint8_t> data, StunRequest* request) {
+            OnSendStunPacket(data, request);
           }),
       next_channel_number_(TURN_CHANNEL_NUMBER_START),
       state_(STATE_CONNECTING),
@@ -339,11 +338,11 @@ void TurnPort::SetTurnLoggingId(absl::string_view turn_logging_id) {
   turn_logging_id_ = std::string(turn_logging_id);
 }
 
-std::vector<std::string> TurnPort::GetTlsAlpnProtocols() const {
+const std::vector<std::string>& TurnPort::GetTlsAlpnProtocols() const {
   return tls_alpn_protocols_;
 }
 
-std::vector<std::string> TurnPort::GetTlsEllipticCurves() const {
+const std::vector<std::string>& TurnPort::GetTlsEllipticCurves() const {
   return tls_elliptic_curves_;
 }
 
@@ -363,8 +362,8 @@ void TurnPort::PrepareAddress() {
   }
 
   if (!AllowedTurnPort(server_address_.address.port())) {
-    // This can only happen after a 300 ALTERNATE SERVER, since the port can't
-    // be created with a disallowed port number.
+    // This shouldn't happen, since disallowed port numbers are rejected both
+    // when the port is created and in SetAlternateServer().
     RTC_LOG(LS_ERROR) << ToString()
                       << ": Attempt to start allocation with disallowed port# "
                       << server_address_.address.port();
@@ -394,9 +393,16 @@ void TurnPort::PrepareAddress() {
       static_cast<int>(server_address_.address.GetIPAddressType()),
       static_cast<int>(IPAddressType::kMaxValue));
 
+  MaybeRequestLocalNetworkAccessPermissionForServer(
+      [this] { OnLocalNetworkAccessPermissionGranted(); });
+}
+
+void TurnPort::MaybeRequestLocalNetworkAccessPermissionForServer(
+    absl::AnyInvocable<void() &&> on_granted) {
   MaybeRequestLocalNetworkAccessPermission(
       server_address_.address,
-      [this](LocalNetworkAccessPermissionStatus status) {
+      [this, on_granted = std::move(on_granted)](
+          LocalNetworkAccessPermissionStatus status) mutable {
         if (status != LocalNetworkAccessPermissionStatus::kGranted) {
           RTC_LOG(LS_ERROR)
               << ToString() << ": Permission denied to connect to TURN server "
@@ -407,7 +413,7 @@ void TurnPort::PrepareAddress() {
           return;
         }
 
-        OnLocalNetworkAccessPermissionGranted();
+        std::move(on_granted)();
       });
 }
 
@@ -517,6 +523,11 @@ bool TurnPort::CreateTurnClientSocket() {
         }
       });
 
+  // A closed socket is fatal for all protocols, not just the connection
+  // oriented ones.
+  socket_->SubscribeCloseEvent(
+      this, [this](AsyncPacketSocket* s, int err) { OnSocketClose(s, err); });
+
   // TCP and UDP with DTLS port is ready to send stun requests after the socket
   // is connected, while pure UDP port is ready to do so once the socket is
   // created.
@@ -525,8 +536,6 @@ bool TurnPort::CreateTurnClientSocket() {
       server_address_.proto == PROTO_DTLS) {
     socket_->SubscribeConnect(
         this, [this](AsyncPacketSocket* socket) { OnSocketConnect(socket); });
-    socket_->SubscribeCloseEvent(
-        this, [this](AsyncPacketSocket* s, int err) { OnSocketClose(s, err); });
   } else {
     state_ = STATE_CONNECTED;
   }
@@ -646,7 +655,7 @@ Connection* TurnPort::CreateConnection(const Candidate& remote_candidate,
   // If the remote endpoint signaled us an mDNS candidate, we do not form a pair
   // with the relay candidate to avoid IP leakage in the CreatePermission
   // request.
-  if (absl::EndsWith(remote_candidate.address().hostname(), LOCAL_TLD)) {
+  if (IsMdnsHostname(remote_candidate.address().hostname())) {
     return nullptr;
   }
 
@@ -711,8 +720,7 @@ int TurnPort::GetError() {
   return error_;
 }
 
-int TurnPort::SendTo(const void* data,
-                     size_t size,
+int TurnPort::SendTo(std::span<const uint8_t> data,
                      const SocketAddress& addr,
                      const AsyncSocketPacketOptions& options,
                      bool payload) {
@@ -728,7 +736,7 @@ int TurnPort::SendTo(const void* data,
   // Send the actual contents to the server using the usual mechanism.
   AsyncSocketPacketOptions modified_options(options);
   CopyPortInformationToPacketInfo(&modified_options.info_signaled_after_sent);
-  int sent = entry->Send(data, size, payload, modified_options);
+  int sent = entry->Send(data, payload, modified_options);
   if (sent <= 0) {
     error_ = socket_->GetError();
     return SOCKET_ERROR;
@@ -736,7 +744,7 @@ int TurnPort::SendTo(const void* data,
 
   // The caller of the function is expecting the number of user data bytes,
   // rather than the size of the packet.
-  return static_cast<int>(size);
+  return static_cast<int>(data.size());
 }
 
 bool TurnPort::CanHandleIncomingPacketsFrom(const SocketAddress& addr) const {
@@ -861,6 +869,26 @@ bool TurnPort::SetAlternateServer(const SocketAddress& address) {
     return false;
   }
 
+  // Also block redirects to the unspecified address (0.0.0.0 or ::). Sending
+  // to it reaches the local host on some platforms, so allowing it would be a
+  // way around the loopback check above.
+  if (address.IsAnyIP()) {
+    RTC_LOG(LS_WARNING)
+        << ToString()
+        << ": Blocking attempted redirect to unspecified address.";
+    return false;
+  }
+
+  // Block redirects to ports that TURN servers aren't allowed to use. This is
+  // also checked by PrepareAddress(), but redirects for UDP don't go through
+  // PrepareAddress().
+  if (!AllowedTurnPort(address.port())) {
+    RTC_LOG(LS_WARNING) << ToString()
+                        << ": Blocking attempted redirect to disallowed port# "
+                        << address.port();
+    return false;
+  }
+
   RTC_LOG(LS_INFO) << ToString() << ": Redirecting from TURN server ["
                    << server_address_.address.ToSensitiveNameAndAddressString()
                    << "] to TURN server ["
@@ -915,14 +943,13 @@ void TurnPort::ResolveTurnAddress(const SocketAddress& address) {
   resolver_->Start(address, Network()->family(), std::move(callback));
 }
 
-void TurnPort::OnSendStunPacket(const void* data,
-                                size_t size,
+void TurnPort::OnSendStunPacket(std::span<const uint8_t> data,
                                 StunRequest* request) {
   RTC_DCHECK(connected());
   AsyncSocketPacketOptions options(StunDscpValue());
   options.info_signaled_after_sent.packet_type = PacketType::kTurnMessage;
   CopyPortInformationToPacketInfo(&options.info_signaled_after_sent);
-  if (Send(data, size, options) < 0) {
+  if (Send(data, options) < 0) {
     RTC_LOG(LS_ERROR) << ToString() << ": Failed to send TURN message, error: "
                       << socket_->GetError();
   }
@@ -942,7 +969,7 @@ void TurnPort::OnAllocateSuccess(const SocketAddress& address,
                                  const SocketAddress& stun_address) {
   state_ = STATE_READY;
 
-  SocketAddress related_address = stun_address;
+  const SocketAddress& related_address = stun_address;
 
   // For relayed candidate, Base is the candidate itself.
   AddAddress(address,          // Candidate address.
@@ -964,7 +991,7 @@ void TurnPort::OnAllocateError(int error_code, absl::string_view reason) {
       SafeTask(task_safety_.flag(), [this] { NotifyPortError(this); }));
   std::string address = GetLocalAddress().HostAsSensitiveURIString();
   int port = GetLocalAddress().port();
-  if (server_address_.proto == PROTO_TCP &&
+  if (server_address_.proto != PROTO_UDP &&
       server_address_.address.IsPrivateIP()) {
     address.clear();
     port = 0;
@@ -987,7 +1014,7 @@ void TurnPort::HandleRefreshError() {
   request_manager_.Clear();
   state_ = STATE_RECEIVEONLY;
   // Fail and prune all connections; stop sending data.
-  for (auto kv : connections()) {
+  for (auto& kv : connections()) {
     kv.second->FailAndPrune();
   }
 }
@@ -1005,9 +1032,10 @@ void TurnPort::Release() {
 
 void TurnPort::Close() {
   if (!ready()) {
-    OnAllocateError(
-        STUN_ERROR_SERVER_NOT_REACHABLE,
-        GetProtocol() != PROTO_UDP ? "Failed to establish connection" : "");
+    OnAllocateError(STUN_ERROR_SERVER_NOT_REACHABLE,
+                    GetProtocol() != PROTO_UDP
+                        ? "Failed to establish connection"
+                        : "Socket was closed");
   }
   request_manager_.Clear();
   // Stop the port from creating new connections.
@@ -1035,9 +1063,18 @@ bool TurnPort::AllowedTurnPort(int port) {
 
 void TurnPort::TryAlternateServer() {
   if (server_address().proto == PROTO_UDP) {
-    // Send another allocate request to alternate server, with the received
-    // realm and nonce values.
-    SendRequest(new TurnAllocateRequest(this), 0);
+    // The UDP socket is reused for the alternate server, so PrepareAddress()
+    // isn't called. Request the Local Network Access permission that it would
+    // otherwise request.
+    MaybeRequestLocalNetworkAccessPermissionForServer([this] {
+      // The socket may have been closed while the permission was pending.
+      if (!connected()) {
+        return;
+      }
+      // Send another allocate request to alternate server, with the received
+      // realm and nonce values.
+      SendRequest(new TurnAllocateRequest(this), 0);
+    });
   } else {
     // Since it's not UDP, we have to delete the connected socket and reconnect
     // with the alternate server. PrepareAddress will send stun binding once
@@ -1202,10 +1239,10 @@ void TurnPort::AddRequestAuthInfo(StunMessage* msg) {
   RTC_DCHECK(success);
 }
 
-int TurnPort::Send(const void* data,
-                   size_t len,
+int TurnPort::Send(std::span<const uint8_t> data,
                    const AsyncSocketPacketOptions& options) {
-  return socket_->SendTo(data, len, server_address_.address, options);
+  return socket_->SendTo(data.data(), data.size(), server_address_.address,
+                         options);
 }
 
 void TurnPort::UpdateHash() {
@@ -1348,14 +1385,14 @@ void TurnPort::TurnCustomizerMaybeModifyOutgoingStunMessage(
   turn_customizer_->MaybeModifyOutgoingStunMessage(this, message);
 }
 
-bool TurnPort::TurnCustomizerAllowChannelData(const void* data,
-                                              size_t size,
+bool TurnPort::TurnCustomizerAllowChannelData(std::span<const uint8_t> data,
                                               bool payload) {
   if (turn_customizer_ == nullptr) {
     return true;
   }
 
-  return turn_customizer_->AllowChannelData(this, data, size, payload);
+  return turn_customizer_->AllowChannelData(this, data.data(), data.size(),
+                                            payload);
 }
 
 void TurnPort::MaybeAddTurnLoggingId(StunMessage* msg) {
@@ -1377,12 +1414,12 @@ TurnAllocateRequest::TurnAllocateRequest(TurnPort* port)
       StunAttribute::CreateUInt32(STUN_ATTR_REQUESTED_TRANSPORT);
   transport_attr->SetValue(IPPROTO_UDP << 24);
   message->AddAttribute(std::move(transport_attr));
+  port_->MaybeAddTurnLoggingId(message);
   if (!port_->hash().empty()) {
     port_->AddRequestAuthInfo(message);
   } else {
     SetAuthenticationRequired(false);
   }
-  port_->MaybeAddTurnLoggingId(message);
   port_->TurnCustomizerMaybeModifyOutgoingStunMessage(message);
 }
 
@@ -1837,20 +1874,19 @@ void TurnEntry::SendChannelBindRequest(int delay) {
       new TurnChannelBindRequest(port_, this, channel_id_, ext_addr_), delay);
 }
 
-int TurnEntry::Send(const void* data,
-                    size_t size,
+int TurnEntry::Send(std::span<const uint8_t> data,
                     bool payload,
                     const AsyncSocketPacketOptions& options) {
   ByteBufferWriter buf;
   if (state_ != STATE_BOUND ||
-      !port_->TurnCustomizerAllowChannelData(data, size, payload)) {
+      !port_->TurnCustomizerAllowChannelData(data, payload)) {
     // If we haven't bound the channel yet, we have to use a Send Indication.
     // The turn_customizer_ can also make us use Send Indication.
     TurnMessage msg(TURN_SEND_INDICATION);
     msg.AddAttribute(std::make_unique<StunXorAddressAttribute>(
         STUN_ATTR_XOR_PEER_ADDRESS, ext_addr_));
     msg.AddAttribute(
-        std::make_unique<StunByteStringAttribute>(STUN_ATTR_DATA, data, size));
+        std::make_unique<StunByteStringAttribute>(STUN_ATTR_DATA, data));
 
     port_->TurnCustomizerMaybeModifyOutgoingStunMessage(&msg);
 
@@ -1865,14 +1901,13 @@ int TurnEntry::Send(const void* data,
   } else {
     // If the channel is bound, we can send the data as a Channel Message.
     buf.WriteUInt16(channel_id_);
-    buf.WriteUInt16(static_cast<uint16_t>(size));
-    buf.Write(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(data), size));
+    buf.WriteUInt16(static_cast<uint16_t>(data.size()));
+    buf.Write(data);
   }
   AsyncSocketPacketOptions modified_options(options);
   modified_options.info_signaled_after_sent.turn_overhead_bytes =
-      buf.Length() - size;
-  return port_->Send(buf.Data(), buf.Length(), modified_options);
+      buf.Length() - data.size();
+  return port_->Send(buf.DataView(), modified_options);
 }
 
 void TurnEntry::OnCreatePermissionSuccess() {

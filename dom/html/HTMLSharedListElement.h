@@ -12,7 +12,7 @@ namespace mozilla::dom {
 class HTMLSharedListElement final : public nsGenericHTMLElement {
  public:
   explicit HTMLSharedListElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+      already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
       : nsGenericHTMLElement(std::move(aNodeInfo)) {}
 
   // nsISupports
@@ -23,7 +23,7 @@ class HTMLSharedListElement final : public nsGenericHTMLElement {
                       nsIPrincipal* aMaybeScriptedPrincipal,
                       nsAttrValue& aResult) override;
   nsMapRuleToAttributesFunc GetAttributeMappingFunction() const override;
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* aAttribute) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const override;
   nsresult Clone(dom::NodeInfo*, nsINode** aResult) const override;
 
   bool Reversed() const { return GetBoolAttr(nsGkAtoms::reversed); }

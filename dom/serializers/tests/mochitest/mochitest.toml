@@ -135,6 +135,10 @@ skip-if = [
 
 ["test_htmlcopyencoder_details.html"]
 
+["test_htmlcopyencoder_inlinestyle.html"]
+
+["test_htmlcopyencoder_inlinestyle_opacity.html"]
+
 ["test_htmlcopyencoder_list.html"]
 
 ["test_htmlcopyencoder_range_end_comment.html"]
@@ -148,3 +152,5 @@ skip-if = [
 ["test_plaintext_linebreak.html"]
 
 ["test_plaintext_linebreak_compress.html"]
+
+["test_plaintext_selection_quote_span.html"]

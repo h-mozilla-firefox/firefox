@@ -503,6 +503,59 @@ static void ProcessSnapPositions(CalcSnapPoints& aCalcSnapPoints,
       });
 }
 
+static void ProcessSnapOverflowForAxis(
+    CalcSnapPoints& aCalcSnapPoints, layers::ScrollDirection aScrollDirection,
+    nscoord aClampedDestination, nscoord aSnapportSize,
+    const nsTArray<ScrollSnapInfo::ScrollSnapRange>& aRanges) {
+  auto addEdge = [&](nscoord aSnapPoint, const nsRect& aSnapArea) {
+    if (aScrollDirection == layers::ScrollDirection::eHorizontal) {
+      aCalcSnapPoints.AddVerticalEdge(ScrollSnapInfo::SnapTarget{
+          Some(aSnapPoint), Nothing(), aSnapArea, StyleScrollSnapStop::Normal,
+          ScrollSnapTargetId::None});
+    } else {
+      aCalcSnapPoints.AddHorizontalEdge(ScrollSnapInfo::SnapTarget{
+          Nothing(), Some(aSnapPoint), aSnapArea, StyleScrollSnapStop::Normal,
+          ScrollSnapTargetId::None});
+    }
+  };
+
+  for (const auto& range : aRanges) {
+    if (range.IsValid(aClampedDestination, aSnapportSize)) {
+      addEdge(range.FindNearestSnapPoint(aClampedDestination, aSnapportSize),
+              range.mSnapArea);
+      break;
+    }
+  }
+}
+
+static void ProcessSnapOverflow(CalcSnapPoints& aCalcSnapPoints,
+                                const ScrollSnapInfo& aSnapInfo,
+                                const nsRect& aScrollRange,
+                                const nsPoint& aDestination) {
+  // If the distance between the first and the second candidate snap points
+  // is larger than the snapport size and the snapport is covered by larger
+  // elements, any points inside the covering area should be valid snap
+  // points.
+  // https://drafts.csswg.org/css-scroll-snap-1/#snap-overflow
+  // NOTE: |aDestination| sometimes points outside of the scroll range, e.g.
+  // by the APZC fling, so for the overflow checks we need to clamp it.
+  nsPoint clampedDestination = aScrollRange.ClampPoint(aDestination);
+  if (aCalcSnapPoints.XDistanceBetweenBestAndSecondEdge() >
+      aSnapInfo.mSnapportSize.width) {
+    ProcessSnapOverflowForAxis(
+        aCalcSnapPoints, layers::ScrollDirection::eHorizontal,
+        clampedDestination.x, aSnapInfo.mSnapportSize.width,
+        aSnapInfo.mXRangeWiderThanSnapport);
+  }
+  if (aCalcSnapPoints.YDistanceBetweenBestAndSecondEdge() >
+      aSnapInfo.mSnapportSize.height) {
+    ProcessSnapOverflowForAxis(
+        aCalcSnapPoints, layers::ScrollDirection::eVertical,
+        clampedDestination.y, aSnapInfo.mSnapportSize.height,
+        aSnapInfo.mYRangeWiderThanSnapport);
+  }
+}
+
 Maybe<SnapDestination> ScrollSnapUtils::GetSnapPointForDestination(
     const ScrollSnapInfo& aSnapInfo, ScrollUnit aUnit,
     ScrollSnapFlags aSnapFlags, const nsRect& aScrollRange,
@@ -521,35 +574,7 @@ Maybe<SnapDestination> ScrollSnapUtils::GetSnapPointForDestination(
                                 aSnapInfo.mScrollSnapStrictnessY);
 
   ProcessSnapPositions(calcSnapPoints, aSnapInfo);
-
-  // If the distance between the first and the second candidate snap points
-  // is larger than the snapport size and the snapport is covered by larger
-  // elements, any points inside the covering area should be valid snap
-  // points.
-  // https://drafts.csswg.org/css-scroll-snap-1/#snap-overflow
-  // NOTE: |aDestination| sometimes points outside of the scroll range, e.g.
-  // by the APZC fling, so for the overflow checks we need to clamp it.
-  nsPoint clampedDestination = aScrollRange.ClampPoint(aDestination);
-  for (auto range : aSnapInfo.mXRangeWiderThanSnapport) {
-    if (range.IsValid(clampedDestination.x, aSnapInfo.mSnapportSize.width) &&
-        calcSnapPoints.XDistanceBetweenBestAndSecondEdge() >
-            aSnapInfo.mSnapportSize.width) {
-      calcSnapPoints.AddVerticalEdge(ScrollSnapInfo::SnapTarget{
-          Some(clampedDestination.x), Nothing(), range.mSnapArea,
-          StyleScrollSnapStop::Normal, ScrollSnapTargetId::None});
-      break;
-    }
-  }
-  for (auto range : aSnapInfo.mYRangeWiderThanSnapport) {
-    if (range.IsValid(clampedDestination.y, aSnapInfo.mSnapportSize.height) &&
-        calcSnapPoints.YDistanceBetweenBestAndSecondEdge() >
-            aSnapInfo.mSnapportSize.height) {
-      calcSnapPoints.AddHorizontalEdge(ScrollSnapInfo::SnapTarget{
-          Nothing(), Some(clampedDestination.y), range.mSnapArea,
-          StyleScrollSnapStop::Normal, ScrollSnapTargetId::None});
-      break;
-    }
-  }
+  ProcessSnapOverflow(calcSnapPoints, aSnapInfo, aScrollRange, aDestination);
 
   bool snapped = false;
   auto finalPos = calcSnapPoints.GetBestEdge(aSnapInfo.mSnapportSize);
@@ -604,7 +629,8 @@ static bool SnapTargetIsFlattenedTreeDescendantOf(
       ResolveSnapTargetToContent(aPossibleAncestor));
 }
 
-static std::pair<Maybe<nscoord>, Maybe<nscoord>> GetCandidateInLastTargets(
+static std::pair<const SnapTarget*, const SnapTarget*>
+GetCandidateInLastTargets(
     const ScrollSnapInfo& aSnapInfo, const nsPoint& aCurrentPosition,
     const UniquePtr<ScrollSnapTargetIds>& aLastSnapTargetIds,
     const nsIContent* aFocusedContent, const nsIContent* aTargetContent,
@@ -738,13 +764,11 @@ static std::pair<Maybe<nscoord>, Maybe<nscoord>> GetCandidateInLastTargets(
   // Select the first candidate from each set in tree order, using a
   // cross-axis visibility check to prefer targets whose snap area remains
   // visible at the combined snap position.
-  Maybe<nscoord> x, y;
-
   const ScrollSnapInfo::SnapTarget* inlinePick{nullptr};
   const ScrollSnapInfo::SnapTarget* blockPick{nullptr};
   auto pickFromInline = [&]() {
-    Maybe<nscoord>& inlineCoord = isVertical ? y : x;
-    const Maybe<nscoord>& blockCoord = isVertical ? x : y;
+    const Maybe<nscoord> blockCoord =
+        blockPick ? blockPick->mSnapPoint.B(aWM) : Nothing();
     for (const auto* target : effective) {
       // When effective == blockSet, targets may not have an inline snap point.
       const auto& sp = target->mSnapPoint.I(aWM);
@@ -755,7 +779,6 @@ static std::pair<Maybe<nscoord>, Maybe<nscoord>> GetCandidateInLastTargets(
                              nsRect(isVertical ? nsPoint(*blockCoord, *sp)
                                                : nsPoint(*sp, *blockCoord),
                                     aSnapInfo.mSnapportSize))) {
-        inlineCoord = sp;
         inlinePick = target;
         return;
       }
@@ -763,8 +786,8 @@ static std::pair<Maybe<nscoord>, Maybe<nscoord>> GetCandidateInLastTargets(
   };
 
   auto pickFromBlock = [&]() {
-    Maybe<nscoord>& blockCoord = isVertical ? x : y;
-    const Maybe<nscoord>& inlineCoord = isVertical ? y : x;
+    const Maybe<nscoord> inlineCoord =
+        inlinePick ? inlinePick->mSnapPoint.I(aWM) : Nothing();
     for (const auto* target : effective) {
       // When effective == inlineSet, targets may not have a block snap point.
       const auto& sp = target->mSnapPoint.B(aWM);
@@ -775,7 +798,6 @@ static std::pair<Maybe<nscoord>, Maybe<nscoord>> GetCandidateInLastTargets(
                               nsRect(isVertical ? nsPoint(*sp, *inlineCoord)
                                                 : nsPoint(*inlineCoord, *sp),
                                      aSnapInfo.mSnapportSize))) {
-        blockCoord = sp;
         blockPick = target;
         return;
       }
@@ -798,7 +820,7 @@ static std::pair<Maybe<nscoord>, Maybe<nscoord>> GetCandidateInLastTargets(
     }
   }
 
-  return {x, y};
+  return {inlinePick, blockPick};
 }
 
 Maybe<SnapDestination> ScrollSnapUtils::GetSnapPointForResnap(
@@ -814,9 +836,18 @@ Maybe<SnapDestination> ScrollSnapUtils::GetSnapPointForResnap(
                                       aCurrentPosition);
   }
 
-  auto [x, y] =
+  auto [inlineTarget, blockTarget] =
       GetCandidateInLastTargets(aSnapInfo, aCurrentPosition, aLastSnapTargetIds,
                                 aFocusedContent, aTargetContent, aWritingMode);
+
+  Maybe<nscoord> x, y;
+  if (aWritingMode.IsVertical()) {
+    x = blockTarget ? blockTarget->mSnapPoint.mX : Nothing();
+    y = inlineTarget ? inlineTarget->mSnapPoint.mY : Nothing();
+  } else {
+    x = inlineTarget ? inlineTarget->mSnapPoint.mX : Nothing();
+    y = blockTarget ? blockTarget->mSnapPoint.mY : Nothing();
+  }
   if (!x && !y) {
     // In the worst case there's no longer valid snap points previously snapped,
     // try to find new valid snap points.
@@ -968,8 +999,11 @@ static nsRect InflateByScrollMargin(const nsRect& aTargetRect,
 nsRect ScrollSnapUtils::GetSnapAreaFor(const nsIFrame* aFrame,
                                        const nsIFrame* aScrolledFrame,
                                        const nsRect& aScrolledRect) {
-  nsRect targetRect = nsLayoutUtils::TransformFrameRectToAncestor(
-      aFrame, aFrame->GetRectRelativeToSelf(), aScrolledFrame);
+  // If the box is fragmented, the snap area is the bounding box of all its
+  // fragments.
+  nsRect targetRect = nsLayoutUtils::GetAllInFlowRectsUnion(
+      nsLayoutUtils::FirstContinuationOrIBSplitSibling(aFrame), aScrolledFrame,
+      {nsLayoutUtils::GetAllInFlowRectsFlag::AccountForTransforms});
 
   // The snap area contains scroll-margin values.
   // https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-area

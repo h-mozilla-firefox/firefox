@@ -211,7 +211,7 @@ async function setNetworkOverride(
   const overridePath = prepareFilePicker(overrideFileName);
 
   info("Select the request to update");
-  EventUtils.sendMouseEvent({ type: "mousedown" }, request);
+  clickOnRequestRow(request);
 
   info("Use set override from the context menu");
   EventUtils.sendMouseEvent({ type: "contextmenu" }, request);
@@ -239,7 +239,7 @@ async function setNetworkOverride(
  */
 async function removeNetworkOverride(monitor, request) {
   info("Select the request to update");
-  EventUtils.sendMouseEvent({ type: "mousedown" }, request);
+  clickOnRequestRow(request);
 
   info("Use remove override from the context menu");
   EventUtils.sendMouseEvent({ type: "contextmenu" }, request);
@@ -282,8 +282,8 @@ function prepareFilePicker(filename) {
  *     True if the saved file is supposed to be empty.
  */
 async function writeTextContentToPath(textContent, path, isEmpty = false) {
-  await BrowserTestUtils.waitForCondition(() => IOUtils.exists(path));
-  await BrowserTestUtils.waitForCondition(async () => {
+  await TestUtils.waitForCondition(() => IOUtils.exists(path));
+  await TestUtils.waitForCondition(async () => {
     const { size } = await IOUtils.stat(path);
     if (isEmpty) {
       return size === 0;

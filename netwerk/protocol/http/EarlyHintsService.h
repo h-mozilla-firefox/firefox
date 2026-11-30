@@ -5,10 +5,10 @@
 #ifndef mozilla_net_EarlyHintsService_h
 #define mozilla_net_EarlyHintsService_h
 
-#include "mozilla/dom/ipc/IdType.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/TimeStamp.h"
+#include "mozilla/dom/ipc/IdType.h"
 #include "nsStringFwd.h"
 #include "nsTArray.h"
 
@@ -31,6 +31,7 @@ class EarlyHintsService {
   void EarlyHint(const nsACString& aLinkHeader, nsIURI* aBaseURI,
                  nsIChannel* aChannel, const nsACString& aReferrerPolicy,
                  const nsACString& aCSPHeader,
+                 const nsACString& aConnectionAllowlistHeader,
                  dom::CanonicalBrowsingContext* aLoadingBrowsingContext);
   void Reset();
   void Cancel(const nsACString& aReason);

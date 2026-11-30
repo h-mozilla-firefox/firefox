@@ -4,17 +4,18 @@
 
 #include "mozilla/dom/HTMLOptionElement.h"
 
+#include "BindContext.h"
 #include "HTMLOptGroupElement.h"
 #include "mozilla/dom/HTMLOptionElementBinding.h"
 #include "mozilla/dom/HTMLSelectElement.h"
 #include "nsGkAtoms.h"
 #include "nsIFormControl.h"
-#include "nsStyleConsts.h"
 
 // Notify/query select frame for selected state
 #include "mozilla/dom/Document.h"
 #include "nsCOMPtr.h"
 #include "nsContentCreatorFunctions.h"
+#include "nsContentUtils.h"
 #include "nsNodeInfoManager.h"
 #include "nsTextNode.h"
 
@@ -22,13 +23,14 @@
  * Implementation of &lt;option&gt;
  */
 
-NS_IMPL_NS_NEW_HTML_ELEMENT(Option)
+NS_IMPL_NS_NEW_HTML_ELEMENT_CHECK_PARSER(Option)
 
 namespace mozilla::dom {
 
 HTMLOptionElement::HTMLOptionElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
-    : nsGenericHTMLElement(std::move(aNodeInfo)) {
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo, FromParser aFromParser)
+    : nsGenericHTMLElement(std::move(aNodeInfo)),
+      mIsDoneAddingChildren(!aFromParser) {
   // We start off enabled
   AddStatesSilently(ElementState::ENABLED);
 }
@@ -60,9 +62,10 @@ void HTMLOptionElement::UpdateDisabledState(bool aNotify) {
   bool isDisabled = HasAttr(nsGkAtoms::disabled);
 
   if (!isDisabled) {
-    nsIContent* parent = GetParent();
-    if (auto optGroupElement = HTMLOptGroupElement::FromNodeOrNull(parent)) {
-      isDisabled = optGroupElement->IsDisabled();
+    // https://html.spec.whatwg.org/#concept-option-disabled
+    if (auto* optgroup =
+            HTMLSelectElement::ComputeNearestAncestors(*this).mOptGroup) {
+      isDisabled = optgroup->IsDisabled();
     }
   }
 
@@ -85,6 +88,7 @@ void HTMLOptionElement::SetSelected(bool aValue) {
   // Note: The select content obj maintains all the PresState
   // so defer to it to get the answer
   if (HTMLSelectElement* select = GetSelect()) {
+    nsAutoScriptBlocker scriptBlocker;
     int32_t index = Index();
     HTMLSelectElement::OptionFlags mask{
         HTMLSelectElement::OptionFlag::SetDisabled,
@@ -94,7 +98,19 @@ void HTMLOptionElement::SetSelected(bool aValue) {
     }
 
     // This should end up calling SetSelectedInternal
-    select->SetOptionsSelectedByIndex(index, index, mask);
+    if (select->SetOptionsSelectedByIndex(index, index, mask)) {
+      // https://html.spec.whatwg.org/#dom-option-selected
+      // On setting, ... then ask for a reset given this, which runs the
+      // selectedness setting algorithm on the cached nearest ancestor select
+      // with skipSelectedcontentUpdate set to false. SetOptionsSelectedByIndex
+      // does not always call RunSelectednessSettingAlgorithm (e.g. when only
+      // selection, not deselection, occurs), so the selectedcontent update may
+      // be missed; schedule it explicitly here. Synchronous, matching
+      // select.value/select.selectedIndex.
+      select->ScheduleSelectedContentUpdate(
+          SelectedContentUpdateMode::ScriptRunner,
+          /* aForceUpdate = */ true);
+    }
   } else {
     SetSelectedInternal(aValue, true);
   }
@@ -114,6 +130,7 @@ int32_t HTMLOptionElement::Index() {
     return defaultIndex;
   }
 
+  nsAutoScriptBlocker scriptBlocker;
   int32_t index = defaultIndex;
   MOZ_ALWAYS_SUCCEEDS(options->GetOptionIndex(this, 0, true, &index));
   return index;
@@ -148,6 +165,7 @@ void HTMLOptionElement::BeforeSetAttr(int32_t aNamespaceID, nsAtom* aName,
   if (!select) {
     // If option is a child of select, SetOptionsSelectedByIndex will set the
     // selected state if needed.
+    // Keep in sync with Element::SetNoNameSpaceAttrOnNewlyCreatedElement!
     SetStates(ElementState::CHECKED, !!aValue, aNotify);
     return;
   }
@@ -169,7 +187,14 @@ void HTMLOptionElement::BeforeSetAttr(int32_t aNamespaceID, nsAtom* aName,
   // change, which we will allow to take effect so that parts of
   // SetOptionsSelectedByIndex that might depend on it working don't get
   // confused.
-  select->SetOptionsSelectedByIndex(index, index, mask);
+  if (select->SetOptionsSelectedByIndex(index, index, mask)) {
+    // https://html.spec.whatwg.org/#ask-for-a-reset
+    // Same "ask for a reset" step as SetSelected above, triggered here by the
+    // selected content attribute instead of the selected IDL attribute.
+    select->ScheduleSelectedContentUpdate(
+        SelectedContentUpdateMode::ScriptRunner,
+        /* aForceUpdate = */ true);
+  }
 
   // the selected state might have been changed by SetOptionsSelectedByIndex,
   // possibly more than once; make sure our mSelectedChanged state is set back
@@ -231,39 +256,88 @@ void HTMLOptionElement::SetText(const nsAString& aText, ErrorResult& aRv) {
 
 nsresult HTMLOptionElement::BindToTree(BindContext& aContext,
                                        nsINode& aParent) {
-  nsresult rv = nsGenericHTMLElement::BindToTree(aContext, aParent);
-  NS_ENSURE_SUCCESS(rv, rv);
+  MOZ_TRY(nsGenericHTMLElement::BindToTree(aContext, aParent));
 
   // Our new parent might change :disabled/:enabled state.
   UpdateDisabledState(false);
 
+  // https://html.spec.whatwg.org/#the-option-element
+  // The option HTML element insertion steps, given insertedOption, are to run
+  // update an option's nearest ancestor select given insertedOption.
+  UpdateNearestAncestorSelect();
+
+  // The option HTML element post-connection steps, given insertedOption:
+  // 1. If insertedOption's cached nearest ancestor select element is not null
+  // and insertedOption is selected, then update select's descendant
+  // selectedcontent elements given insertedOption's cached nearest ancestor
+  // select element.
+  //
+  // NOTE: Post-connection steps only run when connecting to a composed doc,
+  // unlike insertion steps above which run for any tree insertion.
+  if (aContext.InComposedDoc() && mCachedNearestAncestorSelect &&
+      mIsDoneAddingChildren && Selected()) {
+    mCachedNearestAncestorSelect->ScheduleSelectedContentUpdate(
+        SelectedContentUpdateMode::ScriptRunner);
+  }
+
   return NS_OK;
 }
 
+void HTMLOptionElement::DoneAddingChildren(bool) {
+  MOZ_ASSERT(!mIsDoneAddingChildren);
+  mIsDoneAddingChildren = true;
+
+  // https://html.spec.whatwg.org/#the-option-element:stack-of-open-elements
+  //
+  // When an option element option is popped off the stack of open elements of
+  // an HTML parser or XML parser, update descendant selectedcontent elements
+  // for an option given option.
+  if (mCachedNearestAncestorSelect && Selected() && IsInComposedDoc()) {
+    mCachedNearestAncestorSelect->ScheduleSelectedContentUpdate(
+        SelectedContentUpdateMode::ScriptRunner);
+  }
+}
+
 void HTMLOptionElement::UnbindFromTree(UnbindContext& aContext) {
+  // https://html.spec.whatwg.org/#the-option-element
+  // The option HTML element removing steps, given removedOption and oldParent:
+  //
+  // 1. Let select be removedOption's cached nearest ancestor select element.
+  RefPtr<HTMLSelectElement> oldSelect = mCachedNearestAncestorSelect;
+
   nsGenericHTMLElement::UnbindFromTree(aContext);
 
-  // Our previous parent could have been involved in :disabled/:enabled state.
+  // 3. Run update an option's nearest ancestor select given removedOption.
+  UpdateNearestAncestorSelect();
+
+  // 2. If removedOption is selected and select is not null and select has at
+  //    least one selectedcontent element descendant, then queue a microtask to
+  //    update a select's descendant selectedcontent elements given select.
+  // NOTE: omitting the "has selectedcontent descendant" check for now.
+  if (oldSelect && oldSelect != mCachedNearestAncestorSelect && Selected()) {
+    oldSelect->ScheduleSelectedContentUpdate();
+  }
+
   UpdateDisabledState(false);
 }
 
-// Get the select content element that contains this option
+// https://html.spec.whatwg.org/#update-an-options-nearest-ancestor-select
+void HTMLOptionElement::UpdateNearestAncestorSelect() {
+  // 1. Let oldSelect be option's cached nearest ancestor select element.
+  // 2. Let newSelect be option's option element nearest ancestor select.
+  // 3. Set option's cached nearest ancestor select element to newSelect.
+  mCachedNearestAncestorSelect =
+      HTMLSelectElement::ComputeNearestAncestors(*this).mSelect;
+  // 4. If oldSelect is not newSelect:
+  //    4.1/4.2: Run the selectedness setting algorithm on old/new select.
+  //    NOTE: Deferred to HTMLSelectElement's mutation observer callbacks
+  //    (ContentAppendedOrInserted / ContentWillBeRemoved) which run once
+  //    per DOM mutation.
+}
+
+// Returns this option's nearest ancestor select element (cached), or null.
 HTMLSelectElement* HTMLOptionElement::GetSelect() const {
-  nsIContent* parent = GetParent();
-  if (!parent) {
-    return nullptr;
-  }
-
-  HTMLSelectElement* select = HTMLSelectElement::FromNode(parent);
-  if (select) {
-    return select;
-  }
-
-  if (!parent->IsHTMLElement(nsGkAtoms::optgroup)) {
-    return nullptr;
-  }
-
-  return HTMLSelectElement::FromNodeOrNull(parent->GetParent());
+  return mCachedNearestAncestorSelect;
 }
 
 already_AddRefed<HTMLOptionElement> HTMLOptionElement::Option(
@@ -301,7 +375,7 @@ already_AddRefed<HTMLOptionElement> HTMLOptionElement::Option(
     // Set the value attribute for this element. We're calling SetAttr
     // directly because we want to pass aNotify == false.
     aError = option->SetAttr(kNameSpaceID_None, nsGkAtoms::value,
-                             aValue.Value(), false);
+                             aValue.Value(), false, IsKnownNewAttr::Yes);
     if (aError.Failed()) {
       return nullptr;
     }
@@ -310,8 +384,8 @@ already_AddRefed<HTMLOptionElement> HTMLOptionElement::Option(
   if (aDefaultSelected) {
     // We're calling SetAttr directly because we want to pass
     // aNotify == false.
-    aError =
-        option->SetAttr(kNameSpaceID_None, nsGkAtoms::selected, u""_ns, false);
+    aError = option->SetAttr(kNameSpaceID_None, nsGkAtoms::selected, u""_ns,
+                             false, IsKnownNewAttr::Yes);
     if (aError.Failed()) {
       return nullptr;
     }

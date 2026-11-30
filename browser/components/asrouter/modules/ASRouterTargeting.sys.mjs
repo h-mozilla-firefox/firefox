@@ -1,4 +1,4 @@
-/* This Source Code Form is subject to the terms of the Mozilla PublicddonMa
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 const FXA_ENABLED_PREF = "identity.fxaccounts.enabled";
@@ -49,40 +49,61 @@ const { FirefoxRelay, RELAY_PROFILE_CACHE_INTERVAL } =
 
 const lazy = {};
 
+const PUSH_SERVICE_SYS_MJS = "moz-src:///dom/push/PushService.sys.mjs";
+const WEB_PUSH_SUBSCRIPTION_COUNT_PREF =
+  "messaging-system.activeWebPushSubscriptionCount";
+
 ChromeUtils.defineESModuleGetters(lazy, {
   AboutNewTabResourceMapping:
     "resource:///modules/AboutNewTabResourceMapping.sys.mjs",
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
+  AgentPageDetector:
+    "moz-src:///browser/components/aiwindow/ui/modules/AgentPageDetector.sys.mjs",
+  AIWindow:
+    "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
   AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
+  AppProvidedConfigEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
+  ASRouter: "resource:///modules/asrouter/ASRouter.sys.mjs",
   ASRouterPreferences:
     "resource:///modules/asrouter/ASRouterPreferences.sys.mjs",
   AttributionCode:
     "moz-src:///browser/components/attribution/AttributionCode.sys.mjs",
-  BackupService: "resource:///modules/backup/BackupService.sys.mjs",
-  BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
+  AutoTabGroupingSuggestions:
+    "moz-src:///browser/components/aiwindow/ui/modules/AutoTabGroupingSuggestions.sys.mjs",
+  BackupService: "moz-src:///browser/components/backup/BackupService.sys.mjs",
+  BrowserInitState: "moz-src:///browser/components/BrowserGlue.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
-  ClientEnvironment: "resource://normandy/lib/ClientEnvironment.sys.mjs",
+  ClientEnvironmentBase:
+    "resource://gre/modules/components-utils/ClientEnvironment.sys.mjs",
   CustomizableUI:
     "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   ExperimentAPI: "resource://nimbus/ExperimentAPI.sys.mjs",
   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   FeatureCalloutBroker:
     "resource:///modules/asrouter/FeatureCalloutBroker.sys.mjs",
+  FormHistory: "resource://gre/modules/FormHistory.sys.mjs",
   HomePage: "resource:///modules/HomePage.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   ProfileAge: "resource://gre/modules/ProfileAge.sys.mjs",
+  PushService: PUSH_SERVICE_SYS_MJS,
   Region: "resource://gre/modules/Region.sys.mjs",
+  ReinstallCheck: "moz-src:///browser/components/ReinstallCheck.sys.mjs",
+  ResetProfile: "resource://gre/modules/ResetProfile.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
   // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
   SelectableProfileService:
     "resource:///modules/profiles/SelectableProfileService.sys.mjs",
-  SessionStore: "resource:///modules/sessionstore/SessionStore.sys.mjs",
+  SessionStartup:
+    "moz-src:///browser/components/sessionstore/SessionStartup.sys.mjs",
+  SessionStore:
+    "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   TargetingContext: "resource://messaging-system/targeting/Targeting.sys.mjs",
   TabNotes: "moz-src:///browser/components/tabnotes/TabNotes.sys.mjs",
-  TaskbarTabs: "resource:///modules/taskbartabs/TaskbarTabs.sys.mjs",
+  TaskbarTabs: "moz-src:///browser/components/taskbartabs/TaskbarTabs.sys.mjs",
   TelemetryEnvironment: "resource://gre/modules/TelemetryEnvironment.sys.mjs",
   TelemetrySession: "resource://gre/modules/TelemetrySession.sys.mjs",
-  WindowsLaunchOnLogin: "resource://gre/modules/WindowsLaunchOnLogin.sys.mjs",
+  LaunchOnLogin: "resource://gre/modules/LaunchOnLogin.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "fxAccounts", () => {
@@ -90,6 +111,15 @@ ChromeUtils.defineLazyGetter(lazy, "fxAccounts", () => {
     "resource://gre/modules/FxAccounts.sys.mjs"
   ).getFxAccountsSingleton();
 });
+
+ChromeUtils.defineLazyGetter(
+  lazy,
+  "searchFormHistoryFieldname",
+  () =>
+    ChromeUtils.importESModule(
+      "moz-src:///toolkit/components/search/SearchSuggestionController.sys.mjs"
+    ).DEFAULT_FORM_HISTORY_PARAM
+);
 
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
@@ -215,6 +245,10 @@ XPCOMUtils.defineLazyServiceGetters(lazy, {
     Ci.nsIApplicationUpdateService,
   ],
   BrowserHandler: ["@mozilla.org/browser/clh;1", Ci.nsIBrowserHandler],
+  ExternalProtocolService: [
+    "@mozilla.org/uriloader/external-protocol-service;1",
+    Ci.nsIExternalProtocolService,
+  ],
   ScreenManager: ["@mozilla.org/gfx/screenmanager;1", Ci.nsIScreenManager],
   TrackingDBService: [
     "@mozilla.org/tracking-db-service;1",
@@ -242,6 +276,18 @@ const FRECENT_SITES_MIN_FRECENCY = PlacesUtils.history.pageFrecencyThreshold(
 
 const CACHE_EXPIRATION = 5 * 60 * 1000;
 const jexlEvaluationCache = new Map();
+
+function _extractMailDomainFromURI(uriTemplate) {
+  if (!uriTemplate) {
+    return null;
+  }
+  try {
+    return Services.io.newURI(uriTemplate).host;
+  } catch (e) {
+    // Ignore parse errors
+  }
+  return null;
+}
 
 /**
  * CachedTargetingGetter
@@ -401,7 +447,13 @@ export const QueryCache = {
       ShellService
     ),
     isDefaultBrowser: new CachedTargetingGetter(
-      "isDefaultBrowser",
+      "isDefaultBrowserAsync",
+      null,
+      FRECENT_SITES_UPDATE_INTERVAL,
+      ShellService
+    ),
+    isOneClickSetDefaultEnabled: new CachedTargetingGetter(
+      "isOneClickSetDefaultEnabled",
       null,
       FRECENT_SITES_UPDATE_INTERVAL,
       ShellService
@@ -424,11 +476,49 @@ export const QueryCache = {
       FRECENT_SITES_UPDATE_INTERVAL,
       ShellService
     ),
+    isDefaultMailtoHandler: new CachedTargetingGetter(
+      "isDefaultHandlerFor",
+      ["mailto"],
+      FRECENT_SITES_UPDATE_INTERVAL,
+      ShellService
+    ),
     defaultPDFHandler: new CachedTargetingGetter(
       "getDefaultPDFHandler",
       null,
       FRECENT_SITES_UPDATE_INTERVAL,
       ShellService
+    ),
+    mailtoHandlerHost: new CachedTargetingGetter(
+      "getMailtoHandlerHost",
+      null,
+      FRECENT_SITES_UPDATE_INTERVAL,
+      {
+        getMailtoHandlerHost() {
+          if (AppConstants.platform !== "win") {
+            return null;
+          }
+          try {
+            const handlerInfo =
+              lazy.ExternalProtocolService.getProtocolHandlerInfo("mailto");
+            if (
+              handlerInfo.alwaysAskBeforeHandling ||
+              handlerInfo.preferredAction !== Ci.nsIHandlerInfo.useHelperApp ||
+              !(
+                handlerInfo.preferredApplicationHandler instanceof
+                Ci.nsIWebHandlerApp
+              )
+            ) {
+              return null;
+            }
+            return _extractMailDomainFromURI(
+              handlerInfo.preferredApplicationHandler.uriTemplate
+            );
+          } catch (e) {
+            // No configured handler, or a non-web (local app) handler.
+            return null;
+          }
+        },
+      }
     ),
     profileGroupId: new CachedTargetingGetter(
       "getCachedProfileGroupID",
@@ -466,7 +556,6 @@ export const QueryCache = {
             bs = lazy.BackupService.init();
           }
           return bs.findBackupsInWellKnownLocations({
-            validateFile: true,
             source: "onboarding",
           });
         },
@@ -491,7 +580,11 @@ export const QueryCache = {
           if (!Services.crashmanager) {
             return [];
           }
-          return Services.crashmanager.submittedDumps();
+          const crashes = await Services.crashmanager.getCrashes();
+          return crashes.map(crash => ({
+            id: crash.id,
+            date: crash.crashDate,
+          }));
         },
       }
     ),
@@ -675,6 +768,19 @@ async function getPinStatus() {
   return await ShellService.doesAppNeedPin();
 }
 
+function getSelectedTabURI() {
+  const win = lazy.BrowserWindowTracker.getTopWindow({
+    private: false,
+    allowFromInactiveWorkspace: true,
+  });
+
+  // null in private windows
+  if (!win || lazy.PrivateBrowsingUtils.isWindowPrivate(win)) {
+    return null;
+  }
+  return win.gBrowser?.selectedBrowser?.currentURI ?? null;
+}
+
 const TargetingGetters = {
   get locale() {
     return Services.locale.appLocaleAsBCP47;
@@ -698,6 +804,12 @@ const TargetingGetters = {
   get currentDate() {
     return new Date();
   },
+  // The category of the page open in the active tab ("product-detail",
+  // "shopping-home", "news-home"), or null when it is in none of them.
+  get currentTabPageCategory() {
+    const uri = getSelectedTabURI();
+    return uri ? lazy.AgentPageDetector.getPageCategory(uri) : null;
+  },
   get canCreateSelectableProfiles() {
     if (!AppConstants.MOZ_SELECTABLE_PROFILES) {
       return false;
@@ -712,6 +824,22 @@ const TargetingGetters = {
   },
   get profileAgeReset() {
     return lazy.ProfileAge().then(times => times.reset);
+  },
+  get profileLastUse() {
+    // The lock file records when the profile was last used, but it can be
+    // unreliable, e.g. on NFS or when the previous session ran for a very long
+    // time. Use the prefs.js modification time as a backstop. See bug 1054947
+    // and related bugs.
+    return Math.max(
+      Services.appinfo.replacedLockTime,
+      Services.prefs.userPrefsFileLastModifiedAtStartup
+    );
+  },
+  get canResetProfile() {
+    return lazy.ResetProfile.resetSupported();
+  },
+  get isFirefoxReinstalled() {
+    return lazy.ReinstallCheck.wasReinstalled;
   },
   get usesFirefoxSync() {
     return Services.prefs.prefHasUserValue(FXA_USERNAME_PREF);
@@ -732,6 +860,15 @@ const TargetingGetters = {
         .then(data => resolve(!!data))
         .catch(() => resolve(false));
     });
+  },
+  get isFxASignedInMozilla() {
+    if (!lazy.isFxAEnabled) {
+      return Promise.resolve(false);
+    }
+    return lazy.fxAccounts.getSignedInUser().then(
+      data => data?.email?.endsWith("@mozilla.com") ?? false,
+      () => false
+    );
   },
   get sync() {
     return {
@@ -810,7 +947,10 @@ const TargetingGetters = {
 
           resolve({
             // Skip reporting the id for third party engines.
-            current: defaultEngine.isAppProvided ? defaultEngine.id : null,
+            current:
+              defaultEngine instanceof lazy.AppProvidedConfigEngine
+                ? defaultEngine.id
+                : null,
             // We don't need to filter the id here, as getAppProvidedEngines has
             // already done that for us.
             installed: engines.map(engine => engine.id),
@@ -820,11 +960,29 @@ const TargetingGetters = {
         .catch(() => resolve(NONE));
     });
   },
+  get recentSearchCount() {
+    const RECENT_SEARCH_WINDOW_DAYS = 28;
+    // FormHistory times are in microseconds, so we need to multiply by 1000 to get the correct time.
+    const lastUsedStart =
+      (Date.now() - RECENT_SEARCH_WINDOW_DAYS * 24 * 60 * 60 * 1000) * 1000;
+    return lazy.FormHistory.count({
+      fieldname: lazy.searchFormHistoryFieldname,
+      lastUsedStart,
+    }).catch(() => 0);
+  },
   get isDefaultBrowser() {
     return QueryCache.getters.isDefaultBrowser.get().catch(() => null);
   },
   get isDefaultBrowserUncached() {
-    return ShellService.isDefaultBrowser();
+    return ShellService.isDefaultBrowserAsync();
+  },
+  get hasAttemptedSetDefault() {
+    return ShellService.attemptedSetDefaultThisSession;
+  },
+  get isOneClickSetDefaultEnabled() {
+    return QueryCache.getters.isOneClickSetDefaultEnabled
+      .get()
+      .catch(() => null);
   },
   get devToolsOpenedCount() {
     return lazy.devtoolsSelfXSSCount;
@@ -930,6 +1088,12 @@ const TargetingGetters = {
 
     return false;
   },
+  get hasActiveAIWindow() {
+    return !!lazy.AIWindow?.hasActiveAIWindows?.();
+  },
+  get isAutoTabGroupingAvailable() {
+    return !!lazy.AutoTabGroupingSuggestions?.isAvailable;
+  },
   get hasAccessedFxAPanel() {
     return lazy.hasAccessedFxAPanel;
   },
@@ -995,11 +1159,8 @@ const TargetingGetters = {
   get platformName() {
     return AppConstants.platform;
   },
-  get isChinaRepack() {
-    return lazy.BrowserUtils.isChinaRepack();
-  },
   get userId() {
-    return lazy.ClientEnvironment.userId;
+    return lazy.ClientEnvironmentBase.legacyRandomizationId;
   },
   get profileRestartCount() {
     let bts = Cc["@mozilla.org/backgroundtasks;1"]?.getService(
@@ -1101,6 +1262,33 @@ const TargetingGetters = {
     return QueryCache.queries.UserMonthlyActivity.get();
   },
 
+  get allowedNotificationOrigins() {
+    // getAllByTypes returns denials as well as grants.
+    return Services.perms
+      .getAllByTypes(["desktop-notification"])
+      .filter(perm => perm.capability === Services.perms.ALLOW_ACTION).length;
+  },
+
+  get activeWebPushSubscriptionCount() {
+    return (async () => {
+      if (!Services.prefs.getBoolPref("dom.push.enabled", false)) {
+        return 0;
+      }
+      // Targeting may be evaluated during startup before the push service has
+      // started, so return the count saved during the last session until the
+      // push service is ready.
+      if (
+        !Cu.isESModuleLoaded(PUSH_SERVICE_SYS_MJS) ||
+        !lazy.PushService.isReady
+      ) {
+        return Services.prefs.getIntPref(WEB_PUSH_SUBSCRIPTION_COUNT_PREF, 0);
+      }
+      const count = (await lazy.PushService.getAllUnexpiredNonSystem()).length;
+      Services.prefs.setIntPref(WEB_PUSH_SUBSCRIPTION_COUNT_PREF, count);
+      return count;
+    })();
+  },
+
   get doesAppNeedPin() {
     return (async () => {
       return (
@@ -1119,10 +1307,20 @@ const TargetingGetters = {
   },
 
   get launchOnLoginEnabled() {
-    if (AppConstants.platform !== "win") {
+    if (!lazy.LaunchOnLogin.isSupported()) {
       return false;
     }
-    return lazy.WindowsLaunchOnLogin.getLaunchOnLoginEnabled();
+    return lazy.LaunchOnLogin.isEnabled();
+  },
+
+  // Whether launch on login could be enabled, i.e. it isn't overridden by
+  // Windows Settings or enterprise policy. Used to avoid offering launch on
+  // login to users for whom enabling it would silently no-op.
+  get launchOnLoginAllowedByPolicy() {
+    if (!lazy.LaunchOnLogin.isSupported()) {
+      return false;
+    }
+    return lazy.LaunchOnLogin.isAllowed();
   },
 
   get isMSIX() {
@@ -1211,6 +1409,11 @@ const TargetingGetters = {
     return button.areaType;
   },
 
+  get forgetButtonAreaType() {
+    let button = lazy.CustomizableUI.getWidget("panic-button");
+    return button.areaType;
+  },
+
   isDefaultHandler: {
     get html() {
       return QueryCache.getters.isDefaultHTMLHandler.get();
@@ -1218,10 +1421,17 @@ const TargetingGetters = {
     get pdf() {
       return QueryCache.getters.isDefaultPDFHandler.get();
     },
+    get mailto() {
+      return QueryCache.getters.isDefaultMailtoHandler.get();
+    },
   },
 
   get defaultPDFHandler() {
     return QueryCache.getters.defaultPDFHandler.get();
+  },
+
+  get mailtoHandlerHost() {
+    return QueryCache.getters.mailtoHandlerHost.get();
   },
 
   get creditCardsSaved() {
@@ -1429,6 +1639,14 @@ const TargetingGetters = {
   },
 
   get backupsInfo() {
+    // We're going to skip searching for backups on MacOS and as such not show the
+    // restore screen in about:welcome - Bug 2033325
+    if (AppConstants.platform === "macosx") {
+      return Promise.resolve({
+        found: false,
+      });
+    }
+
     return QueryCache.getters.backupsInfo.get().catch(() => null);
   },
 
@@ -1484,6 +1702,37 @@ const TargetingGetters = {
 
   get canRestoreLastSession() {
     return lazy.SessionStore.canRestoreLastSession;
+  },
+
+  // "previousSessionEnd", "messageImpressions", and "screenImpressions" are
+  // stored in ASRouter state and merged into the targeting context after init.
+  // Exposing them here also makes them available to consumers that import and
+  // use ASRouterTargeting directly without that extra context, such as
+  // RemoteSettingsExperimentLoader when it evaluates Nimbus enrollment
+  // targeting. These getters intentionally read state synchronously rather than
+  // awaiting ASRouter.waitForInitialized: ASRouter.init() itself reads
+  // ASRouterTargeting.Environment, so awaiting initialization here could
+  // deadlock. Until init has loaded the persisted values they return
+  // undefined, so targeting expressions treat them as absent rather than
+  // matching against the INITIAL_STATE defaults. previousSessionEnd will
+  // return 0 instead to be consistent with the quantity type assertion in the
+  // Nimbus targeting context recorder.
+  get previousSessionEnd() {
+    return lazy.ASRouter.initialized
+      ? lazy.ASRouter.state.previousSessionEnd
+      : 0;
+  },
+
+  get messageImpressions() {
+    return lazy.ASRouter.initialized
+      ? lazy.ASRouter.state.messageImpressions
+      : undefined;
+  },
+
+  get screenImpressions() {
+    return lazy.ASRouter.initialized
+      ? lazy.ASRouter.state.screenImpressions
+      : undefined;
   },
 
   // This is implemented as a targeting attribute because it is needed for
@@ -1546,8 +1795,8 @@ const TargetingGetters = {
   },
 
   /**
-   * The total number of crashes the user has experienced, as recorded in the
-   * dump files corresponding to submitted crashes.
+   * The total number of crashes the user has experienced, as recorded by the
+   * crash manager at crash time (independent of report submission).
    *
    * @returns {Promise<number>}
    */
@@ -1556,9 +1805,9 @@ const TargetingGetters = {
   },
 
   /**
-   * The number of days since the most recent crash, as recorded in the dump
-   * files corresponding to submitted crashes. If there are no recorded
-   * crashes, returns `null`.
+   * The number of days since the most recent crash, as recorded by the crash
+   * manager at crash time (independent of report submission). If there are no
+   * recorded crashes, returns `null`.
    *
    * @returns {Promise<number|null>}
    */
@@ -1570,6 +1819,52 @@ const TargetingGetters = {
       const mostRecent = Math.max(...crashes.map(c => c.date));
       return Math.floor((Date.now() - mostRecent) / (24 * 60 * 60 * 1000));
     });
+  },
+
+  /**
+   * The number of crashes the user has experienced in the last 24 hours, as
+   * recorded by the crash manager at crash time (independent of report
+   * submission).
+   *
+   * @returns {Promise<number>}
+   */
+  get crashCountInLastDay() {
+    return QueryCache.getters.crashData.get().then(crashes => {
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      return crashes.filter(c => c.date >= cutoff).length;
+    });
+  },
+
+  /**
+   * The number of crashes the user has experienced in the last 7 days, as
+   * recorded by the crash manager at crash time (independent of report
+   * submission).
+   *
+   * @returns {Promise<number>}
+   */
+  get crashCountInLastWeek() {
+    return QueryCache.getters.crashData.get().then(crashes => {
+      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      return crashes.filter(c => c.date >= cutoff).length;
+    });
+  },
+
+  /**
+   * Whether this Firefox launch was initiated by the OS on login.
+   *
+   * @returns {boolean}
+   */
+  get isLaunchOnLogin() {
+    return lazy.BrowserInitState.isLaunchOnLogin;
+  },
+
+  /**
+   * Whether the previous browser session ended in a crash.
+   *
+   * @returns {boolean}
+   */
+  get previousSessionCrashed() {
+    return lazy.SessionStartup.previousSessionCrashed;
   },
 };
 
@@ -1585,6 +1880,14 @@ function addAIWindowTargeting(targeting) {
 
   return `((${targeting}) && !isAIWindow)`;
 }
+
+/**
+ * Sentinel rejection thrown by per-property promises in
+ * `ASRouterTargeting.getEnvironmentSnapshot` when `quit-application`
+ * fires while the property is still being awaited. Lets the caller
+ * tell a shutdown-induced drop from a real per-property failure.
+ */
+class QuitDuringSnapshotError extends Error {}
 
 export const ASRouterTargeting = {
   Environment: TargetingGetters,
@@ -1606,6 +1909,32 @@ export const ASRouterTargeting = {
   async getEnvironmentSnapshot({
     targets = [ASRouterTargeting.Environment],
   } = {}) {
+    // Each per-property promise races its resolution against this shared
+    // `quit-application` observer. Without the race, a property whose
+    // resolver waits on something that does not unblock until after
+    // shutdown (notably `UpdateService.waitForOtherInstances`, which
+    // can hang for hours when a second Firefox instance holds the update
+    // lock) keeps the `targeting.snapshot` JSON store's
+    // `IOUtils.profileBeforeChange` blocker pending until AsyncShutdown
+    // crashes the process. See bug 1830551.
+    let quitObserver;
+    const quitApplication = new Promise((_unused, reject) => {
+      quitObserver = {
+        QueryInterface: ChromeUtils.generateQI(["nsIObserver"]),
+        observe() {
+          reject(
+            new QuitDuringSnapshotError(
+              "shutting down, so not querying targeting environment"
+            )
+          );
+        },
+      };
+      Services.obs.addObserver(quitObserver, "quit-application");
+    });
+    // Absorb the rejection if no per-property race ever subscribes (eg.
+    // short-lived snapshots that finish before `quit-application` fires).
+    quitApplication.catch(() => {});
+
     async function resolve(object) {
       if (typeof object === "object" && object !== null) {
         if (Array.isArray(object)) {
@@ -1618,21 +1947,27 @@ export const ASRouterTargeting = {
 
         // One promise for each named property. Label promises with property name.
         const promises = Object.keys(object).map(async key => {
-          // Each promise needs to check if we're shutting down when it is evaluated.
+          // Fast path: if shutdown has already started by the time this
+          // property is evaluated, bail before invoking the getter. The
+          // race below handles the case where shutdown starts mid-await.
           if (Services.startup.shuttingDown) {
-            throw new Error(
+            throw new QuitDuringSnapshotError(
               "shutting down, so not querying targeting environment"
             );
           }
 
-          const value = await resolve(await object[key]);
+          const property = await Promise.race([object[key], quitApplication]);
+          const value = await resolve(property);
 
           return [key, value];
         });
 
         const resolved = {};
         for (const result of await Promise.allSettled(promises)) {
-          // Ignore properties that are rejected.
+          // Drop rejected properties. The sentinel `QuitDuringSnapshotError`
+          // distinguishes a quit-induced drop from a property's own
+          // resolver rejecting; both are silently ignored today, but the
+          // distinction is preserved so future diagnostics can branch on it.
           if (result.status === "fulfilled") {
             const [key, value] = result.value;
             resolved[key] = value;
@@ -1645,18 +1980,37 @@ export const ASRouterTargeting = {
       return object;
     }
 
-    // We would like to use `TargetingContext.combineContexts`, but `Proxy`
-    // instances complicate iterating with `Object.keys`.  Instead, merge by
-    // hand after resolving.
-    const environment = {};
-    for (let target of targets.toReversed()) {
-      Object.assign(environment, await resolve(target));
+    try {
+      // We would like to use `TargetingContext.combineContexts`, but `Proxy`
+      // instances complicate iterating with `Object.keys`.  Instead, merge by
+      // hand after resolving.
+      const environment = {};
+      for (let target of targets.toReversed()) {
+        Object.assign(environment, await resolve(target));
+      }
+
+      // Should we need to migrate in the future.
+      const snapshot = { environment, version: 1 };
+
+      return snapshot;
+    } finally {
+      Services.obs.removeObserver(quitObserver, "quit-application");
     }
+  },
 
-    // Should we need to migrate in the future.
-    const snapshot = { environment, version: 1 };
-
-    return snapshot;
+  /**
+   * Return the list of trigger objects for a message, normalizing the singular
+   * `trigger` and plural `triggers` forms. When both are present, `triggers`
+   * takes precedence.
+   *
+   * @param {object} message An AS router message
+   * @returns {Array<object>} The message's triggers, or an empty array.
+   */
+  getMessageTriggers(message) {
+    if (Array.isArray(message?.triggers)) {
+      return message.triggers;
+    }
+    return message?.trigger ? [message.trigger] : [];
   },
 
   isTriggerMatch(trigger = {}, candidateMessageTrigger = {}) {
@@ -1765,13 +2119,14 @@ export const ASRouterTargeting = {
     onError,
     shouldCache = false
   ) {
+    const messageTriggers = this.getMessageTriggers(message);
     return (
       message &&
-      (trigger
-        ? this.isTriggerMatch(trigger, message.trigger)
-        : !message.trigger) &&
-      // If a trigger expression was passed to this function, the message should match it.
-      // Otherwise, we should choose a message with no trigger property (i.e. a message that can show up at any time)
+      // If a trigger with an id was passed, the message must have a matching
+      // trigger. Otherwise, only untriggered messages are eligible.
+      (trigger?.id
+        ? messageTriggers.some(mt => this.isTriggerMatch(trigger, mt))
+        : !messageTriggers.length) &&
       this.checkMessageTargeting(
         message,
         targetingContext,
@@ -1837,5 +2192,26 @@ export const ASRouterTargeting = {
       }
     }
     return matching;
+  },
+};
+
+/**
+ * Re-evaluates the Nimbus recipes that include the `includeForWebPush` feature
+ * once the push service starts.
+ */
+export const WebPushTargeting = {
+  async init() {
+    if (!Services.prefs.getBoolPref("dom.push.enabled", false)) {
+      return;
+    }
+    try {
+      await lazy.PushService.ready();
+      await lazy.ExperimentAPI.updateRecipesForFeatures(
+        "push-service-activated",
+        ["includeForWebPush"]
+      );
+    } catch (e) {
+      console.error("Failed to re-evaluate web push recipes:", e);
+    }
   },
 };

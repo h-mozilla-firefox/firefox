@@ -183,7 +183,6 @@ struct ClassInfo {
   MACRO(Objects, NonHeap, objectsGCBufferSlots)                    \
   MACRO(Objects, NonHeap, objectsGCBufferElementsNormal)           \
   MACRO(Objects, MallocHeap, objectsMallocHeapElementsArrayBuffer) \
-  MACRO(Objects, MallocHeap, objectsMallocHeapElementsAsmJS)       \
   MACRO(Objects, MallocHeap, objectsMallocHeapGlobalData)          \
   MACRO(Objects, MallocHeap, objectsMallocHeapMisc)                \
   MACRO(Objects, NonHeap, objectsNonHeapElementsNormal)            \
@@ -623,10 +622,13 @@ struct UnusedGCThingSizes {
 };
 
 struct GCBufferStats {
-#define FOR_EACH_SIZE(MACRO)          \
-  MACRO(Other, MallocHeap, usedBytes) \
-  MACRO(Other, MallocHeap, freeBytes) \
-  MACRO(Other, MallocHeap, adminBytes)
+#define FOR_EACH_SIZE(MACRO)           \
+  MACRO(Other, MallocHeap, usedBytes)  \
+  MACRO(Other, MallocHeap, freeBytes)  \
+  MACRO(Other, MallocHeap, adminBytes) \
+  MACRO(Other, Ignore, totalChunks)    \
+  MACRO(Other, Ignore, freeRegions)    \
+  MACRO(Other, Ignore, largeAllocs)
 
   GCBufferStats() = default;
   GCBufferStats(GCBufferStats&& other) = default;
@@ -672,7 +674,6 @@ struct ZoneStats {
   MACRO(Other, MallocHeap, zoneObject)                     \
   MACRO(Other, MallocHeap, regexpZone)                     \
   MACRO(Other, MallocHeap, jitZone)                        \
-  MACRO(Other, MallocHeap, cacheIRStubs)                   \
   MACRO(Other, MallocHeap, objectFuses)                    \
   MACRO(Other, MallocHeap, uniqueIdMap)                    \
   MACRO(Other, MallocHeap, initialPropMapTable)            \
@@ -751,6 +752,11 @@ struct ZoneStats {
   js::Vector<NotableStringInfo, 0, js::SystemAllocPolicy> notableStrings;
   bool isTotals = true;
 
+  // Set when string deduplication was stopped early due to a time budget.
+  // When true, |notableStrings| only reflects strings seen before the cutoff.
+  bool stringsDeduplicationTruncated = false;
+  size_t stringsTotalCount = 0;
+
 #undef FOR_EACH_SIZE
 };
 
@@ -765,6 +771,7 @@ struct RealmStats {
   MACRO(Other, NonHeap, scriptsGCBuffers)       \
   MACRO(Other, MallocHeap, baselineData)        \
   MACRO(Other, MallocHeap, allocSites)          \
+  MACRO(Other, MallocHeap, cacheIRStubs)        \
   MACRO(Other, MallocHeap, ionData)             \
   MACRO(Other, MallocHeap, jitScripts)          \
   MACRO(Other, MallocHeap, realmObject)         \

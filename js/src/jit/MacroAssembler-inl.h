@@ -10,6 +10,7 @@
 #include "mozilla/FloatingPoint.h"
 
 #include <bit>
+#include <type_traits>
 
 #include "gc/Zone.h"
 #include "jit/CalleeToken.h"
@@ -21,6 +22,7 @@
 #include "vm/JSObject.h"
 #include "vm/ProxyObject.h"
 #include "vm/Runtime.h"
+#include "vm/Stack.h"  // js::ResumeFrameArgs
 #include "vm/StringType.h"
 
 #include "jit/ABIFunctionList-inl.h"
@@ -95,6 +97,41 @@ CodeOffset MacroAssembler::PushWithPatch(ImmWord word) {
 
 CodeOffset MacroAssembler::PushWithPatch(ImmPtr imm) {
   return PushWithPatch(ImmWord(uintptr_t(imm.value)));
+}
+
+template <typename... Regs>
+void MacroAssembler::PushRegs(const Regs&... regs) {
+  static_assert((std::is_convertible_v<Regs, Register> && ...));
+  static_assert(sizeof...(Regs) > 0);
+
+  pushRegs(regs...);
+  adjustFrame(int32_t(sizeof...(Regs) * sizeof(intptr_t)));
+}
+
+template <typename... Regs>
+void MacroAssembler::PopRegs(const Regs&... regs) {
+  static_assert((std::is_convertible_v<Regs, Register> && ...));
+  static_assert(sizeof...(Regs) > 0);
+
+  popRegs(regs...);
+  adjustFrame(-int32_t(sizeof...(Regs) * sizeof(intptr_t)));
+}
+
+// ===============================================================
+// Indirect call/jump targets.
+
+CodeOffset MacroAssembler::indirectTarget(TargetKind kind) {
+  return CodeOffset(currentOffset());
+}
+
+void MacroAssembler::bindIndirectTarget(Label* label, TargetKind kind) {
+  CodeOffset offset = indirectTarget(kind);
+  bind(label, BufferOffset(offset.offset()));
+}
+
+void MacroAssembler::bindIndirectTarget(CodeLabel* label, TargetKind kind) {
+  CodeOffset offset = indirectTarget(kind);
+  label->target()->bind(offset.offset());
 }
 
 // ===============================================================
@@ -207,6 +244,7 @@ ABIFunctionType MacroAssembler::signature() const {
     case Args_Int64_GeneralGeneral:
     case Args_General_GeneralInt64GeneralGeneral:
     case Args_General_GeneralFloat32GeneralGeneral:
+    case Args_General_GeneralFloat64General:
       break;
     default:
       MOZ_CRASH("Unexpected type");
@@ -291,6 +329,33 @@ void MacroAssembler::PushFrameDescriptorForJitCall(FrameType type,
   framePushed_ += sizeof(uintptr_t);
 }
 
+void MacroAssembler::branchIfNotActivationEntryFrame(Register scratch,
+                                                     Label* notEntryFrame) {
+  load32(Address(FramePointer, CommonFrameLayout::offsetOfDescriptor()),
+         scratch);
+  and32(Imm32(FrameDescriptor::TypeMask), scratch);
+  if (JitOptions.emitInterpreterEntryTrampoline) {
+    // A frame entered through a per-script entry trampoline is still the
+    // activation's entry frame if the trampoline frame is.
+    Label isEntryFrame;
+    branch32(Assembler::Equal, scratch, Imm32(uint32_t(FrameType::CppToJSJit)),
+             &isEntryFrame);
+    branch32(Assembler::NotEqual, scratch,
+             Imm32(uint32_t(FrameType::BaselineInterpreterEntry)),
+             notEntryFrame);
+    loadPtr(Address(FramePointer, CommonFrameLayout::offsetOfCallerFramePtr()),
+            scratch);
+    load32(Address(scratch, CommonFrameLayout::offsetOfDescriptor()), scratch);
+    and32(Imm32(FrameDescriptor::TypeMask), scratch);
+    branch32(Assembler::NotEqual, scratch,
+             Imm32(uint32_t(FrameType::CppToJSJit)), notEntryFrame);
+    bind(&isEntryFrame);
+    return;
+  }
+  branch32(Assembler::NotEqual, scratch, Imm32(uint32_t(FrameType::CppToJSJit)),
+           notEntryFrame);
+}
+
 void MacroAssembler::loadNumActualArgs(Register framePtr, Register dest) {
   loadPtr(Address(framePtr, JitFrameLayout::offsetOfDescriptor()), dest);
   rshift32(Imm32(FrameDescriptor::NumActualArgsShift), dest);
@@ -306,6 +371,34 @@ void MacroAssembler::PushCalleeToken(Register callee, bool constructing) {
                   "Non-constructing call requires no tagging");
     Push(callee);
   }
+}
+
+template <typename KindT, typename ValueT>
+void MacroAssembler::pushGeneratorResumeArgsAndFormals(
+    const Address& resumeIndex, const KindT& resumeKind, Register generator,
+    const ValueT& resumeValue, Register nformals) {
+  // Push the ResumeFrameArgs first, high to low: resumeIndex, resumeKind,
+  // generator, resumeValue.
+  static_assert(ResumeFrameArgs::NumSlots == 4);
+  static_assert(ResumeFrameArgs::ResumeIndexSlot == 3);
+  static_assert(ResumeFrameArgs::ResumeKindSlot == 2);
+  static_assert(ResumeFrameArgs::GeneratorSlot == 1);
+  static_assert(ResumeFrameArgs::ResumeValueSlot == 0);
+  pushValue(resumeIndex);
+  pushValue(resumeKind);
+  pushValue(JSVAL_TYPE_OBJECT, generator);
+  pushValue(resumeValue);
+
+  // Push |undefined| for the formals and for |this|. Because |this| is also
+  // pushed, we count down to -1 so we always push at least one Value.
+  Label loop;
+  bind(&loop);
+  {
+    pushValue(UndefinedValue());
+    branchSub32(Assembler::NotSigned, Imm32(1), nformals, &loop);
+  }
+
+  checkStackAlignment();
 }
 
 void MacroAssembler::loadFunctionFromCalleeToken(Address token, Register dest) {
@@ -423,12 +516,7 @@ void MacroAssembler::branchIfTrueBool(Register reg, Label* label) {
 
 void MacroAssembler::branchIfNotNullOrUndefined(ValueOperand val,
                                                 Label* label) {
-  Label nullOrUndefined;
-  ScratchTagScope tag(*this, val);
-  splitTagForTest(val, tag);
-  branchTestNull(Assembler::Equal, tag, &nullOrUndefined);
-  branchTestUndefined(Assembler::NotEqual, tag, label);
-  bind(&nullOrUndefined);
+  branchTestNullOrUndefined(Assembler::NotEqual, val, label);
 }
 
 void MacroAssembler::branchIfRope(Register str, Label* label) {

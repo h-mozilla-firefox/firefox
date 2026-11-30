@@ -7,11 +7,13 @@
  * Bucket for the IP Protection server list.
  */
 
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
+
 const lazy = {};
 
 ChromeUtils.defineLazyGetter(lazy, "logConsole", () =>
   console.createInstance({
-    prefix: "IPProtectionServerlist",
+    prefix: "IPP_Serverlist",
     maxLogLevel: Services.prefs.getBoolPref("browser.ipProtection.log", false)
       ? "Debug"
       : "Warn",
@@ -34,6 +36,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
  * user-facing `countries` enumeration.
  */
 export const RECOMMENDED_COUNTRY_CODE = "REC";
+
+const EGRESS_LOCATION_PREF = "browser.ipProtection.egressLocation";
 
 /**
  * Event dispatched by `IPProtectionServerlistBase` instances whenever the
@@ -196,10 +200,16 @@ class Country {
    */
   cities;
 
+  /**
+   * If true this Location is locked behind a set of preconditions
+   */
+  locked = false;
+
   constructor(data) {
     this.name = data.name || "";
     this.code = data.code || "";
     this.cities = (data.cities || []).map(c => new City(c));
+    this.locked = !!data.locked;
   }
 }
 
@@ -207,13 +217,45 @@ class Country {
  * Base Class for the Serverlist
  */
 export class IPProtectionServerlistBase extends EventTarget {
-  __list = null;
+  /**
+   * @type {Country[]}
+   */
+  __list = [];
 
-  init() {}
+  constructor() {
+    super();
+    this.handleEvent = this.#handleEvent.bind(this);
+  }
 
-  async initOnStartupCompleted() {}
+  init() {
+    lazy.IPProtectionService.addEventListener(
+      "IPProtectionService:StateChanged",
+      this.handleEvent
+    );
+  }
+  uninit() {
+    lazy.IPProtectionService.removeEventListener(
+      "IPProtectionService:StateChanged",
+      this.handleEvent
+    );
+  }
+  #handleEvent(_event) {
+    this.#refreshWhenReady();
+  }
 
-  uninit() {}
+  async initOnStartupCompleted() {
+    this.#refreshWhenReady();
+  }
+
+  // Not before startup has completed: the source may not be readable yet.
+  #refreshWhenReady() {
+    if (
+      lazy.IPPStartupCache.isStartupCompleted &&
+      lazy.IPProtectionService.state === lazy.IPProtectionStates.READY
+    ) {
+      this.maybeFetchList(true);
+    }
+  }
 
   /**
    * Tries to refresh the list from the underlining source.
@@ -236,10 +278,11 @@ export class IPProtectionServerlistBase extends EventTarget {
     return this.__list
       .filter(country => country.code !== RECOMMENDED_COUNTRY_CODE)
       .map(country => ({
-        code: country.code,
         available: country.cities.some(city =>
           city.servers.some(server => !server.quarantined)
         ),
+        code: country.code,
+        locked: country.locked,
       }));
   }
 
@@ -273,6 +316,31 @@ export class IPProtectionServerlistBase extends EventTarget {
    */
   getRecommendedLocation() {
     return this.getLocation(RECOMMENDED_COUNTRY_CODE) ?? this.getLocation("US");
+  }
+
+  /**
+   * Resolves the egress location the user picked to the country to route
+   * through. Locked countries are refused unless the user is premium.
+   *
+   * @param {(() => Promise<boolean>) | null} [isPremium]
+   *   Whether the user may use locked countries. When omitted, they may not.
+   * @returns {Promise<string|undefined>} - The country code, or undefined for
+   *   the recommended location.
+   */
+  async resolveEgressCountry(isPremium) {
+    const country =
+      Services.prefs.getStringPref(EGRESS_LOCATION_PREF, "") || undefined;
+    if (!country || !this.getLocation(country)?.country.locked) {
+      return country;
+    }
+    try {
+      if (await isPremium?.()) {
+        return country;
+      }
+    } catch (e) {
+      lazy.logConsole.error("Premium check failed:", e);
+    }
+    return undefined;
   }
 
   /**
@@ -318,42 +386,16 @@ export class RemoteSettingsServerlist extends IPProtectionServerlistBase {
   #bucket = null;
   #runningPromise = null;
 
-  constructor() {
-    super();
-    this.handleEvent = this.#handleEvent.bind(this);
-    this.__list = IPProtectionServerlistBase.dataToList(
-      lazy.IPPStartupCache.locationList
-    );
-  }
-  init() {
-    lazy.IPProtectionService.addEventListener(
-      "IPProtectionService:StateChanged",
-      this.handleEvent
-    );
-  }
-
   async initOnStartupCompleted() {
+    super.initOnStartupCompleted();
     this.bucket.on("sync", async () => {
       await this.maybeFetchList(true);
     });
   }
 
-  uninit() {
-    lazy.IPProtectionService.removeEventListener(
-      "IPProtectionService:StateChanged",
-      this.handleEvent
-    );
-  }
-
-  #handleEvent(_event) {
-    if (lazy.IPProtectionService.state === lazy.IPProtectionStates.READY) {
-      this.maybeFetchList();
-    }
-  }
-
   maybeFetchList(forceUpdate = false) {
     if (this.__list.length !== 0 && !forceUpdate) {
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
 
     if (this.#runningPromise) {
@@ -365,8 +407,8 @@ export class RemoteSettingsServerlist extends IPProtectionServerlistBase {
         await this.bucket.get()
       );
 
-      lazy.IPPStartupCache.storeLocationList(this.__list);
       this.dispatchEvent(new Event(LIST_CHANGED_EVENT));
+      return true;
     };
 
     this.#runningPromise = fetchList().finally(
@@ -389,6 +431,7 @@ export class RemoteSettingsServerlist extends IPProtectionServerlistBase {
  */
 export class PrefServerList extends IPProtectionServerlistBase {
   #observer = null;
+  #previousList = null;
 
   constructor() {
     super();
@@ -401,24 +444,27 @@ export class PrefServerList extends IPProtectionServerlistBase {
   }
 
   async initOnStartupCompleted() {
-    Services.prefs.addObserver(
-      IPProtectionServerlist.PREF_NAME,
-      this.#observer
-    );
+    super.initOnStartupCompleted();
+    Services.prefs.addObserver(PrefServerList.PREF_NAME, this.#observer);
   }
 
   uninit() {
-    Services.prefs.removeObserver(
-      IPProtectionServerlist.PREF_NAME,
-      this.#observer
-    );
+    super.uninit();
+    Services.prefs.removeObserver(PrefServerList.PREF_NAME, this.#observer);
   }
+
   maybeFetchList(_forceUpdate = false) {
+    const newList = Services.prefs.getStringPref(PrefServerList.PREF_NAME, "");
+
+    if (newList === this.#previousList) {
+      return Promise.resolve(false);
+    }
+    this.#previousList = newList;
     this.__list = IPProtectionServerlistBase.dataToList(
       PrefServerList.prefValue
     );
     this.dispatchEvent(new Event(LIST_CHANGED_EVENT));
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
 
   static get PREF_NAME() {
@@ -451,6 +497,9 @@ export class PrefServerList extends IPProtectionServerlistBase {
  * @returns {IPProtectionServerlistBase} - The appropriate serverlist implementation.
  */
 export function IPProtectionServerlistFactory() {
+  if (AppConstants.MOZ_ENTERPRISE) {
+    return new PrefServerList();
+  }
   return PrefServerList.hasPrefValue
     ? new PrefServerList()
     : new RemoteSettingsServerlist();

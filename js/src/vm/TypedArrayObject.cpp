@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "vm/TypedArrayObject-inl.h"
 #include "vm/TypedArrayObject.h"
 
 #include "mozilla/Casting.h"
@@ -23,6 +22,8 @@
 #include <numeric>
 #include <string.h>
 #include <string_view>
+
+#include "vm/TypedArrayObject-inl.h"
 #if !defined(XP_WIN) && !defined(__wasi__)
 #  include <sys/mman.h>
 #endif
@@ -384,10 +385,16 @@ static TypedArrayType* NewTypedArrayObject(JSContext* cx, const JSClass* clasp,
   static_assert(!std::is_same_v<TypedArrayType, FixedLengthTypedArrayObject> ||
                 nfixed == FixedLengthTypedArrayObject::FIXED_DATA_START);
 
+  ObjectFlags objectFlags;
+  if constexpr (std::is_same_v<TypedArrayType, ImmutableTypedArrayObject>) {
+    // Immutable elements are non-configurable, non-writable data properties.
+    objectFlags.setFlag(ObjectFlag::NeedsProxyGetSetResultValidation);
+  }
+
   Rooted<SharedShape*> shape(
       cx,
       SharedShape::getInitialShape(cx, clasp, cx->realm(), AsTaggedProto(proto),
-                                   nfixed, ObjectFlags()));
+                                   nfixed, objectFlags));
   if (!shape) {
     return nullptr;
   }
@@ -682,6 +689,7 @@ class TypedArrayObjectTemplate {
   static TypedArrayObject* fromBufferSameCompartment(
       JSContext* cx, Handle<ArrayBufferObjectMaybeShared*> buffer,
       uint64_t byteOffset, uint64_t lengthIndex, HandleObject proto) {
+    cx->releaseCheck(buffer);
     // Steps 6-9.
     size_t length = 0;
     auto autoLength = AutoLength::No;
@@ -4259,9 +4267,10 @@ TypedArrayObject* js::TypedArraySubarrayWithLength(
     intptr_t length) {
   MOZ_ASSERT(!obj->hasDetachedBuffer());
   MOZ_ASSERT(!obj->is<ResizableTypedArrayObject>());
-  MOZ_ASSERT(start >= 0);
-  MOZ_ASSERT(length >= 0);
-  MOZ_ASSERT(size_t(start + length) <= obj->length().valueOr(0));
+  MOZ_RELEASE_ASSERT(start >= 0);
+  MOZ_RELEASE_ASSERT(length >= 0);
+  MOZ_RELEASE_ASSERT(size_t(start) + size_t(length) <=
+                     obj->length().valueOr(0));
 
   if (!TypedArrayObject::ensureHasBuffer(cx, obj)) {
     return nullptr;
@@ -4304,9 +4313,9 @@ TypedArrayObject* js::TypedArraySubarrayRecover(JSContext* cx,
                                                 Handle<TypedArrayObject*> obj,
                                                 intptr_t start,
                                                 intptr_t length) {
-  MOZ_ASSERT(!obj->is<ResizableTypedArrayObject>());
-  MOZ_ASSERT(start >= 0);
-  MOZ_ASSERT(length >= 0);
+  MOZ_RELEASE_ASSERT(!obj->is<ResizableTypedArrayObject>());
+  MOZ_RELEASE_ASSERT(start >= 0);
+  MOZ_RELEASE_ASSERT(length >= 0);
 
   // Special case: The buffer was detached after calling `subarray`. This case
   // can only happen when recovering a TypedArraySubarray allocation.
@@ -4315,11 +4324,6 @@ TypedArrayObject* js::TypedArraySubarrayRecover(JSContext* cx,
   }
   return TypedArraySubarrayWithLength(cx, obj, start, length);
 }
-
-// Byte vector with large enough inline storage to allow constructing small
-// typed arrays without extra heap allocations.
-using ByteVector =
-    js::Vector<uint8_t, FixedLengthTypedArrayObject::INLINE_BUFFER_LIMIT>;
 
 static UniqueChars QuoteString(JSContext* cx, char16_t ch) {
   Sprinter sprinter(cx);
@@ -5052,13 +5056,143 @@ static auto FromBase64(JSLinearString* string, Alphabet alphabet,
 }
 
 /**
+ * Allocate uint8_t array for base64 decoding, followed by transformation
+ * to TypedArrayObject.
+ */
+class MOZ_NON_PARAM Uint8Buffer {
+  static constexpr size_t InlineLength =
+      FixedLengthTypedArrayObject::INLINE_BUFFER_LIMIT;
+
+  uint8_t inlineBuf_[InlineLength];
+  UniquePtr<uint8_t[], JS::FreePolicy> ownedBuf_;
+
+  size_t length_ = 0;
+
+ public:
+  size_t length() { return length_; };
+
+  uint8_t* data() { return ownedBuf_ ? ownedBuf_.get() : inlineBuf_; };
+
+  /**
+   * Allocate uint8_t array for base64 decoding. If the length is small enough
+   * use the inlineBuf.
+   */
+  bool maybeAlloc(JSContext* cx, size_t length);
+
+  /**
+   * Reallocate uint8_t array to a smaller length with some acceptable threshold
+   * to not reallocate. If the inlineBuf is used do not reallocate.
+   */
+  bool maybeRealloc(JSContext* cx, size_t newLength);
+
+  /**
+   * Transform the allocated uint8 array into a TypedArrayObject and return it.
+   * If it does not exist (i.e., the inline array) then create a new
+   * TypedArrayObject and copy the contents of the inlineBuf to it.
+   */
+  TypedArrayObject* toTypedArrayObject(JSContext* cx);
+};
+
+bool Uint8Buffer::maybeAlloc(JSContext* cx, size_t length) {
+  length_ = length;
+  if (length <= InlineLength) {
+    return true;
+  }
+
+  ownedBuf_ =
+      cx->make_pod_arena_array<uint8_t>(js::ArrayBufferContentsArena, length);
+  return !!ownedBuf_;
+}
+
+bool Uint8Buffer::maybeRealloc(JSContext* cx, size_t newLength) {
+  MOZ_ASSERT(newLength <= length_);
+  if (length_ <= InlineLength) {
+    length_ = newLength;
+    return true;
+  }
+  MOZ_ASSERT(ownedBuf_);
+
+  if (newLength <= InlineLength) {
+    std::copy_n(ownedBuf_.get(), newLength, inlineBuf_);
+    ownedBuf_ = nullptr;
+    length_ = newLength;
+    return true;
+  }
+
+  // The initial byte size estimation is based on the complete string length,
+  // so it includes trailing padding and interspersed whitespace characters.
+  // Common base64 variants split lines at 64 characters (RFC 1421, RFC 7468) or
+  // 76 characters (RFC 2045, RFC 9580), which can introduce ~4% whitespace. To
+  // avoid reallocating for these common base64 formats, small over-allocations
+  // are deemed acceptable. We allow up to 6.25% wasted memory instead of 4%,
+  // because the former can easily be computed with a single shift operation.
+  //
+  // Also don't bother shrinking the allocation unless at least 80 bytes will be
+  // saved, which is a somewhat arbitrary number.
+  constexpr size_t minBytesToReclaim = 80;
+
+  size_t overAllocation = length_ - newLength;
+
+  if (overAllocation < minBytesToReclaim || overAllocation <= length_ / 16) {
+    length_ = newLength;
+    return true;
+  }
+
+  uint8_t* oldOwnedBuf = ownedBuf_.release();
+  uint8_t* newOwnedBuf = cx->pod_arena_realloc<uint8_t>(
+      js::ArrayBufferContentsArena, oldOwnedBuf, length_, newLength);
+
+  if (!newOwnedBuf) {
+    js_free(oldOwnedBuf);
+    return false;
+  }
+
+  ownedBuf_ = UniquePtr<uint8_t[], JS::FreePolicy>(newOwnedBuf);
+  length_ = newLength;
+  return true;
+}
+
+TypedArrayObject* Uint8Buffer::toTypedArrayObject(JSContext* cx) {
+  if (!ownedBuf_) {
+    TypedArrayObject* tarray =
+        TypedArrayObjectTemplate<uint8_t>::fromLength(cx, length_);
+    if (!tarray) {
+      return nullptr;
+    }
+
+    auto target = SharedMem<uint8_t*>::unshared(tarray->dataPointerUnshared());
+    auto source = SharedMem<uint8_t*>::unshared(inlineBuf_);
+    UnsharedOps::podCopy(target, source, length_);
+
+    return tarray;
+  }
+
+  auto bufferContents =
+      ArrayBufferObject::BufferContents::createMallocedArrayBufferContentsArena(
+          ownedBuf_.get());
+
+  Rooted<ArrayBufferObject*> buffer(
+      cx, ArrayBufferObject::createForContents(cx, length_, bufferContents));
+  if (!buffer) {
+    return nullptr;
+  }
+
+  // If and only if an ArrayBuffer is successfully created, ownership of
+  // |ownedBuf_| is transferred to the new ArrayBuffer.
+  (void)ownedBuf_.release();
+
+  return TypedArrayObjectTemplate<uint8_t>::fromBuffer(cx, buffer, 0, length_);
+}
+
+/**
  * FromBase64 ( string, alphabet, lastChunkHandling [ , maxLength ] )
  *
  * https://tc39.es/proposal-arraybuffer-base64/spec/#sec-frombase64
  */
 static auto FromBase64(JSLinearString* string, Alphabet alphabet,
-                       LastChunkHandling lastChunkHandling, ByteVector& bytes) {
-  auto data = SharedMem<uint8_t*>::unshared(bytes.begin());
+                       LastChunkHandling lastChunkHandling,
+                       Uint8Buffer& bytes) {
+  auto data = SharedMem<uint8_t*>::unshared(bytes.data());
   size_t maxLength = bytes.length();
   return FromBase64<UnsharedOps>(string, alphabet, lastChunkHandling, data,
                                  maxLength);
@@ -5224,8 +5358,8 @@ static bool uint8array_fromBase64(JSContext* cx, unsigned argc, Value* vp) {
                 "string length doesn't exceed maximum typed array length");
 
   // Step 10.
-  ByteVector bytes(cx);
-  if (!bytes.resizeUninitialized(outLength.value())) {
+  Uint8Buffer bytes;
+  if (!bytes.maybeAlloc(cx, outLength.value())) {
     return false;
   }
 
@@ -5245,17 +5379,15 @@ static bool uint8array_fromBase64(JSContext* cx, unsigned argc, Value* vp) {
   // Step 11.
   size_t resultLength = result.written;
 
-  // Step 12.
-  auto* tarray =
-      TypedArrayObjectTemplate<uint8_t>::fromLength(cx, resultLength);
-  if (!tarray) {
+  // Step 12-13.
+  if (!bytes.maybeRealloc(cx, resultLength)) {
     return false;
   }
 
-  // Step 13.
-  auto target = SharedMem<uint8_t*>::unshared(tarray->dataPointerUnshared());
-  auto source = SharedMem<uint8_t*>::unshared(bytes.begin());
-  UnsharedOps::podCopy(target, source, resultLength);
+  TypedArrayObject* tarray = bytes.toTypedArrayObject(cx);
+  if (!tarray) {
+    return false;
+  }
 
   // Step 14.
   args.rval().setObject(*tarray);
@@ -6009,17 +6141,10 @@ bool TypedArrayObjectTemplate<float16>::getElementPure(TypedArrayObject* tarray,
                                                        size_t index,
                                                        Value* vp) {
   float16 f16 = getIndex(tarray, index);
-  /*
-   * Doubles in typed arrays could be typed-punned arrays of integers. This
-   * could allow user code to break the engine-wide invariant that only
-   * canonical nans are stored into jsvals, which means user code could
-   * confuse the engine into interpreting a double-typed jsval as an
-   * object-typed jsval.
-   *
-   * This could be removed for platforms/compilers known to convert a 32-bit
-   * non-canonical nan to a 64-bit canonical nan.
-   */
-  *vp = JS::CanonicalizedDoubleValue(static_cast<double>(f16));
+
+  // The value may be a non-canonical NaN. DoubleValue canonicalizes it to
+  // preserve the invariant that only canonical NaNs are stored in Values.
+  *vp = DoubleValue(static_cast<double>(f16));
   return true;
 }
 
@@ -6029,17 +6154,9 @@ bool TypedArrayObjectTemplate<float>::getElementPure(TypedArrayObject* tarray,
   float val = getIndex(tarray, index);
   double dval = val;
 
-  /*
-   * Doubles in typed arrays could be typed-punned arrays of integers. This
-   * could allow user code to break the engine-wide invariant that only
-   * canonical nans are stored into jsvals, which means user code could
-   * confuse the engine into interpreting a double-typed jsval as an
-   * object-typed jsval.
-   *
-   * This could be removed for platforms/compilers known to convert a 32-bit
-   * non-canonical nan to a 64-bit canonical nan.
-   */
-  *vp = JS::CanonicalizedDoubleValue(dval);
+  // The value may be a non-canonical NaN. DoubleValue canonicalizes it to
+  // preserve the invariant that only canonical NaNs are stored in Values.
+  *vp = DoubleValue(dval);
   return true;
 }
 
@@ -6048,14 +6165,9 @@ bool TypedArrayObjectTemplate<double>::getElementPure(TypedArrayObject* tarray,
                                                       size_t index, Value* vp) {
   double val = getIndex(tarray, index);
 
-  /*
-   * Doubles in typed arrays could be typed-punned arrays of integers. This
-   * could allow user code to break the engine-wide invariant that only
-   * canonical nans are stored into jsvals, which means user code could
-   * confuse the engine into interpreting a double-typed jsval as an
-   * object-typed jsval.
-   */
-  *vp = JS::CanonicalizedDoubleValue(val);
+  // The value may be a non-canonical NaN. DoubleValue canonicalizes it to
+  // preserve the invariant that only canonical NaNs are stored in Values.
+  *vp = DoubleValue(val);
   return true;
 }
 
@@ -6264,7 +6376,7 @@ static const ClassSpec
       static_prototype_properties[Scalar::Type::Name],              \
       TypedArrayMethods(Scalar::Type::Name),                        \
       static_prototype_properties[Scalar::Type::Name],              \
-      GenericFinishInit<WhichHasRealmFuseProperty::Proto>,          \
+      GenericFinishInit<WhichHasRealmFuseProperty::ProtoAndCtor>,   \
       JSProto_TypedArray,                                           \
   },
 
@@ -7243,7 +7355,8 @@ bool TypedArrayObject::sort(JSContext* cx, unsigned argc, Value* vp) {
   // If we have a comparator argument, use the JIT trampoline implementation
   // instead. This avoids a performance cliff (especially with large arrays)
   // because C++ => JIT calls are much slower than Trampoline => JIT calls.
-  if (args.hasDefined(0) && jit::IsBaselineInterpreterEnabled()) {
+  if (args.hasDefined(0) && jit::IsBaselineInterpreterEnabled() &&
+      !jit::TooManyActualArguments(args.length())) {
     return CallTrampolineNativeJitCode(
         cx, jit::TrampolineNative::TypedArraySort, args);
   }
@@ -7444,10 +7557,6 @@ JS_PUBLIC_API JS::Scalar::Type JS_GetArrayBufferViewType(JSObject* obj) {
     return Scalar::MaxTypedArrayViewType;
   }
   MOZ_CRASH("invalid ArrayBufferView type");
-}
-
-JS_PUBLIC_API size_t JS_MaxMovableTypedArraySize() {
-  return FixedLengthTypedArrayObject::INLINE_BUFFER_LIMIT;
 }
 
 namespace JS {

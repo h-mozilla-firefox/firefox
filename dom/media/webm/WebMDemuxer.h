@@ -29,13 +29,13 @@ class MediaRawDataQueue {
 
   void Push(MediaRawData* aItem) { mQueue.push_back(aItem); }
 
-  void Push(already_AddRefed<MediaRawData>&& aItem) {
+  void Push(already_AddRefed<MediaRawData> aItem) {
     mQueue.push_back(std::move(aItem));
   }
 
   void PushFront(MediaRawData* aItem) { mQueue.push_front(aItem); }
 
-  void PushFront(already_AddRefed<MediaRawData>&& aItem) {
+  void PushFront(already_AddRefed<MediaRawData> aItem) {
     mQueue.push_front(std::move(aItem));
   }
 
@@ -151,8 +151,10 @@ class WebMDemuxer : public MediaDataDemuxer,
 
  protected:
   virtual nsresult SetVideoCodecInfo(nestegg* aContext, int aTrackId);
-  virtual nsresult SetAudioCodecInfo(nestegg* aContext, int aTrackId,
-                                     const nestegg_audio_params& aParams);
+  virtual nsresult SetContainerAudioCodecInfo(
+      nestegg* aContext, const nestegg_audio_params& aParams);
+  nsresult SetAudioCodecInfo(nestegg* aContext, int aTrackId,
+                             const nestegg_audio_params& aParams);
   virtual nsresult GetCodecPrivateData(nestegg* aContext, int aTrackId,
                                        nsTArray<const unsigned char*>* aHeaders,
                                        nsTArray<size_t>* aHeaderLens);
@@ -242,6 +244,13 @@ class WebMDemuxer : public MediaDataDemuxer,
   // -1 indicates the track has no DefaultDuration set.
   int64_t mAudioDefaultDuration = -1;
   int64_t mVideoDefaultDuration = -1;
+
+  // Whether video packets arrive in presentation order. False when the
+  // stream reorders (e.g. HEVC with B-frames): Matroska blocks carry
+  // presentation timestamps in decode order, so a peeked packet's timestamp
+  // must not be used as the current frame's end time. Defaults to true;
+  // only HEVC updates it from the SPS.
+  bool mVideoDecodeOrderIsPresentationOrder = true;
 
   // Booleans to indicate if we have audio and/or video data
   bool mHasVideo;

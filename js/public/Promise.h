@@ -480,6 +480,37 @@ extern JS_PUBLIC_API bool RejectPromise(JSContext* cx,
                                         JS::HandleValue rejectionValue);
 
 /**
+ * Resolves the given Promise with `resolutionValue`, but guarantees that the
+ * user-code-running portion of resolution does not execute on the caller's
+ * stack.
+ *
+ * This corresponds to the SafePromiseResolve abstract operation from
+ * the thenable-curtailment proposal
+ * (https://tc39.es/proposal-thenable-curtailment/).
+ *
+ * On return, `promise`'s resolving functions are no-ops: any subsequent
+ * resolve/reject call on the same promise (including a second SafeResolve) is
+ * a silent no-op.
+ *
+ * If `resolutionValue` is definitely inert (not an object, or an object whose
+ * `"then"` property cannot be reached without running user code and is not a
+ * callable data property), resolution happens synchronously, exactly as for
+ * `JS::ResolvePromise`.
+ *
+ * Otherwise, the resolving functions are made no-ops immediately and the actual
+ * PerformPromiseResolution steps, including `Get(resolutionValue, "then")`,
+ * are deferred to a freshly-enqueued microtask. The promise remains pending
+ * until that microtask runs.
+ *
+ * If provided, `deferred` is set to true only when this call successfully
+ * enqueues deferred resolution, and to false otherwise.
+ */
+extern JS_PUBLIC_API bool SafeResolve(JSContext* cx,
+                                      JS::HandleObject promiseObj,
+                                      JS::HandleValue resolutionValue,
+                                      bool* deferred = nullptr);
+
+/**
  * Create a Promise with the given fulfill/reject handlers, that will be
  * fulfilled/rejected with the value/reason that the promise `promise` is
  * fulfilled/rejected with.

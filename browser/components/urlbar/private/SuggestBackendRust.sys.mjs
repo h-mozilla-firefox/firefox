@@ -115,13 +115,17 @@ export class SuggestBackendRust extends SuggestBackend {
     // fine. Alternatively the test harnesses could disable Suggest by default
     // just like they set the server pref to the dummy URL, but Suggest is more
     // than Rust suggestions.
-    if (!lazy.Utils.shouldSkipRemoteActivityDueToTests) {
+    if (!lazy.Utils.shouldSkipRemoteActivity) {
       this.#remoteSettingsService =
         lazy.SharedRemoteSettingsService.rustService();
     }
   }
 
   get enablingPreferences() {
+    // This backend is *not* gated on `suggest.quicksuggest.all` because we want
+    // features to be able to use the offline Suggest platform (i.e., the Rust
+    // component) even when they aren't considered part of the Firefox Suggest
+    // brand.
     return ["quicksuggest.rustEnabled"];
   }
 

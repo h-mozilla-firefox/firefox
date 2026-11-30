@@ -38,6 +38,12 @@ add_setup(async function () {
   SearchSERPTelemetry.overrideSearchTelemetryForTests(TEST_PROVIDER_INFO);
   await waitForIdle();
 
+  // This file drives the handoff search bar, which the newtab <moz-urlbar>
+  // supersedes when its feature gate is on.
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.urlbar.newtab.featureGate", false]],
+  });
+
   await SearchTestUtils.installSearchExtension(
     {
       search_url: getPageUrl(true),
@@ -88,7 +94,7 @@ add_task(async function test_search() {
     searchInput.click();
   });
 
-  await BrowserTestUtils.waitForCondition(
+  await TestUtils.waitForCondition(
     () => window.gURLBar._hideFocus,
     "Wait until _hideFocus will be true"
   );
@@ -129,7 +135,7 @@ add_task(async function test_search_private_mode() {
     searchInput.click();
   });
 
-  await BrowserTestUtils.waitForCondition(
+  await TestUtils.waitForCondition(
     () => privateWindow.gURLBar._hideFocus,
     "Wait until _hideFocus will be true"
   );

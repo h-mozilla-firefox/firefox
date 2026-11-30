@@ -402,9 +402,9 @@ class TargetCommand extends EventEmitter {
         // When debugging Web Extension we don't want to immediately fallback to the top level target, which is the fallback document.
         // Instead, try to lookup for the background page.
         if (this.descriptorFront.isWebExtensionDescriptor) {
-          const backgroundPageTargetFront = [...this._targets].find(
-            target => !target.isFallbackExtensionDocument
-          );
+          const backgroundPageTargetFront = this._targets
+            .values()
+            .find(target => !target.isFallbackExtensionDocument);
           if (backgroundPageTargetFront) {
             fallbackTarget = backgroundPageTargetFront;
           }
@@ -735,6 +735,9 @@ class TargetCommand extends EventEmitter {
         if (resource.url !== undefined && targetFront?.setUrl) {
           targetFront.setUrl(resource.url);
         }
+        if (resource.name == "dom-loading" && targetFront?.setIsErrorPage) {
+          targetFront.setIsErrorPage(!!resource.isErrorPage);
+        }
         if (
           !resource.isFrameSwitching &&
           // `url` is set on the targetFront when we receive dom-loading, and `title` when
@@ -745,6 +748,9 @@ class TargetCommand extends EventEmitter {
           // We just updated the targetFront title and url, force a refresh
           // so that the EvaluationContext selector update them.
           this.store.dispatch(refreshTargets());
+
+          // Emit an helpful event to keep track of all target's url/title changes
+          this.emit("target-location-updated", targetFront);
         }
       }
     }
@@ -806,9 +812,10 @@ class TargetCommand extends EventEmitter {
     }
 
     // Notify about already existing target of these types
-    const targetFronts = [...this._targets].filter(targetFront =>
-      types.includes(targetFront.targetType)
-    );
+    const targetFronts = this._targets
+      .values()
+      .filter(targetFront => types.includes(targetFront.targetType))
+      .toArray();
     this._pendingWatchTargetInitialization.set(
       onAvailable,
       new Set(targetFronts)
@@ -945,8 +952,12 @@ class TargetCommand extends EventEmitter {
       throw new Error("getAllTargets expects a non-empty array of types");
     }
 
-    const targets = [...this._targets].filter(target =>
-      types.some(type => this._matchTargetType(type, target))
+    const targets = Array.from(
+      this._targets
+        .values()
+        .filter(target =>
+          types.some(type => this._matchTargetType(type, target))
+        )
     );
 
     return targets;

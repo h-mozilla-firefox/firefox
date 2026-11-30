@@ -3,15 +3,15 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "ScaledFontFontconfig.h"
-#include "UnscaledFontFreeType.h"
-#include "Logging.h"
-#include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/webrender/WebRenderTypes.h"
-
-#include "skia/include/ports/SkTypeface_cairo.h"
-#include "HelpersSkia.h"
 
 #include <fontconfig/fcfreetype.h>
+
+#include "HelpersSkia.h"
+#include "Logging.h"
+#include "UnscaledFontFreeType.h"
+#include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/webrender/WebRenderTypes.h"
+#include "skia/include/ports/SkTypeface_cairo.h"
 
 #include FT_LCD_FILTER_H
 #include FT_MULTIPLE_MASTERS_H
@@ -372,10 +372,9 @@ void ScaledFontFontconfig::InstanceData::SetupFontOptions(
 
 bool ScaledFontFontconfig::GetFontInstanceData(FontInstanceDataOutput aCb,
                                                void* aBaton) {
-  std::vector<FontVariation> variations;
+  std::vector<wr::FontVariation> variations;
   if (HasVariationSettings()) {
-    UnscaledFontFreeType::GetVariationSettingsFromFace(&variations,
-                                                       mFace->GetFace());
+    UnscaledFontFreeType::GetVariationSettingsFromFace(&variations, mFace);
   }
 
   aCb(reinterpret_cast<uint8_t*>(&mInstanceData), sizeof(mInstanceData),
@@ -386,7 +385,7 @@ bool ScaledFontFontconfig::GetFontInstanceData(FontInstanceDataOutput aCb,
 bool ScaledFontFontconfig::GetWRFontInstanceOptions(
     Maybe<wr::FontInstanceOptions>* aOutOptions,
     Maybe<wr::FontInstancePlatformOptions>* aOutPlatformOptions,
-    std::vector<FontVariation>* aOutVariations) {
+    std::vector<wr::FontVariation>* aOutVariations) {
   wr::FontInstanceOptions options = {};
   options.render_mode = wr::FontRenderMode::Alpha;
   options.flags = wr::FontInstanceFlags{0};
@@ -471,8 +470,7 @@ bool ScaledFontFontconfig::GetWRFontInstanceOptions(
   *aOutPlatformOptions = Some(platformOptions);
 
   if (HasVariationSettings()) {
-    UnscaledFontFreeType::GetVariationSettingsFromFace(aOutVariations,
-                                                       mFace->GetFace());
+    UnscaledFontFreeType::GetVariationSettingsFromFace(aOutVariations, mFace);
   }
 
   return true;
@@ -480,7 +478,7 @@ bool ScaledFontFontconfig::GetWRFontInstanceOptions(
 
 already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFont(
     Float aSize, const uint8_t* aInstanceData, uint32_t aInstanceDataLength,
-    const FontVariation* aVariations, uint32_t aNumVariations) {
+    const wr::FontVariation* aVariations, uint32_t aNumVariations) {
   if (aInstanceDataLength < sizeof(ScaledFontFontconfig::InstanceData)) {
     gfxWarning() << "Fontconfig scaled font instance data is truncated.";
     return nullptr;
@@ -496,15 +494,14 @@ already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFont(
     return nullptr;
   }
 
-  if (aNumVariations > 0 && face->GetData()) {
-    if (RefPtr<SharedFTFace> varFace = face->GetData()->CloneFace()) {
+  if (aNumVariations > 0) {
+    if (RefPtr<SharedFTFace> varFace = face->CloneFace()) {
       face = varFace;
     }
-  }
-
-  // Only apply variations if we have an explicitly cloned face.
-  if (aNumVariations > 0 && face != GetFace()) {
-    ApplyVariationsToFace(aVariations, aNumVariations, face->GetFace());
+    // Only apply variations if we have an explicitly cloned face.
+    if (face != GetFace()) {
+      ApplyVariationsToFace(aVariations, aNumVariations, face->GetFace());
+    }
   }
 
   RefPtr<ScaledFontFontconfig> scaledFont =
@@ -516,7 +513,7 @@ already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFont(
 already_AddRefed<ScaledFont> UnscaledFontFontconfig::CreateScaledFontFromWRFont(
     Float aGlyphSize, const wr::FontInstanceOptions* aOptions,
     const wr::FontInstancePlatformOptions* aPlatformOptions,
-    const FontVariation* aVariations, uint32_t aNumVariations) {
+    const wr::FontVariation* aVariations, uint32_t aNumVariations) {
   ScaledFontFontconfig::InstanceData instanceData(aOptions, aPlatformOptions);
   return CreateScaledFont(aGlyphSize, reinterpret_cast<uint8_t*>(&instanceData),
                           sizeof(instanceData), aVariations, aNumVariations);
@@ -530,16 +527,61 @@ bool ScaledFontFontconfig::HasVariationSettings() {
                       ->GetFace();
 }
 
+bool UnscaledFontFontconfig::ValidateFontDescriptor(const uint8_t* aName,
+                                                    size_t aNameLength,
+                                                    std::string& aResultName,
+                                                    uint32_t& aIndex) {
+  if (aNameLength == 0) {
+    gfxWarning() << "Fontconfig font descriptor is truncated.";
+    return false;
+  }
+
+  std::string path((const char*)aName, aNameLength);
+
+  // Use the given pathname/index in a fontconfig lookup to confirm this is a
+  // known font file; if not, we'll use whatever fallback it provides instead.
+  FcPattern* pattern = FcPatternCreate();
+  FcPatternAddString(pattern, FC_FILE, (const FcChar8*)path.c_str());
+  FcPatternAddInteger(pattern, FC_INDEX, aIndex);
+  FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
+  FcDefaultSubstitute(pattern);
+  FcResult result = FcResultMatch;
+  FcPattern* match = FcFontMatch(nullptr, pattern, &result);
+  FcPatternDestroy(pattern);
+  if (!match || result != FcResultMatch) {
+    FcPatternDestroy(match);
+    gfxWarning() << "FcFontMatch failed.";
+    return false;
+  }
+
+  // Get the file that fontconfig returned.
+  // If it didn't use the requested file, log a warning and update path/index.
+  char* file = nullptr;
+  result = FcPatternGetString(match, FC_FILE, 0, (FcChar8**)&file);
+  if (result == FcResultMatch && path != file) {
+    gfxWarning() << "Font path " << path << " invalid, using " << file;
+    path = file;
+    int index = 0;
+    result = FcPatternGetInteger(match, FC_INDEX, 0, &index);
+    if (result == FcResultMatch) {
+      // Mask out possible variation-instance index stashed by fontconfig; we
+      // just want the face index within a collection file.
+      aIndex = index & 0xffff;
+    }
+  }
+  FcPatternDestroy(match);
+
+  aResultName = std::move(path);
+  return true;
+}
+
 already_AddRefed<UnscaledFont> UnscaledFontFontconfig::CreateFromFontDescriptor(
     const uint8_t* aData, uint32_t aDataLength, uint32_t aIndex) {
-  if (aDataLength == 0) {
-    gfxWarning() << "Fontconfig font descriptor is truncated.";
+  std::string path;
+  if (!ValidateFontDescriptor(aData, aDataLength, path, aIndex)) {
     return nullptr;
   }
-  const char* path = reinterpret_cast<const char*>(aData);
-  RefPtr<UnscaledFont> unscaledFont =
-      new UnscaledFontFontconfig(std::string(path, aDataLength), aIndex);
-  return unscaledFont.forget();
+  return MakeAndAddRef<UnscaledFontFontconfig>(std::move(path), aIndex);
 }
 
 }  // namespace mozilla::gfx

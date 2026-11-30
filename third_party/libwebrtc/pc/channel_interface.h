@@ -28,11 +28,14 @@ namespace webrtc {
 class Call;
 class RtpPacketReceived;
 class VideoBitrateAllocatorFactory;
-class VideoChannel;
-class VoiceChannel;
-}  // namespace webrtc
 
-namespace webrtc {
+
+// Callbacks for packet events in the channel.
+// These are injected at construction time.
+struct ChannelCallbacks {
+  absl::AnyInvocable<void() &&> on_first_packet_sent;
+  absl::AnyInvocable<void(const RtpPacketReceived&)> on_packet_received;
+};
 
 // A Channel is a construct that groups media streams of the same type
 // (audio or video), both outgoing and incoming.
@@ -49,9 +52,6 @@ class ChannelInterface {
  public:
   virtual ~ChannelInterface() = default;
   virtual MediaType media_type() const = 0;
-
-  virtual VideoChannel* AsVideoChannel() = 0;
-  virtual VoiceChannel* AsVoiceChannel() = 0;
 
   virtual MediaSendChannelInterface* media_send_channel() = 0;
   // Typecasts of media_channel(). Will cause an exception if the
@@ -76,15 +76,10 @@ class ChannelInterface {
   // Enables or disables this channel
   virtual void Enable(bool enable) = 0;
 
-  // Used for latency measurements.
-  virtual void SetFirstPacketReceivedCallback_n(
-      absl::AnyInvocable<void(const RtpPacketReceived&) &&> callback) = 0;
-  virtual void SetFirstPacketSentCallback_n(
-      absl::AnyInvocable<void() &&> callback) = 0;
-
-  // Used to unmute.
-  virtual void SetPacketReceivedCallback_n(
-      absl::AnyInvocable<void(const RtpPacketReceived&)> callback) = 0;
+  // Enables Sframe encryption enforcement on all send and receive streams.
+  // Called on the signaling thread, applied asynchronously on the worker
+  // thread.
+  virtual void EnableSframe() = 0;
 
   // Channel control
   virtual RTCError SetLocalContent(const MediaContentDescription* content,

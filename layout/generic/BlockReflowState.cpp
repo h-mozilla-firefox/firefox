@@ -18,6 +18,7 @@
 #include "mozilla/ReflowInput.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "nsBlockFrame.h"
+#include "nsBlockReflowContext.h"
 #include "nsIFrameInlines.h"
 #include "nsLineLayout.h"
 #include "nsPresContext.h"
@@ -64,6 +65,49 @@ BlockReflowState::BlockReflowState(
   }
   if (aBlockNeedsFloatManager) {
     mFlags.mBlockNeedsFloatManager = true;
+  }
+
+  mFlags.mIsCurrentLineAdjacentToBStart = !aFrame->GetPrevInFlow();
+
+  // Determine the requested text-box-trim sides for this block by checking
+  // the request both from the block's ancestors (passed down via `ReflowInput`)
+  // and from the block itself.
+  mFlags.mShouldApplyTextBoxTrimStart =
+      aReflowInput.mFlags.mShouldApplyTextBoxTrimStart;
+  mFlags.mShouldApplyTextBoxTrimAtBlockEnd =
+      aReflowInput.mFlags.mShouldApplyTextBoxTrimAtBlockEnd;
+  mFlags.mShouldApplyTextBoxTrimAtFragmentEnd =
+      aReflowInput.mFlags.mShouldApplyTextBoxTrimAtFragmentEnd;
+
+  const StyleTextBoxTrim trim = mBlock->StyleTextReset()->mTextBoxTrim;
+  const bool selfTextBoxTrimStart = bool(trim & StyleTextBoxTrim::TRIM_START);
+  const bool selfTextBoxTrimEnd = bool(trim & StyleTextBoxTrim::TRIM_END);
+
+  // "When the box to which `text-box-trim` has been applied is split by
+  // fragmentation, whether trimming is applied per fragment or only to the
+  // start/end edges of its first/last fragments is determined by
+  // `box-decoration-break`."
+  //
+  // https://drafts.csswg.org/css-inline-3/#text-box-trim
+  const bool isBoxDecorationBreakClone =
+      aFrame->StyleBorder()->mBoxDecorationBreak ==
+      StyleBoxDecorationBreak::Clone;
+
+  if (selfTextBoxTrimStart) {
+    // This box can be always trimmed on the start side if it's the first
+    // fragment (or if the box is not fragmented at all). Otherwise, as a
+    // continuation, this fragment requires `box-decoration-break: clone`
+    // to be eligible.
+    mFlags.mShouldApplyTextBoxTrimStart =
+        !aFrame->GetPrevInFlow() || isBoxDecorationBreakClone;
+  }
+
+  if (selfTextBoxTrimEnd) {
+    // The last formatted line of this block should be trimmed directly.
+    // If the block is fragmented when reflowed, then non-last fragments
+    // should only be trimmed if `box-decoration-break` is `clone`.
+    mFlags.mShouldApplyTextBoxTrimAtBlockEnd = true;
+    mFlags.mShouldApplyTextBoxTrimAtFragmentEnd = isBoxDecorationBreakClone;
   }
 
   mFlags.mCanHaveOverflowMarkers = css::TextOverflow::CanHaveOverflowMarkers(
@@ -140,6 +184,44 @@ void BlockReflowState::UndoAlignContentShift() {
   if (mReflowInput.AvailableBSize() != NS_UNCONSTRAINEDSIZE) {
     mContentArea.BSize(mReflowInput.GetWritingMode()) -= mAlignContentShift;
   }
+}
+
+/* static */
+ReflowInput::InitFlags BlockReflowState::ComputeChildMarginTrim(
+    nsBlockFrame* aBlock, bool aTrimChildBStartMargins,
+    bool aTrimChildBEndMargins, nsLineList::iterator aLine,
+    bool aIsAdjacentToBStart) {
+  ReflowInput::InitFlags flags;
+  if (!aTrimChildBStartMargins && !aTrimChildBEndMargins) {
+    return flags;
+  }
+  MOZ_ASSERT(aLine->IsBlock(), "Only block-level margins can be trimmed");
+
+  bool trimBStart = aTrimChildBStartMargins && aIsAdjacentToBStart;
+  bool trimBEnd = aTrimChildBEndMargins && aBlock->IsLineAdjacentToBEnd(aLine);
+  // An empty block's margins collapses, so trimming either adjoining margin
+  // also trims the other.
+  if ((trimBStart || trimBEnd) && aLine->IsEmpty()) {
+    trimBStart = true;
+    trimBEnd = true;
+  }
+  if (trimBStart) {
+    flags += ReflowInput::InitFlag::TrimBStartMargin;
+  }
+  if (trimBEnd) {
+    flags += ReflowInput::InitFlag::TrimBEndMargin;
+  }
+  return flags;
+}
+
+bool BlockReflowState::ShouldTrimChildBStartMargins() const {
+  return nsBlockReflowContext::StyleTrimsChildBStartMargins(mBlock) ||
+         (mReflowInput.mFlags.mTrimBStartMargin && !mFlags.mIsBStartMarginRoot);
+}
+
+bool BlockReflowState::ShouldTrimChildBEndMargins() const {
+  return nsBlockReflowContext::StyleTrimsChildBEndMargins(mBlock) ||
+         mFlags.mShouldTrimInheritedBEndMargins;
 }
 
 void BlockReflowState::ComputeFloatAvoidingOffsets(
@@ -331,7 +413,7 @@ nsFlowAreaRect BlockReflowState::GetFloatAvailableSpaceWithState(
 #ifdef DEBUG
   if (nsBlockFrame::gNoisyReflow) {
     nsIFrame::IndentBy(stdout, nsBlockFrame::gNoiseIndent);
-    fmt::println("{} band={} hasFloats={}", __func__, ToString(result.mRect),
+    fmt::println("{} band={} hasFloats={}", __func__, result.mRect,
                  YesOrNo(result.HasFloats()));
   }
 #endif
@@ -361,7 +443,7 @@ nsFlowAreaRect BlockReflowState::GetFloatAvailableSpaceForBSize(
 #ifdef DEBUG
   if (nsBlockFrame::gNoisyReflow) {
     nsIFrame::IndentBy(stdout, nsBlockFrame::gNoiseIndent);
-    fmt::println("{} band={} hasFloats={}", __func__, ToString(result.mRect),
+    fmt::println("{} band={} hasFloats={}", __func__, result.mRect,
                  YesOrNo(result.HasFloats()));
   }
 #endif

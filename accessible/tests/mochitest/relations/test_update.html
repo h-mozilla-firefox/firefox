@@ -14,7 +14,7 @@
   <script type="application/javascript"
           src="../role.js"></script>
   <script type="application/javascript"
-          src="../promisified-events.js"></script>
+          src="../events.js"></script>
 
   <script type="application/javascript">
     function testRelated(aRelAttr, aHostRelation, aDependentRelation,
@@ -98,8 +98,6 @@
       testRelation(aElmID, RELATION_LABELLED_BY, aLabelID);
     }
 
-    // gA11yEventDumpToConsole = true; // debug
-
     async function doTest() {
       // Relation updates on ARIA attribute changes.
       testRelated("aria-labelledby",
@@ -121,7 +119,8 @@
       // Document relation updates on ARIA attribute change.
       testRelated("aria-labelledby",
                   RELATION_LABELLED_BY, RELATION_LABEL_FOR,
-                  document, "body", "dependent1", "dependent2");
+                  document, document.documentElement,
+                  "dependent1", "dependent2");
 
       // Insert related accessibles into tree.
       await insertRelated("aria-labelledby", "dependent3", true,

@@ -31,25 +31,38 @@ mod descriptor;
 mod device;
 mod drm;
 mod instance;
+mod memory;
+mod pnext_chain;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
 
 pub use adapter::PhysicalDeviceFeatures;
+pub(crate) use pnext_chain::PnextChain;
 
 use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
-use core::{borrow::Borrow, ffi::CStr, fmt, marker::PhantomData, mem, num::NonZeroU32};
+use core::{
+    borrow::Borrow,
+    ffi::{c_void, CStr},
+    fmt,
+    marker::PhantomData,
+    mem,
+    num::NonZeroU32,
+};
 
 use arrayvec::ArrayVec;
 use ash::{ext, khr, vk};
 use bytemuck::{Pod, Zeroable};
 use hashbrown::HashSet;
-use parking_lot::{Mutex, RwLock};
+use wgpu_sync::{Mutex, RwLock};
 
 use naga::FastHashMap;
 use wgt::InternalCounter;
 
 use semaphore_list::SemaphoreList;
+
+pub use memory::MemoryAllocation;
+use memory::{MemoryAllocators, MemoryPool};
 
 use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
 
@@ -86,6 +99,7 @@ impl crate::Api for Api {
     type ShaderModule = ShaderModule;
     type RenderPipeline = RenderPipeline;
     type ComputePipeline = ComputePipeline;
+    type RayTracingPipeline = RayTracingPipeline;
 }
 
 crate::impl_dyn_resource!(
@@ -105,6 +119,7 @@ crate::impl_dyn_resource!(
     QuerySet,
     Queue,
     RenderPipeline,
+    RayTracingPipeline,
     Sampler,
     ShaderModule,
     Surface,
@@ -126,6 +141,7 @@ struct DebugUtils {
     callback_data: Box<DebugUtilsMessengerUserData>,
 }
 
+#[derive(Debug)]
 pub struct DebugUtilsCreateInfo {
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     message_type: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -180,10 +196,38 @@ pub struct InstanceShared {
     drop_guard: Option<crate::DropGuard>,
 }
 
+impl fmt::Debug for InstanceShared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            raw: _,
+            extensions,
+            flags,
+            memory_budget_thresholds,
+            debug_utils: _,
+            get_physical_device_properties: _,
+            entry: _,
+            has_nv_optimus,
+            android_sdk_version,
+            instance_api_version,
+            drop_guard: _,
+        } = self;
+        f.debug_struct("InstanceShared")
+            .field("extensions", extensions)
+            .field("flags", flags)
+            .field("memory_budget_thresholds", memory_budget_thresholds)
+            .field("has_nv_optimus", has_nv_optimus)
+            .field("android_sdk_version", android_sdk_version)
+            .field("instance_api_version", instance_api_version)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
 pub struct Instance {
     shared: Arc<InstanceShared>,
 }
 
+#[expect(missing_debug_implementations, reason = "TODO?")]
 pub struct Surface {
     swapchain: RwLock<Option<Box<dyn swapchain::Swapchain>>>,
     inner: Box<dyn swapchain::Surface>,
@@ -230,7 +274,7 @@ impl Surface {
     ///
     /// - If the surface hasn't been configured.
     /// - If the surface has been configured for a DXGI swapchain.
-    /// - If the device doesn't [support present timing](wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING).
+    /// - If the device doesn't have the [VK_GOOGLE_display_timing] extension enabled.
     ///
     /// [VK_GOOGLE_display_timing]: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VK_GOOGLE_display_timing.html
     #[track_caller]
@@ -243,6 +287,81 @@ impl Surface {
             .downcast_mut::<swapchain::NativeSwapchain>()
             .expect("Surface should have a native Vulkan swapchain")
             .set_next_present_time(present_timing);
+    }
+
+    /// Set a `pNext` chain of extension structs to be attached to the [`vk::PresentInfoKHR`]
+    /// of the next [presentation](crate::Queue::present()) of this surface.
+    ///
+    /// This supports presentation extensions that `wgpu-hal` has no dedicated support
+    /// for, such as [VK_NV_present_metering]. The corresponding device extension must be
+    /// enabled at device creation, e.g. with
+    /// [`Adapter::open_with_callback()`](super::vulkan::Adapter::open_with_callback).
+    ///
+    /// The chain is consumed by the next presentation: it replaces any chain set by a
+    /// previous call that hasn't been presented yet, and is discarded unread if the
+    /// surface is reconfigured first.
+    ///
+    /// # Safety
+    ///
+    /// - `chain` must point to a valid `pNext` chain of structs that can extend
+    ///   [`vk::PresentInfoKHR`], whose extensions are enabled on the device.
+    /// - The chain must stay valid, and must not be read or written, until the next
+    ///   presentation of this surface completes or the surface is reconfigured. Fields
+    ///   the driver wrote during presentation may be read afterwards.
+    ///
+    /// # Panics
+    ///
+    /// - If the surface hasn't been configured.
+    /// - If the surface has been configured for a DXGI swapchain.
+    ///
+    /// [VK_NV_present_metering]: https://registry.khronos.org/vulkan/specs/latest/man/html/VK_NV_present_metering.html
+    #[track_caller]
+    pub unsafe fn set_next_present_chain(&self, chain: *mut c_void) {
+        let mut swapchain = self.swapchain.write();
+        let swapchain = swapchain
+            .as_mut()
+            .expect("Surface should have been configured")
+            .as_any_mut()
+            .downcast_mut::<swapchain::NativeSwapchain>()
+            .expect("Surface should have a native Vulkan swapchain");
+        unsafe { swapchain.set_next_present_chain(chain) };
+    }
+
+    /// Set a `pNext` chain of extension structs to attach to the
+    /// [`vk::SwapchainCreateInfoKHR`] used by the next configuration of this surface.
+    ///
+    /// This supports swapchain extensions that `wgpu-hal` has no dedicated support
+    /// for. One example is `VkSwapchainLatencyCreateInfoNV` from [VK_NV_low_latency2].
+    /// The device extension itself must be enabled at device creation, for example
+    /// with [`Adapter::open_with_callback()`](super::vulkan::Adapter::open_with_callback).
+    ///
+    /// The next configuration consumes the chain. A later call replaces a chain that
+    /// hasn't been consumed yet. If the surface is dropped first, the chain is
+    /// discarded unread. Every configuration creates a new swapchain, so you must set
+    /// the chain again before each configuration, including on resize.
+    ///
+    /// # Safety
+    ///
+    /// - `chain` must point to a valid `pNext` chain of structs that can extend
+    ///   [`vk::SwapchainCreateInfoKHR`]. The extensions in the chain must be enabled
+    ///   on the device the surface is configured with.
+    /// - The chain must stay valid until the configuration that consumes it returns
+    ///   or the surface is dropped. Don't read or write the chain during that time.
+    ///   Fields the driver wrote during swapchain creation may be read afterwards.
+    ///
+    /// # Panics
+    ///
+    /// - If the surface isn't a native Vulkan surface, such as a DXGI surface.
+    ///
+    /// [VK_NV_low_latency2]: https://registry.khronos.org/vulkan/specs/latest/man/html/VK_NV_low_latency2.html
+    #[track_caller]
+    pub unsafe fn set_next_swapchain_create_chain(&self, chain: *mut c_void) {
+        let surface = self
+            .inner
+            .as_any()
+            .downcast_ref::<swapchain::NativeSurface>()
+            .expect("Surface should be a native Vulkan surface");
+        unsafe { surface.set_next_swapchain_create_chain(chain) };
     }
 }
 
@@ -267,6 +386,7 @@ impl Borrow<dyn crate::DynTexture> for SurfaceTexture {
     }
 }
 
+#[derive(Debug)]
 pub struct Adapter {
     raw: vk::PhysicalDevice,
     instance: Arc<InstanceShared>,
@@ -292,6 +412,7 @@ struct DeviceExtensionFunctions {
     draw_indirect_count: Option<khr::draw_indirect_count::Device>,
     timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
     ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
+    ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
     mesh_shading: Option<ext::mesh_shader::Device>,
     #[cfg_attr(not(unix), allow(dead_code))]
     external_memory_fd: Option<khr::external_memory_fd::Device>,
@@ -390,6 +511,21 @@ struct PrivateCapabilities {
     /// these usages do not have as high of an alignment requirement using the buffer as
     ///  a scratch buffer when building acceleration structures.
     scratch_buffer_alignment: u32,
+
+    /// Indicating that depth/stencil texturing operations with `VK_COMPONENT_SWIZZLE_ONE` have defined behavior.
+    depth_stencil_swizzle_one_support: bool,
+
+    /// `get_raytracing_pipeline_group_data` requires both a group count and a data size.
+    /// The data size parameter is just this * the group count, so we store this to not
+    /// require an unnecessary parameter.
+    ray_tracing_pipeline_group_data_size: u32,
+
+    /// Whether `VK_ATTACHMENT_STORE_OP_NONE` is supported. This includes:
+    /// - `VK_ATTACHMENT_STORE_OP_NONE` provided by `VK_VERSION_1_3`.
+    /// - `VK_ATTACHMENT_STORE_OP_NONE_KHR` provided by `VK_KHR_dynamic_rendering`, or `VK_KHR_load_store_op_none` (promoted to Vulkan 1.4).
+    /// - `VK_ATTACHMENT_STORE_OP_NONE_QCOM` provided by `VK_QCOM_render_pass_store_ops`.
+    /// - `VK_ATTACHMENT_STORE_OP_NONE_EXT` provided by `VK_EXT_load_store_op_none`.
+    store_op_none: bool,
 }
 
 bitflags::bitflags!(
@@ -462,11 +598,14 @@ struct RenderPassKey {
     depth_stencil: Option<DepthStencilAttachmentKey>,
     sample_count: u32,
     multiview_mask: Option<NonZeroU32>,
+    depth_read_only: bool,
+    stencil_read_only: bool,
 }
 
 struct DeviceShared {
     raw: ash::Device,
     family_index: u32,
+    queue_flags: vk::QueueFlags,
     queue_index: u32,
     raw_queue: vk::Queue,
     instance: Arc<InstanceShared>,
@@ -513,8 +652,12 @@ impl Drop for DeviceShared {
     }
 }
 
+#[expect(
+    missing_debug_implementations,
+    reason = "needs work to not be disastrously verbose"
+)]
 pub struct Device {
-    mem_allocator: Mutex<gpu_allocator::vulkan::Allocator>,
+    mem_allocator: MemoryAllocators,
     desc_allocator: Mutex<descriptor::DescriptorAllocator>,
     valid_ash_memory_types: u32,
     naga_options: naga::back::spv::Options<'static>,
@@ -612,6 +755,28 @@ pub struct Queue {
     relay_semaphores: Mutex<RelaySemaphores>,
     signal_semaphores: Mutex<SemaphoreList>,
     wait_semaphores: Mutex<SemaphoreList>,
+    /// A caller-provided `pNext` chain to attach to the [`vk::SubmitInfo`] of the
+    /// next call to [`submit()`](crate::Queue::submit).
+    ///
+    /// Set only through [`Queue::set_next_submit_chain()`].
+    next_submit_chain: Mutex<Option<PnextChain>>,
+}
+
+impl fmt::Debug for Queue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            raw: _,
+            device: _,
+            family_index,
+            relay_semaphores: _,
+            signal_semaphores: _,
+            wait_semaphores: _,
+            next_submit_chain: _,
+        } = self;
+        f.debug_struct("Queue")
+            .field("family_index", family_index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Queue {
@@ -627,7 +792,7 @@ impl Drop for Queue {
 }
 #[derive(Debug)]
 enum BufferMemoryBacking {
-    Managed(gpu_allocator::vulkan::Allocation),
+    Managed(MemoryAllocation),
     VulkanMemory {
         memory: vk::DeviceMemory,
         offset: u64,
@@ -737,16 +902,43 @@ impl crate::DynBuffer for Buffer {}
 pub struct AccelerationStructure {
     raw: vk::AccelerationStructureKHR,
     buffer: vk::Buffer,
-    allocation: gpu_allocator::vulkan::Allocation,
+    allocation: MemoryAllocation,
     compacted_size_query: Option<vk::QueryPool>,
 }
 
 impl crate::DynAccelerationStructure for AccelerationStructure {}
 
+impl AccelerationStructure {
+    /// Returns the raw Vulkan acceleration structure handle.
+    ///
+    /// This allows recording acceleration structure commands that `wgpu-hal` doesn't
+    /// support. If those commands come from a device extension, enable it with
+    /// [`Adapter::open_with_callback`].
+    ///
+    /// For a device address, use
+    /// [`crate::Device::get_acceleration_structure_device_address`] instead.
+    ///
+    /// `wgpu` doesn't observe an external build, and rejects an acceleration structure
+    /// that it never built. Call `wgpu::CommandEncoder::mark_acceleration_structures_built`
+    /// on the encoder that recorded the build.
+    ///
+    /// # Safety
+    ///
+    /// - The acceleration structure handle must not be manually destroyed, or used after
+    ///   the acceleration structure is dropped
+    /// - External work using the handle must be synchronized against `wgpu`'s own reads
+    ///   and writes, such as compaction
+    /// - An external build must not write more data than the size the acceleration
+    ///   structure was created with
+    pub unsafe fn raw_handle(&self) -> vk::AccelerationStructureKHR {
+        self.raw
+    }
+}
+
 #[derive(Debug)]
 pub enum TextureMemory {
     // shared memory in GPU allocator (owned by wgpu-hal)
-    Allocation(gpu_allocator::vulkan::Allocation),
+    Allocation(MemoryAllocation),
 
     // dedicated memory (owned by wgpu-hal)
     Dedicated(vk::DeviceMemory),
@@ -834,6 +1026,7 @@ impl crate::DynSampler for Sampler {}
 struct BindingInfo {
     binding: u32,
     binding_array_size: Option<NonZeroU32>,
+    external_texture: bool,
 }
 
 #[derive(Debug)]
@@ -896,7 +1089,7 @@ struct ResourceIdentityFactory<T> {
     #[cfg(not(target_has_atomic = "64"))]
     next_id: Mutex<u64>,
     #[cfg(target_has_atomic = "64")]
-    next_id: core::sync::atomic::AtomicU64,
+    next_id: wgpu_sync::atomic::AtomicU64,
     _phantom: PhantomData<T>,
 }
 
@@ -906,7 +1099,7 @@ impl<T> ResourceIdentityFactory<T> {
             #[cfg(not(target_has_atomic = "64"))]
             next_id: Mutex::new(0),
             #[cfg(target_has_atomic = "64")]
-            next_id: core::sync::atomic::AtomicU64::new(0),
+            next_id: wgpu_sync::atomic::AtomicU64::new(0),
             _phantom: PhantomData,
         }
     }
@@ -984,6 +1177,8 @@ struct TempTextureViewKey {
     depth_slice: u32,
 }
 
+// Any state in this struct that may be dirty after an abandoned encoding must
+// be reset for reused encoders in `begin_encoding`.
 pub struct CommandEncoder {
     raw: vk::CommandPool,
     device: Arc<DeviceShared>,
@@ -1110,6 +1305,13 @@ pub struct ComputePipeline {
 impl crate::DynComputePipeline for ComputePipeline {}
 
 #[derive(Debug)]
+pub struct RayTracingPipeline {
+    raw: vk::Pipeline,
+}
+
+impl crate::DynRayTracingPipeline for RayTracingPipeline {}
+
+#[derive(Debug)]
 pub struct PipelineCache {
     raw: vk::PipelineCache,
 }
@@ -1162,14 +1364,29 @@ pub enum Fence {
     /// for each queue submission we might want to wait for, and remember which
     /// [`FenceValue`] each one represents.
     ///
+    /// One should keep the fence pool read while there are any references to the
+    /// fences inside of them. This ensures there are no race conditions when
+    /// resetting the fences
+    ///
     /// [fence]: https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#synchronization-fences
     /// [`FenceValue`]: crate::FenceValue
-    FencePool {
-        last_completed: crate::FenceValue,
-        /// The pending fence values have to be ascending.
-        active: Vec<(crate::FenceValue, vk::Fence)>,
-        free: Vec<vk::Fence>,
-    },
+    FencePool(RwLock<FencePool>),
+}
+
+/// A shared fence type. The arc is expect to have a ref-count of one once a function has finished being called
+///
+/// A fence should have access synchronised as fence resetting might happen at any point. Resetting checks the ref-count
+/// of the fence, so instead of copying the fence, it should have its `Arc` container cloned which shows not to reset
+/// this fence as it is being used.
+pub(super) type SynchronizedFence = Arc<vk::Fence>;
+
+#[derive(Debug)]
+pub struct FencePool {
+    last_completed: crate::FenceValue,
+    /// The pending fence values have to be ascending.
+    active: Vec<(crate::FenceValue, SynchronizedFence)>,
+    // Don't need extra synchronisation around the fences here, if they are used they should be put into active.
+    free: Vec<vk::Fence>,
 }
 
 impl crate::DynFence for Fence {}
@@ -1186,13 +1403,15 @@ impl Fence {
     fn check_active(
         device: &ash::Device,
         mut last_completed: crate::FenceValue,
-        active: &[(crate::FenceValue, vk::Fence)],
+        active: &[(crate::FenceValue, SynchronizedFence)],
     ) -> Result<crate::FenceValue, crate::DeviceError> {
-        for &(value, raw) in active.iter() {
+        for &(value, ref raw) in active.iter() {
             unsafe {
                 if value > last_completed
                     && device
-                        .get_fence_status(raw)
+                        // Don't need to clone as active should be from a read or
+                        // write lock which means this is already synchronised.
+                        .get_fence_status(**raw)
                         .map_err(map_host_device_oom_and_lost_err)?
                 {
                     last_completed = value;
@@ -1221,11 +1440,14 @@ impl Fence {
                         .map_err(map_host_device_oom_and_lost_err)?,
                 })
             },
-            Self::FencePool {
-                last_completed,
-                ref active,
-                free: _,
-            } => Self::check_active(device, last_completed, active),
+            Self::FencePool(ref pool) => {
+                let FencePool {
+                    last_completed,
+                    ref active,
+                    free: _,
+                } = *pool.read();
+                Self::check_active(device, last_completed, active)
+            }
         }
     }
 
@@ -1241,23 +1463,35 @@ impl Fence {
     ///
     /// [`FencePool`]: Fence::FencePool
     /// [`Queue::submit`]: crate::Queue::submit
-    fn maintain(&mut self, device: &ash::Device) -> Result<(), crate::DeviceError> {
+    fn maintain(&self, device: &ash::Device) -> Result<(), crate::DeviceError> {
         match *self {
             Self::TimelineSemaphore(_) => {}
-            Self::FencePool {
-                ref mut last_completed,
-                ref mut active,
-                ref mut free,
-            } => {
-                let latest = Self::check_active(device, *last_completed, active)?;
+            Self::FencePool(ref pool) => {
+                let FencePool {
+                    ref mut last_completed,
+                    ref mut active,
+                    ref mut free,
+                } = *pool.write();
+
                 let base_free = free.len();
-                for &(value, raw) in active.iter() {
-                    if value <= latest {
-                        free.push(raw);
+                let latest = Self::check_active(device, *last_completed, active)?;
+
+                active.retain_mut(|&mut (value, ref mut fence)| {
+                    if value > latest {
+                        true
+                    } else if let Some(fence) = Arc::get_mut(fence) {
+                        // No other references to these, so we have exclusive access. Add them to free and reset them later,
+                        // but drop them from active immediately
+                        free.push(*fence);
+                        false
+                    } else {
+                        // some other function is using it. Although this shouldn't be to long,
+                        // maintain shouldn't block, and it should be cleared up by the next time it happens
+                        true
                     }
-                }
+                });
+
                 if free.len() != base_free {
-                    active.retain(|&(value, _)| value > latest);
                     unsafe { device.reset_fences(&free[base_free..]) }
                         .map_err(map_device_oom_err)?
                 }
@@ -1275,15 +1509,19 @@ impl crate::Queue for Queue {
         &self,
         command_buffers: &[&CommandBuffer],
         surface_textures: &[&SurfaceTexture],
-        (signal_fence, signal_value): (&mut Fence, crate::FenceValue),
+        (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         let mut fence_raw = vk::Fence::null();
 
         let mut wait_semaphores = SemaphoreList::new(SemaphoreListMode::Wait);
         let mut signal_semaphores = SemaphoreList::new(SemaphoreListMode::Signal);
 
-        // Double check that the same swapchain image isn't being given to us multiple times,
-        // as that will deadlock when we try to lock them all.
+        // Assert that we will not deadlock as we try to lock each `SurfaceTexture`'s
+        // metadata.
+        //
+        // The documentation for [`wgpu_hal::Queue::submit`] requires that
+        // `surface_textures` must not contain duplicates, so simply iterating over
+        // the slice and locking each one should be fine.
         debug_assert!(
             {
                 let mut check = HashSet::with_capacity(surface_textures.len());
@@ -1343,25 +1581,33 @@ impl crate::Queue for Queue {
 
         // We need to signal our wgpu::Fence if we have one, this adds it to the signal list.
         signal_fence.maintain(&self.device.raw)?;
+        // Keeping the Arc around is probably unneeded - the fence should never be signaled as it was reset,
+        // and newer submits should not happen until this submit is done. Therefore, it should be too high
+        // to be reset.
+        let shared_fence;
         match *signal_fence {
             Fence::TimelineSemaphore(raw) => {
                 signal_semaphores.push_signal(SemaphoreType::Timeline(raw, signal_value));
             }
-            Fence::FencePool {
-                ref mut active,
-                ref mut free,
-                ..
-            } => {
-                fence_raw = match free.pop() {
-                    Some(raw) => raw,
+            Fence::FencePool(ref pool) => {
+                let FencePool {
+                    ref mut active,
+                    ref mut free,
+                    ..
+                } = *pool.write();
+                shared_fence = match free.pop() {
+                    Some(raw) => Arc::new(raw),
                     None => unsafe {
-                        self.device
+                        let fence = self
+                            .device
                             .raw
                             .create_fence(&vk::FenceCreateInfo::default(), None)
-                            .map_err(map_host_device_oom_err)?
+                            .map_err(map_host_device_oom_err)?;
+                        Arc::new(fence)
                     },
                 };
-                active.push((signal_value, fence_raw));
+                fence_raw = *shared_fence;
+                active.push((signal_value, shared_fence.clone()));
             }
         }
 
@@ -1378,6 +1624,13 @@ impl crate::Queue for Queue {
             vk_info,
             &mut vk_timeline_info,
         );
+
+        let submit_chain = self.next_submit_chain.lock().take();
+        if let Some(chain) = submit_chain {
+            // SAFETY: The contract on `Queue::set_next_submit_chain()` keeps the chain
+            // valid and unaliased until this submission is made.
+            vk_info.p_next = unsafe { chain.splice_into(vk_info.p_next) };
+        }
 
         profiling::scope!("vkQueueSubmit");
         unsafe {
@@ -1462,6 +1715,33 @@ impl Queue {
     /// already consumed it, this is a no-op that returns `false`.
     pub fn remove_wait_semaphore(&self, semaphore: vk::Semaphore) -> bool {
         self.wait_semaphores.lock().remove(semaphore)
+    }
+
+    /// Set a `pNext` chain of extension structs to attach to the [`vk::SubmitInfo`]
+    /// of the next [`submit()`](crate::Queue::submit) on this queue.
+    ///
+    /// This supports submission extensions that `wgpu-hal` has no dedicated support
+    /// for. One example is `VkLatencySubmissionPresentIdNV` from `VK_NV_low_latency2`.
+    /// The device extension itself must be enabled at device creation, for example
+    /// with [`Adapter::open_with_callback()`](super::vulkan::Adapter::open_with_callback).
+    ///
+    /// The next submission on this queue consumes the chain, and a later call
+    /// replaces a chain that hasn't been submitted yet. One `wgpu` or `wgpu-core`
+    /// submit maps to one submission here, but layers above `wgpu-hal` also make
+    /// housekeeping submissions of their own, for example when a buffer is mapped,
+    /// and those consume the chain too. Set the chain right before the submission
+    /// it applies to, with no other queue or buffer-mapping work in between.
+    ///
+    /// # Safety
+    ///
+    /// - `chain` must point to a valid `pNext` chain of structs that can extend
+    ///   [`vk::SubmitInfo`]. The extensions in the chain must be enabled on this
+    ///   queue's device.
+    /// - The chain must stay valid until the next submission on this queue is made
+    ///   or the queue is dropped. Don't read or write the chain during that time.
+    ///   Fields the driver wrote during submission may be read afterwards.
+    pub unsafe fn set_next_submit_chain(&self, chain: *mut c_void) {
+        *self.next_submit_chain.lock() = Some(PnextChain::new(chain));
     }
 }
 
@@ -1592,6 +1872,7 @@ struct RawTlasInstance {
 }
 
 /// Arguments to the [`CreateDeviceCallback`].
+#[derive(Debug)]
 pub struct CreateDeviceCallbackArgs<'arg, 'pnext, 'this>
 where
     'this: 'pnext,
@@ -1601,7 +1882,10 @@ where
     pub extensions: &'arg mut Vec<&'static CStr>,
     /// The physical device features to enable. You may enable features, but must not disable any.
     pub device_features: &'arg mut PhysicalDeviceFeatures,
-    /// The queue create infos for the device. You may add or modify queue create infos as needed.
+    /// The queue create infos for the device. You may substitute a different queue, but:
+    /// 1. Any queue you provide must be compatible with `wgpu`'s usage,
+    /// 2. You must not leave the vector empty,
+    /// 3. `wgpu` currently only uses the first entry.
     pub queue_create_infos: &'arg mut Vec<vk::DeviceQueueCreateInfo<'pnext>>,
     /// The create info for the device. You may add or modify things in the pnext chain, but
     /// do not turn features off. Additionally, do not add things to the list of extensions,
@@ -1624,6 +1908,7 @@ pub type CreateDeviceCallback<'this> =
     dyn for<'arg, 'pnext> FnOnce(CreateDeviceCallbackArgs<'arg, 'pnext, 'this>) + 'this;
 
 /// Arguments to the [`CreateInstanceCallback`].
+#[expect(missing_debug_implementations, reason = "TODO?")]
 pub struct CreateInstanceCallbackArgs<'arg, 'pnext, 'this>
 where
     'this: 'pnext,

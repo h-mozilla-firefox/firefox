@@ -3,12 +3,25 @@
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React from "react";
-import { batch } from "react-redux";
 import { actionCreators as ac, actionTypes as at } from "common/Actions.mjs";
 import { SectionsMgmtPanel } from "../SectionsMgmtPanel/SectionsMgmtPanel";
+import { ThemesManagementPanel } from "../ThemesManagementPanel/ThemesManagementPanel";
 import { WallpaperCategories } from "../../WallpaperCategories/WallpaperCategories";
 // @nova-cleanup(move-directory): Update import path after WidgetsManagementPanel moves to components/CustomizeMenu/
 import { WidgetsManagementPanel } from "content-src/components/Nova/CustomizeMenu/WidgetsManagementPanel/WidgetsManagementPanel";
+
+const PREF_INFERRED_PERSONALIZATION =
+  "discoverystream.sections.personalization.inferred.user.enabled";
+
+// `theme-picker` is imported lazily, so it may still be an undefined custom element
+// when React renders it. In that state React sets props as attributes, and the lit
+// `showLabels` boolean (default true) can't be turned off via an attribute — so set the
+// property directly via a ref; lit preserves it across element upgrade.
+function hideThemePickerLabels(el) {
+  if (el) {
+    el.showLabels = false;
+  }
+}
 
 export class ContentSection extends React.PureComponent {
   constructor(props) {
@@ -22,69 +35,82 @@ export class ContentSection extends React.PureComponent {
   }
 
   inputUserEvent(eventSource, eventValue) {
-    batch(() => {
+    this.props.dispatch(
+      ac.UserEvent({
+        event: "PREF_CHANGED",
+        source: eventSource,
+        value: { status: eventValue, menu_source: "CUSTOMIZE_MENU" },
+      })
+    );
+
+    // Dispatch unified widget telemetry for widget toggles.
+    // Map the event source from the customize panel to the widget name
+    // for the unified telemetry event.
+    let widgetName;
+    switch (eventSource) {
+      case "WEATHER":
+        widgetName = "weather";
+        break;
+      case "WIDGET_LISTS":
+        widgetName = "lists";
+        break;
+      case "WIDGET_TIMER":
+        widgetName = "focus_timer";
+        break;
+      case "WIDGET_CLOCKS":
+        widgetName = "clocks";
+        break;
+      case "WIDGET_PRIVACY":
+        widgetName = "privacy";
+        break;
+      case "WIDGET_CROSSWORD":
+        widgetName = "crossword";
+        break;
+      case "WIDGET_STOCKS":
+        widgetName = "stocks";
+        break;
+      case "WIDGET_RECENT_SEARCHES":
+        widgetName = "recent_searches";
+        break;
+      case "WIDGET_PICTURE_OF_THE_DAY":
+        widgetName = "picture_of_the_day";
+        break;
+    }
+
+    if (widgetName) {
+      const { widgetsMaximized, widgetsMayBeMaximized } =
+        this.props.enabledWidgets;
+
+      let widgetSize;
+      if (widgetName === "weather") {
+        if (
+          this.props.mayHaveWeatherForecast &&
+          this.props.weatherDisplay === "detailed"
+        ) {
+          widgetSize =
+            widgetsMayBeMaximized && !widgetsMaximized ? "medium" : "large";
+        } else {
+          widgetSize = "small";
+        }
+      } else {
+        widgetSize =
+          widgetsMayBeMaximized && !widgetsMaximized ? "medium" : "large";
+      }
+
+      const data = {
+        widget_name: widgetName,
+        widget_source: "customize_panel",
+        enabled: eventValue,
+        widget_size: widgetSize,
+      };
+
       this.props.dispatch(
-        ac.UserEvent({
-          event: "PREF_CHANGED",
-          source: eventSource,
-          value: { status: eventValue, menu_source: "CUSTOMIZE_MENU" },
+        ac.OnlyToMain({
+          type: at.WIDGETS_ENABLED,
+          data,
         })
       );
-
-      // Dispatch unified widget telemetry for widget toggles.
-      // Map the event source from the customize panel to the widget name
-      // for the unified telemetry event.
-      let widgetName;
-      switch (eventSource) {
-        case "WEATHER":
-          widgetName = "weather";
-          break;
-        case "WIDGET_LISTS":
-          widgetName = "lists";
-          break;
-        case "WIDGET_TIMER":
-          widgetName = "focus_timer";
-          break;
-        case "WIDGET_CLOCKS":
-          widgetName = "clocks";
-          break;
-      }
-
-      if (widgetName) {
-        const { widgetsMaximized, widgetsMayBeMaximized } =
-          this.props.enabledWidgets;
-
-        let widgetSize;
-        if (widgetName === "weather") {
-          if (
-            this.props.mayHaveWeatherForecast &&
-            this.props.weatherDisplay === "detailed"
-          ) {
-            widgetSize =
-              widgetsMayBeMaximized && !widgetsMaximized ? "small" : "medium";
-          } else {
-            widgetSize = "mini";
-          }
-        } else {
-          widgetSize =
-            widgetsMayBeMaximized && !widgetsMaximized ? "small" : "medium";
-        }
-
-        const data = {
-          widget_name: widgetName,
-          widget_source: "customize_panel",
-          enabled: eventValue,
-          widget_size: widgetSize,
-        };
-
-        this.props.dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_ENABLED,
-            data,
-          })
-        );
-      }
-    });
+    }
   }
 
   onPreferenceSelect(e) {
@@ -93,7 +119,10 @@ export class ContentSection extends React.PureComponent {
     let value;
     if (e.target.nodeName === "MOZ-SELECT") {
       value = parseInt(e.target.value, 10);
-    } else if (e.target.nodeName === "INPUT") {
+    } else if (
+      e.target.nodeName === "INPUT" ||
+      e.target.nodeName === "MOZ-CHECKBOX"
+    ) {
       value = e.target.checked;
       if (eventSource) {
         this.inputUserEvent(eventSource, value);
@@ -167,28 +196,38 @@ export class ContentSection extends React.PureComponent {
       pocketRegion,
       mayHaveInferredPersonalization,
       mayHaveWeather,
+      mayHaveWebNotifications,
       mayHaveWidgets,
       mayHaveTimerWidget,
       mayHaveListsWidget,
-      mayHaveSportsWidget,
       mayHaveClocksWidget,
-      mayHaveWeatherForecast,
+      mayHavePrivacyWidget,
+      mayHaveCrosswordWidget,
+      mayHaveStocksWidget,
+      mayHavePictureOfTheDayWidget,
+      mayHaveRecentSearchesWidget,
       openPreferences,
       wallpapersUserEnabled,
       activeWallpaper,
       setPref,
       mayHaveTopicSections,
-      weatherDisplay,
-      exitEventFired,
-      onSubpanelToggle,
+      panelShowing,
       toggleSectionsMgmtPanel,
       showSectionsMgmtPanel,
       // @nova-cleanup(remove-conditional): Remove novaEnabled
       novaEnabled,
+      browserNovaEnabled,
+      toggleThemesPanel,
+      showThemesPanel,
+      showWallpapersPanel,
+      wallpapersPanelCategory,
+      openWallpapersPanel,
+      closeWallpapersPanel,
       wallpapersEnabled,
       toggleWidgetsManagementPanel,
       showWidgetsManagementPanel,
       widgetsEnabled,
+      lockedPrefs = [],
     } = this.props;
     const {
       topSitesEnabled,
@@ -196,8 +235,18 @@ export class ContentSection extends React.PureComponent {
       weatherEnabled,
       showInferredPersonalizationEnabled,
       topSitesRowsCount,
+      webNotificationsEnabled,
     } = enabledSections;
-    const { timerEnabled, listsEnabled, clocksEnabled } = enabledWidgets;
+    const {
+      timerEnabled,
+      listsEnabled,
+      clocksEnabled,
+      privacyEnabled,
+      crosswordEnabled,
+      stocksEnabled,
+      pictureOfTheDayEnabled,
+      recentSearchesEnabled,
+    } = enabledWidgets;
 
     // @nova-cleanup(remove-conditional): Remove novaEnabled check and newtab-custom-stories-toggle, default to newtab-recommended-stories-toggle
     let pocketToggleL10nId;
@@ -213,6 +262,20 @@ export class ContentSection extends React.PureComponent {
     return (
       <>
         <div className="home-section">
+          {browserNovaEnabled && (
+            <div className="appearance-section section">
+              <h2 data-l10n-id="newtab-custom-appearance-section-title"></h2>
+              <theme-picker
+                ref={hideThemePickerLabels}
+                layout="compact"
+                installsource="about:newtab"
+              ></theme-picker>
+              <ThemesManagementPanel
+                togglePanel={toggleThemesPanel}
+                showPanel={showThemesPanel}
+              />
+            </div>
+          )}
           {wallpapersEnabled && (
             <>
               <div className="wallpapers-section">
@@ -222,7 +285,7 @@ export class ContentSection extends React.PureComponent {
                     pressed={
                       (wallpapersUserEnabled && !!activeWallpaper) || null
                     }
-                    onToggle={this.onPreferenceSelect}
+                    ontoggle={this.onPreferenceSelect}
                     data-preference="newtabWallpapers.user.enabled"
                     data-event-source="WALLPAPERS"
                     data-l10n-id="newtab-wallpaper-toggle-title"
@@ -231,12 +294,24 @@ export class ContentSection extends React.PureComponent {
                 <WallpaperCategories
                   setPref={setPref}
                   activeWallpaper={activeWallpaper}
-                  exitEventFired={exitEventFired}
-                  onSubpanelToggle={onSubpanelToggle}
+                  panelShowing={panelShowing}
+                  showPanel={showWallpapersPanel}
+                  activeCategory={wallpapersPanelCategory}
+                  openPanel={openWallpapersPanel}
+                  closePanel={closeWallpapersPanel}
                 />
               </div>
             </>
           )}
+          {/* eslint-disable-next-line jsdoc/no-bad-blocks */}
+          {/* @nova-cleanup(remove-conditional): Delete this widget toggle block.
+              With it, delete the mayHave*Widget names and the per-widget
+              enabledWidgets destructure in render() above, and the
+              mayHave*Widget props and per-widget *Enabled members of
+              enabledWidgets that Base.jsx and CustomizeMenu.jsx pass down only
+              for this block. Keep the enabledWidgets prop itself: inputUserEvent
+              reads its widgetsMaximized and widgetsMayBeMaximized members
+              through this.props. */}
           {mayHaveWidgets && !novaEnabled && (
             <div className="widgets-section">
               <div className="category-header">
@@ -249,7 +324,7 @@ export class ContentSection extends React.PureComponent {
                     <moz-toggle
                       id="weather-toggle"
                       pressed={weatherEnabled || null}
-                      onToggle={this.onPreferenceSelect}
+                      ontoggle={this.onPreferenceSelect}
                       data-preference="showWeather"
                       data-event-source="WEATHER"
                       data-l10n-id="newtab-custom-widget-weather-toggle"
@@ -263,7 +338,7 @@ export class ContentSection extends React.PureComponent {
                     <moz-toggle
                       id="lists-toggle"
                       pressed={listsEnabled || null}
-                      onToggle={this.onPreferenceSelect}
+                      ontoggle={this.onPreferenceSelect}
                       data-preference="widgets.lists.enabled"
                       data-event-source="WIDGET_LISTS"
                       data-l10n-id="newtab-custom-widget-lists-toggle"
@@ -277,7 +352,7 @@ export class ContentSection extends React.PureComponent {
                     <moz-toggle
                       id="timer-toggle"
                       pressed={timerEnabled || null}
-                      onToggle={this.onPreferenceSelect}
+                      ontoggle={this.onPreferenceSelect}
                       data-preference="widgets.focusTimer.enabled"
                       data-event-source="WIDGET_TIMER"
                       data-l10n-id="newtab-custom-widget-timer-toggle"
@@ -288,15 +363,81 @@ export class ContentSection extends React.PureComponent {
                 {/* Clocks */}
                 {mayHaveClocksWidget && (
                   <div id="clocks-widget-section" className="section">
-                    {/** @backward-compat { version 150 } React 16 (cached page) uses ontoggle; React 19 uses onToggle. Remove onToggle once Firefox 150 reaches Release. */}
                     <moz-toggle
                       id="clocks-toggle"
                       pressed={!!clocksEnabled}
                       ontoggle={this.onPreferenceSelect}
-                      onToggle={this.onPreferenceSelect}
                       data-preference="widgets.clocks.enabled"
                       data-event-source="WIDGET_CLOCKS"
                       data-l10n-id="newtab-custom-widget-clock-toggle"
+                    />
+                  </div>
+                )}
+
+                {/* Privacy */}
+                {mayHavePrivacyWidget && (
+                  <div id="privacy-widget-section" className="section">
+                    <moz-toggle
+                      id="privacy-toggle"
+                      pressed={privacyEnabled || null}
+                      ontoggle={this.onPreferenceSelect}
+                      data-preference="widgets.privacy.enabled"
+                      data-event-source="WIDGET_PRIVACY"
+                      data-l10n-id="newtab-custom-widget-privacy-toggle"
+                    />
+                  </div>
+                )}
+
+                {/* Crossword */}
+                {mayHaveCrosswordWidget && (
+                  <div id="crossword-widget-section" className="section">
+                    <moz-toggle
+                      id="crossword-toggle"
+                      pressed={!!crosswordEnabled}
+                      ontoggle={this.onPreferenceSelect}
+                      data-preference="widgets.crossword.enabled"
+                      data-event-source="WIDGET_CROSSWORD"
+                      data-l10n-id="newtab-custom-widget-crossword-toggle"
+                    ></moz-toggle>
+                  </div>
+                )}
+
+                {/* Stocks */}
+                {mayHaveStocksWidget && (
+                  <div id="stocks-widget-section" className="section">
+                    <moz-toggle
+                      id="stocks-toggle"
+                      pressed={stocksEnabled || null}
+                      ontoggle={this.onPreferenceSelect}
+                      data-preference="widgets.stocks.enabled"
+                      data-event-source="WIDGET_STOCKS"
+                      data-l10n-id="newtab-custom-widget-stocks-toggle2"
+                    />
+                  </div>
+                )}
+                {/* Picture of the day */}
+                {mayHavePictureOfTheDayWidget && (
+                  <div id="picture-widget-section" className="section">
+                    <moz-toggle
+                      id="picture-toggle"
+                      pressed={pictureOfTheDayEnabled || null}
+                      ontoggle={this.onPreferenceSelect}
+                      data-preference="widgets.pictureOfTheDay.enabled"
+                      data-event-source="WIDGET_PICTURE_OF_THE_DAY"
+                      data-l10n-id="newtab-custom-widget-picture-toggle"
+                    />
+                  </div>
+                )}
+                {/* Recent searches */}
+                {mayHaveRecentSearchesWidget && (
+                  <div id="recent-searches-widget-section" className="section">
+                    <moz-toggle
+                      id="recent-searches-toggle"
+                      pressed={recentSearchesEnabled || null}
+                      ontoggle={this.onPreferenceSelect}
+                      data-preference="widgets.recentSearches.enabled"
+                      data-event-source="WIDGET_RECENT_SEARCHES"
+                      data-l10n-id="newtab-custom-widget-search-toggle"
                     />
                   </div>
                 )}
@@ -312,7 +453,7 @@ export class ContentSection extends React.PureComponent {
                   <moz-toggle
                     id="weather-toggle"
                     pressed={weatherEnabled || null}
-                    onToggle={this.onPreferenceSelect}
+                    ontoggle={this.onPreferenceSelect}
                     data-preference={
                       novaEnabled ? "widgets.weather.enabled" : "showWeather"
                     }
@@ -329,7 +470,7 @@ export class ContentSection extends React.PureComponent {
               <moz-toggle
                 id="shortcuts-toggle"
                 pressed={topSitesEnabled || null}
-                onToggle={this.onPreferenceSelect}
+                ontoggle={this.onPreferenceSelect}
                 data-preference="feeds.topsites"
                 data-event-source="TOP_SITES"
                 data-l10n-id={
@@ -377,6 +518,17 @@ export class ContentSection extends React.PureComponent {
                         )}
                       </moz-select>
                     </div>
+                    {mayHaveWebNotifications && (
+                      <div className="more-information">
+                        <moz-toggle
+                          id="web-notifications-toggle"
+                          pressed={webNotificationsEnabled || null}
+                          ontoggle={this.onPreferenceSelect}
+                          data-preference="showWebNotifications"
+                          data-l10n-id="newtab-custom-web-notifications-toggle"
+                        ></moz-toggle>
+                      </div>
+                    )}
                   </div>
                 </div>
               </moz-toggle>
@@ -395,7 +547,7 @@ export class ContentSection extends React.PureComponent {
                   <moz-toggle
                     id="widgets-system-toggle"
                     pressed={widgetsEnabled || null}
-                    onToggle={this.onPreferenceSelect}
+                    ontoggle={this.onPreferenceSelect}
                     data-preference="widgets.enabled"
                     data-event-source="WIDGETS_SYSTEM"
                     data-l10n-id="newtab-custom-widget-section-toggle"
@@ -407,17 +559,7 @@ export class ContentSection extends React.PureComponent {
                           ref={this.widgetsMgmtDrawerRef}
                         >
                           <WidgetsManagementPanel
-                            enabledSections={enabledSections}
-                            enabledWidgets={enabledWidgets}
-                            mayHaveWeather={mayHaveWeather}
-                            mayHaveTimerWidget={mayHaveTimerWidget}
-                            mayHaveListsWidget={mayHaveListsWidget}
-                            mayHaveSportsWidget={mayHaveSportsWidget}
-                            mayHaveClocksWidget={mayHaveClocksWidget}
-                            mayHaveWeatherForecast={mayHaveWeatherForecast}
-                            weatherDisplay={weatherDisplay}
                             setPref={setPref}
-                            onSubpanelToggle={onSubpanelToggle}
                             togglePanel={toggleWidgetsManagementPanel}
                             showPanel={showWidgetsManagementPanel}
                           />
@@ -442,7 +584,7 @@ export class ContentSection extends React.PureComponent {
                 <moz-toggle
                   id="pocket-toggle"
                   pressed={pocketEnabled || null}
-                  onToggle={this.onPreferenceSelect}
+                  ontoggle={this.onPreferenceSelect}
                   data-preference="feeds.section.topstories"
                   data-event-source="TOP_STORIES"
                   data-l10n-id={pocketToggleL10nId}
@@ -456,29 +598,29 @@ export class ContentSection extends React.PureComponent {
                           ref={this.pocketDrawerRef}
                         >
                           {mayHaveInferredPersonalization && (
-                            <div className="check-wrapper" role="presentation">
-                              <input
-                                id="inferred-personalization"
-                                className="customize-menu-checkbox"
-                                disabled={!pocketEnabled}
-                                checked={showInferredPersonalizationEnabled}
-                                type="checkbox"
-                                onChange={this.onPreferenceSelect}
-                                data-preference="discoverystream.sections.personalization.inferred.user.enabled"
-                                data-event-source="INFERRED_PERSONALIZATION"
-                              />
-                              <label
-                                className="customize-menu-checkbox-label"
-                                htmlFor="inferred-personalization"
-                                data-l10n-id="newtab-custom-stories-personalized-checkbox-label"
-                              />
-                            </div>
+                            <moz-checkbox
+                              id="inferred-personalization"
+                              className="customize-menu-checkbox"
+                              disabled={
+                                !pocketEnabled ||
+                                lockedPrefs.includes(
+                                  PREF_INFERRED_PERSONALIZATION
+                                )
+                              }
+                              // Renders its own `disabled`, so it opts out of
+                              // CustomizeMenu's lock sweep and applies the lock
+                              // itself.
+                              data-lock-managed=""
+                              checked={showInferredPersonalizationEnabled}
+                              onChange={this.onPreferenceSelect}
+                              data-preference={PREF_INFERRED_PERSONALIZATION}
+                              data-event-source="INFERRED_PERSONALIZATION"
+                              data-l10n-id="newtab-custom-stories-personalized-checkbox"
+                            />
                           )}
                           {mayHaveTopicSections && (
                             <SectionsMgmtPanel
-                              exitEventFired={exitEventFired}
                               pocketEnabled={pocketEnabled}
-                              onSubpanelToggle={onSubpanelToggle}
                               togglePanel={toggleSectionsMgmtPanel}
                               showPanel={showSectionsMgmtPanel}
                               novaEnabled={novaEnabled}

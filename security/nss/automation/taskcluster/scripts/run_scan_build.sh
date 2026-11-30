@@ -2,7 +2,8 @@
 
 source $(dirname "$0")/tools.sh
 
-cp -a "${VCS_PATH}/nss" "${VCS_PATH}/nspr" .
+cp -a "${VCS_PATH}/nss" .
+"$(dirname "$0")/clone_nspr.sh"
 cd nspr
 if [[ -f ../nss/nspr.patch && "$ALLOW_NSPR_PATCH" == "1" ]]; then
   cat ../nss/nspr.patch | patch -p1

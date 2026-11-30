@@ -4,16 +4,18 @@
 #ifndef _include_gfx_ipc_CanvasShutdownManager_h_
 #define _include_gfx_ipc_CanvasShutdownManager_h_
 
+#include <set>
+#include <vector>
+
 #include "mozilla/RefPtr.h"
 #include "mozilla/StaticMutex.h"
 #include "mozilla/ThreadLocal.h"
 #include "mozilla/layers/LayersTypes.h"
-#include <set>
-#include <vector>
+
+class nsICanvasRenderingContextInternal;
 
 namespace mozilla {
 namespace dom {
-class CanvasRenderingContext2D;
 class StrongWorkerRef;
 class ThreadSafeWorkerRef;
 }  // namespace dom
@@ -27,8 +29,8 @@ class CanvasShutdownManager final {
   static void Shutdown();
 
   dom::ThreadSafeWorkerRef* GetWorkerRef() const { return mWorkerRef; }
-  void AddShutdownObserver(dom::CanvasRenderingContext2D* aCanvas);
-  void RemoveShutdownObserver(dom::CanvasRenderingContext2D* aCanvas);
+  void AddShutdownObserver(nsICanvasRenderingContextInternal* aCanvas);
+  void RemoveShutdownObserver(nsICanvasRenderingContextInternal* aCanvas);
 
   static void OnCompositorManagerRestored();
 
@@ -43,12 +45,13 @@ class CanvasShutdownManager final {
   ~CanvasShutdownManager();
   void Destroy();
 
-  std::vector<RefPtr<dom::CanvasRenderingContext2D>> RefActiveCanvas() const;
+  std::vector<RefPtr<nsICanvasRenderingContextInternal>> RefActiveCanvas()
+      const;
 
   static void MaybeRestoreRemoteCanvas();
 
   RefPtr<dom::ThreadSafeWorkerRef> mWorkerRef;
-  std::set<dom::CanvasRenderingContext2D*> mActiveCanvas;
+  std::set<nsICanvasRenderingContextInternal*> mActiveCanvas;
   static MOZ_THREAD_LOCAL(CanvasShutdownManager*) sLocalManager;
 
   static StaticMutex sManagersMutex;

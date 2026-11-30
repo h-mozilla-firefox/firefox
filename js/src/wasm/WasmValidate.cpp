@@ -17,6 +17,7 @@
 #include "wasm/WasmValidate.h"
 
 #include "mozilla/CheckedInt.h"
+#include "mozilla/ScopeExit.h"
 #include "mozilla/Span.h"
 #include "mozilla/Utf8.h"
 
@@ -24,6 +25,8 @@
 #include "js/String.h"  // JS::MaxStringLength
 #include "vm/JSContext.h"
 #include "vm/Realm.h"
+#include "wasm/WasmCompile.h"
+#include "wasm/WasmConstants.h"
 #include "wasm/WasmDump.h"
 #include "wasm/WasmInitExpr.h"
 #include "wasm/WasmOpIter.h"
@@ -1294,7 +1297,7 @@ bool wasm::ValidateOps(ValidatingOpIter& iter, T& dumper,
         break;
       }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
       case uint16_t(Op::SimdPrefix): {
         if (!codeMeta.simdAvailable()) {
           return iter.unrecognizedOpcode(&op);
@@ -1906,7 +1909,7 @@ bool wasm::ValidateOps(ValidatingOpIter& iter, T& dumper,
         }
         break;
       }
-#endif  // ENABLE_WASM_SIMD
+#endif  // ENABLE_JIT_SIMD
 
       case uint16_t(Op::MiscPrefix): {
         switch (op.b1) {
@@ -2544,20 +2547,24 @@ bool wasm::ValidateFunctionBody(const CodeMetadata& codeMeta,
 
 // Section macros.
 
-static bool DecodePreamble(Decoder& d) {
+static bool DecodePreamble(Decoder& d, uint32_t expectedVersion) {
   if (d.bytesRemain() > MaxModuleBytes) {
     return d.fail("module too big");
   }
 
-  uint32_t u32;
-  if (!d.readFixedU32(&u32) || u32 != MagicNumber) {
+  uint32_t magic;
+  if (!d.readFixedU32(&magic) || magic != MagicNumber) {
     return d.fail("failed to match magic number");
   }
 
-  if (!d.readFixedU32(&u32) || u32 != EncodingVersion) {
+  uint32_t version;
+  if (!d.readFixedU32(&version)) {
+    return d.fail("failed to read version");
+  }
+  if (version != expectedVersion) {
     return d.failf("binary version 0x%" PRIx32
                    " does not match expected version 0x%" PRIx32,
-                   u32, EncodingVersion);
+                   version, expectedVersion);
   }
 
   return true;
@@ -2744,6 +2751,12 @@ static bool DecodeTypeSection(Decoder& d, CodeMetadata* codeMeta) {
       return false;
     }
 
+    // Cancel the pending rec group if we return early due to a validation
+    // error, so that the bad group is not left in recGroups_ for ~TypeContext
+    // to hash during cleanup.
+    auto cancelRecGroup =
+        mozilla::MakeScopeExit([&] { codeMeta->types->cancelStartRecGroup(); });
+
     // First, iterate over the types, validate them and set super types.
     // Subtyping relationship will be checked in a second iteration.
     for (uint32_t recGroupTypeIndex = 0; recGroupTypeIndex < recGroupLength;
@@ -2892,6 +2905,7 @@ static bool DecodeTypeSection(Decoder& d, CodeMetadata* codeMeta) {
     }
 
     // Finish the recursion group, which will canonicalize the types.
+    cancelRecGroup.release();
     if (!codeMeta->types->endRecGroup()) {
       return false;
     }
@@ -2906,21 +2920,10 @@ static bool DecodeTypeSection(Decoder& d, CodeMetadata* codeMeta) {
     return false;
   }
 
-  const uint8_t* bytes;
-  if (!d.readBytes(numBytes, &bytes)) {
-    return false;
-  }
-
-  if (!IsUtf8(AsChars(Span(bytes, numBytes)))) {
-    return false;
-  }
-
   UTF8Bytes utf8Bytes;
-  if (!utf8Bytes.resizeUninitialized(numBytes)) {
+  if (!d.readUTF8Bytes(numBytes, &utf8Bytes)) {
     return false;
   }
-  memcpy(utf8Bytes.begin(), bytes, numBytes);
-
   *name = CacheableName(std::move(utf8Bytes));
   return true;
 }
@@ -3317,7 +3320,7 @@ static bool AddImport(Decoder& d, CacheableName& moduleName,
       if (codeMeta->funcs.length() >= MaxFuncs) {
         return d.fail("too many functions");
       }
-      if (!codeMeta->funcs.append(FuncDesc(importType.asFunc()))) {
+      if (!codeMeta->funcs.emplaceBack(importType.asFunc())) {
         return false;
       }
       break;
@@ -3326,9 +3329,9 @@ static bool AddImport(Decoder& d, CacheableName& moduleName,
       if (codeMeta->numTables() >= MaxTables) {
         return d.fail("too many tables");
       }
-      if (!codeMeta->tables.emplaceBack(
-              importType.asTable(), mozilla::Nothing(),
-              /*isAsmJS=*/false, /*isImported=*/true)) {
+      if (!codeMeta->tables.emplaceBack(importType.asTable(),
+                                        mozilla::Nothing(),
+                                        /*isImported=*/true)) {
         return false;
       }
       break;
@@ -3347,8 +3350,8 @@ static bool AddImport(Decoder& d, CacheableName& moduleName,
       if (codeMeta->globals.length() >= MaxGlobals) {
         return d.fail("too many globals");
       }
-      if (!codeMeta->globals.append(
-              GlobalDesc(importType.asGlobal(), codeMeta->globals.length()))) {
+      if (!codeMeta->globals.emplaceBack(importType.asGlobal(),
+                                         codeMeta->globals.length())) {
         return false;
       }
       break;
@@ -3520,6 +3523,13 @@ static bool CheckImportsAgainstBuiltinModules(Decoder& d,
         // to increment the import function index regardless though.
         if (!builtinModule) {
           continue;
+        }
+
+        // Every import from the imported string module must match
+        // `global ref extern`, so a function import is always a type mismatch.
+        // https://webassembly.github.io/spec/js-api/#validate-builtins-and-imported-string-for-a-webassembly-module
+        if (*builtinModule == BuiltinModuleId::JSStringConstants) {
+          return d.fail("type mismatch");
         }
 
         // Check if this import refers to a builtin module function
@@ -3733,9 +3743,8 @@ static bool DecodeTableSection(Decoder& d, CodeMetadata* codeMeta) {
       initExpr = mozilla::Some(std::move(initializer));
     }
 
-    codeMeta->tables.infallibleAppend(TableDesc(tableType, std::move(initExpr),
-                                                /*isAsmJS=*/false,
-                                                /*isImported=*/false));
+    codeMeta->tables.infallibleEmplaceBack(tableType, std::move(initExpr),
+                                           /*isImported=*/false);
   }
 
   return d.finishSection(*range, "table");
@@ -3770,7 +3779,7 @@ static bool DecodeMemorySection(Decoder& d, CodeMetadata* codeMeta) {
     if (!DecodeMemoryType(d, codeMeta, &limits)) {
       return false;
     }
-    codeMeta->memories.infallibleAppend(MemoryDesc(limits));
+    codeMeta->memories.infallibleEmplaceBack(limits);
   }
 
   return d.finishSection(*range, "memory");
@@ -3811,8 +3820,8 @@ static bool DecodeGlobalSection(Decoder& d, CodeMetadata* codeMeta) {
       return false;
     }
 
-    codeMeta->globals.infallibleAppend(
-        GlobalDesc(std::move(initializer), type.isMutable));
+    codeMeta->globals.infallibleEmplaceBack(std::move(initializer),
+                                            type.isMutable);
   }
 
   return d.finishSection(*range, "global");
@@ -3851,7 +3860,7 @@ static bool DecodeTagSection(Decoder& d, CodeMetadata* codeMeta) {
     if (!tagType || !tagType->initialize(&(*codeMeta->types)[funcTypeIndex])) {
       return false;
     }
-    codeMeta->tags.infallibleAppend(TagDesc(TagKind::Exception, tagType));
+    codeMeta->tags.infallibleEmplaceBack(TagKind::Exception, tagType);
   }
 
   return d.finishSection(*range, "tag");
@@ -4150,8 +4159,6 @@ static bool DecodeElemSegment(Decoder& d, CodeMetadata* codeMeta,
     return d.fail("too many elements in element segment");
   }
 
-  bool isAsmJS = seg.active() && codeMeta->tables[seg.tableIndex].isAsmJS;
-
   switch (payload) {
     case ElemSegmentPayload::Indices: {
       seg.encoding = ModuleElemSegment::Encoding::Indices;
@@ -4170,10 +4177,8 @@ static bool DecodeElemSegment(Decoder& d, CodeMetadata* codeMeta,
         }
 
         seg.elemIndices.infallibleAppend(elemIndex);
-        if (!isAsmJS) {
-          codeMeta->funcs[elemIndex].declareFuncExported(/*eager=*/false,
-                                                         /*canRefFunc=*/true);
-        }
+        codeMeta->funcs[elemIndex].declareFuncExported(/*eager=*/false,
+                                                       /*canRefFunc=*/true);
       }
     } break;
     case ElemSegmentPayload::Expressions: {
@@ -4256,7 +4261,7 @@ bool wasm::StartsCodeSection(const uint8_t* begin, const uint8_t* end,
   UniqueChars unused;
   Decoder d(begin, end, 0, &unused);
 
-  if (!DecodePreamble(d)) {
+  if (!DecodePreamble(d, EncodingVersionModule)) {
     return false;
   }
 
@@ -4374,9 +4379,25 @@ static bool DecodeBranchHintingSection(Decoder& d, CodeMetadata* codeMeta) {
 }
 #endif
 
+#ifdef ENABLE_WASM_COMPONENTS
+bool wasm::IsComponent(Decoder& d) {
+  uint32_t magic;
+  if (!d.readFixedU32(&magic) || magic != MagicNumber) {
+    return false;
+  }
+
+  uint32_t version;
+  if (!d.readFixedU32(&version)) {
+    return false;
+  }
+
+  return version == EncodingVersionComponent;
+}
+#endif
+
 bool wasm::DecodeModuleEnvironment(Decoder& d, CodeMetadata* codeMeta,
                                    ModuleMetadata* moduleMeta) {
-  if (!DecodePreamble(d)) {
+  if (!DecodePreamble(d, EncodingVersionModule)) {
     return false;
   }
 
@@ -4596,102 +4617,223 @@ static bool DecodeDataSection(Decoder& d, CodeMetadata* codeMeta,
   return d.finishSection(*range, "data");
 }
 
-static bool DecodeModuleNameSubsection(Decoder& d,
-                                       const CustomSectionRange& nameSection,
-                                       CodeMetadata* codeMeta,
-                                       ModuleMetadata* moduleMeta) {
-  Maybe<uint32_t> endOffset;
-  if (!d.startNameSubsection(NameType::Module, &endOffset)) {
-    return false;
-  }
-  if (!endOffset) {
-    return true;
-  }
-
-  Name moduleName;
-  if (!d.readVarU32(&moduleName.length)) {
-    return d.fail("failed to read module name length");
+static bool DecodeNameSectionName(Decoder& d,
+                                  const CustomSectionRange& nameSection,
+                                  const char* thing, Name* result) {
+  uint32_t length;
+  if (!d.readVarU32(&length)) {
+    return d.failf("failed to read %s name length", thing);
   }
 
   MOZ_ASSERT(d.currentOffset() >= nameSection.payload.start);
-  moduleName.offsetInNamePayload =
-      d.currentOffset() - nameSection.payload.start;
+  uint32_t offsetInNamePayload = d.currentOffset() - nameSection.payload.start;
 
-  const uint8_t* bytes;
-  if (!d.readBytes(moduleName.length, &bytes)) {
-    return d.fail("failed to read module name bytes");
+  const uint8_t* nameBytes;
+  if (!d.readBytes(length, &nameBytes)) {
+    return d.failf("failed to read %s name", thing);
   }
 
-  if (!d.finishNameSubsection(*endOffset)) {
-    return false;
+  if (!IsUtf8(AsChars(mozilla::Span(nameBytes, length)))) {
+    return d.failf("%s name was not valid UTF-8", thing);
   }
 
-  // Only save the module name if the whole subsection validates.
-  codeMeta->nameSection->moduleName = moduleName;
+  result->offsetInNamePayload = offsetInNamePayload;
+  result->length = length;
   return true;
 }
 
-static bool DecodeFunctionNameSubsection(Decoder& d,
-                                         const CustomSectionRange& nameSection,
-                                         CodeMetadata* codeMeta,
-                                         ModuleMetadata* moduleMeta) {
-  Maybe<uint32_t> endOffset;
-  if (!d.startNameSubsection(NameType::Function, &endOffset)) {
-    return false;
+template <typename F>
+static bool DecodeNameMapEntries(Decoder& d,
+                                 const CustomSectionRange& nameSection,
+                                 const char* thing, uint32_t maxThings,
+                                 const F& addName) {
+  uint32_t numNames;
+  if (!d.readVarU32(&numNames)) {
+    return d.failf("expected number of %s names", thing);
   }
-  if (!endOffset) {
-    return true;
+  if (numNames > maxThings) {
+    return d.failf("too many %s names", thing);
   }
-
-  uint32_t nameCount = 0;
-  if (!d.readVarU32(&nameCount) || nameCount > MaxFuncs) {
-    return d.fail("bad function name count");
-  }
-
-  NameVector funcNames;
-
-  for (uint32_t i = 0; i < nameCount; ++i) {
-    uint32_t funcIndex = 0;
-    if (!d.readVarU32(&funcIndex)) {
-      return d.fail("unable to read function index");
+  uint32_t minIdx = 0;
+  for (uint32_t i = 0; i < numNames; i++) {
+    uint32_t idx;
+    if (!d.readVarU32(&idx)) {
+      return d.failf("expected %s index", thing);
     }
-
-    // Names must refer to real functions and be given in ascending order.
-    if (funcIndex >= codeMeta->numFuncs() || funcIndex < funcNames.length()) {
-      return d.fail("invalid function index");
+    if (idx >= maxThings) {
+      return d.failf("%s index %" PRIu32 " is too large", thing, idx);
     }
-
-    Name funcName;
-    if (!d.readVarU32(&funcName.length) ||
-        funcName.length > JS::MaxStringLength) {
-      return d.fail("unable to read function name length");
+    if (idx < minIdx) {
+      return d.failf("out of order %s index", thing);
     }
+    minIdx = idx + 1;
 
-    if (!funcName.length) {
-      continue;
-    }
-
-    if (!funcNames.resize(funcIndex + 1)) {
+    Name name;
+    if (!DecodeNameSectionName(d, nameSection, thing, &name)) {
       return false;
     }
 
-    MOZ_ASSERT(d.currentOffset() >= nameSection.payload.start);
-    funcName.offsetInNamePayload =
-        d.currentOffset() - nameSection.payload.start;
-
-    if (!d.readBytes(funcName.length)) {
-      return d.fail("unable to read function name bytes");
+    if (!addName(idx, name)) {
+      return false;
     }
-
-    funcNames[funcIndex] = funcName;
   }
 
-  if (!d.finishNameSubsection(*endOffset)) {
-    return false;
+  return true;
+}
+
+template <typename F>
+static bool DecodeIndirectNameMapEntries(
+    Decoder& d, const CustomSectionRange& nameSection, const char* outerThing,
+    uint32_t maxOuterThings, const char* innerThing, uint32_t maxInnerThings,
+    const F& addName) {
+  uint32_t numOuterThingLists;
+  if (!d.readVarU32(&numOuterThingLists)) {
+    return d.failf("expected number of %s name lists", outerThing);
+  }
+  if (numOuterThingLists > maxOuterThings) {
+    return d.failf("too many %s name lists", outerThing);
+  }
+  uint32_t minOuterIdx = 0;
+  for (uint32_t i = 0; i < numOuterThingLists; i++) {
+    uint32_t outerIdx;
+    if (!d.readVarU32(&outerIdx)) {
+      return d.failf("expected %s index", outerThing);
+    }
+    if (outerIdx >= maxOuterThings) {
+      return d.failf("%s index %" PRIu32 " is too large", outerThing, outerIdx);
+    }
+    if (outerIdx < minOuterIdx) {
+      return d.failf("out of order %s index", outerThing);
+    }
+    minOuterIdx = outerIdx + 1;
+
+    if (!DecodeNameMapEntries(d, nameSection, innerThing, maxInnerThings,
+                              [&](uint32_t innerIdx, const Name& name) {
+                                return addName(
+                                    IndirectNameKey(outerIdx, innerIdx), name);
+                              })) {
+      return false;
+    }
   }
 
-  // Only save names if the entire subsection decoded correctly.
-  codeMeta->nameSection->funcNames = std::move(funcNames);
+  return true;
+}
+
+static bool DecodeNameMap(Decoder& d, const CustomSectionRange& nameSection,
+                          const char* thing, uint32_t maxThings,
+                          NameMap& result) {
+  return DecodeNameMapEntries(d, nameSection, thing, maxThings,
+                              [&](uint32_t idx, const Name& name) -> bool {
+                                return result.put(idx, name);
+                              });
+}
+
+static bool ValidateNameMap(Decoder& d, const CustomSectionRange& nameSection,
+                            const char* thing, uint32_t maxThings) {
+  return DecodeNameMapEntries(
+      d, nameSection, thing, maxThings,
+      [&](uint32_t idx, const Name& name) -> bool { return true; });
+}
+
+// Right now we have no need to actually save any indirect name maps, but to do
+// so in the future you can just copy ValidateIndirectNameMap and change the
+// lambda to actually save names into a map.
+
+static bool ValidateIndirectNameMap(
+    Decoder& d, const CustomSectionRange& nameSection, const char* outerThing,
+    uint32_t maxOuterThings, const char* innerThing, uint32_t maxInnerThings) {
+  return DecodeIndirectNameMapEntries(
+      d, nameSection, outerThing, maxOuterThings, innerThing, maxInnerThings,
+      [&](IndirectNameKey&& key, const Name& name) { return true; });
+}
+
+static bool DecodeNameSubsection(Decoder& d,
+                                 const CustomSectionRange& nameSection,
+                                 CodeMetadata* codeMeta, NameType nameType) {
+  switch (NameType(nameType)) {
+    case NameType::Module: {
+      Name moduleName;
+      if (!DecodeNameSectionName(d, nameSection, "module", &moduleName)) {
+        return false;
+      }
+      codeMeta->nameSection->moduleName = moduleName;
+    } break;
+    case NameType::Function: {
+      NameMap funcNames;
+      if (!DecodeNameMap(d, nameSection, "function", MaxFuncs, funcNames)) {
+        return false;
+      }
+      codeMeta->nameSection->funcNames = std::move(funcNames);
+    } break;
+    case NameType::Local: {
+      if (!ValidateIndirectNameMap(d, nameSection, "func", MaxFuncs, "local",
+                                   MaxLocals)) {
+        return false;
+      }
+    } break;
+    case NameType::Label: {
+      if (!ValidateIndirectNameMap(d, nameSection, "func", MaxFuncs, "label",
+                                   MaxFunctionBytes / 2)) {
+        return false;
+      }
+    } break;
+    case NameType::Type: {
+      if (!ValidateNameMap(d, nameSection, "type", MaxTypes)) {
+        return false;
+      }
+    } break;
+    case NameType::Table: {
+      if (!ValidateNameMap(d, nameSection, "table", MaxTables)) {
+        return false;
+      }
+    } break;
+    case NameType::Memory: {
+      if (!ValidateNameMap(d, nameSection, "memory", MaxMemories)) {
+        return false;
+      }
+    } break;
+    case NameType::Global: {
+      if (!ValidateNameMap(d, nameSection, "global", MaxGlobals)) {
+        return false;
+      }
+    } break;
+    case NameType::ElemSegment: {
+      if (!ValidateNameMap(d, nameSection, "elem segment", MaxElemSegments)) {
+        return false;
+      }
+    } break;
+    case NameType::DataSegment: {
+      if (!ValidateNameMap(d, nameSection, "data segment", MaxDataSegments)) {
+        return false;
+      }
+    } break;
+    case NameType::Field: {
+      if (!ValidateIndirectNameMap(d, nameSection, "type", MaxTypes, "field",
+                                   MaxStructFields)) {
+        return false;
+      }
+    } break;
+    case NameType::Tag: {
+      if (!ValidateNameMap(d, nameSection, "tag", MaxTags)) {
+        return false;
+      }
+    } break;
+    case NameType::Param: {
+      if (!ValidateIndirectNameMap(d, nameSection, "type", MaxTypes, "param",
+                                   MaxParams)) {
+        return false;
+      }
+    } break;
+    case NameType::TagParam: {
+      if (!ValidateIndirectNameMap(d, nameSection, "tag", MaxTags, "param",
+                                   MaxParams)) {
+        return false;
+      }
+    } break;
+    case NameType::Last:
+    default:
+      MOZ_CRASH();
+  }
   return true;
 }
 
@@ -4705,29 +4847,61 @@ static bool DecodeNameSection(Decoder& d, CodeMetadata* codeMeta,
     return true;
   }
 
-  codeMeta->nameSection.emplace((NameSection){
-      .customSectionIndex =
-          uint32_t(codeMeta->customSectionRanges.length() - 1),
-  });
+  codeMeta->nameSection.emplace();
+  codeMeta->nameSection->customSectionIndex =
+      uint32_t(codeMeta->customSectionRanges.length() - 1);
   const CustomSectionRange& nameSection = codeMeta->customSectionRanges.back();
 
-  // Once started, custom sections do not report validation errors.
+  Decoder nameSectionDecoder(d.currentPosition(),
+                             d.currentPosition() + nameSection.payload.size(),
+                             d.currentOffset(), d.error(), d.warnings());
+  {
+    Decoder& d = nameSectionDecoder;
+    // Once started, custom sections do not report validation errors.
 
-  if (!DecodeModuleNameSubsection(d, nameSection, codeMeta, moduleMeta)) {
-    goto finish;
-  }
+    uint8_t minNameType = 0;
+    while (true) {
+      if (d.done()) {
+        break;
+      }
 
-  if (!DecodeFunctionNameSubsection(d, nameSection, codeMeta, moduleMeta)) {
-    goto finish;
-  }
+      uint8_t nameTypeValue;
+      if (!d.readFixedU8(&nameTypeValue)) {
+        d.fail("expected name subsection type");
+        break;
+      }
+      if (nameTypeValue < minNameType) {
+        d.fail("out of order name subsections");
+        break;
+      }
+      if (nameTypeValue >= uint8_t(NameType::Last)) {
+        d.fail("invalid name subsection id");
+        break;
+      }
+      minNameType = nameTypeValue + 1;
 
-  while (d.currentOffset() < range->end) {
-    if (!d.skipNameSubsection()) {
-      goto finish;
+      uint32_t payloadLength;
+      if (!d.readVarU32(&payloadLength) || payloadLength > d.bytesRemain()) {
+        d.fail("bad name subsection payload length");
+        break;
+      }
+
+      Decoder nameSubsectionDecoder(d.currentPosition(),
+                                    d.currentPosition() + payloadLength,
+                                    d.currentOffset(), d.error(), d.warnings());
+      if (!DecodeNameSubsection(nameSubsectionDecoder, nameSection, codeMeta,
+                                NameType(nameTypeValue))) {
+        break;
+      }
+      if (!nameSubsectionDecoder.done()) {
+        d.fail("unconsumed bytes in name subsection");
+        break;
+      }
+      MOZ_RELEASE_ASSERT(d.readBytes(payloadLength));
     }
   }
+  MOZ_RELEASE_ASSERT(d.readBytes(nameSection.payload.size()));
 
-finish:
   if (!d.finishCustomSection(NameSectionName, *range)) {
     codeMeta->nameSection = mozilla::Nothing();
   }
@@ -4753,11 +4927,2269 @@ bool wasm::DecodeModuleTail(Decoder& d, CodeMetadata* codeMeta,
   return true;
 }
 
+#ifdef ENABLE_WASM_COMPONENTS
+
+enum class ComponentNameFragmentKind {
+  Unknown = 0,
+  Word,
+  Acronym,
+};
+
+// In the component model, names consist primarily of
+// series-OF-possibly-UPPERCASE-fragments, where each fragment is all lowercase
+// or all uppercase. A lowercase fragment is called a "word"; an uppercase
+// fragment is called an "acronym". Additionally, names cannot start with
+// digits. To give you a flavor, here are some of the grammar rules for names:
+//
+//     plainname         ::= <label>
+//                         | '[constructor]' <label>
+//                         | '[method]' <label> '.' <label>
+//                         | '[static]' <label> '.' <label>
+//     interfacename     ::= <namespace> <words> <projection> ...
+//     namespace         ::= <words> ':'
+//     projection        ::= '/' <label>
+//
+//     label             ::= <first-fragment> ( '-' <fragment> )*
+//     words             ::= <first-word> ( '-' <word> )*
+//
+//     first-word        ::= [a-z] [0-9a-z]*
+//     first-acronym     ::= [A-Z] [0-9A-Z]*
+//     first-fragment    ::= <first-word>
+//                         | <first-acronym>
+//     word              ::= [0-9a-z]+
+//     acronym           ::= [0-9A-Z]+
+//     fragment          ::= <word>
+//                         | <acronym>
+//
+// This is a maze, but at the end of the day it boils down to: parse a series of
+// hyphen-separated identifiers, sometimes allowing uppercase letters (as in
+// `plainname`) and sometimes not (as in `namespace`). For our own sanity, we
+// just call everything a "label" in our code and explicitly indicate whether
+// uppercase is allowed.
+[[nodiscard]] static bool DecodeComponentLabel(Decoder& d, const char* thing,
+                                               bool allowUppercase) {
+  // The first fragment in a label must start with a letter. Other fragments can
+  // start with a digit.
+  bool isFirstFragment = true;
+  ComponentNameFragmentKind fragmentKind;
+
+  while (true) {
+    fragmentKind = ComponentNameFragmentKind::Unknown;
+
+    uint8_t firstChar;
+    if (!d.readFixedU8(&firstChar)) {
+      return d.failf("%s name ended unexpectedly", thing);
+    }
+    bool firstLowercase = 'a' <= firstChar && firstChar <= 'z';
+    bool firstUppercase = 'A' <= firstChar && firstChar <= 'Z';
+    bool firstDigit = '0' <= firstChar && firstChar <= '9';
+    if (!firstLowercase && !firstUppercase && !firstDigit) {
+      return d.failf("invalid character in %s name", thing);
+    }
+    if (isFirstFragment && !(firstLowercase || firstUppercase)) {
+      return d.failf("%s name must start with a letter", thing);
+    }
+    if (firstUppercase && !allowUppercase) {
+      return d.failf("%s name had unexpected uppercase letter", thing);
+    }
+
+    if (firstLowercase) {
+      fragmentKind = ComponentNameFragmentKind::Word;
+    } else if (firstUppercase) {
+      fragmentKind = ComponentNameFragmentKind::Acronym;
+    }
+
+    uint8_t b;
+    while (d.peekByte(&b)) {
+      if (b == '-') {
+        break;
+      }
+
+      bool lowercase = 'a' <= b && b <= 'z';
+      bool uppercase = 'A' <= b && b <= 'Z';
+      bool digit = '0' <= b && b <= '9';
+      if (!lowercase && !uppercase && !digit) {
+        // We are immediately done because we encountered a non-word symbol at
+        // the end of something that could be valid.
+        return true;
+      }
+      if ((lowercase && fragmentKind == ComponentNameFragmentKind::Acronym) ||
+          (uppercase && fragmentKind == ComponentNameFragmentKind::Word)) {
+        return d.failf("mixed case in %s name", thing);
+      }
+
+      if (fragmentKind == ComponentNameFragmentKind::Unknown) {
+        if (lowercase) {
+          fragmentKind = ComponentNameFragmentKind::Word;
+        } else if (uppercase) {
+          fragmentKind = ComponentNameFragmentKind::Acronym;
+        }
+        // If a digit, the state remains Unknown.
+      }
+
+      MOZ_RELEASE_ASSERT(d.readBytes(1));
+    }
+    if (d.done()) {
+      return true;
+    }
+
+    MOZ_RELEASE_ASSERT(d.readLiteral("-"));
+    isFirstFragment = false;
+  }
+}
+
+[[nodiscard]] static bool DecodeComponentName(Decoder& d, const char* thing,
+                                              ComponentName* name) {
+  using Attr = ComponentNameAttribute;
+
+  uint32_t len;
+  if (!d.readVarU32(&len)) {
+    return d.fail("expected name");
+  }
+  if (len == 0) {
+    return d.failf("%s name cannot be empty", thing);
+  }
+  if (len > d.bytesRemain()) {
+    return d.fail("over-long name");
+  }
+
+  ComponentNameAttributes attrs;
+  uint8_t attributesLength = 0;
+  uint32_t resourceNameLength = 0;
+  Decoder nameDecoder(d.currentPosition(), d.currentPosition() + len,
+                      d.currentOffset(), d.error(), d.warnings());
+  {
+    Decoder& d = nameDecoder;
+
+    // Get some unusual kinds of component names out of the way. In the future
+    // we could choose to support some of these.
+    if (d.peekLiteral("url=")) {
+      return d.fail("URL names are not supported");
+    } else if (d.peekLiteral("integrity=")) {
+      return d.fail("hash names are not supported");
+    } else if (d.peekLiteral("unlocked-dep=") || d.peekLiteral("locked-dep=")) {
+      return d.fail("dependency names are not supported");
+    }
+
+    // Now all we have to deal with are plain names and interface names.
+    // Examples of each would be:
+    //
+    // - Plain names: foo-BAR-baz, [constructor]FOO-BAR, [method]foo.BAR,
+    //   [static]foo-BAR.BEEP-boop, [get]prop, [method][get]foo.prop,
+    //   [static][set]foo.prop-2
+    // - Interface names: wasi:cli/stdout,
+    //   wasi:clocks/imports@0.3.0-rc-2026-03-15,
+    //   foo-bar:BEEP-boop/boop-BEEP@<[a-zA-Z0-9.+-]+>
+    //
+    // For interface names, all three of namespace (e.g. "wasi:"), name (e.g.
+    // "cli"), and "projection" (e.g. "/stdout") are required, while the
+    // version (e.g. "@0.3.0") is optional.
+    //
+    // We can't distinguish up front between a plain or interface name (unless
+    // there is an annotation like "[constructor]"), so parsing must be ready
+    // to accommodate either.
+    //
+    // TODO(wasm-cm): Today we reject interface names entirely; the parser
+    // does not recognize the symbols used to delimit namespaces, projections,
+    // or versions.
+
+    const uint8_t* beforeAttributes = d.currentPosition();
+
+    // [constructor]/[method]/[static] must come first and are mutually
+    // exclusive
+    if (d.readLiteral("[constructor]")) {
+      attrs += Attr::Constructor;
+    } else if (d.readLiteral("[method]")) {
+      attrs += Attr::Method;
+    } else if (d.readLiteral("[static]")) {
+      attrs += Attr::Static;
+    }
+
+    // Then we can see [get] or [set]
+    if (d.readLiteral("[get]")) {
+      attrs += Attr::Get;
+    } else if (d.readLiteral("[set]")) {
+      attrs += Attr::Set;
+    }
+
+    const uint8_t* afterAttributes = d.currentPosition();
+    MOZ_ASSERT(afterAttributes - beforeAttributes <=
+               std::numeric_limits<decltype(attributesLength)>::max());
+    attributesLength = afterAttributes - beforeAttributes;
+
+    if (attrs.contains(Attr::Constructor)) {
+      if (attrs.contains(Attr::Get) || attrs.contains(Attr::Set)) {
+        return d.fail("cannot use [get] or [set] with [constructor]");
+      }
+      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+        return false;
+      }
+      resourceNameLength = d.currentPosition() - afterAttributes;
+    } else if (attrs.contains(Attr::Method) || attrs.contains(Attr::Static)) {
+      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+        return false;
+      }
+      resourceNameLength = d.currentPosition() - afterAttributes;
+      if (d.done()) {
+        return d.failf("%s name ended unexpectedly", thing);
+      } else if (!d.readLiteral(".")) {
+        return d.failf("invalid character in %s name", thing);
+      }
+      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+        return false;
+      }
+    } else {
+      if (!DecodeComponentLabel(d, thing, /*allowUppercase=*/true)) {
+        return false;
+      }
+    }
+
+    if (!d.done()) {
+      return d.failf("invalid characters in %s name", thing);
+    }
+  }
+
+  UTF8Bytes utf8Bytes;
+  if (!d.readUTF8Bytes(len, &utf8Bytes)) {
+    MOZ_CRASH("full name should have been decoded earlier");
+  }
+  *name = ComponentName(std::move(utf8Bytes), attrs, attributesLength,
+                        resourceNameLength);
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentNameNoAttributes(Decoder& d,
+                                                          const char* thing,
+                                                          CacheableName* name) {
+  ComponentName nameEx;
+  if (!DecodeComponentName(d, thing, &nameEx)) {
+    return false;
+  }
+  if (!nameEx.attributes.isEmpty()) {
+    return d.failf("attributes are not allowed in %s names", thing);
+  }
+
+  *name = std::move(nameEx.name);
+  return true;
+}
+
+// TODO(wasm-cm): Documentation
+//
+// Note that this function need not concern itself with canonicalization,
+// because primitives don't need to be canonicalized and types already in the
+// type section will have been canonicalized on their way in.
+static bool DecodeComponentValType(Decoder& d, MutableComponent& c,
+                                   ComponentType* t) {
+  // Types in the binary are organized so that negative numbers are
+  // primitives, while positive numbers are type indices.
+
+  uint8_t nextByte;
+  if (!d.peekByte(&nextByte)) {
+    return d.fail("expected value type");
+  }
+
+  if ((nextByte & SLEB128SignMask) == SLEB128SignBit) {
+    uint8_t rawKind;
+    if (!d.readFixedU8(&rawKind)) {
+      return false;
+    }
+
+    ComponentTypeKind primKind = ComponentTypeKind(rawKind);
+    if (!ComponentTypeKindIsPrimitive(primKind)) {
+      return d.failf("invalid value type 0x%02x", rawKind);
+    }
+    *t = ComponentType::primitive(primKind);
+    return true;
+  }
+
+  int32_t typeIndex;
+  if (!d.readVarS32(&typeIndex) || typeIndex < 0 ||
+      c->types().length() <= size_t(typeIndex)) {
+    return d.failf("invalid type index %d", typeIndex);
+  }
+  ComponentType referencedType = c->getType(typeIndex);
+  if (!ComponentTypeKindIsValueType(referencedType.kind())) {
+    return d.failf("type %d is not a value type", typeIndex);
+  }
+  *t = referencedType;
+  return true;
+}
+
+enum class ComponentTypeKindRaw : uint8_t {
+  Bool = 0x7f,
+  S8 = 0x7e,
+  U8 = 0x7d,
+  S16 = 0x7c,
+  U16 = 0x7b,
+  S32 = 0x7a,
+  U32 = 0x79,
+  S64 = 0x78,
+  U64 = 0x77,
+  F32 = 0x76,
+  F64 = 0x75,
+  Char = 0x74,
+  String = 0x73,
+
+  Record = 0x72,
+  Variant = 0x71,
+  List = 0x70,
+  Tuple = 0x6f,
+  Flags = 0x6e,
+  Enum = 0x6d,
+  Option = 0x6b,
+  Result = 0x6a,
+  Own = 0x69,
+  Borrow = 0x68,
+
+  Func = 0x40,
+  AsyncFunc = 0x43,
+
+  Component = 0x41,
+  Instance = 0x42,
+
+  Resource = 0x3f,
+};
+
+[[nodiscard]] static bool DecodeComponentType(Decoder& d, MutableComponent& c) {
+  uint8_t kind;
+  if (!d.readFixedU8(&kind)) {
+    return d.fail("expected type kind");
+  }
+
+  ComponentType t;
+  switch (kind) {
+    case uint8_t(ComponentTypeKindRaw::Bool):
+    case uint8_t(ComponentTypeKindRaw::S8):
+    case uint8_t(ComponentTypeKindRaw::U8):
+    case uint8_t(ComponentTypeKindRaw::S16):
+    case uint8_t(ComponentTypeKindRaw::U16):
+    case uint8_t(ComponentTypeKindRaw::S32):
+    case uint8_t(ComponentTypeKindRaw::U32):
+    case uint8_t(ComponentTypeKindRaw::S64):
+    case uint8_t(ComponentTypeKindRaw::U64):
+    case uint8_t(ComponentTypeKindRaw::F32):
+    case uint8_t(ComponentTypeKindRaw::F64):
+    case uint8_t(ComponentTypeKindRaw::Char):
+    case uint8_t(ComponentTypeKindRaw::String): {
+      t = ComponentType::primitive(ComponentTypeKind(kind));
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Record): {
+      ComponentRecordFieldVector fields;
+
+      // Record fields have the same name uniqueness requirement as imports.
+      StronglyUniqueNameSet fieldNameDedup;
+
+      uint32_t numFields;
+      if (!d.readVarU32(&numFields)) {
+        return d.fail("expected number of record fields");
+      }
+      if (numFields == 0) {
+        return d.fail("records must have at least one field");
+      }
+      if (numFields > MaxComponentRecordFields) {
+        return d.failf("too many record fields (max %d)",
+                       MaxComponentRecordFields);
+      }
+
+      if (!fields.reserve(numFields)) {
+        return false;
+      }
+
+      for (uint32_t i = 0; i < numFields; i++) {
+        CacheableName name;
+        if (!DecodeComponentNameNoAttributes(d, "record field", &name)) {
+          return false;
+        }
+        ComponentType type;
+        if (!DecodeComponentValType(d, c, &type)) {
+          return false;
+        }
+
+        bool duplicate;
+        if (!fieldNameDedup.add(name.utf8Bytes(), &duplicate)) {
+          return false;
+        }
+        if (duplicate) {
+          return d.failf("record field name \"%.*s\" is not strongly-unique",
+                         ComponentName_Printf(name));
+        }
+        fields.infallibleEmplaceBack(std::move(name), type);
+      }
+
+      if (!ComponentType::record(std::move(fields), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Variant): {
+      ComponentVariantCaseVector cases;
+
+      // Variant cases have the same name uniqueness requirement as imports.
+      StronglyUniqueNameSet caseNameDedup;
+
+      uint32_t numCases;
+      if (!d.readVarU32(&numCases)) {
+        return d.fail("expected number of variant cases");
+      }
+      if (numCases == 0) {
+        return d.fail("variants must have at least one case");
+      }
+      if (numCases > MaxComponentVariantCases) {
+        return d.failf("too many variant cases (max %d)",
+                       MaxComponentVariantCases);
+      }
+
+      if (!cases.reserve(numCases)) {
+        return false;
+      }
+
+      for (uint32_t i = 0; i < numCases; i++) {
+        CacheableName name;
+        bool duplicate;
+        if (!DecodeComponentNameNoAttributes(d, "variant case", &name)) {
+          return false;
+        }
+        if (!caseNameDedup.add(name.utf8Bytes(), &duplicate)) {
+          return false;
+        }
+        if (duplicate) {
+          return d.failf("variant case name \"%.*s\" is not strongly-unique",
+                         ComponentName_Printf(name));
+        }
+
+        mozilla::Maybe<ComponentType> type;
+        bool hasType;
+        if (!d.readBool(&hasType)) {
+          return d.fail("expected optional variant case type");
+        }
+        if (hasType) {
+          ComponentType t;
+          if (!DecodeComponentValType(d, c, &t)) {
+            return false;
+          }
+          type = mozilla::Some(t);
+        }
+
+        uint8_t dummy;
+        if (!d.readFixedU8(&dummy) || dummy != 0x00) {
+          return d.fail("expected trailing zero on variant case");
+        }
+
+        cases.infallibleAppend(ComponentVariantCase{std::move(name), type});
+      }
+
+      if (!ComponentType::variant(std::move(cases), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::List): {
+      ComponentType type;
+      if (!DecodeComponentValType(d, c, &type)) {
+        return false;
+      }
+      if (!ComponentType::list(std::move(type), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Tuple): {
+      uint32_t numTypes;
+      if (!d.readVarU32(&numTypes)) {
+        return d.fail("expected number of types in tuple");
+      }
+      if (numTypes == 0) {
+        return d.fail("tuples must have at least one type");
+      }
+      if (numTypes > MaxComponentTupleTypes) {
+        return d.failf("too many types in tuple (max %d)",
+                       MaxComponentTupleTypes);
+      }
+
+      ComponentTypeVector types;
+      if (!types.reserve(numTypes)) {
+        return false;
+      }
+      for (uint32_t i = 0; i < numTypes; i++) {
+        ComponentType type;
+        if (!DecodeComponentValType(d, c, &type)) {
+          return false;
+        }
+        types.infallibleAppend(type);
+      }
+
+      if (!ComponentType::tuple(std::move(types), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Flags): {
+      uint32_t numLabels;
+      if (!d.readVarU32(&numLabels)) {
+        return false;
+      }
+      if (numLabels == 0) {
+        return d.fail("flag type must have at least one label");
+      }
+      if (numLabels > MaxComponentFlagLabels) {
+        return d.fail("too many labels for flag type");
+      }
+
+      CacheableNameVector labels;
+      StronglyUniqueNameSet labelDedup;
+      if (!labels.reserve(numLabels)) {
+        return false;
+      }
+      for (uint32_t i = 0; i < numLabels; i++) {
+        CacheableName name;
+        if (!DecodeComponentNameNoAttributes(d, "flag label", &name)) {
+          return false;
+        }
+        bool duplicate;
+        if (!labelDedup.add(name.utf8Bytes(), &duplicate)) {
+          return false;
+        }
+        if (duplicate) {
+          return d.failf("flag label \"%.*s\" is not strongly-unique",
+                         ComponentName_Printf(name));
+        }
+
+        labels.infallibleAppend(std::move(name));
+      }
+
+      if (!ComponentType::flags(std::move(labels), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Enum): {
+      uint32_t numCases;
+      if (!d.readVarU32(&numCases)) {
+        return false;
+      }
+      if (numCases == 0) {
+        return d.fail("enum must have at least one case");
+      }
+      if (numCases > MaxComponentEnumCases) {
+        return d.failf("too many enum cases (max %d)", MaxComponentEnumCases);
+      }
+
+      CacheableNameVector labels;
+      StronglyUniqueNameSet caseLabelDedup;
+      if (!labels.reserve(numCases)) {
+        return false;
+      }
+      for (uint32_t i = 0; i < numCases; i++) {
+        CacheableName name;
+        if (!DecodeComponentNameNoAttributes(d, "enum case", &name)) {
+          return false;
+        }
+        bool duplicate;
+        if (!caseLabelDedup.add(name.utf8Bytes(), &duplicate)) {
+          return false;
+        }
+        if (duplicate) {
+          return d.failf("enum case label \"%.*s\" is not strongly-unique",
+                         ComponentName_Printf(name));
+        }
+
+        labels.infallibleAppend(std::move(name));
+      }
+
+      if (!ComponentType::enum_(std::move(labels), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Option): {
+      ComponentType type;
+      if (!DecodeComponentValType(d, c, &type)) {
+        return false;
+      }
+      if (!ComponentType::option(std::move(type), &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Result): {
+      mozilla::Maybe<ComponentType> type;
+      mozilla::Maybe<ComponentType> errorType;
+
+      bool hasType;
+      if (!d.readBool(&hasType)) {
+        return d.fail("expected optional result type");
+      }
+      if (hasType) {
+        ComponentType theType;
+        if (!DecodeComponentValType(d, c, &theType)) {
+          return false;
+        }
+        type = mozilla::Some(theType);
+      }
+
+      bool hasErrorType;
+      if (!d.readBool(&hasErrorType)) {
+        return d.fail("expected optional result error type");
+      }
+      if (hasErrorType) {
+        ComponentType theErrorType;
+        if (!DecodeComponentValType(d, c, &theErrorType)) {
+          return false;
+        }
+        errorType = mozilla::Some(theErrorType);
+      }
+
+      if (!ComponentType::result(
+              ComponentResultType{.type = type, .errorType = errorType}, &t)) {
+        return false;
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Own):
+    case uint8_t(ComponentTypeKindRaw::Borrow): {
+      uint32_t typeIndex;
+      if (!d.readVarU32(&typeIndex)) {
+        return d.fail("expected resource type index");
+      }
+
+      if (c->types().length() <= typeIndex) {
+        return d.failf("invalid type index %d", typeIndex);
+      }
+      ComponentType rt = c->getType(typeIndex);
+      if (rt.kind() != ComponentTypeKind::Resource &&
+          rt.kind() != ComponentTypeKind::SubResource) {
+        return d.failf("type %d is not a resource type", typeIndex);
+      }
+
+      if (kind == uint8_t(ComponentTypeKindRaw::Own)) {
+        if (!ComponentType::own(std::move(rt), &t)) {
+          return false;
+        }
+      } else {
+        if (!ComponentType::borrow(std::move(rt), &t)) {
+          return false;
+        }
+      }
+    } break;
+
+    case uint8_t(ComponentTypeKindRaw::Func): {
+      ComponentFuncType ft;
+
+      uint32_t numParams;
+      StronglyUniqueNameSet paramDeduper;
+      if (!d.readVarU32(&numParams)) {
+        return d.fail("expected number of params");
+      }
+      if (numParams > MaxComponentParams) {
+        return d.failf("too many params (max %d)", MaxComponentParams);
+      }
+      if (!ft.paramTypes.reserve(numParams) ||
+          !ft.paramNames.reserve(numParams)) {
+        return false;
+      }
+
+      for (uint32_t i = 0; i < numParams; i++) {
+        CacheableName name;
+        if (!DecodeComponentNameNoAttributes(d, "param", &name)) {
+          return false;
+        }
+        ComponentType type;
+        if (!DecodeComponentValType(d, c, &type)) {
+          return false;
+        }
+
+        bool duplicate;
+        if (!paramDeduper.add(name.utf8Bytes(), &duplicate)) {
+          return false;
+        }
+        if (duplicate) {
+          return d.failf("param name \"%.*s\" is not strongly-unique",
+                         ComponentName_Printf(name));
+        }
+
+        ft.paramNames.infallibleAppend(std::move(name));
+        ft.paramTypes.infallibleAppend(std::move(type));
+      }
+
+      // There is a result type if the byte is zero. It is not clear why this
+      // is, but we can only hope it is fixed when the binary format is
+      // eventually reshuffled.
+      bool hasNoResultType;
+      if (!d.readBool(&hasNoResultType)) {
+        return d.fail("expected result type");
+      }
+      if (hasNoResultType) {
+        uint8_t dummy;
+        if (!d.readFixedU8(&dummy) || dummy != 0) {
+          return d.fail("expected result type");
+        }
+      } else {
+        ComponentType resultType;
+        if (!DecodeComponentValType(d, c, &resultType)) {
+          return false;
+        }
+        ft.resultType = mozilla::Some(resultType);
+      }
+
+      if (!ComponentType::func(std::move(ft), &t)) {
+        return false;
+      }
+    } break;
+    case uint8_t(ComponentTypeKindRaw::AsyncFunc):
+      return d.fail("async functions are not supported");
+
+    case uint8_t(ComponentTypeKindRaw::Resource): {
+      uint8_t repType;
+      if (!d.readFixedU8(&repType)) {
+        return d.fail("expected rep type for resource type");
+      }
+
+      // Require (rep i32)
+      // TODO(wasm-cm): Update for memory64 support
+      if (repType != 0x7f) {
+        return d.failf("unexpected rep type 0x%02x for resource type", repType);
+      }
+
+      uint8_t hasDtor;
+      mozilla::Maybe<uint32_t> dtorIndex;
+      if (!d.readFixedU8(&hasDtor) || hasDtor > 0x01) {
+        return d.fail("expected destructor for resource type");
+      }
+      if (hasDtor) {
+        uint32_t dtorIndexRaw;
+        if (!d.readVarU32(&dtorIndexRaw)) {
+          return d.fail("expected index of destructor for resource type");
+        }
+
+        if (c->coreFuncs().length() <= dtorIndexRaw) {
+          return d.failf("invalid core func index %d", dtorIndexRaw);
+        }
+        const FuncType& dtorType =
+            c->getTypeForCoreFunc(dtorIndexRaw).funcType();
+
+        if (!dtorType.isValidComponentDestructor()) {
+          return d.fail("destructor has invalid signature");
+        }
+
+        dtorIndex.emplace(dtorIndexRaw);
+      }
+
+      if (!ComponentType::resource(ComponentResourceType(dtorIndex), &t)) {
+        return false;
+      }
+    } break;
+
+    default:
+      return d.failf("unexpected type 0x%02x", kind);
+  }
+
+  ComponentType canonical;
+  if (!CanonicalizeComponentType(t, &canonical)) {
+    return false;
+  }
+  if (!c->addType(std::move(canonical))) {
+    return false;
+  }
+
+  return true;
+}
+
+enum class ComponentSortRaw : uint8_t {
+  CoreSort = 0x00,
+  Function = 0x01,
+  Type = 0x03,
+  Component = 0x04,
+  Instance = 0x05,
+};
+
+enum class ComponentCoreSortRaw : uint8_t {
+  Function = 0x00,
+  Table = 0x01,
+  Memory = 0x02,
+  Global = 0x03,
+  Tag = 0x04,
+  Type = 0x10,
+  Module = 0x11,
+  Instance = 0x12,
+};
+
+[[nodiscard]] static bool DecodeComponentCoreSort(Decoder& d,
+                                                  ComponentSort* sort) {
+  uint8_t coreSort;
+  if (!d.readFixedU8(&coreSort)) {
+    return d.fail("expected core sort");
+  }
+
+  switch (coreSort) {
+    case uint8_t(ComponentCoreSortRaw::Function): {
+      *sort = ComponentSort::CoreFunction;
+    } break;
+    case uint8_t(ComponentCoreSortRaw::Table): {
+      *sort = ComponentSort::CoreTable;
+    } break;
+    case uint8_t(ComponentCoreSortRaw::Memory): {
+      *sort = ComponentSort::CoreMemory;
+    } break;
+    case uint8_t(ComponentCoreSortRaw::Global): {
+      *sort = ComponentSort::CoreGlobal;
+    } break;
+    case uint8_t(ComponentCoreSortRaw::Tag): {
+      *sort = ComponentSort::CoreTag;
+    } break;
+    case uint8_t(ComponentCoreSortRaw::Type): {
+      *sort = ComponentSort::CoreType;
+    } break;
+    case uint8_t(ComponentCoreSortRaw::Module): {
+      *sort = ComponentSort::CoreModule;
+    } break;
+    case uint8_t(ComponentCoreSortRaw::Instance): {
+      *sort = ComponentSort::CoreInstance;
+    } break;
+    default:
+      return d.failf("unexpected core externtype %d", coreSort);
+  }
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentSort(Decoder& d, ComponentSort* sort,
+                                              bool forExterndesc) {
+  uint8_t kind;
+  if (!d.readFixedU8(&kind)) {
+    return d.fail("expected sort");
+  }
+
+  switch (kind) {
+    case uint8_t(ComponentSortRaw::CoreSort): {
+      if (!DecodeComponentCoreSort(d, sort)) {
+        return false;
+      }
+    } break;
+    case uint8_t(ComponentSortRaw::Function): {
+      *sort = ComponentSort::Func;
+    } break;
+    case uint8_t(ComponentSortRaw::Type): {
+      *sort = ComponentSort::Type;
+    } break;
+    case uint8_t(ComponentSortRaw::Component): {
+      *sort = ComponentSort::Component;
+    } break;
+    case uint8_t(ComponentSortRaw::Instance): {
+      *sort = ComponentSort::Instance;
+    } break;
+    default:
+      return d.failf("unexpected sort 0x%02x", kind);
+  }
+
+  if (forExterndesc && !ComponentSortValidForExternDesc(*sort)) {
+    return d.failf("unexpected sort 0x%02x", kind);
+  }
+
+  return true;
+}
+
+enum class ComponentTypeBoundKindRaw : uint8_t {
+  Eq = 0x00,
+  SubResource = 0x01,
+};
+
+[[nodiscard]] static bool DecodeComponentExternDesc(Decoder& d,
+                                                    MutableComponent c,
+                                                    ComponentExternDesc* desc,
+                                                    bool* isNewSubResource) {
+  *isNewSubResource = false;
+
+  ComponentSort kind;
+  if (!DecodeComponentSort(d, &kind, /*forExterndesc=*/true)) {
+    return false;
+  }
+
+  switch (kind) {
+    case ComponentSort::Func: {
+      uint32_t funcTypeIndex;
+      if (!d.readVarU32(&funcTypeIndex)) {
+        return d.fail("expected func type index");
+      }
+
+      if (c->types().length() <= funcTypeIndex) {
+        return d.failf("invalid type index %d", funcTypeIndex);
+      }
+      ComponentType funcType = c->getType(funcTypeIndex);
+      if (funcType.kind() != ComponentTypeKind::Func) {
+        return d.failf("type %d is not a func type", funcTypeIndex);
+      }
+
+      *desc = ComponentExternDesc::func(std::move(funcType));
+    } break;
+    case ComponentSort::Type: {
+      uint8_t kind;
+      if (!d.readFixedU8(&kind)) {
+        return d.fail("expected kind of type bound");
+      }
+
+      switch (kind) {
+        case uint8_t(ComponentTypeBoundKindRaw::Eq): {
+          uint32_t typeIndex;
+          if (!d.readVarU32(&typeIndex)) {
+            return d.fail("expected type index");
+          }
+
+          if (c->types().length() <= typeIndex) {
+            return d.failf("invalid type index %d", typeIndex);
+          }
+
+          *desc = ComponentExternDesc::type(c->getType(typeIndex));
+        } break;
+        case uint8_t(ComponentTypeBoundKindRaw::SubResource): {
+          // We do not need to canonicalize this new type, as all resource types
+          // are unique anyway.
+          ComponentType subResourceType;
+          if (!ComponentType::subResource(&subResourceType)) {
+            return false;
+          }
+          *desc = ComponentExternDesc::type(std::move(subResourceType));
+          *isNewSubResource = true;
+        } break;
+        default:
+          return d.failf("invalid kind 0x%02x for type bound", kind);
+      }
+    } break;
+    case ComponentSort::Component: {
+      // TODO(wasm-cm): Add support for these
+      return d.fail("extern components are not supported yet");
+    } break;
+    case ComponentSort::Instance: {
+      // TODO(wasm-cm): Add support for these
+      return d.fail("extern instances are not supported yet");
+    } break;
+    case ComponentSort::CoreModule: {
+      // TODO(wasm-cm): Add support for these
+      return d.fail("extern core modules are not supported yet");
+    } break;
+    default:
+      MOZ_CRASH(
+          "all externdesc-compatible ComponentSorts should have been handled");
+  }
+
+  return true;
+}
+
+static const char* DefinitionKindName(DefinitionKind kind) {
+  switch (kind) {
+    case DefinitionKind::Function:
+      return "function";
+    case DefinitionKind::Table:
+      return "table";
+    case DefinitionKind::Memory:
+      return "memory";
+    case DefinitionKind::Global:
+      return "global";
+    case DefinitionKind::Tag:
+      return "tag";
+    default:
+      MOZ_CRASH();
+  }
+}
+
+// The name of a core item in errors, distinguishing core functions from
+// component functions.
+static const char* CoreItemName(DefinitionKind kind) {
+  return kind == DefinitionKind::Function ? "core function"
+                                          : DefinitionKindName(kind);
+}
+
+// Validates that a `(core:)?sortidx` from the component spec corresponds to a
+// valid item in the component's index space.
+[[nodiscard]] static bool ValidateComponentSortIdx(
+    Decoder& d, const Component& c, ComponentSortIndex sortIndex) {
+  switch (sortIndex.sort) {
+    case ComponentSort::Func: {
+      if (c.funcs().length() <= sortIndex.index) {
+        return d.failf("invalid function index %d", sortIndex.index);
+      }
+    } break;
+    case ComponentSort::Type: {
+      if (c.types().length() <= sortIndex.index) {
+        return d.failf("invalid type index %d", sortIndex.index);
+      }
+    } break;
+    case ComponentSort::Component:
+      // TODO(wasm-cm): Support nested components
+      return d.fail("nested components are not supported yet");
+    case ComponentSort::Instance:
+      // TODO(wasm-cm): Support nested components
+      return d.fail("nested components are not supported yet");
+
+    case ComponentSort::CoreFunction:
+    case ComponentSort::CoreTable:
+    case ComponentSort::CoreMemory:
+    case ComponentSort::CoreGlobal:
+    case ComponentSort::CoreTag: {
+      if (c.coreIndexSpace(sortIndex.sort).length() <= sortIndex.index) {
+        return d.failf("invalid %s index %d",
+                       CoreItemName(CoreSortFromComponentSort(sortIndex.sort)),
+                       sortIndex.index);
+      }
+    } break;
+
+    case ComponentSort::CoreType:
+      // TODO(wasm-cm): Support core type aliases as part of outer aliases.
+      return d.fail("core type aliases are not supported yet");
+    case ComponentSort::CoreModule: {
+      if (c.coreModules().length() <= sortIndex.index) {
+        return d.failf("invalid core module index %d", sortIndex.index);
+      }
+    } break;
+    case ComponentSort::CoreInstance: {
+      if (c.coreInstances().length() <= sortIndex.index) {
+        return d.failf("invalid core instance index %d", sortIndex.index);
+      }
+    } break;
+
+    default:
+      MOZ_CRASH();
+  }
+
+  return true;
+}
+
+enum class CoreInstanceExprKind : uint8_t {
+  InstantiateModule = 0x00,
+  InlineExports = 0x01,
+};
+
+[[nodiscard]] static bool ValidateInstantiateArgs(
+    Decoder& d, const Component& c, const CoreModuleType& moduleType,
+    const CoreInstanceInstantiateArgs& args) {
+  for (const CoreImportType& imp : moduleType.imports()) {
+    auto p = args.lookup(imp.module.utf8Bytes());
+    if (!p) {
+      return d.fail("no instantiate arg found");
+    }
+    mozilla::Maybe<const CoreExternType&> exportType =
+        c.getCoreInstance(p->value()).type().getExport(imp.field);
+    if (!exportType) {
+      return d.fail("no matching export for core module import");
+    }
+    if (!CoreExternType::matches(*exportType, imp.type)) {
+      return d.failf("incompatible %s type for import",
+                     DefinitionKindName(imp.type.kind()));
+    }
+  }
+  return true;
+}
+
+// Checks that there is room for one more core func, table, memory, global, or
+// tag in the component's index space for `sort`.
+[[nodiscard]] static bool CheckCanAddCoreItem(Decoder& d, const Component& c,
+                                              ComponentSort sort) {
+  uint32_t max;
+  const char* items;
+  switch (sort) {
+    case ComponentSort::CoreFunction:
+      max = MaxComponentCoreFuncs;
+      items = "funcs";
+      break;
+    case ComponentSort::CoreTable:
+      max = MaxComponentCoreTables;
+      items = "tables";
+      break;
+    case ComponentSort::CoreMemory:
+      max = MaxComponentCoreMemories;
+      items = "memories";
+      break;
+    case ComponentSort::CoreGlobal:
+      max = MaxComponentCoreGlobals;
+      items = "globals";
+      break;
+    case ComponentSort::CoreTag:
+      max = MaxComponentCoreTags;
+      items = "tags";
+      break;
+    default:
+      MOZ_CRASH();
+  }
+  if (c.coreIndexSpace(sort).length() >= max) {
+    return d.failf("too many core %s (max %u)", items, max);
+  }
+  return true;
+}
+
+[[nodiscard]] static bool DecodeCoreInstance(Decoder& d, MutableComponent& c) {
+  uint8_t exprType;
+  if (!d.readFixedU8(&exprType)) {
+    return false;
+  }
+
+  switch (exprType) {
+    case uint8_t(CoreInstanceExprKind::InstantiateModule): {
+      uint32_t moduleIndex;
+      if (!d.readVarU32(&moduleIndex)) {
+        return d.fail("expected core module index");
+      }
+      if (moduleIndex >= c->coreModules().length()) {
+        return d.failf("invalid core module index %d", moduleIndex);
+      }
+
+      uint32_t numArgs;
+      if (!d.readVarU32(&numArgs)) {
+        return d.fail("expected number of instantiate arguments");
+      }
+      if (numArgs > MaxComponentCoreInstantiateArgs) {
+        return d.failf("too many core instantiate args (max %d)",
+                       MaxComponentCoreInstantiateArgs);
+      }
+
+      CoreInstanceInstantiateArgs args;
+      for (uint32_t i = 0; i < numArgs; i++) {
+        CacheableName importName;
+        if (!DecodeName(d, &importName)) {
+          return d.fail("expected import name");
+        }
+
+        auto p = args.lookupForAdd(importName.utf8Bytes());
+        if (p) {
+          return d.fail("duplicate core instantiate arg name");
+        }
+
+        uint8_t instanceIndicator;
+        if (!d.readFixedU8(&instanceIndicator) ||
+            instanceIndicator != uint8_t(ComponentCoreSortRaw::Instance)) {
+          return d.fail("expected core instance index");
+        }
+
+        uint32_t instanceIndex;
+        if (!d.readVarU32(&instanceIndex)) {
+          return d.fail("expected core instance index");
+        }
+        if (c->coreInstances().length() <= instanceIndex) {
+          return d.failf("invalid core instance index %d", instanceIndex);
+        }
+
+        if (!args.add(p, std::move(importName), instanceIndex)) {
+          return false;
+        }
+      }
+
+      // Validate that the instantiate args satisfy the module's imports. (How
+      // wonderful it is that we can do this statically for components!)
+      const CoreModuleType& moduleType = c->getCoreModuleType(moduleIndex);
+      if (!ValidateInstantiateArgs(d, *c, moduleType, args)) {
+        return false;
+      }
+
+      CoreInstanceDesc desc(
+          CoreInstanceDescFromModule{
+              .moduleIndex = moduleIndex,
+              .args = std::move(args),
+          },
+          moduleType.instanceType());
+      if (!c->addCoreInstance(std::move(desc))) {
+        return false;
+      }
+    } break;
+    case uint8_t(CoreInstanceExprKind::InlineExports): {
+      uint32_t numExports;
+      if (!d.readVarU32(&numExports)) {
+        return d.fail("expected number of inline exports");
+      }
+      if (numExports > MaxComponentInlineExports) {
+        return d.failf("too many inline exports (max %d)",
+                       MaxComponentInlineExports);
+      }
+
+      ComponentInlineExports inlineExports;
+      MutableCoreInstanceType instanceType = js_new<CoreInstanceType>();
+      if (!instanceType) {
+        return false;
+      }
+      for (uint32_t i = 0; i < numExports; i++) {
+        CacheableName name;
+        ComponentSortIndex sortIndex;
+        {
+          ComponentSort sort;
+          uint32_t index;
+          if (!DecodeName(d, &name)) {
+            return d.fail("expected inline export name");
+          }
+          if (!DecodeComponentCoreSort(d, &sort)) {
+            return false;
+          }
+          if (!d.readVarU32(&index)) {
+            return d.fail("expected inline export item index");
+          }
+          sortIndex = ComponentSortIndex(sort, index);
+        }
+
+        if (instanceType->getExport(name)) {
+          return d.fail("duplicate name of inline export");
+        }
+
+        // Component-level sorts like Func and CoreModule are not allowed for
+        // core instances.
+        if (!ComponentSortIsCoreSort(sortIndex.sort)) {
+          return d.failf("invalid sort %d for core inline export",
+                         uint8_t(sortIndex.sort));
+        }
+
+        // Check that index refers to a valid item
+        if (!ValidateComponentSortIdx(d, *c, sortIndex)) {
+          return false;
+        }
+
+        CacheableName typeName;
+        if (!name.clone(&typeName) ||
+            !instanceType->addExport(std::move(typeName),
+                                     c->getCoreItemType(sortIndex)) ||
+            !inlineExports.addExport(std::move(name), sortIndex)) {
+          return false;
+        }
+      }
+
+      if (!c->addCoreInstance(CoreInstanceDesc(std::move(inlineExports),
+                                               std::move(instanceType)))) {
+        return false;
+      }
+    } break;
+    default:
+      return d.failf("expected type of instance expression but got %d",
+                     exprType);
+  }
+
+  return true;
+}
+
+enum class AliasKindRaw : uint8_t {
+  ComponentExport = 0x00,
+  CoreExport = 0x01,
+  Outer = 0x02,
+};
+
+[[nodiscard]] static bool DecodeComponentAlias(Decoder& d,
+                                               MutableComponent& c) {
+  ComponentSort sort;
+  if (!DecodeComponentSort(d, &sort, /*forExterndesc=*/false)) {
+    return false;
+  }
+
+  uint8_t targetType;
+  if (!d.readFixedU8(&targetType)) {
+    return d.fail("expected alias target");
+  }
+
+  switch (targetType) {
+    case uint8_t(AliasKindRaw::ComponentExport): {
+      // TODO(wasm-cm)
+      return d.fail("component export aliases are not yet supported");
+    } break;
+    case uint8_t(AliasKindRaw::CoreExport): {
+      uint32_t instanceIndex;
+      if (!d.readVarU32(&instanceIndex)) {
+        return d.fail("expected instance index");
+      }
+
+      CacheableName exportName;
+      if (!DecodeName(d, &exportName)) {
+        return d.fail("expected instance export name");
+      }
+
+      if (c->coreInstances().length() <= instanceIndex) {
+        return d.failf("invalid core instance index %d", instanceIndex);
+      }
+      mozilla::Maybe<const CoreExternType&> aliasType =
+          c->getCoreInstance(instanceIndex).type().getExport(exportName);
+      if (aliasType.isNothing()) {
+        return d.failf("core instance %d has no export \"%.*s\"", instanceIndex,
+                       ComponentName_Printf(exportName));
+      }
+      if (!ComponentSortIsCoreSort(sort)) {
+        return d.failf("invalid alias sort 0x%02x", uint8_t(sort));
+      }
+      if (!CheckCanAddCoreItem(d, *c, sort)) {
+        return false;
+      }
+      DefinitionKind kind = CoreSortFromComponentSort(sort);
+      if (aliasType->kind() != kind) {
+        return d.failf("export \"%.*s\" of core instance %d is not a %s",
+                       ComponentName_Printf(exportName), instanceIndex,
+                       DefinitionKindName(kind));
+      }
+
+      if (!c->addCoreExportAlias(sort, instanceIndex, std::move(exportName))) {
+        return false;
+      }
+    } break;
+    case uint8_t(AliasKindRaw::Outer): {
+      // TODO(wasm-cm): Support 0-depth outer aliases
+      // TODO(wasm-cm): Support all depths of outer aliases once nested
+      // components are supported
+      return d.fail("outer aliases are not yet supported");
+    } break;
+    default:
+      return d.failf("unexpected alias target 0x%02x", targetType);
+  }
+
+  return true;
+}
+
+enum class CanonOptKindRaw : uint8_t {
+  StringEncodingUTF8 = uint8_t(ComponentStringEncoding::UTF8),
+  StringEncodingUTF16 = uint8_t(ComponentStringEncoding::UTF16),
+  StringEncodingLatin1PlusUTF16 =
+      uint8_t(ComponentStringEncoding::Latin1PlusUTF16),
+  Memory = 0x03,
+  Realloc = 0x04,
+  PostReturn = 0x05,
+};
+
+// Decodes a list of canonopts in the binary format.
+[[nodiscard]] static bool DecodeCanonOpts(Decoder& d, const Component& c,
+                                          ComponentCanonOpts* opts,
+                                          CanonMode mode) {
+  *opts = {};
+
+  uint32_t count;
+  if (!d.readVarU32(&count)) {
+    return d.fail("expected number of canonopts");
+  }
+
+  // TODO(wasm-cm): Do you need max canonopts when each kind of canonopt can
+  // only be set once?
+  if (count > MaxComponentCanonOpts) {
+    return d.failf("too many canonopts (max %d)", MaxComponentCanonOpts);
+  }
+
+  bool hasStringEncoding = false;
+  bool hasMemory = false;
+  bool hasRealloc = false;
+  bool hasPostReturn = false;
+  for (uint32_t i = 0; i < count; i++) {
+    uint8_t kind;
+    if (!d.readFixedU8(&kind)) {
+      return d.fail("expected canonopt");
+    }
+    switch (kind) {
+      case uint8_t(CanonOptKindRaw::StringEncodingUTF8):
+      case uint8_t(CanonOptKindRaw::StringEncodingUTF16):
+      case uint8_t(CanonOptKindRaw::StringEncodingLatin1PlusUTF16): {
+        if (hasStringEncoding) {
+          return d.fail("string encoding already specified");
+        }
+        hasStringEncoding = true;
+        opts->stringEncoding = ComponentStringEncoding(kind);
+      } break;
+      case uint8_t(CanonOptKindRaw::Memory): {
+        if (hasMemory) {
+          return d.fail("memory already specified");
+        }
+        hasMemory = true;
+        uint32_t memoryIndex;
+        if (!d.readVarU32(&memoryIndex)) {
+          return d.fail("expected memory index");
+        }
+        if (c.coreMemories().length() <= memoryIndex) {
+          return d.failf("invalid memory index %d", memoryIndex);
+        }
+        if (c.getCoreItemType(
+                 ComponentSortIndex(ComponentSort::CoreMemory, memoryIndex))
+                .asMemory()
+                .addressType != AddressType::I32) {
+          return d.fail("memory for canonical ABI must be 32-bit");
+        }
+        opts->memoryIndex.emplace(memoryIndex);
+      } break;
+      case uint8_t(CanonOptKindRaw::Realloc): {
+        if (hasRealloc) {
+          return d.fail("realloc already specified");
+        }
+        hasRealloc = true;
+        uint32_t reallocIndex;
+        if (!d.readVarU32(&reallocIndex)) {
+          return d.fail("expected realloc index");
+        }
+        if (c.coreFuncs().length() <= reallocIndex) {
+          return d.failf("invalid index %d for realloc function", reallocIndex);
+        }
+        const FuncType& reallocType =
+            c.getTypeForCoreFunc(reallocIndex).funcType();
+        if (reallocType.args().length() != 4 ||
+            reallocType.args()[0] != ValType::i32() ||
+            reallocType.args()[1] != ValType::i32() ||
+            reallocType.args()[2] != ValType::i32() ||
+            reallocType.args()[3] != ValType::i32() ||
+            reallocType.results().length() != 1 ||
+            reallocType.results()[0] != ValType::i32()) {
+          return d.fail("invalid signature for realloc function");
+        }
+        opts->reallocIndex.emplace(reallocIndex);
+      } break;
+      case uint8_t(CanonOptKindRaw::PostReturn): {
+        if (mode != CanonMode::Lift) {
+          return d.fail("post-return only valid for canon lift");
+        }
+        if (hasPostReturn) {
+          return d.fail("post-return already specified");
+        }
+        hasPostReturn = true;
+        uint32_t postReturnIndex;
+        if (!d.readVarU32(&postReturnIndex)) {
+          return d.fail("expected post-return index");
+        }
+        if (c.coreFuncs().length() <= postReturnIndex) {
+          return d.failf("invalid index %d for post-return function",
+                         postReturnIndex);
+        }
+        opts->postReturnIndex.emplace(postReturnIndex);
+      } break;
+      default:
+        return d.failf("unexpected canonopt 0x%02x", kind);
+    }
+  }
+
+  return true;
+}
+
+enum class CanonDefKindRaw : uint8_t {
+  Lift = 0x00,
+  Lower = 0x01,
+  ResourceNew = 0x02,
+  ResourceDrop = 0x03,
+  ResourceRep = 0x04,
+};
+
+[[nodiscard]] static bool DecodeComponentCanonDef(Decoder& d,
+                                                  MutableComponent& c) {
+  uint8_t kind;
+  if (!d.readFixedU8(&kind)) {
+    return d.fail("expected canonical definition");
+  }
+
+  switch (kind) {
+    case uint8_t(CanonDefKindRaw::Lift): {
+      if (c->funcs().length() >= MaxComponentFuncs) {
+        return d.failf("too many funcs (max %d)", MaxComponentFuncs);
+      }
+
+      uint8_t dummy;
+      if (!d.readFixedU8(&dummy) || dummy != 0) {
+        return d.fail("expected canonical definition");
+      }
+
+      uint32_t coreFuncIndex;
+      if (!d.readVarU32(&coreFuncIndex)) {
+        return d.fail("expected core function index");
+      }
+      if (c->coreFuncs().length() <= coreFuncIndex) {
+        return d.failf("invalid core function index %d", coreFuncIndex);
+      }
+
+      ComponentCanonOpts opts;
+      if (!DecodeCanonOpts(d, *c, &opts, CanonMode::Lift)) {
+        return false;
+      }
+
+      uint32_t typeIndex;
+      if (!d.readVarU32(&typeIndex)) {
+        return d.fail("expected type index");
+      }
+      if (c->types().length() <= typeIndex) {
+        return d.failf("invalid type index %d", typeIndex);
+      }
+
+      const ComponentType& t = c->getType(typeIndex);
+      if (t.kind() != ComponentTypeKind::Func) {
+        return d.fail("canon lift requires a func type");
+      }
+
+      const ComponentFuncType& ft = t.asFunc();
+      bool memoryRequired = false;
+      bool reallocRequired = false;
+      bool tooDeep = false;
+      mozilla::Maybe<FuncType> flattened = FlattenFuncType(
+          ft, CanonMode::Lift, &memoryRequired, &reallocRequired, &tooDeep);
+      if (flattened.isNothing()) {
+        if (tooDeep) {
+          return d.fail("flattening exceeded maximum depth");
+        }
+        return false;
+      }
+
+      // Because flattened func types use only primitive types, there will never
+      // be any type references and a strict comparison will suffice.
+      if (!FuncType::strictlyEquals(
+              flattened.ref(),
+              c->getTypeForCoreFunc(coreFuncIndex).funcType())) {
+        return d.fail(
+            "could not lift core func (component func type did not match)");
+      }
+
+      // Verify presence of (memory) and (realloc) if required.
+      if (memoryRequired && opts.memoryIndex.isNothing()) {
+        return d.fail("memory required for canon lift");
+      }
+      if (reallocRequired && opts.reallocIndex.isNothing()) {
+        return d.fail("realloc required for canon lift");
+      }
+
+      // Verify post-return signature, if present. The post-return function is
+      // required to have params matching the actual function's results (after
+      // flattening).
+      if (opts.postReturnIndex.isSome()) {
+        const FuncType& postReturnType =
+            c->getTypeForCoreFunc(*opts.postReturnIndex).funcType();
+        if (postReturnType.args().length() != flattened->results().length() ||
+            postReturnType.results().length() != 0) {
+          return d.fail("invalid signature for post-return function");
+        }
+        for (size_t i = 0; i < postReturnType.args().length(); i++) {
+          if (postReturnType.args()[i] != flattened->results()[i]) {
+            return d.fail("invalid signature for post-return function");
+          }
+        }
+      }
+
+      if (!c->addFunc(ComponentLiftedFuncDesc(typeIndex, std::move(opts)))) {
+        return false;
+      }
+    } break;
+    case uint8_t(CanonDefKindRaw::Lower): {
+      if (!CheckCanAddCoreItem(d, *c, ComponentSort::CoreFunction)) {
+        return false;
+      }
+
+      uint8_t dummy;
+      if (!d.readFixedU8(&dummy) || dummy != 0) {
+        return d.fail("expected canonical definition");
+      }
+
+      uint32_t funcIndex;
+      if (!d.readVarU32(&funcIndex)) {
+        return d.fail("expected function index");
+      }
+      if (c->funcs().length() <= funcIndex) {
+        return d.failf("invalid function index %d", funcIndex);
+      }
+
+      ComponentCanonOpts opts;
+      if (!DecodeCanonOpts(d, *c, &opts, CanonMode::Lower)) {
+        return false;
+      }
+
+      const ComponentFuncType& ft = c->getTypeForFunc(funcIndex).asFunc();
+      bool memoryRequired = false;
+      bool reallocRequired = false;
+      bool tooDeep = false;
+      mozilla::Maybe<FuncType> flattened = FlattenFuncType(
+          ft, CanonMode::Lower, &memoryRequired, &reallocRequired, &tooDeep);
+      if (flattened.isNothing()) {
+        if (tooDeep) {
+          return d.fail("flattening exceeded maximum depth");
+        }
+        return false;
+      }
+      SharedTypeDef flattenedCanonical =
+          TypeContext::canonicalizeSingleType(flattened.extract());
+      if (!flattenedCanonical) {
+        return false;
+      }
+
+      // Verify presence of (memory) and (realloc) if required.
+      if (memoryRequired && opts.memoryIndex.isNothing()) {
+        return d.fail("memory required for canon lower");
+      }
+      if (reallocRequired && opts.reallocIndex.isNothing()) {
+        return d.fail("realloc required for canon lower");
+      }
+
+      if (!c->addDefinedCoreFunc(ComponentCoreFuncDesc::lowered(
+              funcIndex, std::move(flattenedCanonical)))) {
+        return false;
+      }
+    } break;
+    case uint8_t(CanonDefKindRaw::ResourceNew):
+    case uint8_t(CanonDefKindRaw::ResourceDrop):
+    case uint8_t(CanonDefKindRaw::ResourceRep): {
+      if (!CheckCanAddCoreItem(d, *c, ComponentSort::CoreFunction)) {
+        return false;
+      }
+
+      uint32_t resourceTypeIndex;
+      if (!d.readVarU32(&resourceTypeIndex)) {
+        return d.fail("expected resource type index");
+      }
+      if (c->types().length() <= resourceTypeIndex) {
+        return d.failf("invalid type index %d", resourceTypeIndex);
+      }
+
+      ComponentItem resourceTypeItem = c->types()[resourceTypeIndex];
+      ComponentType resourceType = c->getType(resourceTypeIndex);
+      switch (kind) {
+        case uint8_t(CanonDefKindRaw::ResourceNew):
+        case uint8_t(CanonDefKindRaw::ResourceRep): {
+          // resource.new and resource.rep require a resource type defined in
+          // this component.
+          if (resourceTypeItem.kind() != ComponentItem::ItemKind::Defined) {
+            return d.fail("expected a defined resource type");
+          }
+          if (resourceType.kind() != ComponentTypeKind::Resource) {
+            return d.fail("expected a resource type");
+          }
+        } break;
+        case uint8_t(CanonDefKindRaw::ResourceDrop): {
+          // resource.drop allows any resource type (including imported).
+          if (resourceType.kind() != ComponentTypeKind::Resource &&
+              resourceType.kind() != ComponentTypeKind::SubResource) {
+            return d.fail("expected a resource type");
+          }
+        } break;
+      }
+
+      // The values for the Kind enum are chosen to align with the binary
+      // format.
+      ComponentResourceBuiltin builtin(ComponentResourceBuiltin::Kind(kind),
+                                       resourceType);
+
+      ValTypeVector args;
+      ValTypeVector results;
+      switch (builtin.kind()) {
+        case ComponentResourceBuiltin::Kind::ResourceNew: {
+          // TODO(wasm-cm): Update for memory64 support
+          if (!args.append(ValType::i32())) {
+            return false;
+          }
+          if (!results.append(ValType::i32())) {
+            return false;
+          }
+        } break;
+        case ComponentResourceBuiltin::Kind::ResourceDrop: {
+          if (!args.append(ValType::i32())) {
+            return false;
+          }
+        } break;
+        case ComponentResourceBuiltin::Kind::ResourceRep: {
+          if (!args.append(ValType::i32())) {
+            return false;
+          }
+          // TODO(wasm-cm): Update for memory64 support
+          if (!results.append(ValType::i32())) {
+            return false;
+          }
+        } break;
+        default:
+          MOZ_CRASH();
+      }
+      SharedTypeDef coreFuncType = TypeContext::canonicalizeSingleType(
+          FuncType(std::move(args), std::move(results)));
+
+      if (!c->addDefinedCoreFunc(ComponentCoreFuncDesc::builtin(
+              std::move(builtin), std::move(coreFuncType)))) {
+        return false;
+      }
+    } break;
+    default:
+      return d.failf("unexpected canonical definition kind 0x%02x", kind);
+  }
+
+  return true;
+}
+
+// [constructor], [method], and [static] must reference a preceding resource
+// type in their name, and [constructor] and [method] have additional
+// restrictions on results/params.
+template <typename HasFunc, typename GetFunc>
+static bool ValidateResourceFuncs(Decoder& d, const ComponentName& name,
+                                  const ComponentFuncType& funcType,
+                                  const HasFunc& hasItemWithName,
+                                  const GetFunc& getItemByName) {
+  if (!name.attributes.contains(ComponentNameAttribute::Constructor) &&
+      !name.attributes.contains(ComponentNameAttribute::Method) &&
+      !name.attributes.contains(ComponentNameAttribute::Static)) {
+    return true;
+  }
+
+  mozilla::Span<const char> resourceName = name.resourceName();
+
+  bool resourceOk = false;
+  ComponentType resourceType;
+  if (hasItemWithName(resourceName)) {
+    const ComponentExternDesc& resourceTypeDesc = getItemByName(resourceName);
+    if (resourceTypeDesc.sort() == ComponentSort::Type &&
+        resourceTypeDesc.asType().isAnyResource()) {
+      resourceOk = true;
+      resourceType = resourceTypeDesc.asType();
+    }
+  }
+  if (!resourceOk) {
+    return d.failf(
+        "no preceding resource type named \"%.*s\" for func \"%.*s\"",
+        ComponentNameSpan_Printf(resourceName),
+        ComponentName_Printf(name.name));
+  }
+  MOZ_ASSERT(resourceType.isValid());
+
+  if (name.attributes.contains(ComponentNameAttribute::Constructor)) {
+    bool resultOk = false;
+    if (funcType.resultType.isSome()) {
+      bool isOwn = funcType.resultType->kind() == ComponentTypeKind::Own &&
+                   funcType.resultType->asOwn() == resourceType;
+      bool isResultOwn =
+          funcType.resultType->kind() == ComponentTypeKind::Result &&
+          funcType.resultType->asResult().type.isSome() &&
+          funcType.resultType->asResult().type->kind() ==
+              ComponentTypeKind::Own &&
+          funcType.resultType->asResult().type->asOwn() == resourceType;
+      if (isOwn || isResultOwn) {
+        resultOk = true;
+      }
+    }
+    if (!resultOk) {
+      return d.failf("constructor \"%.*s\" must return (own %.*s)",
+                     ComponentName_Printf(name.name),
+                     ComponentNameSpan_Printf(resourceName));
+    }
+  } else if (name.attributes.contains(ComponentNameAttribute::Method)) {
+    if (funcType.paramTypes.length() == 0 ||
+        funcType.paramNames[0].utf8Bytes() !=
+            mozilla::Span<const char>("self", strlen("self")) ||
+        funcType.paramTypes[0].kind() != ComponentTypeKind::Borrow ||
+        funcType.paramTypes[0].asBorrow() != resourceType) {
+      return d.failf(
+          "method \"%.*s\" must have a first parameter (param \"self\" "
+          "(borrow %.*s))",
+          ComponentName_Printf(name.name),
+          ComponentNameSpan_Printf(resourceName));
+    }
+  }
+
+  return true;
+}
+
+// [get] and [set] have restrictions on the number and type of their
+// params/results.
+template <typename HasFunc, typename GetFunc>
+static bool ValidateAccessors(Decoder& d, const ComponentName& name,
+                              const ComponentFuncType& funcType,
+                              const HasFunc& hasItemWithName,
+                              const GetFunc& getItemByName) {
+  bool isMethod = name.attributes.contains(ComponentNameAttribute::Method);
+  if (name.attributes.contains(ComponentNameAttribute::Get)) {
+    // [get] must have no parameters (except "self" for [method])
+    if (funcType.paramTypes.length() != (isMethod ? 1 : 0)) {
+      return d.failf("getter \"%.*s\" must have no parameters%s",
+                     ComponentName_Printf(name.name),
+                     isMethod ? " besides self" : "");
+    }
+    // [get] must return something, and if it returns result<T> then it must
+    // have an inner type
+    if (funcType.resultType.isNothing() ||
+        (funcType.resultType->kind() == ComponentTypeKind::Result &&
+         funcType.resultType->asResult().type.isNothing())) {
+      return d.failf("getter \"%.*s\" must return a value",
+                     ComponentName_Printf(name.name));
+    }
+  } else if (name.attributes.contains(ComponentNameAttribute::Set)) {
+    // [set] must be preceded by a matching getter
+    CacheableName getterName;
+    if (!name.getterForSetter(&getterName)) {
+      return false;
+    }
+    if (!hasItemWithName(getterName.utf8Bytes())) {
+      return d.failf("setter \"%.*s\" must be preceded by getter \"%.*s\"",
+                     ComponentName_Printf(name.name),
+                     ComponentName_Printf(getterName));
+    }
+
+    // We know the getter previously validated.
+    const ComponentFuncType& getterType =
+        getItemByName(getterName.utf8Bytes()).asFunc().asFunc();
+    ComponentType getterPropertyType =
+        getterType.resultType->kind() == ComponentTypeKind::Result
+            ? getterType.resultType->asResult().type.value()
+            : getterType.resultType.value();
+
+    // [set] must have exactly one parameter (besides "self" for [method]),
+    // and this parameter must match the getter's property type
+    if (funcType.paramTypes.length() != (isMethod ? 2 : 1)) {
+      return d.failf("setter \"%.*s\" must have only one parameter%s",
+                     ComponentName_Printf(name.name),
+                     isMethod ? " besides self" : "");
+    }
+    if (funcType.paramTypes[isMethod ? 1 : 0] != getterPropertyType) {
+      return d.failf("setter \"%.*s\"'s parameter must match its getter",
+                     ComponentName_Printf(name.name));
+    }
+
+    // [set] must return nothing or result<E?> (no value type)
+    if (funcType.resultType.isSome() &&
+        (funcType.resultType->kind() != ComponentTypeKind::Result ||
+         funcType.resultType->asResult().type.isSome())) {
+      return d.failf("setter \"%.*s\" must return nothing",
+                     ComponentName_Printf(name.name));
+    }
+  }
+
+  return true;
+}
+
+// Validate extra conditions from name annotations like [constructor], [method],
+// [static], [get], and [set].
+template <typename HasFunc, typename GetFunc>
+static bool ValidateComponentNameAnnotations(
+    Decoder& d, const ComponentName& name,
+    const ComponentExternDesc& externDesc, const HasFunc& hasItemWithName,
+    const GetFunc& getItemByName) {
+  if (name.attributes.isEmpty()) {
+    return true;
+  }
+
+  if (externDesc.sort() != ComponentSort::Func) {
+    return d.fail("name annotations can only be used with functions");
+  }
+  const ComponentFuncType& funcType = externDesc.asFunc().asFunc();
+
+  if (!ValidateResourceFuncs(d, name, funcType, hasItemWithName,
+                             getItemByName)) {
+    return false;
+  }
+
+  if (!ValidateAccessors(d, name, funcType, hasItemWithName, getItemByName)) {
+    return false;
+  }
+
+  return true;
+}
+
+enum class ComponentImportFlagsRaw : uint8_t {
+  // Strangely, the binary encoding currently allows either 0x00 or 0x01 for the
+  // flags. Both do exactly the same thing. This is supposed to be cleaned up
+  // eventually.
+  Plain1 = 0x00,
+  Plain2 = 0x01,
+  VersionSuffix = 0x02,
+};
+
+static bool DecodeComponentImport(Decoder& d, MutableComponent& c,
+                                  StronglyUniqueNameSet& nameDedup) {
+  uint8_t importFlags;
+  if (!d.readFixedU8(&importFlags)) {
+    return d.fail("expected import flags");
+  }
+
+  switch (importFlags) {
+    case uint8_t(ComponentImportFlagsRaw::Plain1):
+    case uint8_t(ComponentImportFlagsRaw::Plain2):
+      break;
+    case uint8_t(ComponentImportFlagsRaw::VersionSuffix):
+      // TODO(wasm-cm): Support semver?
+      return d.fail("version suffixes on imports are not allowed");
+    default:
+      return d.failf("invalid import flags %#x", importFlags);
+  }
+
+  ComponentName importName;
+  if (!DecodeComponentName(d, "import", &importName)) {
+    return false;
+  }
+
+  ComponentExternDesc externDesc;
+  bool unused;
+  if (!DecodeComponentExternDesc(d, c, &externDesc, &unused)) {
+    return false;
+  }
+  if (externDesc.sort() == ComponentSort::Type) {
+    ComponentType t = externDesc.asType();
+    if (t.kind() == ComponentTypeKind::Resource) {
+      return d.fail("cannot import a type equal to a defined resource type");
+    }
+  }
+
+  bool duplicate;
+  if (!nameDedup.add(importName.name.utf8Bytes(), &duplicate)) {
+    return false;
+  }
+  if (duplicate) {
+    return d.failf("import name \"%.*s\" is not strongly-unique",
+                   ComponentName_Printf(importName.name));
+  }
+
+  if (!ValidateComponentNameAnnotations(
+          d, importName, externDesc,
+          [&](mozilla::Span<const char> name) -> bool {
+            return c->hasImportWithName(name);
+          },
+          [&](mozilla::Span<const char> name) -> const ComponentExternDesc& {
+            return c->getImportByName(name).externDesc();
+          })) {
+    return false;
+  }
+
+  return c->addImport(ComponentImport(std::move(importName), externDesc));
+}
+
+enum class ComponentExportFlagsRaw : uint8_t {
+  // As with imports, 0x00 and 0x01 are equivalent flags For Now.
+  Plain1 = 0x00,
+  Plain2 = 0x01,
+  VersionSuffix = 0x02,
+};
+
+[[nodiscard]] static bool DecodeComponentExport(
+    Decoder& d, MutableComponent& c, StronglyUniqueNameSet& nameDedup) {
+  uint8_t exportFlags;
+  if (!d.readFixedU8(&exportFlags)) {
+    return d.fail("expected export flags");
+  }
+
+  switch (exportFlags) {
+    case uint8_t(ComponentImportFlagsRaw::Plain1):
+    case uint8_t(ComponentImportFlagsRaw::Plain2):
+      break;
+    case uint8_t(ComponentImportFlagsRaw::VersionSuffix):
+      // TODO(wasm-cm): Support semver?
+      return d.fail("version suffixes on exports are not allowed");
+    default:
+      return d.failf("invalid export flags %#x", exportFlags);
+  }
+
+  ComponentName exportName;
+  if (!DecodeComponentName(d, "export", &exportName)) {
+    return false;
+  }
+
+  ComponentSortIndex exported;
+  {
+    ComponentSort exportSort;
+    if (!DecodeComponentSort(d, &exportSort, /*forExterndesc=*/true)) {
+      return false;
+    }
+    uint32_t exportIndex;
+    if (!d.readVarU32(&exportIndex)) {
+      return d.fail("expected export index");
+    }
+    exported = ComponentSortIndex(exportSort, exportIndex);
+  }
+
+  if (!ValidateComponentSortIdx(d, *c, exported)) {
+    return false;
+  }
+
+  ComponentExternDesc externDesc;
+  switch (exported.sort) {
+    case ComponentSort::Func: {
+      externDesc = ComponentExternDesc::func(c->getTypeForFunc(exported.index));
+    } break;
+    case ComponentSort::Type: {
+      externDesc = ComponentExternDesc::type(c->getType(exported.index));
+    } break;
+    case ComponentSort::Component: {
+      // TODO(wasm-cm): Support all export sorts
+      return d.fail("exported components are not supported yet");
+    } break;
+    case ComponentSort::Instance: {
+      // TODO(wasm-cm): Support all export sorts
+      return d.fail("exported component instances are not supported yet");
+    } break;
+    case ComponentSort::CoreModule: {
+      externDesc = ComponentExternDesc::coreModule(exported.index);
+    } break;
+    default:
+      MOZ_CRASH("all cases from DecodeComponentSort should have been handled");
+  }
+
+  uint8_t hasExplicitExternDesc;
+  if (!d.readFixedU8(&hasExplicitExternDesc) || hasExplicitExternDesc > 0x01) {
+    return d.fail("expected possible explicit external type");
+  }
+  if (hasExplicitExternDesc) {
+    ComponentExternDesc explicitExternDesc;
+    bool isNewSubResource;
+    if (!DecodeComponentExternDesc(d, c, &explicitExternDesc,
+                                   &isNewSubResource)) {
+      return false;
+    }
+
+    if (!ComponentExternDesc::compatible(externDesc, explicitExternDesc,
+                                         isNewSubResource)) {
+      return d.fail(
+          "exported item's type did not match explicitly-provided type");
+    }
+    externDesc = explicitExternDesc;
+  }
+
+  // TODO(wasm-cm): Validate that all resource types used (transitively!) in the
+  // exported thing's type came from a preceding import or were previously
+  // exported. (From talking with Luke, it sounds like actually some (but not
+  // all) value types are considered "tricky" enough to fall under this
+  // restriction as well, including e.g. records but excluding e.g. s32. What is
+  // this list? Who knows.)
+
+  bool duplicate;
+  if (!nameDedup.add(exportName.name.utf8Bytes(), &duplicate)) {
+    return false;
+  }
+  if (duplicate) {
+    return d.failf("export name \"%.*s\" is not strongly-unique",
+                   ComponentName_Printf(exportName.name));
+  }
+
+  if (!ValidateComponentNameAnnotations(
+          d, exportName, externDesc,
+          [&](mozilla::Span<const char> name) -> bool {
+            return c->hasExportWithName(name);
+          },
+          [&](mozilla::Span<const char> name) -> const ComponentExternDesc& {
+            return c->getExportByName(name).externDesc();
+          })) {
+    return false;
+  }
+
+  return c->addExport(ComponentExport(std::move(exportName), externDesc));
+}
+
+[[nodiscard]] static bool DecodeComponentCoreModuleSection(
+    Decoder& d, MutableComponent& c, const BytecodeSpan& moduleBytes,
+    const CompileArgs& args, JS::OptimizedEncodingListener* listener) {
+  if (c->coreModules().length() >= MaxComponentCoreModules) {
+    return d.failf("too many core modules (max %d)", MaxComponentCoreModules);
+  }
+
+  BytecodeSource moduleSource(moduleBytes.data(), moduleBytes.size());
+  SharedModule module =
+      CompileModule(args, BytecodeBufferOrSource(moduleSource), d.error(),
+                    d.warnings(), listener);
+  if (!module) {
+    return false;
+  }
+  if (!c->addCoreModule(module)) {
+    return false;
+  }
+
+  MOZ_RELEASE_ASSERT(d.readBytes(moduleBytes.Length()));
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentCoreInstanceSection(
+    Decoder& d, MutableComponent& c) {
+  uint32_t numInstances;
+  if (!d.readVarU32(&numInstances)) {
+    return d.fail("expected number of instances");
+  }
+  if (c->coreInstances().length() + uint64_t(numInstances) >
+      MaxComponentCoreInstances) {
+    return d.failf("too many core instances (max %d)",
+                   MaxComponentCoreInstances);
+  }
+
+  for (uint32_t i = 0; i < numInstances; i++) {
+    if (!DecodeCoreInstance(d, c)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentAliasSection(Decoder& d,
+                                                      MutableComponent& c) {
+  uint32_t numAliases;
+  if (!d.readVarU32(&numAliases)) {
+    return d.fail("expected number of aliases");
+  }
+  // We do not check an implementation limit here because each alias
+  // adds entries to a different index space with its own limit.
+
+  for (uint32_t i = 0; i < numAliases; i++) {
+    if (!DecodeComponentAlias(d, c)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentTypeSection(Decoder& d,
+                                                     MutableComponent& c) {
+  uint32_t numTypes;
+  if (!d.readVarU32(&numTypes)) {
+    return d.fail("expected number of types");
+  }
+  if (c->types().length() + uint64_t(numTypes) > MaxComponentTypes) {
+    return d.failf("too many types (max %d)", MaxComponentTypes);
+  }
+
+  for (uint32_t i = 0; i < numTypes; i++) {
+    if (!DecodeComponentType(d, c)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentCanonSection(Decoder& d,
+                                                      MutableComponent& c) {
+  uint32_t numCanonDefs;
+  if (!d.readVarU32(&numCanonDefs)) {
+    return d.fail("expected number of canonical definitions");
+  }
+  // Implementation limits are checked in DecodeComponentCanonDef.
+
+  for (uint32_t i = 0; i < numCanonDefs; i++) {
+    if (!DecodeComponentCanonDef(d, c)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentImportSection(
+    Decoder& d, MutableComponent& c, StronglyUniqueNameSet& nameDedup) {
+  uint32_t numImports;
+  if (!d.readVarU32(&numImports)) {
+    return d.fail("expected number of imports");
+  }
+  if (c->imports().length() + uint64_t(numImports) > MaxComponentImports) {
+    return d.failf("too many imports (max %d)", MaxComponentImports);
+  }
+
+  for (uint32_t i = 0; i < numImports; i++) {
+    if (!DecodeComponentImport(d, c, nameDedup)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+[[nodiscard]] static bool DecodeComponentExportSection(
+    Decoder& d, MutableComponent& c, StronglyUniqueNameSet& nameDedup) {
+  uint32_t numExports;
+  if (!d.readVarU32(&numExports)) {
+    return d.fail("expected number of exports");
+  }
+  if (c->exports().length() + uint64_t(numExports) > MaxComponentExports) {
+    return d.failf("too many exports (max %d)", MaxComponentExports);
+  }
+
+  for (uint32_t i = 0; i < numExports; i++) {
+    if (!DecodeComponentExport(d, c, nameDedup)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool wasm::DecodeComponent(Decoder& d, MutableComponent c,
+                           const CompileArgs& args,
+                           JS::OptimizedEncodingListener* listener) {
+  if (!DecodePreamble(d, EncodingVersionComponent)) {
+    return false;
+  }
+
+  StronglyUniqueNameSet importNameDedup;
+  StronglyUniqueNameSet exportNameDedup;
+
+  while (!d.done()) {
+    uint8_t sectionID;
+    if (!d.readFixedU8(&sectionID)) {
+      return d.fail("expected section ID");
+    }
+
+    uint32_t sectionLength;
+    if (!d.readVarU32(&sectionLength)) {
+      return d.fail("expected section length");
+    }
+
+    BytecodeSpan sectionBytes;
+    size_t sectionOffset;
+    if (!d.readBytesSpan(sectionLength, &sectionBytes, &sectionOffset)) {
+      return d.failf("invalid section length: expected %" PRIu64
+                     " bytes, but only %" PRIu64 " remain",
+                     uint64_t(sectionLength), uint64_t(d.bytesRemain()));
+    }
+
+    // Decode the section with its own decoder.
+    Decoder sectionDecoder(sectionBytes, sectionOffset, d.error(),
+                           d.warnings());
+    {
+      Decoder& d = sectionDecoder;
+
+      switch (sectionID) {
+        case uint8_t(ComponentSectionId::Custom): {
+          if (!d.readBytes(sectionLength)) {
+            return d.fail("expected custom section");
+          }
+
+          // TODO(wasm-cm): Parse custom section name, warn if it is "malformed"
+          // TODO(wasm-cm): Parse component name section
+        } break;
+
+        case uint8_t(ComponentSectionId::CoreModule): {
+          if (!DecodeComponentCoreModuleSection(d, c, sectionBytes, args,
+                                                listener)) {
+            return false;
+          }
+        } break;
+        case uint8_t(ComponentSectionId::CoreInstance): {
+          if (!DecodeComponentCoreInstanceSection(d, c)) {
+            return false;
+          }
+        } break;
+        case uint8_t(ComponentSectionId::Alias): {
+          if (!DecodeComponentAliasSection(d, c)) {
+            return false;
+          }
+        } break;
+        case uint8_t(ComponentSectionId::Type): {
+          if (!DecodeComponentTypeSection(d, c)) {
+            return false;
+          }
+        } break;
+        case uint8_t(ComponentSectionId::Canon): {
+          if (!DecodeComponentCanonSection(d, c)) {
+            return false;
+          }
+        } break;
+        case uint8_t(ComponentSectionId::Import): {
+          if (!DecodeComponentImportSection(d, c, importNameDedup)) {
+            return false;
+          }
+        } break;
+        case uint8_t(ComponentSectionId::Export): {
+          if (!DecodeComponentExportSection(d, c, exportNameDedup)) {
+            return false;
+          }
+        } break;
+
+        default: {
+          return d.failf("unexpected section ID %d", sectionID);
+        }
+      }
+
+      if (!d.done()) {
+        return d.failf("too many bytes in section (%zu extra)",
+                       d.bytesRemain());
+      }
+    }
+  }
+
+  return true;
+}
+
+#endif  // ENABLE_WASM_COMPONENTS
+
 // Validate algorithm.
 
-bool wasm::Validate(JSContext* cx, const BytecodeSource& bytecode,
-                    const FeatureOptions& options, UniqueChars* error) {
-  FeatureArgs features = FeatureArgs::build(cx, options);
+[[nodiscard]] static bool ValidateModule(JSContext* cx,
+                                         const BytecodeSource& bytecode,
+                                         const FeatureArgs& features,
+                                         const FeatureOptions& options,
+                                         UniqueChars* error) {
   SharedCompileArgs compileArgs = CompileArgs::buildForValidation(features);
   if (!compileArgs) {
     return false;
@@ -4812,4 +7244,46 @@ bool wasm::Validate(JSContext* cx, const BytecodeSource& bytecode,
 
   MOZ_ASSERT(!*error, "unreported error in decoding");
   return true;
+}
+
+#ifdef ENABLE_WASM_COMPONENTS
+[[nodiscard]] static bool ValidateComponent(JSContext* cx,
+                                            const BytecodeSource& bytecode,
+                                            const FeatureOptions& options,
+                                            UniqueChars* error) {
+  MutableComponent c = js_new<Component>();
+  if (!c) {
+    return false;
+  }
+
+  CompileArgsError compileArgsError;
+  SharedCompileArgs compileArgs =
+      CompileArgs::build(cx, ScriptedCaller(), options, &compileArgsError);
+  if (!compileArgs) {
+    return false;
+  }
+  Decoder d(bytecode.envSpan(), bytecode.envRange().start, error);
+  if (!DecodeComponent(d, c, *compileArgs)) {
+    return false;
+  }
+
+  MOZ_ASSERT(!*error, "unreported error in decoding");
+  return true;
+}
+#endif  // ENABLE_WASM_COMPONENTS
+
+bool wasm::Validate(JSContext* cx, const BytecodeSource& bytecode,
+                    const FeatureOptions& options, UniqueChars* error) {
+  FeatureArgs features = FeatureArgs::build(cx, options);
+
+#ifdef ENABLE_WASM_COMPONENTS
+  if (features.components) {
+    Decoder preambleDecoder(bytecode.envSpan(), bytecode.envRange().start,
+                            error);
+    if (IsComponent(preambleDecoder)) {
+      return ValidateComponent(cx, bytecode, options, error);
+    }
+  }
+#endif
+  return ValidateModule(cx, bytecode, features, options, error);
 }

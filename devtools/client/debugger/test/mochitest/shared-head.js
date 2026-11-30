@@ -286,7 +286,7 @@ function waitForSelectedSource(dbg, sourceOrUrl) {
         return allSourceActorsProcessed;
       }
 
-      if (!getBreakableLines(location.source.id)) {
+      if (!location.source.isStyleSheet && !getBreakableLines(location)) {
         return false;
       }
 
@@ -322,11 +322,11 @@ function getVisibleSelectedFrameColumn(dbg) {
  * Assert that a given line is breakable or not.
  * Verify that CodeMirror gutter is grayed out via the empty line classname if not breakable.
  */
-async function assertLineIsBreakable(dbg, file, line, shouldBeBreakable) {
+async function assertLineIsBreakable(dbg, line, shouldBeBreakable) {
   const el = await getNodeAtEditorGutterLine(dbg, line);
   const lineText = `${line}| ${el.innerText.substring(0, 50)}${
     el.innerText.length > 50 ? "…" : ""
-  } — in ${file}`;
+  }`;
   // When a line is not breakable, the "empty-line" class is added
   // and the line is greyed out
   if (shouldBeBreakable) {
@@ -971,14 +971,15 @@ async function stepOver(dbg, pauseOptions) {
  *
  * @memberof mochitest/actions
  * @param {object} dbg
+ * @param {object} pauseOptions
  * @return {Promise}
  * @static
  */
-async function stepIn(dbg) {
+async function stepIn(dbg, pauseOptions) {
   const pauseLine = getVisibleSelectedFrameLine(dbg);
   info(`Stepping in from ${pauseLine}`);
   await dbg.actions.stepIn();
-  return waitForPaused(dbg);
+  return waitForPaused(dbg, null, pauseOptions);
 }
 
 /**
@@ -1088,10 +1089,10 @@ async function navigateToAbsoluteURL(dbg, url, ...sources) {
 }
 
 function getFirstBreakpointColumn(dbg, source, line) {
-  const position = dbg.selectors.getFirstBreakpointPosition(
+  const position = dbg.selectors.getFirstBreakpointPositionForLocationLine(
     createLocation({
-      line,
       source,
+      line,
     })
   );
 
@@ -1492,6 +1493,10 @@ const keyMappings = {
   toggleCondPanel: { code: "b", modifiers: cmdShift },
   toggleLogPanel: { code: "y", modifiers: cmdShift },
   toggleBreakpoint: { code: "b", modifiers: cmdOrCtrl },
+  toggleAllBreakpoints: {
+    code: "b",
+    modifiers: { ...cmdOrCtrl, altKey: true },
+  },
   inspector: { code: "c", modifiers: shiftOrAlt },
   quickOpen: { code: "p", modifiers: cmdOrCtrl },
   quickOpenFunc: { code: "o", modifiers: cmdShift },
@@ -1919,6 +1924,8 @@ const selectors = {
   stepOut: ".stepOut.active",
   stepIn: ".stepIn.active",
   prettyPrintButton: ".source-footer .prettyPrint",
+  toggleStyleSheetVisibilityButton:
+    ".source-footer .toggleStyleSheetVisibility",
   mappedSourceLink: ".source-footer .mapped-source",
   sourceMapFooterButton: ".debugger-source-map-button",
   sourceNode: i => `.sources-list .tree-node:nth-child(${i}) .node`,
@@ -1983,6 +1990,11 @@ const selectors = {
   excludePatternsInput: ".project-text-search .exclude-patterns-field input",
   fileSearchInput: ".search-bar input",
   fileSearchSummary: ".search-bar .search-field-summary",
+  fileSearchModifiersCaseSensitive:
+    ".search-buttons-bar button.case-sensitive-btn",
+  fileSearchModifiersRegexMatch: ".search-buttons-bar button.regex-match-btn",
+  fileSearchModifiersWholeWordMatch:
+    ".search-buttons-bar button.whole-word-btn",
   watchExpressionsHeader: ".watch-expressions-pane ._header .header-label",
   watchExpressionsAddButton: ".watch-expressions-pane ._header .plus",
   editorNotificationFooter: ".editor-notification-footer",
@@ -2210,11 +2222,14 @@ async function typeInPanel(dbg, text, inLogPanel = false) {
 }
 
 async function toggleMapScopes(dbg) {
-  info("Turn on original variable mapping");
-  const scopesLoaded = waitForLoadedScopes(dbg);
+  const enabling = !dbg.selectors.isMapScopesEnabled();
+  info(`Turn ${enabling ? "on" : "off"} original variable mapping`);
   const onDispatch = waitForDispatch(dbg.store, "TOGGLE_MAP_SCOPES");
   clickElement(dbg, "mapScopesCheckbox");
-  return Promise.all([onDispatch, scopesLoaded]);
+  await onDispatch;
+  if (enabling) {
+    await waitForLoadedScopes(dbg);
+  }
 }
 
 async function waitForPausedInOriginalFileAndToggleMapScopes(
@@ -2269,17 +2284,10 @@ function toggleObjectInspectorNode(node) {
   );
 }
 
+// Only opens the context menu; callers wait for it with waitForContextMenu.
 function rightClickObjectInspectorNode(dbg, node) {
-  const objectInspector = node.closest(".object-inspector");
-  const properties = objectInspector.querySelectorAll(".node").length;
-
   info(`Right clicking node ${node.innerText}`);
   rightClickEl(dbg, node);
-
-  info(`Waiting for object inspector properties update`);
-  return waitUntil(
-    () => objectInspector.querySelectorAll(".node").length !== properties
-  );
 }
 
 /*******************************************
@@ -2939,7 +2947,10 @@ async function waitForBreakableLine(dbg, source, lineNumber) {
       const currentSource = findSource(dbg, source);
 
       const breakableLines =
-        currentSource && dbg.selectors.getBreakableLines(currentSource.id);
+        currentSource &&
+        dbg.selectors.getBreakableLines(
+          createLocation({ source: currentSource, line: lineNumber })
+        );
 
       return breakableLines && breakableLines.includes(lineNumber);
     },

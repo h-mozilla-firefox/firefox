@@ -311,7 +311,7 @@ async function pin(link) {
   // Setup test tile.
   NewTabUtils.pinnedLinks.pin(link, 0);
   await toggleTopsitesPref();
-  await BrowserTestUtils.waitForCondition(() => {
+  await TestUtils.waitForCondition(() => {
     const sites = AboutNewTab.getTopSites();
     return (
       sites?.[0]?.isPinned &&
@@ -1047,6 +1047,41 @@ add_task(async function noTriggeringURL() {
       "places.sponsored_visit_no_triggering_url",
       1
     );
+
+    await clearHistoryAndBookmarks();
+  });
+});
+
+add_task(async function unparsableTriggeringURL() {
+  await BrowserTestUtils.withNewTab("about:home", async browser => {
+    const targetURL = "https://example.com/";
+
+    info("Setup unparsable triggering sponsored URL");
+    browser.setAttribute("triggeringSponsoredURL", "not a valid url");
+    browser.setAttribute("triggeringSponsoredURLVisitTimeMS", Date.now());
+
+    info("Open URL and check the visit is still recorded");
+    let promiseVisited = waitForVisitNotification(targetURL);
+    await UrlbarTestUtils.promiseAutocompleteResultPopup({
+      window,
+      value: targetURL,
+      waitForFocus: SimpleTest.waitForFocus,
+    });
+    const onLoad = BrowserTestUtils.browserLoaded(
+      gBrowser.selectedBrowser,
+      false,
+      targetURL
+    );
+    EventUtils.synthesizeKey("KEY_Enter");
+    await onLoad;
+    await promiseVisited;
+
+    await assertDatabase({
+      targetURL,
+      expected: {
+        source: VISIT_SOURCE_ORGANIC,
+      },
+    });
 
     await clearHistoryAndBookmarks();
   });

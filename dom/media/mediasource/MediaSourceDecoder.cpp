@@ -20,12 +20,12 @@
 
 extern mozilla::LogModule* GetMediaSourceLog();
 
-#define MSE_DEBUG(arg, ...)                                              \
-  DDMOZ_LOG(GetMediaSourceLog(), mozilla::LogLevel::Debug, "::%s: " arg, \
-            __func__, ##__VA_ARGS__)
-#define MSE_DEBUGV(arg, ...)                                               \
-  DDMOZ_LOG(GetMediaSourceLog(), mozilla::LogLevel::Verbose, "::%s: " arg, \
-            __func__, ##__VA_ARGS__)
+#define MSE_DEBUG(arg, ...)                                                  \
+  DDMOZ_LOG_FMT(GetMediaSourceLog(), mozilla::LogLevel::Debug, "::{}: " arg, \
+                __func__, ##__VA_ARGS__)
+#define MSE_DEBUGV(arg, ...)                                                   \
+  DDMOZ_LOG_FMT(GetMediaSourceLog(), mozilla::LogLevel::Verbose, "::{}: " arg, \
+                __func__, ##__VA_ARGS__)
 
 using namespace mozilla::media;
 
@@ -36,8 +36,8 @@ MediaSourceDecoder::MediaSourceDecoder(MediaDecoderInit& aInit)
   mExplicitDuration.emplace(UnspecifiedNaN<double>());
 }
 
-MediaDecoderStateMachineBase* MediaSourceDecoder::CreateStateMachine(
-    bool aDisableExternalEngine) {
+already_AddRefed<MediaDecoderStateMachineBase>
+MediaSourceDecoder::CreateStateMachine(bool aDisableExternalEngine) {
   MOZ_ASSERT(NS_IsMainThread());
   // if `mDemuxer` already exists, that means we're in the process of recreating
   // the state machine. The track buffers are tied to the demuxer so we would
@@ -47,7 +47,6 @@ MediaDecoderStateMachineBase* MediaSourceDecoder::CreateStateMachine(
   }
   MediaFormatReaderInit init;
   init.mVideoFrameContainer = GetVideoFrameContainer();
-  init.mKnowsCompositor = GetCompositor();
   init.mCrashHelper = GetOwner()->CreateGMPCrashHelper();
   init.mFrameStats = mFrameStats;
   init.mMediaDecoderOwnerID = mOwner;
@@ -83,10 +82,10 @@ MediaDecoderStateMachineBase* MediaSourceDecoder::CreateStateMachine(
       !!mOwner->GetCDMProxy() && !mOwner->GetCDMProxy()->AsWMFCDMProxy();
   if (StaticPrefs::media_wmf_media_engine_enabled() && !isCDMNotSupported &&
       !aDisableExternalEngine) {
-    return new ExternalEngineStateMachine(this, mReader);
+    return MakeAndAddRef<ExternalEngineStateMachine>(this, mReader);
   }
 #endif
-  return new MediaDecoderStateMachine(this, mReader);
+  return MakeAndAddRef<MediaDecoderStateMachine>(this, mReader);
 }
 
 nsresult MediaSourceDecoder::Load(nsIPrincipal* aPrincipal) {
@@ -126,7 +125,7 @@ IntervalType MediaSourceDecoder::GetSeekableImpl() {
       // 2. Return a single range with a start time equal to the earliest start
       // time in union ranges and an end time equal to the highest end time in
       // union ranges and abort these steps.
-      if constexpr (std::is_same<IntervalType, TimeRanges>::value) {
+      if constexpr (std::is_same_v<IntervalType, TimeRanges>) {
         TimeRanges seekableRange = media::TimeRanges(
             TimeRange(unionRanges.GetStart(), unionRanges.GetEnd()));
         return seekableRange;
@@ -139,17 +138,17 @@ IntervalType MediaSourceDecoder::GetSeekableImpl() {
       seekable += media::TimeInterval(TimeUnit::Zero(), buffered.GetEnd());
     }
   } else {
-    if constexpr (std::is_same<IntervalType, TimeRanges>::value) {
+    if constexpr (std::is_same_v<IntervalType, TimeRanges>) {
       // Common case: seekable in entire range of the media.
       return TimeRanges(TimeRange(0, duration));
-    } else if constexpr (std::is_same<IntervalType, TimeIntervals>::value) {
+    } else if constexpr (std::is_same_v<IntervalType, TimeIntervals>) {
       seekable += media::TimeInterval(TimeUnit::Zero(),
                                       mDuration.match(DurationToTimeUnit()));
     } else {
       MOZ_RELEASE_ASSERT(false);
     }
   }
-  MSE_DEBUG("ranges=%s", DumpTimeRanges(seekable).get());
+  MSE_DEBUG("ranges={}", DumpTimeRanges(seekable).get());
   return IntervalType(std::move(seekable));
 }
 
@@ -199,7 +198,7 @@ media::TimeIntervals MediaSourceDecoder::GetBuffered() {
     buffered.Intersection(range);
   }
 
-  MSE_DEBUG("ranges=%s", DumpTimeRanges(buffered).get());
+  MSE_DEBUG("ranges={}", DumpTimeRanges(buffered).get());
   return buffered;
 }
 
@@ -262,7 +261,18 @@ void MediaSourceDecoder::SetMediaSourceDuration(const TimeUnit& aDuration) {
   if (aDuration.IsPositiveOrZero()) {
     // Truncate to microsecond resolution for consistency with the
     // SourceBuffer.buffered getter.
-    SetExplicitDuration(aDuration.ToBase(USECS_PER_S).ToSeconds());
+    TimeUnit inUsec = aDuration.ToBase(USECS_PER_S);
+    if (inUsec.IsValid()) {
+      SetExplicitDuration(inUsec.ToSeconds());
+    } else {
+      // ToBase(USECS_PER_S) overflows for near-INT64_MAX timestamps; fall back
+      // to floating point precision to avoid crashing.
+      MSE_DEBUG(
+          "SetMediaSourceDuration: duration overflow converting to usecs "
+          "(duration=%s)",
+          aDuration.ToString().get());
+      SetExplicitDuration(aDuration.ToSeconds());
+    }
   } else {
     SetExplicitDuration(PositiveInfinity<double>());
   }

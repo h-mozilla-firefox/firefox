@@ -74,9 +74,6 @@ DefaultJitOptions::DefaultJitOptions() {
   // RangeAnalysis results.
   SET_DEFAULT(checkRangeAnalysis, false);
 
-  // Toggles whether Alignment Mask Analysis is globally disabled.
-  SET_DEFAULT(disableAma, false);
-
   // Toggles whether Effective Address Analysis is globally disabled.
   SET_DEFAULT(disableEaa, false);
 
@@ -136,6 +133,9 @@ DefaultJitOptions::DefaultJitOptions() {
 
   // Whether replacing Object.keys with NativeIterators is globally disabled.
   SET_DEFAULT(disableObjectKeysScalarReplacement, false);
+
+  // Toggles whether CanonicalizeNaN pass is globally disabled.
+  SET_DEFAULT(disableCanonicalizeNaNAtUses, true);
 
 #ifdef ENABLE_PORTABLE_BASELINE_INTERP
   // Whether the Portable Baseline Interpreter is enabled.
@@ -393,10 +393,10 @@ DefaultJitOptions::DefaultJitOptions() {
 
   // ***** Irregexp shim flags *****
 
-  // Whether the stage 3 regexp modifiers proposal is enabled.
-  SET_DEFAULT(js_regexp_modifiers, true);
-  // Whether the stage 3 duplicate named capture groups proposal is enabled.
-  SET_DEFAULT(js_regexp_duplicate_named_groups, true);
+  // Whether the regexp buffer boundaries proposal (\A, \z, \Z assertions) is
+  // enabled. See Bug 2047702. Controlled by the
+  // javascript.options.experimental.regexp_buffer_boundaries pref.
+  SET_DEFAULT(js_regexp_buffer_boundaries, false);
   // V8 uses this for differential fuzzing to handle stack overflows.
   // We address the same problem in StackLimitCheck::HasOverflowed.
   SET_DEFAULT(correctness_fuzzer_suppressions, false);
@@ -410,10 +410,13 @@ DefaultJitOptions::DefaultJitOptions() {
   // example, if a regexp is too long - so we might as well turn these
   // flags on unconditionally.
   SET_DEFAULT(regexp_optimization, true);
+  SET_DEFAULT(regexp_masked_dispatch, true);
+  SET_DEFAULT(regexp_simd_in_rc, true);
   // These can be used to disable some optimizations that simplify regexps.
   // V8 uses them for fuzzing (similar to --ion-gvn=off.)
   SET_DEFAULT(regexp_quick_check, true);
   SET_DEFAULT(regexp_unroll, true);
+  SET_DEFAULT(regexp_atomic_loop, true);
   // V8 has an experimental bytecode analysis. It doesn't do anything yet.
   SET_DEFAULT(regexp_bytecode_analysis, false);
   SET_DEFAULT(trace_regexp_bytecode_analysis, false);

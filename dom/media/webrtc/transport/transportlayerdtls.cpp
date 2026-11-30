@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 
 #include "dtlsidentity.h"
@@ -393,6 +394,8 @@ nsresult TransportLayerDtls::InitInternal() {
 void TransportLayerDtls::WasInserted() {
   // Connect to the lower layers
   if (!Setup()) {
+    mErrorDescription = "Internal error";
+    mHasDtlsFailureError = true;
     TL_SET_STATE(TS_ERROR);
   }
 }
@@ -454,7 +457,7 @@ bool TransportLayerDtls::Setup() {
     MOZ_MTLOG(ML_ERROR, "DTLS layer with nothing below. This is useless");
     return false;
   }
-  nspr_io_adapter_ = MakeUnique<TransportLayerNSPRAdapter>(downward_);
+  nspr_io_adapter_ = std::make_unique<TransportLayerNSPRAdapter>(downward_);
 
   if (!identity_) {
     MOZ_MTLOG(ML_ERROR, "Can't start DTLS without an identity");
@@ -797,6 +800,19 @@ bool TransportLayerDtls::SetupCipherSuites(UniquePRFileDesc& ssl_fd) {
     }
   }
 
+  rv = SSL_AlertSentCallback(ssl_fd.get(),
+                             TransportLayerDtls::SentAlertCallback, this);
+  if (rv != SECSuccess) {
+    MOZ_MTLOG(ML_ERROR, LAYER_INFO << "Unable to register alert sent callback");
+  }
+
+  rv = SSL_AlertReceivedCallback(
+      ssl_fd.get(), TransportLayerDtls::ReceivedAlertCallback, this);
+  if (rv != SECSuccess) {
+    MOZ_MTLOG(ML_ERROR,
+              LAYER_INFO << "Unable to register alert received callback");
+  }
+
   for (const auto& cipher : EnabledCiphers) {
     MOZ_MTLOG(ML_DEBUG, LAYER_INFO << "Enabling: " << cipher);
     rv = SSL_CipherPrefSet(ssl_fd.get(), cipher, PR_TRUE);
@@ -829,20 +845,64 @@ bool TransportLayerDtls::SetupCipherSuites(UniquePRFileDesc& ssl_fd) {
   return true;
 }
 
-nsresult TransportLayerDtls::GetCipherSuite(uint16_t* cipherSuite) const {
+nsresult TransportLayerDtls::GetChannelInfo(SSLChannelInfo* info) const {
   CheckThread();
+  if (state_ != TS_OPEN) {
+    return NS_ERROR_NOT_AVAILABLE;
+  }
+  if (SSL_GetChannelInfo(ssl_fd_.get(), info, sizeof(*info)) != SECSuccess) {
+    return NS_ERROR_FAILURE;
+  }
+  return NS_OK;
+}
+
+nsTArray<nsTArray<uint8_t>> TransportLayerDtls::GetPeerCertChainDer() const {
+  CheckThread();
+  nsTArray<nsTArray<uint8_t>> result;
+  UniqueSECItemArray chain;
+  if (SSL_PeerCertificateChainDER(ssl_fd_.get(), TempPtrToSetter(&chain)) !=
+      SECSuccess) {
+    MOZ_MTLOG(ML_NOTICE,
+              LAYER_INFO << "SSL_PeerCertificateChainDER returned no certs");
+    return result;
+  }
+  for (unsigned int i = 0; i < chain->len; ++i) {
+    const SECItem& der = chain->items[i];
+    nsTArray<uint8_t> bytes;
+    bytes.AppendElements(der.data, der.len);
+    result.AppendElement(std::move(bytes));
+  }
+  return result;
+}
+
+nsTArray<uint8_t> TransportLayerDtls::GetLocalCertDer() const {
+  CheckThread();
+  nsTArray<uint8_t> result;
+  if (!identity_) {
+    return result;
+  }
+  const UniqueCERTCertificate& cert = identity_->cert();
+  if (!cert) {
+    return result;
+  }
+  const SECItem& der = cert->derCert;
+  result.AppendElements(der.data, der.len);
+  return result;
+}
+
+nsresult TransportLayerDtls::GetCipherSuite(uint16_t* cipherSuite) const {
   if (!cipherSuite) {
     MOZ_MTLOG(ML_ERROR, LAYER_INFO << "GetCipherSuite passed a nullptr");
     return NS_ERROR_NULL_POINTER;
   }
-  if (state_ != TS_OPEN) {
-    return NS_ERROR_NOT_AVAILABLE;
-  }
   SSLChannelInfo info;
-  SECStatus rv = SSL_GetChannelInfo(ssl_fd_.get(), &info, sizeof(info));
-  if (rv != SECSuccess) {
-    MOZ_MTLOG(ML_NOTICE, LAYER_INFO << "GetCipherSuite can't get channel info");
-    return NS_ERROR_FAILURE;
+  nsresult rv = GetChannelInfo(&info);
+  if (NS_FAILED(rv)) {
+    if (rv == NS_ERROR_FAILURE) {
+      MOZ_MTLOG(ML_NOTICE,
+                LAYER_INFO << "GetCipherSuite can't get channel info");
+    }
+    return rv;
   }
   *cipherSuite = info.cipherSuite;
   return NS_OK;
@@ -865,6 +925,20 @@ std::vector<uint16_t> TransportLayerDtls::GetDefaultSrtpCiphers() {
   return ciphers;
 }
 
+const char* TransportLayerDtls::GetSrtpCipherName(uint16_t cipher) {
+  switch (cipher) {
+    case kDtlsSrtpAes128CmHmacSha1_80:
+      return "SRTP_AES128_CM_HMAC_SHA1_80";
+    case kDtlsSrtpAes128CmHmacSha1_32:
+      return "SRTP_AES128_CM_HMAC_SHA1_32";
+    case kDtlsSrtpAeadAes128Gcm:
+      return "SRTP_AEAD_AES_128_GCM";
+    case kDtlsSrtpAeadAes256Gcm:
+      return "SRTP_AEAD_AES_256_GCM";
+  }
+  return nullptr;
+}
+
 void TransportLayerDtls::StateChange(TransportLayer* layer, State state) {
   switch (state) {
     case TS_NONE:
@@ -874,6 +948,7 @@ void TransportLayerDtls::StateChange(TransportLayer* layer, State state) {
     case TS_INIT:
       MOZ_MTLOG(ML_ERROR,
                 LAYER_INFO << "State change of lower layer to INIT forbidden");
+      mErrorDescription = "Internal Error";
       TL_SET_STATE(TS_ERROR);
       break;
 
@@ -907,6 +982,7 @@ void TransportLayerDtls::StateChange(TransportLayer* layer, State state) {
 
     case TS_ERROR:
       MOZ_MTLOG(ML_ERROR, LAYER_INFO << "Lower layer experienced an error");
+      mErrorDescription = "ICE encountered an error";
       TL_SET_STATE(TS_ERROR);
       break;
   }
@@ -935,6 +1011,8 @@ void TransportLayerDtls::Handshake() {
     if (!cert_ok_) {
       MOZ_MTLOG(ML_ERROR, LAYER_INFO << "Certificate check never occurred");
       RecordHandshakeCompletionTelemetry("CERT_FAILURE");
+      mErrorDescription = "Internal error";
+      mHasDtlsFailureError = true;
       TL_SET_STATE(TS_ERROR);
       return;
     }
@@ -944,6 +1022,8 @@ void TransportLayerDtls::Handshake() {
       // (assuming the close_notify isn't dropped).
       ssl_fd_ = nullptr;
       RecordHandshakeCompletionTelemetry("ALPN_FAILURE");
+      // CheckAlpn sets mErrorDescription
+      mHasDtlsFailureError = true;
       TL_SET_STATE(TS_ERROR);
       return;
     }
@@ -981,6 +1061,8 @@ void TransportLayerDtls::Handshake() {
         MOZ_MTLOG(ML_ERROR, LAYER_INFO << "DTLS handshake error " << err << " ("
                                        << err_msg << ")");
         RecordHandshakeCompletionTelemetry(err_msg);
+        mErrorDescription = "DTLS handshake failure";
+        mHasDtlsFailureError = true;
         TL_SET_STATE(TS_ERROR);
         break;
     }
@@ -1003,6 +1085,7 @@ bool TransportLayerDtls::CheckAlpn() {
                                   &chosenAlpnLen, sizeof(chosenAlpn));
   if (rv != SECSuccess) {
     MOZ_MTLOG(ML_ERROR, LAYER_INFO << "ALPN error");
+    mErrorDescription = "Internal error";
     return false;
   }
   switch (alpnState) {
@@ -1016,16 +1099,21 @@ bool TransportLayerDtls::CheckAlpn() {
                            << (alpn_default_.empty() ? "failing"
                                                      : "selecting default"));
       alpn_ = alpn_default_;
+      if (alpn_.empty()) {
+        mErrorDescription = "No ALPN";
+      }
       return !alpn_.empty();
 
     case SSL_NEXT_PROTO_NO_OVERLAP:
       // This only happens if there is a custom NPN/ALPN callback installed
       // and that callback doesn't properly handle ALPN.
       MOZ_MTLOG(ML_ERROR, LAYER_INFO << "error in ALPN selection callback");
+      mErrorDescription = "Internal error";
       return false;
 
     case SSL_NEXT_PROTO_EARLY_VALUE:
       MOZ_CRASH("Unexpected 0-RTT ALPN value");
+      mErrorDescription = "Internal error";
       return false;
   }
 
@@ -1041,6 +1129,7 @@ bool TransportLayerDtls::CheckAlpn() {
     }
     MOZ_MTLOG(ML_ERROR, LAYER_INFO << "Bad ALPN string: '" << chosen
                                    << "'; permitted:" << ss.str());
+    mErrorDescription = fmt::format("Invalid ALPN: {}", chosen);
     return false;
   }
   alpn_ = std::move(chosen);
@@ -1085,7 +1174,7 @@ void TransportLayerDtls::GetDecryptedPackets() {
       // nICEr uses a 9216 bytes buffer to allow support for jumbo frames
       // Can we peek to get a better idea of the actual size?
       static const size_t kBufferSize = 9216;
-      auto buffer = MakeUnique<uint8_t[]>(kBufferSize);
+      auto buffer = std::make_unique<uint8_t[]>(kBufferSize);
       rv = PR_Recv(ssl_fd_.get(), buffer.get(), kBufferSize, 0,
                    PR_INTERVAL_NO_WAIT);
       if (rv > 0) {
@@ -1105,6 +1194,8 @@ void TransportLayerDtls::GetDecryptedPackets() {
           MOZ_MTLOG(ML_DEBUG, LAYER_INFO << "Receive would have blocked");
         } else {
           MOZ_MTLOG(ML_NOTICE, LAYER_INFO << "NSS Error " << err);
+          mErrorDescription = "DTLS receive failed";
+          mHasDtlsFailureError = true;
           TL_SET_STATE(TS_ERROR);
         }
       }
@@ -1164,6 +1255,8 @@ TransportResult TransportLayerDtls::SendPacket(MediaPacket& packet) {
   }
 
   MOZ_MTLOG(ML_NOTICE, LAYER_INFO << "NSS Error " << err);
+  mErrorDescription = "DTLS send failed";
+  mHasDtlsFailureError = true;
   TL_SET_STATE(TS_ERROR);
   return TE_ERROR;
 }
@@ -1286,8 +1379,7 @@ class TlsParser {
   bool error() const { return error_; }
   size_t remaining() const { return remaining_; }
 
-  template <typename T,
-            class = typename std::enable_if<std::is_unsigned<T>::value>::type>
+  template <typename T, class = std::enable_if_t<std::is_unsigned_v<T>>>
   void Read(T* v, size_t sz = sizeof(T)) {
     MOZ_ASSERT(sz <= sizeof(T),
                "Type is too small to hold the value requested");
@@ -1304,8 +1396,7 @@ class TlsParser {
     *v = result;
   }
 
-  template <typename T,
-            class = typename std::enable_if<std::is_unsigned<T>::value>::type>
+  template <typename T, class = std::enable_if_t<std::is_unsigned_v<T>>>
   void ReadVector(std::vector<T>* v, size_t w) {
     MOZ_ASSERT(v->empty(), "vector needs to be empty");
 
@@ -1370,40 +1461,58 @@ SECStatus TransportLayerDtls::HandleSrtpXtn(
     return SECFailure;
   }
 
+  std::optional<uint16_t> preferred_common_cipher;
+  for (auto supported : self->enabled_srtp_ciphers_) {
+    auto it = std::find(advertised.begin(), advertised.end(), supported);
+    if (it != advertised.end()) {
+      preferred_common_cipher = supported;
+      break;
+    }
+  }
+
   if (message == ssl_hs_client_hello) {
     MOZ_ASSERT(self->role_ == SERVER);
-    if (self->enabled_srtp_ciphers_.empty()) {
-      // We don't have SRTP enabled, which is probably bad, but no sense in
-      // having the handshake fail at this point, let the client decide if
-      // this is a problem.
-      return SECSuccess;
+    if (!preferred_common_cipher.has_value()) {
+      *alert = kTlsAlertHandshakeFailure;
+      return SECFailure;
     }
-
-    for (auto supported : self->enabled_srtp_ciphers_) {
-      auto it = std::find(advertised.begin(), advertised.end(), supported);
-      if (it != advertised.end()) {
-        self->srtp_cipher_ = supported;
-        return SECSuccess;
-      }
-    }
-
-    // No common cipher.
-    *alert = kTlsAlertHandshakeFailure;
-    return SECFailure;
+    self->srtp_cipher_ = preferred_common_cipher.value();
+    return SECSuccess;
   }
 
   if (message == SrtpXtnServerMessage(fd)) {
     MOZ_ASSERT(self->role_ == CLIENT);
-    if (advertised.size() != 1 || mki_len > 0) {
+    if (advertised.size() != 1 || mki_len > 0 ||
+        !preferred_common_cipher.has_value()) {
       *alert = kTlsAlertIllegalParameter;
       return SECFailure;
     }
-    self->srtp_cipher_ = advertised[0];
+    self->srtp_cipher_ = preferred_common_cipher.value();
     return SECSuccess;
   }
 
   *alert = kTlsAlertUnsupportedExtension;
   return SECFailure;
+}
+
+static constexpr uint8_t kAlertFatal = 2;
+
+/* static */
+void TransportLayerDtls::SentAlertCallback(const PRFileDesc* fd, void* arg,
+                                           const SSLAlert* alert) {
+  auto self = reinterpret_cast<TransportLayerDtls*>(arg);
+  if (alert->level == kAlertFatal && !self->mSentAlert.isSome()) {
+    self->mSentAlert = Some(alert->description);
+  }
+}
+
+/* static */
+void TransportLayerDtls::ReceivedAlertCallback(const PRFileDesc* fd, void* arg,
+                                               const SSLAlert* alert) {
+  auto self = reinterpret_cast<TransportLayerDtls*>(arg);
+  if (alert->level == kAlertFatal && !self->mReceivedAlert.isSome()) {
+    self->mReceivedAlert = Some(alert->description);
+  }
 }
 
 nsresult TransportLayerDtls::ExportKeyingMaterial(const std::string& label,
@@ -1436,13 +1545,14 @@ SECStatus TransportLayerDtls::AuthCertificateHook(void* arg, PRFileDesc* fd,
   return stream->AuthCertificateHook(fd, checksig, isServer);
 }
 
-SECStatus TransportLayerDtls::CheckDigest(
-    const DtlsDigest& digest, UniqueCERTCertificate& peer_cert) const {
+SECStatus TransportLayerDtls::CheckDigest(const DtlsDigest& digest,
+                                          const SECItem& peer_cert_der) const {
   DtlsDigest computed_digest(digest.algorithm_);
 
   MOZ_MTLOG(ML_DEBUG,
             LAYER_INFO << "Checking digest, algorithm=" << digest.algorithm_);
-  nsresult res = DtlsIdentity::ComputeFingerprint(peer_cert, &computed_digest);
+  nsresult res = DtlsIdentity::ComputeFingerprint(
+      peer_cert_der.data, peer_cert_der.len, &computed_digest);
   if (NS_FAILED(res)) {
     MOZ_MTLOG(ML_ERROR, "Could not compute peer fingerprint for digest "
                             << digest.algorithm_);
@@ -1464,7 +1574,6 @@ SECStatus TransportLayerDtls::AuthCertificateHook(PRFileDesc* fd,
                                                   PRBool checksig,
                                                   PRBool isServer) {
   CheckThread();
-  UniqueCERTCertificate peer_cert(SSL_PeerCertificate(fd));
 
   // We are not set up to take this being called multiple
   // times. Change this if we ever add renegotiation.
@@ -1489,12 +1598,20 @@ SECStatus TransportLayerDtls::AuthCertificateHook(PRFileDesc* fd,
 
     case VERIFY_DIGEST: {
       MOZ_ASSERT(!digests_.empty());
+      UniqueSECItemArray peer_cert_chain;
+      SECStatus rv =
+          SSL_PeerCertificateChainDER(fd, TempPtrToSetter(&peer_cert_chain));
+      if (rv != SECSuccess || peer_cert_chain->len == 0) {
+        PR_SetError(SSL_ERROR_BAD_CERTIFICATE, 0);
+        break;
+      }
+
       // Check all the provided digests
 
       // Checking functions call PR_SetError()
-      SECStatus rv = SECFailure;
+      rv = SECFailure;
       for (const auto& digest : digests_) {
-        rv = CheckDigest(digest, peer_cert);
+        rv = CheckDigest(digest, peer_cert_chain->items[0]);
 
         // Matches a digest, we are good to go
         if (rv == SECSuccess) {
@@ -1507,6 +1624,7 @@ SECStatus TransportLayerDtls::AuthCertificateHook(PRFileDesc* fd,
       MOZ_CRASH();  // Can't happen
   }
 
+  mHasFingerprintError = true;
   return SECFailure;
 }
 
@@ -1540,10 +1658,12 @@ void TransportLayerDtls::RecordStartedHandshakeTelemetry() {
 void TransportLayerDtls::RecordTlsTelemetry() {
   MOZ_ASSERT(state_ == TS_OPEN);
   SSLChannelInfo info;
-  SECStatus ss = SSL_GetChannelInfo(ssl_fd_.get(), &info, sizeof(info));
-  if (ss != SECSuccess) {
-    MOZ_MTLOG(ML_NOTICE,
-              LAYER_INFO << "RecordTlsTelemetry failed to get channel info");
+  nsresult rv = GetChannelInfo(&info);
+  if (NS_FAILED(rv)) {
+    if (rv == NS_ERROR_FAILURE) {
+      MOZ_MTLOG(ML_NOTICE,
+                LAYER_INFO << "RecordTlsTelemetry failed to get channel info");
+    }
     return;
   }
 
@@ -1577,7 +1697,7 @@ void TransportLayerDtls::RecordTlsTelemetry() {
       info.keaType);
 
   uint16_t cipher;
-  nsresult rv = GetSrtpCipher(&cipher);
+  rv = GetSrtpCipher(&cipher);
 
   if (NS_FAILED(rv)) {
     MOZ_MTLOG(ML_DEBUG, "No SRTP cipher suite");

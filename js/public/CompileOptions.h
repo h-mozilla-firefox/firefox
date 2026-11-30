@@ -61,11 +61,8 @@
 
 #include "js/CharacterEncoding.h"  // JS::ConstUTF8CharsZ
 #include "js/ColumnNumber.h"       // JS::ColumnNumberOneOrigin
-#if defined(ENABLE_EXPLICIT_RESOURCE_MANAGEMENT) || \
-    defined(ENABLE_SOURCE_PHASE_IMPORTS)
-#  include "js/Prefs.h"  // JS::Prefs::*
-#endif
-#include "js/TypeDecls.h"  // JS::MutableHandle (fwd)
+#include "js/Prefs.h"              // JS::Prefs::*
+#include "js/TypeDecls.h"          // JS::MutableHandle (fwd)
 
 namespace js {
 class FrontendContext;
@@ -73,14 +70,6 @@ class FrontendContext;
 
 namespace JS {
 using FrontendContext = js::FrontendContext;
-
-enum class AsmJSOption : uint8_t {
-  Enabled,
-  DisabledByAsmJSPref,
-  DisabledByLinker,
-  DisabledByNoWasmCompiler,
-  DisabledByDebugger,
-};
 
 #define FOREACH_DELAZIFICATION_STRATEGY(_)                                     \
   /* Do not delazify anything eagerly. */                                      \
@@ -129,33 +118,27 @@ class JS_PUBLIC_API PrefableCompileOptions {
  public:
   PrefableCompileOptions()
       : sourcePragmas_(true),
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
-        explicitResourceManagement_(
-            JS::Prefs::experimental_explicit_resource_management()),
-#endif
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
         sourcePhaseImports_(JS::Prefs::experimental_source_phase_imports()),
+        deferImportEval_(
+#ifdef NIGHTLY_BUILD
+            JS::Prefs::experimental_defer_import_eval()
+#else
+            false
 #endif
-        throwOnAsmJSValidationFailure_(false) {
+        ) {
   }
 
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
-  bool explicitResourceManagement() const {
-    return explicitResourceManagement_;
-  }
-  PrefableCompileOptions& setExplicitResourceManagement(bool enabled) {
-    explicitResourceManagement_ = enabled;
-    return *this;
-  }
-#endif
-
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
   bool sourcePhaseImports() const { return sourcePhaseImports_; }
   PrefableCompileOptions& setSourcePhaseImports(bool enabled) {
     sourcePhaseImports_ = enabled;
     return *this;
   }
-#endif
+
+  bool deferImportEval() const { return deferImportEval_; }
+  PrefableCompileOptions& setDeferImportEval(bool enabled) {
+    deferImportEval_ = enabled;
+    return *this;
+  }
 
   // Enable/disable support for parsing '//(#@) source(Mapping)?URL=' pragmas.
   bool sourcePragmas() const { return sourcePragmas_; }
@@ -164,60 +147,14 @@ class JS_PUBLIC_API PrefableCompileOptions {
     return *this;
   }
 
-  AsmJSOption asmJSOption() const { return asmJSOption_; }
-  PrefableCompileOptions& setAsmJS(bool flag) {
-    asmJSOption_ =
-        flag ? AsmJSOption::Enabled : AsmJSOption::DisabledByAsmJSPref;
-    return *this;
-  }
-  PrefableCompileOptions& setAsmJSOption(AsmJSOption option) {
-    asmJSOption_ = option;
-    return *this;
-  }
-
-  bool throwOnAsmJSValidationFailure() const {
-    return throwOnAsmJSValidationFailure_;
-  }
-  PrefableCompileOptions& setThrowOnAsmJSValidationFailure(bool flag) {
-    throwOnAsmJSValidationFailure_ = flag;
-    return *this;
-  }
-  PrefableCompileOptions& toggleThrowOnAsmJSValidationFailure() {
-    throwOnAsmJSValidationFailure_ = !throwOnAsmJSValidationFailure_;
-    return *this;
-  }
-
 #if defined(DEBUG) || defined(JS_JITSPEW)
   template <typename Printer>
   void dumpWith(Printer& print) const {
 #  define PrintFields_(Name) print(#Name, Name)
     PrintFields_(sourcePragmas_);
-    PrintFields_(throwOnAsmJSValidationFailure_);
-#  ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
-    PrintFields_(explicitResourceManagement_);
-#  endif
-#  ifdef ENABLE_SOURCE_PHASE_IMPORTS
     PrintFields_(sourcePhaseImports_);
-#  endif
+    PrintFields_(deferImportEval_);
 #  undef PrintFields_
-
-    switch (asmJSOption_) {
-      case AsmJSOption::Enabled:
-        print("asmJSOption_", "AsmJSOption::Enabled");
-        break;
-      case AsmJSOption::DisabledByAsmJSPref:
-        print("asmJSOption_", "AsmJSOption::DisabledByAsmJSPref");
-        break;
-      case AsmJSOption::DisabledByLinker:
-        print("asmJSOption_", "AsmJSOption::DisabledByLinker");
-        break;
-      case AsmJSOption::DisabledByNoWasmCompiler:
-        print("asmJSOption_", "AsmJSOption::DisabledByNoWasmCompiler");
-        break;
-      case AsmJSOption::DisabledByDebugger:
-        print("asmJSOption_", "AsmJSOption::DisabledByDebugger");
-        break;
-    }
   }
 #endif  // defined(DEBUG) || defined(JS_JITSPEW)
 
@@ -227,20 +164,10 @@ class JS_PUBLIC_API PrefableCompileOptions {
   // The context has specified that source pragmas should be parsed.
   bool sourcePragmas_ : 1;
 
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
-  // The context has specified that explicit resource management syntax
-  // should be parsed.
-  bool explicitResourceManagement_ : 1;
-#endif
-
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
   bool sourcePhaseImports_ : 1;
-#endif
 
-  // ==== asm.js options. ====
-  bool throwOnAsmJSValidationFailure_ : 1;
-
-  AsmJSOption asmJSOption_ = AsmJSOption::DisabledByAsmJSPref;
+  // defer import evaluation
+  bool deferImportEval_ : 1;
 };
 
 /**
@@ -321,6 +248,7 @@ class JS_PUBLIC_API TransitiveCompileOptions {
   bool sourceIsLazy = false;
   bool allowHTMLComments = true;
   bool nonSyntacticScope = false;
+  bool allowRedeclaringExistingLexicalBinding = false;
 
   // Top-level await is enabled by default but is not supported for chrome
   // modules loaded with ChromeUtils.importModule.
@@ -418,23 +346,11 @@ class JS_PUBLIC_API TransitiveCompileOptions {
   }
 
   bool sourcePragmas() const { return prefableOptions_.sourcePragmas(); }
-#ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
-  bool explicitResourceManagement() const {
-    return prefableOptions_.explicitResourceManagement();
-  }
-#endif
-#ifdef ENABLE_SOURCE_PHASE_IMPORTS
   bool sourcePhaseImports() const {
     return prefableOptions_.sourcePhaseImports();
   }
-#endif
-  bool throwOnAsmJSValidationFailure() const {
-    return prefableOptions_.throwOnAsmJSValidationFailure();
-  }
-  AsmJSOption asmJSOption() const { return prefableOptions_.asmJSOption(); }
-  void setAsmJSOption(AsmJSOption option) {
-    prefableOptions_.setAsmJSOption(option);
-  }
+
+  bool deferImportEval() const { return prefableOptions_.deferImportEval(); }
 
   JS::ConstUTF8CharsZ filename() const { return filename_; }
   JS::ConstUTF8CharsZ introducerFilename() const { return introducerFilename_; }
@@ -467,6 +383,7 @@ class JS_PUBLIC_API TransitiveCompileOptions {
     PrintFields_(sourceIsLazy);
     PrintFields_(allowHTMLComments);
     PrintFields_(nonSyntacticScope);
+    PrintFields_(allowRedeclaringExistingLexicalBinding);
     PrintFields_(topLevelAwait);
     PrintFields_(borrowBuffer);
     PrintFields_(usePinnedBytecode);
@@ -515,13 +432,13 @@ class JS_PUBLIC_API ReadOnlyCompileOptions : public TransitiveCompileOptions {
   bool isRunOnce = false;
   bool noScriptRval = false;
 
+  ReadOnlyCompileOptions(const ReadOnlyCompileOptions&) = delete;
+  ReadOnlyCompileOptions& operator=(const ReadOnlyCompileOptions&) = delete;
+
  protected:
   ReadOnlyCompileOptions() = default;
 
   void copyPODNonTransitiveOptions(const ReadOnlyCompileOptions& rhs);
-
-  ReadOnlyCompileOptions(const ReadOnlyCompileOptions&) = delete;
-  ReadOnlyCompileOptions& operator=(const ReadOnlyCompileOptions&) = delete;
 
  public:
 #if defined(DEBUG) || defined(JS_JITSPEW)
@@ -565,6 +482,9 @@ class JS_PUBLIC_API OwningCompileOptions final : public ReadOnlyCompileOptions {
 
   ~OwningCompileOptions();
 
+  OwningCompileOptions(const OwningCompileOptions&) = delete;
+  OwningCompileOptions& operator=(const OwningCompileOptions&) = delete;
+
  private:
   template <typename ContextT>
   bool copyImpl(ContextT* cx, const ReadOnlyCompileOptions& rhs);
@@ -599,9 +519,6 @@ class JS_PUBLIC_API OwningCompileOptions final : public ReadOnlyCompileOptions {
 
  private:
   void release();
-
-  OwningCompileOptions(const OwningCompileOptions&) = delete;
-  OwningCompileOptions& operator=(const OwningCompileOptions&) = delete;
 };
 
 /**
@@ -699,6 +616,11 @@ class MOZ_STACK_CLASS JS_PUBLIC_API CompileOptions final
 
   CompileOptions& setNonSyntacticScope(bool n) {
     nonSyntacticScope = n;
+    return *this;
+  }
+
+  CompileOptions& setAllowRedeclaringExistingLexicalBinding(bool allow) {
+    allowRedeclaringExistingLexicalBinding = allow;
     return *this;
   }
 
@@ -863,11 +785,11 @@ class JS_PUBLIC_API ReadOnlyDecodeOptions {
   uint32_t introductionLineno = 0;
   uint32_t introductionOffset = 0;
 
- protected:
-  ReadOnlyDecodeOptions() = default;
-
   ReadOnlyDecodeOptions(const ReadOnlyDecodeOptions&) = delete;
   ReadOnlyDecodeOptions& operator=(const ReadOnlyDecodeOptions&) = delete;
+
+ protected:
+  ReadOnlyDecodeOptions() = default;
 
   template <typename T>
   void copyPODOptionsFrom(const T& options) {
@@ -916,6 +838,9 @@ class JS_PUBLIC_API OwningDecodeOptions final : public ReadOnlyDecodeOptions {
 
   ~OwningDecodeOptions();
 
+  OwningDecodeOptions(const OwningDecodeOptions&) = delete;
+  OwningDecodeOptions& operator=(const OwningDecodeOptions&) = delete;
+
   bool copy(JS::FrontendContext* maybeFc, const ReadOnlyDecodeOptions& rhs);
   void infallibleCopy(const ReadOnlyDecodeOptions& rhs);
 
@@ -923,9 +848,6 @@ class JS_PUBLIC_API OwningDecodeOptions final : public ReadOnlyDecodeOptions {
 
  private:
   void release();
-
-  OwningDecodeOptions(const OwningDecodeOptions&) = delete;
-  OwningDecodeOptions& operator=(const OwningDecodeOptions&) = delete;
 };
 
 }  // namespace JS

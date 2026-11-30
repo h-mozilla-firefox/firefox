@@ -16,9 +16,12 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "absl/base/macros.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/memory/memory.h"
 #include "absl/strings/string_view.h"
 #include "api/async_dns_resolver.h"
@@ -95,7 +98,8 @@ class TurnPort : public Port {
                       .ice_username_fragment = args.username,
                       .ice_password = args.password,
                       .content_name = args.content_name,
-                      .lna_permission_factory = args.lna_permission_factory},
+                      .lna_permission_factory = args.lna_permission_factory,
+                      .ice_tiebreaker = args.ice_tiebreaker},
                      socket, *args.server_address, args.config->credentials,
                      args.relative_priority, args.config->tls_alpn_protocols,
                      args.config->tls_elliptic_curves, args.turn_customizer,
@@ -145,8 +149,8 @@ class TurnPort : public Port {
 
   void SetTurnLoggingId(absl::string_view turn_logging_id);
 
-  virtual std::vector<std::string> GetTlsAlpnProtocols() const;
-  virtual std::vector<std::string> GetTlsEllipticCurves() const;
+  virtual const std::vector<std::string>& GetTlsAlpnProtocols() const;
+  virtual const std::vector<std::string>& GetTlsEllipticCurves() const;
 
   // Release a TURN allocation by sending a refresh with lifetime 0.
   // Sets state to STATE_RECEIVEONLY.
@@ -155,12 +159,23 @@ class TurnPort : public Port {
   void PrepareAddress() override;
   Connection* CreateConnection(const Candidate& c,
                                PortInterface::CandidateOrigin origin) override;
+  int SendTo(std::span<const uint8_t> data,
+             const SocketAddress& addr,
+             const AsyncSocketPacketOptions& options,
+             bool payload) override;
+
+  ABSL_DEPRECATE_AND_INLINE()
   int SendTo(const void* data,
              size_t size,
              const SocketAddress& addr,
              const AsyncSocketPacketOptions& options,
-             bool payload) override;
+             bool payload) override {
+    return SendTo(std::span(reinterpret_cast<const uint8_t*>(data), size), addr,
+                  options, payload);
+  }
+
   int SetOption(Socket::Option opt, int value) override;
+
   int GetOption(Socket::Option opt, int* value) override;
   int GetError() override;
 
@@ -263,10 +278,15 @@ class TurnPort : public Port {
   bool SetAlternateServer(const SocketAddress& address);
   void ResolveTurnAddress(const SocketAddress& address);
   void OnResolveResult(const AsyncDnsResolverResult& result);
+  // Requests Local Network Access permission for connecting to the current
+  // server address, if needed. Runs `on_granted` if the permission is granted
+  // or not needed, and fails the allocation otherwise.
+  void MaybeRequestLocalNetworkAccessPermissionForServer(
+      absl::AnyInvocable<void() &&> on_granted);
   void OnLocalNetworkAccessPermissionGranted();
 
   void AddRequestAuthInfo(StunMessage* msg);
-  void OnSendStunPacket(const void* data, size_t size, StunRequest* request);
+  void OnSendStunPacket(std::span<const uint8_t> data, StunRequest* request);
   // Stun address from allocate success response.
   // Currently used only for testing.
   void OnStunAddress(const SocketAddress& address);
@@ -281,8 +301,7 @@ class TurnPort : public Port {
 
   bool ScheduleRefresh(uint32_t lifetime);
   void SendRequest(StunRequest* request, int delay);
-  int Send(const void* data,
-           size_t size,
+  int Send(std::span<const uint8_t> data,
            const AsyncSocketPacketOptions& options);
   void UpdateHash();
   bool UpdateNonce(StunMessage* response);
@@ -299,8 +318,7 @@ class TurnPort : public Port {
   void MaybeAddTurnLoggingId(StunMessage* message);
 
   void TurnCustomizerMaybeModifyOutgoingStunMessage(StunMessage* message);
-  bool TurnCustomizerAllowChannelData(const void* data,
-                                      size_t size,
+  bool TurnCustomizerAllowChannelData(std::span<const uint8_t> data,
                                       bool payload);
 
   ProtocolAddress server_address_;

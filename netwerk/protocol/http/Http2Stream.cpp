@@ -3,18 +3,18 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 // HttpLog.h should generally be included first
-#include "HttpLog.h"
-
 #include "Http2Stream.h"
+
+#include "Http2Session.h"
+#include "HttpLog.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "nsHttp.h"
 #include "nsHttpConnectionInfo.h"
 #include "nsHttpRequestHead.h"
-#include "nsISocketTransport.h"
-#include "Http2Session.h"
-#include "nsIRequestContext.h"
 #include "nsHttpTransaction.h"
+#include "nsIRequestContext.h"
+#include "nsISocketTransport.h"
 #include "nsSocketTransportService2.h"
-#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 
 namespace mozilla::net {
 
@@ -80,7 +80,7 @@ nsresult Http2Stream::CallToWriteData(uint32_t count, uint32_t* countWritten) {
 // This is really a headers frame, but open is pretty clear from a workflow pov
 nsresult Http2Stream::GenerateHeaders(nsCString& aCompressedData,
                                       uint8_t& firstFrameFlags) {
-  nsHttpRequestHead* head = mTransaction->RequestHead();
+  const nsHttpRequestHead* head = mTransaction->RequestHead();
   nsAutoCString requestURI;
   head->RequestURI(requestURI);
   RefPtr<Http2Session> session = Session();
@@ -120,7 +120,16 @@ nsresult Http2Stream::GenerateHeaders(nsCString& aCompressedData,
   int64_t clVal = session->Compressor()->GetParsedContentLength();
   if (clVal != -1) {
     mRequestBodyLenRemaining = clVal;
+  } else if (nsHttpTransaction* trans = HttpTransaction();
+             trans && trans->RequestBodyIsStreaming()) {
+    // A streaming upload has no Content-Length, so its length is unknown up
+    // front; END_STREAM will be driven by the 0-byte read that ends the body.
+    // Only streaming uploads take this path: for every other
+    // Content-Length-less request (CONNECT tunnels in particular)
+    // mRequestBodyLenRemaining keeps its previous meaning.
+    mRequestBodyLenRemaining = -1;
   }
+  // Otherwise leave mRequestBodyLenRemaining at its default 0 (no body).
 
   // Determine whether to put the fin bit on the header frame or whether
   // to wait for a data packet to put it on.

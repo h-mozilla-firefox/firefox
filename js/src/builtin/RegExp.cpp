@@ -8,8 +8,11 @@
 #include "mozilla/CheckedInt.h"
 #include "mozilla/TextUtils.h"
 
+#include <algorithm>
+
 #include "jsapi.h"
 
+#include "builtin/SelfHostingDefines.h"
 #include "frontend/FrontendContext.h"  // AutoReportFrontendContext
 #include "frontend/TokenStream.h"
 #include "irregexp/RegExpAPI.h"
@@ -28,6 +31,7 @@
 #include "vm/EnvironmentObject-inl.h"
 #include "vm/GeckoProfiler-inl.h"
 #include "vm/JSObject-inl.h"
+#include "vm/NativeObject-inl.h"
 #include "vm/ObjectOperations-inl.h"
 #include "vm/PlainObject-inl.h"
 
@@ -781,9 +785,9 @@ bool js::regexp_construct(JSContext* cx, unsigned argc, Value* vp) {
         shared = nullptr;
       }
 
-      if ((!flags.unicode() && flagsArg.unicode()) ||
-          (!flags.unicodeSets() && flagsArg.unicodeSets())) {
-        // Have to check syntax again when adding 'u' or 'v' flag.
+      if ((flags.unicode() != flagsArg.unicode()) ||
+          (flags.unicodeSets() != flagsArg.unicodeSets())) {
+        // Have to check syntax again when adding/removing 'u' or 'v' flag.
 
         // https://tc39.es/ecma262/#sec-regexpinitialize
         // 22.2.3.3 step 13.
@@ -985,7 +989,7 @@ static bool regexp_source(JSContext* cx, unsigned argc, JS::Value* vp) {
         MOZ_ASSERT(src);
         // Mark potentially cross-zone JSAtom.
         if (cx->zone() != unwrapped->zone()) {
-          cx->markAtom(src);
+          cx->recordRef(src);
         }
 
         // Step 7.
@@ -1658,11 +1662,15 @@ bool js::RegExpMatcher(JSContext* cx, unsigned argc, Value* vp) {
 
 /*
  * Separate interface for use by the JITs.
- * This code cannot re-enter JIT code.
+ * This code cannot re-enter JIT code, except via interrupt handler.
  */
 bool js::RegExpMatcherRaw(JSContext* cx, HandleObject regexp,
                           HandleString input, int32_t lastIndex,
                           MatchPairs* maybeMatches, MutableHandleValue output) {
+  if (!cx->maybeReportDelayedOverRecursed()) {
+    return false;
+  }
+
   MOZ_ASSERT(lastIndex >= 0 && size_t(lastIndex) <= input->length());
 
   // RegExp execution was successful only if the pairs have actually been
@@ -1739,19 +1747,17 @@ bool js::RegExpSearcher(JSContext* cx, unsigned argc, Value* vp) {
 
 /*
  * Separate interface for use by the JITs.
- * This code cannot re-enter JIT code.
+ * This code cannot re-enter JIT code, except via interrupt handler.
  */
 bool js::RegExpSearcherRaw(JSContext* cx, HandleObject regexp,
                            HandleString input, int32_t lastIndex,
-                           MatchPairs* maybeMatches, int32_t* result) {
+                           int32_t* result) {
+  if (!cx->maybeReportDelayedOverRecursed()) {
+    return false;
+  }
+
   MOZ_ASSERT(lastIndex >= 0 && size_t(lastIndex) <= input->length());
 
-  // RegExp execution was successful only if the pairs have actually been
-  // filled in. Note that IC code always passes a nullptr maybeMatches.
-  if (maybeMatches && maybeMatches->pairsRaw()[0] > MatchPair::NoMatch) {
-    *result = CreateRegExpSearchResult(cx, *maybeMatches);
-    return true;
-  }
   return RegExpSearcherImpl(cx, regexp, input, lastIndex, result);
 }
 
@@ -1826,6 +1832,10 @@ bool js::RegExpBuiltinExecMatchFromJit(JSContext* cx,
                                        HandleString input,
                                        MatchPairs* maybeMatches,
                                        MutableHandleValue output) {
+  if (!cx->maybeReportDelayedOverRecursed()) {
+    return false;
+  }
+
   int32_t lastIndex = 0;
   if (regexp->isGlobalOrSticky()) {
     lastIndex = regexp->getLastIndex().toInt32();
@@ -1868,6 +1878,10 @@ static bool RegExpBuiltinExecTestRaw(JSContext* cx,
 bool js::RegExpBuiltinExecTestFromJit(JSContext* cx,
                                       Handle<RegExpObject*> regexp,
                                       HandleString input, bool* result) {
+  if (!cx->maybeReportDelayedOverRecursed()) {
+    return false;
+  }
+
   int32_t lastIndex = 0;
   if (regexp->isGlobalOrSticky()) {
     lastIndex = regexp->getLastIndex().toInt32();
@@ -2463,8 +2477,8 @@ bool js::RegExpGetSubstitution(JSContext* cx, Handle<ArrayObject*> matchResult,
 
   // Step 10 (reordered).
   uint32_t matchResultLength = matchResult->length();
-  MOZ_ASSERT(matchResultLength > 0);
-  MOZ_ASSERT(matchResultLength == matchResult->getDenseInitializedLength());
+  MOZ_RELEASE_ASSERT(matchResultLength > 0);
+  MOZ_RELEASE_ASSERT(IsPackedArray(matchResult));
 
   const Value& matchedValue = matchResult->getDenseElement(0);
   Rooted<JSLinearString*> matched(cx,
@@ -2481,7 +2495,9 @@ bool js::RegExpGetSubstitution(JSContext* cx, Handle<ArrayObject*> matchResult,
   // Step 6.
   MOZ_ASSERT(position <= string->length());
 
-  uint32_t nCaptures = matchResultLength - 1;
+  // String substitutions can only reference $1 through $99.
+  uint32_t nCaptures = std::min<uint32_t>(matchResultLength - 1,
+                                          REGEXP_MAX_SUBSTITUTION_CAPTURES);
   Rooted<CapturesVector> captures(cx, CapturesVector(cx));
   if (!captures.reserve(nCaptures)) {
     return false;

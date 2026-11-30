@@ -17,6 +17,7 @@
 #include "mozilla/layers/Compositor.h"
 #include "mozilla/layers/CompositorBridgeParent.h"
 #include "mozilla/layers/CompositorThread.h"
+#include "mozilla/layers/LayerTreeLog.h"
 #include "mozilla/layers/UiCompositorControllerMessageTypes.h"
 #include "mozilla/layers/WebRenderBridgeParent.h"
 
@@ -57,6 +58,8 @@ mozilla::ipc::IPCResult UiCompositorControllerParent::RecvPause() {
   CompositorBridgeParent* parent =
       CompositorBridgeParent::GetCompositorBridgeParentFromLayersId(
           mRootLayerTreeId);
+  LAYERTREE_LOG("UI controller paused compositor for root layer tree {:x}",
+                mRootLayerTreeId);
   if (parent) {
     parent->PauseComposition();
   }
@@ -72,6 +75,8 @@ mozilla::ipc::IPCResult UiCompositorControllerParent::RecvResume(
   if (parent) {
     *aOutResumed = parent->ResumeComposition();
   }
+  LAYERTREE_LOG("UI controller resumed compositor for root layer tree {:x}: {}",
+                mRootLayerTreeId, *aOutResumed);
   return IPC_OK();
 }
 
@@ -91,6 +96,9 @@ mozilla::ipc::IPCResult UiCompositorControllerParent::RecvResumeAndResize(
 #endif
     *aOutResumed = parent->ResumeCompositionAndResize(aX, aY, aWidth, aHeight);
   }
+  LAYERTREE_LOG(
+      "UI controller resumed compositor for root layer tree {:x} at {}x{}: {}",
+      mRootLayerTreeId, aWidth, aHeight, *aOutResumed);
   return IPC_OK();
 }
 
@@ -102,13 +110,6 @@ UiCompositorControllerParent::RecvInvalidateAndRender() {
   if (parent) {
     parent->ScheduleComposition(wr::RenderReasons::OTHER);
   }
-  return IPC_OK();
-}
-
-mozilla::ipc::IPCResult UiCompositorControllerParent::RecvMaxToolbarHeight(
-    const int32_t& aHeight) {
-  mMaxToolbarHeight = aHeight;
-
   return IPC_OK();
 }
 
@@ -139,39 +140,39 @@ mozilla::ipc::IPCResult UiCompositorControllerParent::RecvDefaultClearColor(
 }
 
 mozilla::ipc::IPCResult UiCompositorControllerParent::RecvRequestScreenPixels(
-    uint64_t aRequestId, gfx::IntRect aSourceRect, gfx::IntSize aDestSize) {
+    uint64_t aRequestId, gfx::IntRect aSourceRect,
+    ipc::FileDescriptor&& aHardwareBuffer) {
 #if defined(MOZ_WIDGET_ANDROID)
+  RefPtr<AndroidHardwareBuffer> hardwareBuffer =
+      AndroidHardwareBuffer::DeserializeFromFileDescriptor(
+          aHardwareBuffer.TakePlatformHandle());
+  if (!hardwareBuffer) {
+    (void)SendScreenPixels(aRequestId, false, Nothing());
+    return IPC_OK();
+  }
+
   LayerTreeState* state =
       CompositorBridgeParent::GetLayerTreeState(mRootLayerTreeId);
 
   if (state && state->mWrBridge) {
-    state->mWrBridge->RequestScreenPixels(aSourceRect, aDestSize)
+    state->mWrBridge->RequestScreenPixels(aSourceRect, hardwareBuffer)
         ->Then(
             GetCurrentSerialEventTarget(), __func__,
-            [target = RefPtr{this},
-             aRequestId](RefPtr<AndroidHardwareBuffer> aHardwareBuffer) {
-              UniqueFileHandle bufferFd =
-                  aHardwareBuffer->SerializeToFileDescriptor();
+            [target = RefPtr{this}, aRequestId,
+             hardwareBuffer = std::move(hardwareBuffer)](Ok) {
               UniqueFileHandle fenceFd =
-                  aHardwareBuffer->GetAndResetAcquireFence();
-              target
-                  ->SendScreenPixels(
-                      aRequestId,
-                      aHardwareBuffer
-                          ? Some(ipc::FileDescriptor(std::move(bufferFd)))
-                          : Nothing(),
-                      fenceFd ? Some(ipc::FileDescriptor(std::move(fenceFd)))
-                              : Nothing())
-                  // Ensure the hardware buffer remains alive until child side
-                  // has finished using it.
-                  ->Then(GetCurrentSerialEventTarget(), __func__,
-                         [aHardwareBuffer](
-                             ScreenPixelsPromise::ResolveOrRejectValue&&) {});
+                  hardwareBuffer->GetAndResetAcquireFence();
+              (void)target->SendScreenPixels(
+                  aRequestId, true,
+                  fenceFd ? Some(ipc::FileDescriptor(std::move(fenceFd)))
+                          : Nothing());
             },
             [target = RefPtr{this}, aRequestId](nsresult aError) {
-              (void)target->SendScreenPixels(aRequestId, Nothing(), Nothing());
+              (void)target->SendScreenPixels(aRequestId, false, Nothing());
             });
     state->mWrBridge->ScheduleForcedGenerateFrame(wr::RenderReasons::OTHER);
+  } else {
+    (void)SendScreenPixels(aRequestId, false, Nothing());
   }
 #endif  // defined(MOZ_WIDGET_ANDROID)
 
@@ -190,7 +191,7 @@ UiCompositorControllerParent::RecvEnableLayerUpdateNotifications(
 }
 
 void UiCompositorControllerParent::ActorDestroy(ActorDestroyReason aWhy) {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   Shutdown();
 }
 
@@ -222,12 +223,14 @@ void UiCompositorControllerParent::NotifyFirstPaint() {
   ToolbarAnimatorMessageFromCompositor(FIRST_PAINT);
 }
 
-void UiCompositorControllerParent::NotifyCompositorScrollUpdate(
-    const CompositorScrollUpdate& aUpdate) {
-  CompositorThread()->Dispatch(NewRunnableMethod<CompositorScrollUpdate>(
-      "UiCompositorControllerParent::SendNotifyCompositorScrollUpdate", this,
-      &UiCompositorControllerParent::SendNotifyCompositorScrollUpdate,
-      aUpdate));
+void UiCompositorControllerParent::NotifyCompositorScrollUpdates(
+    nsTArray<CompositorScrollUpdate>&& aUpdates) {
+  CompositorThread()->Dispatch(
+      NewRunnableMethod<nsTArray<CompositorScrollUpdate>>(
+          "UiCompositorControllerParent::SendNotifyCompositorScrollUpdates",
+          this,
+          &UiCompositorControllerParent::SendNotifyCompositorScrollUpdates,
+          std::move(aUpdates)));
 }
 
 UiCompositorControllerParent::UiCompositorControllerParent(
@@ -237,8 +240,7 @@ UiCompositorControllerParent::UiCompositorControllerParent(
       ,
       mCompositorLayersUpdateEnabled(false)
 #endif
-      ,
-      mMaxToolbarHeight(0) {
+{
   MOZ_COUNT_CTOR(UiCompositorControllerParent);
 }
 
@@ -268,12 +270,12 @@ void UiCompositorControllerParent::InitializeForSameProcess() {
 }
 
 void UiCompositorControllerParent::InitializeForOutOfProcess() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   Initialize();
 }
 
 void UiCompositorControllerParent::Initialize() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   LayerTreeState* state =
       CompositorBridgeParent::GetLayerTreeState(mRootLayerTreeId);
   MOZ_ASSERT(state);
@@ -286,7 +288,7 @@ void UiCompositorControllerParent::Initialize() {
 
 void UiCompositorControllerParent::Open(
     Endpoint<PUiCompositorControllerParent>&& aEndpoint) {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   if (!aEndpoint.Bind(this)) {
     // We can't recover from this.
     MOZ_CRASH("Failed to bind UiCompositorControllerParent to endpoint");
@@ -295,7 +297,7 @@ void UiCompositorControllerParent::Open(
 }
 
 void UiCompositorControllerParent::Shutdown() {
-  MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+  MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   LayerTreeState* state =
       CompositorBridgeParent::GetLayerTreeState(mRootLayerTreeId);
   if (state) {

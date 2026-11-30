@@ -2,49 +2,102 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/* Each container color carries a legacy literal (used when browser.nova.enabled
+   is off) and, when nova is on, refreshed design-system tokens. Kept in sync
+   with CONTAINER_COLORS in ContextualIdentityService: `code` matches the legacy
+   literal.
+
+   Under nova every container surface (tab stroke, selected tab outline, icons,
+   URL-bar button, container editor color swatches) uses --identity-color,
+   a per-color light/dark shade. */
 .identity-color-blue {
   --identity-tab-color: #37adff;
   --identity-icon-color: #37adff;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: light-dark(var(--color-blue-50), var(--color-blue-40));
+  }
 }
 
-.identity-color-turquoise {
+.identity-color-cyan {
   --identity-tab-color: #00c79a;
   --identity-icon-color: #00c79a;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: var(--color-cyan-40);
+  }
 }
 
 .identity-color-green {
   --identity-tab-color: #51cd00;
   --identity-icon-color: #51cd00;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: light-dark(var(--color-green-50), var(--color-green-40));
+  }
 }
 
 .identity-color-yellow {
   --identity-tab-color: #ffcb00;
   --identity-icon-color: #ffcb00;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: var(--color-yellow-30);
+  }
 }
 
 .identity-color-orange {
   --identity-tab-color: #ff9f00;
   --identity-icon-color: #ff9f00;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: var(--color-orange-40);
+  }
 }
 
 .identity-color-red {
   --identity-tab-color: #ff613d;
   --identity-icon-color: #ff613d;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: var(--color-red-40);
+  }
 }
 
 .identity-color-pink {
   --identity-tab-color: #ff4bda;
   --identity-icon-color: #ff4bda;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: var(--color-pink-40);
+  }
 }
 
 .identity-color-purple {
   --identity-tab-color: #af51f5;
   --identity-icon-color: #af51f5;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: var(--color-purple-40);
+  }
 }
 
-.identity-color-toolbar {
+.identity-color-violet {
+  --identity-tab-color: #764edd;
+  --identity-icon-color: #764edd;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: var(--color-violet-50);
+  }
+}
+
+.identity-color-gray {
   --identity-tab-color: currentColor;
   --identity-icon-color: currentColor;
+
+  @media -moz-pref("browser.nova.enabled") {
+    --identity-color: light-dark(var(--color-gray-40), var(--color-gray-15));
+  }
 }
 
 .identity-icon-fence {
@@ -112,36 +165,32 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+
+  @media -moz-pref("browser.nova.enabled") {
+    color: var(--identity-color);
+    /* Reorder hack; fix the DOM order and drop it once nova ships (Bug 2046350). */
+    order: 2;
+  }
 }
 
 #userContext-icons {
   align-items: center;
-}
 
-.tabbrowser-tab[usercontextid] > .tab-stack > .tab-background > .tab-context-line {
-  background-color: var(--identity-icon-color);
-  height: 2px;
-  border-radius: 2px;
-  margin: 0 calc(var(--tab-border-radius) / 2);
-  position: relative;
-
-  /* stylelint-disable-next-line media-query-no-invalid */
+  /* When nova is enabled the container indicator is rendered as a ghost
+     pill (icon + name) tinted with the container color on hover. */
   @media -moz-pref("browser.nova.enabled") {
-    margin: 0;
-    /* 3px places the container line just above the selected border */
-    inset-block-start: -3px;
-  }
+    gap: var(--space-xxsmall);
+    padding: var(--space-xxsmall) var(--space-small);
+    border-radius: var(--border-radius-circle);
+    cursor: pointer;
 
-  #tabbrowser-tabs[orient="vertical"] & {
-    height: auto;
-    width: 2px;
-    margin: calc(var(--tab-border-radius) / 2) 0;
+    &:hover {
+      background-color: color-mix(in srgb, var(--identity-color) 14%, transparent);
+    }
 
-    /* stylelint-disable-next-line media-query-no-invalid */
-    @media -moz-pref("browser.nova.enabled") {
-      margin: 0;
-      inset-inline-end: -3px;
-      inset-block-start: 0;
+    &:hover:active,
+    &[open] {
+      background-color: color-mix(in srgb, var(--identity-color) 21%, transparent);
     }
   }
 }
@@ -157,7 +206,24 @@
   background-position: center center;
 }
 
+@media -moz-pref("browser.nova.enabled") {
+  #userContext-indicator {
+    /* Reorder hack; fix the DOM order and drop it once nova ships (Bug 2046350). */
+    order: 1;
+    margin-inline-start: 0;
+    fill: var(--identity-color);
+  }
+
+  .subviewbutton[usercontextid] > .toolbarbutton-icon {
+    fill: var(--identity-color);
+  }
+}
+
 .menuitem-iconic[data-usercontextid] {
   --menuitem-icon: var(--identity-icon);
   --menuitem-icon-fill: var(--identity-icon-color);
+
+  @media -moz-pref("browser.nova.enabled") {
+    --menuitem-icon-fill: var(--identity-color);
+  }
 }

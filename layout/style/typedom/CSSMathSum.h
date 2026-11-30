@@ -7,11 +7,13 @@
 
 #include "js/TypeDecls.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/UniquePtr.h"
 #include "mozilla/dom/CSSMathValue.h"
 #include "mozilla/dom/CSSNumericArrayBindingFwd.h"
 #include "mozilla/dom/CSSNumericValueBindingFwd.h"
 #include "nsCycleCollectionParticipant.h"
 #include "nsISupportsImpl.h"
+#include "nsTArrayForwardDeclare.h"
 
 template <class T>
 class nsCOMPtr;
@@ -21,6 +23,8 @@ namespace mozilla {
 
 struct CSSPropertyId;
 class ErrorResult;
+template <typename T>
+class MovingNotNull;
 struct StyleMathSum;
 
 namespace dom {
@@ -32,7 +36,13 @@ class Sequence;
 
 class CSSMathSum final : public CSSMathValue {
  public:
-  CSSMathSum(nsCOMPtr<nsISupports> aParent, RefPtr<CSSNumericArray> aValues);
+  CSSMathSum(nsCOMPtr<nsISupports> aParent,
+             MovingNotNull<UniquePtr<StyleNumericType>> aNumericType,
+             RefPtr<CSSNumericArray> aValues);
+
+  static RefPtr<CSSMathSum> Create(nsCOMPtr<nsISupports> aParent,
+                                   UniquePtr<StyleNumericType> aNumericType,
+                                   nsTArray<RefPtr<CSSNumericValue>> aValues);
 
   static RefPtr<CSSMathSum> Create(nsCOMPtr<nsISupports> aParent,
                                    const StyleMathSum& aMathSum);
@@ -55,6 +65,7 @@ class CSSMathSum final : public CSSMathValue {
   // end of CSSMathSum Web IDL declarations
 
   void ToCssTextWithProperty(const CSSPropertyId& aPropertyId,
+                             const SerializationContext& aContext,
                              nsACString& aDest) const;
 
   StyleMathSum ToStyleMathSum() const;

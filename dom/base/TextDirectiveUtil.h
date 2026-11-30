@@ -18,10 +18,11 @@
 class nsIURI;
 class nsINode;
 class nsFind;
-class nsRange;
 struct TextDirective;
 
 namespace mozilla::dom {
+
+class Range;
 
 extern LazyLogModule gFragmentDirectiveLog;
 #define TEXT_FRAGMENT_LOG_FN(msg, func, ...)                              \
@@ -60,12 +61,12 @@ class TextDirectiveUtil final {
    *
    * This function parametrizes the `nsFind` instance.
    */
-  static RefPtr<nsRange> FindStringInRange(nsFind* aFinder,
-                                           const RangeBoundary& aSearchStart,
-                                           const RangeBoundary& aSearchEnd,
-                                           const nsAString& aQuery,
-                                           bool aWordStartBounded,
-                                           bool aWordEndBounded);
+  static RefPtr<Range> FindStringInRange(nsFind* aFinder,
+                                         const RangeBoundary& aSearchStart,
+                                         const RangeBoundary& aSearchEnd,
+                                         const nsAString& aQuery,
+                                         bool aWordStartBounded,
+                                         bool aWordEndBounded);
 
   /**
    * @brief Tests if there is whitespace at the given position.
@@ -139,7 +140,7 @@ class TextDirectiveUtil final {
    * Returns true if the range was successfully advanced to a non-whitespace
    * position in a text node, false otherwise (that indicates end of document).
    */
-  static bool AdvanceStartToNextNonWhitespacePosition(nsRange& aRange);
+  static bool AdvanceStartToNextNonWhitespacePosition(Range& aRange);
 
   /**
    * @brief Returns a point moved by one character or unicode surrogate pair.
@@ -229,6 +230,15 @@ class TextDirectiveUtil final {
   static bool WordIsJustWhitespaceOrPunctuation(const nsAString& aString,
                                                 uint32_t aWordBegin,
                                                 uint32_t aWordEnd);
+
+  /**
+   * @brief Returns true if `aString` contains at least two words.
+   *
+   * Words which are just whitespace or punctuation are not counted, following
+   * the same definition of a word as the word boundary algorithms in this
+   * class.
+   */
+  static bool ContainsAtLeastTwoWords(const nsAString& aString);
 
   /**
    * @brief Finds the position of the beginning of the second word (in
@@ -361,8 +371,10 @@ template <TextScanDirection direction>
 
   Maybe<int32_t> compare =
       direction == TextScanDirection::Left
-          ? nsContentUtils::ComparePoints(aRange.StartRef(), boundary)
-          : nsContentUtils::ComparePoints(boundary, aRange.EndRef());
+          ? nsContentUtils::ComparePoints<TreeKind::ShadowIncludingDOM>(
+                aRange.StartRef(), boundary)
+          : nsContentUtils::ComparePoints<TreeKind::ShadowIncludingDOM>(
+                boundary, aRange.EndRef());
   if (compare && *compare == -1) {
     // *compare == -1 means that the found boundary is after the range start
     // when looking left, and before the range end when looking right.

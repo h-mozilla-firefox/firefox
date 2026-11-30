@@ -14,18 +14,19 @@
 #include "mozilla/MouseEvents.h"
 #include "mozilla/StaticPrefs_intl.h"
 #include "mozilla/StaticPrefs_widget.h"
-#include "mozilla/glean/WidgetCocoaMetrics.h"
 #include "mozilla/TextEventDispatcher.h"
 #include "mozilla/TextEvents.h"
 #include "mozilla/ToString.h"
+#include "mozilla/Utf16.h"
+#include "mozilla/glean/WidgetCocoaMetrics.h"
 
+#include "WidgetUtils.h"
+#include "nsBidiUtils.h"
+#include "nsCocoaUtils.h"
 #include "nsCocoaWindow.h"
 #include "nsObjCExceptions.h"
-#include "nsBidiUtils.h"
-#include "nsToolkit.h"
-#include "nsCocoaUtils.h"
-#include "WidgetUtils.h"
 #include "nsPrintfCString.h"
+#include "nsToolkit.h"
 
 using namespace mozilla;
 using namespace mozilla::widget;
@@ -34,13 +35,13 @@ using namespace mozilla::widget;
 // rather than `MOZ_LOG=IMEHandler:5,sync` since using `5` may create too
 // big file.
 // Therefore you shouldn't use `LogLevel::Verbose` for logging usual behavior.
-mozilla::LazyLogModule gIMELog("IMEHandler");
+LazyLogModule gIMELog("IMEHandler");
 
 // For collecting other people's log, tell them `MOZ_LOG=KeyboardHandler:4,sync`
 // rather than `MOZ_LOG=KeyboardHandler:5,sync` since using `5` may create too
 // big file.
 // Therefore you shouldn't use `LogLevel::Verbose` for logging usual behavior.
-mozilla::LazyLogModule gKeyLog("KeyboardHandler");
+LazyLogModule gKeyLog("KeyboardHandler");
 
 // The behavior of `TextInputHandler` class is important both for logging
 // keyboard handler and IME handler.  Therefore, the behavior is logged when
@@ -298,37 +299,47 @@ static const char* GetKeyNameForNativeKeyCode(unsigned short aNativeKeyCode) {
   }
 }
 
-static const char* GetCharacters(const nsAString& aString) {
-  if (aString.IsEmpty()) {
-    return "";
-  }
+// Escapes a UTF-16 string for logging. Each character is written as itself
+// followed by its value, except that a control character, and a surrogate with
+// no pair, are written as their value alone.
+static nsCString GetCharacters(const nsAString& aString) {
   nsAutoString escapedStr;
   for (uint32_t i = 0; i < aString.Length(); i++) {
-    char16_t ch = aString.CharAt(i);
+    const char16_t ch = aString.CharAt(i);
     if (ch < 0x20) {
-      nsPrintfCString utf8str("(U+%04X)", ch);
-      escapedStr += NS_ConvertUTF8toUTF16(utf8str);
-    } else if (ch <= 0x7E) {
-      escapedStr += ch;
-    } else {
-      nsPrintfCString utf8str("(U+%04X)", ch);
-      escapedStr += ch;
-      escapedStr += NS_ConvertUTF8toUTF16(utf8str);
+      escapedStr.AppendPrintf("(U+%04X)", ch);
+      continue;
     }
+    if (ch <= 0x7E) {
+      escapedStr.Append(ch);
+      continue;
+    }
+    if (i + 1 < aString.Length() &&
+        IsSurrogatePair(ch, aString.CharAt(i + 1))) {
+      const char16_t low = aString.CharAt(i + 1);
+      escapedStr.Append(ch);
+      escapedStr.Append(low);
+      escapedStr.AppendPrintf("(U+%04X)",
+                              static_cast<uint32_t>(SurrogateToUCS4(ch, low)));
+      i++;
+      continue;
+    }
+    if (!IsSurrogate(ch)) {
+      escapedStr.Append(ch);
+    }
+    escapedStr.AppendPrintf("(U+%04X)", ch);
   }
 
-  // the result will be freed automatically by cocoa.
-  NSString* result = XPCOMStringToNSString(escapedStr);
-  return [result UTF8String];
+  return nsCString(NS_ConvertUTF16toUTF8(escapedStr));
 }
 
-static const char* GetCharacters(const NSString* aString) {
+static nsCString GetCharacters(const NSString* aString) {
   nsAutoString str;
   CopyNSStringToXPCOMString(aString, str);
   return GetCharacters(str);
 }
 
-static const char* GetCharacters(const CFStringRef aString) {
+static nsCString GetCharacters(const CFStringRef aString) {
   const NSString* str = reinterpret_cast<const NSString*>(aString);
   return GetCharacters(str);
 }
@@ -677,8 +688,8 @@ void TISInputSourceWrapper::InitByInputSourceID(const CFStringRef aID) {
   if (!aID) return;
   const void* keys[] = {kTISPropertyInputSourceID};
   const void* values[] = {aID};
-  CFDictionaryRef filter =
-      ::CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, NULL, NULL);
+  CFDictionaryRef filter = ::CFDictionaryCreate(kCFAllocatorDefault, keys,
+                                                values, 1, nullptr, nullptr);
   NS_ASSERTION(filter, "failed to create the filter");
   mInputSourceList = ::TISCreateInputSourceList(filter, true);
   ::CFRelease(filter);
@@ -1263,8 +1274,8 @@ void TISInputSourceWrapper::WillDispatchKeyboardEvent(
          "aKeyEvent={ mMessage=%s, mCharCode=0x%X(%s) }, kbType=0x%X, "
          "IsOpenedIMEMode()=%s",
          this, aNativeKeyEvent, aInsertString,
-         aInsertString ? GetCharacters(*aInsertString) : "", aIndexOfKeypress,
-         GetCharacters([aNativeKeyEvent characters]),
+         aInsertString ? GetCharacters(*aInsertString).get() : "",
+         aIndexOfKeypress, GetCharacters([aNativeKeyEvent characters]).get(),
          GetGeckoKeyEventType(aKeyEvent), aKeyEvent.mCharCode,
          uniChar ? NS_ConvertUTF16toUTF8(&uniChar, 1).get() : "",
          static_cast<unsigned int>(kbType), TrueOrFalse(IsOpenedIMEMode())));
@@ -1743,8 +1754,8 @@ NSUInteger TextInputHandler::sLastModifierState = 0;
 CFArrayRef TextInputHandler::CreateAllKeyboardLayoutList() {
   const void* keys[] = {kTISPropertyInputSourceType};
   const void* values[] = {kTISTypeKeyboardLayout};
-  CFDictionaryRef filter =
-      ::CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, NULL, NULL);
+  CFDictionaryRef filter = ::CFDictionaryCreate(kCFAllocatorDefault, keys,
+                                                values, 1, nullptr, nullptr);
   NS_ASSERTION(filter, "failed to create the filter");
   CFArrayRef list = ::TISCreateInputSourceList(filter, true);
   ::CFRelease(filter);
@@ -1816,8 +1827,8 @@ bool TextInputHandler::HandleKeyDownEvent(NSEvent* aNativeEvent,
        this, aNativeEvent, GetNativeKeyEventType(aNativeEvent),
        [aNativeEvent keyCode], [aNativeEvent keyCode],
        static_cast<unsigned long>([aNativeEvent modifierFlags]),
-       GetCharacters([aNativeEvent characters]),
-       GetCharacters([aNativeEvent charactersIgnoringModifiers])));
+       GetCharacters([aNativeEvent characters]).get(),
+       GetCharacters([aNativeEvent charactersIgnoringModifiers]).get()));
 
   // We should hide the mouse cursor until the next mousemove, unless we aren't
   // dealing with editable content or the Command key was pressed. We hide the
@@ -1992,8 +2003,8 @@ void TextInputHandler::HandleKeyUpEvent(NSEvent* aNativeEvent) {
        this, aNativeEvent, GetNativeKeyEventType(aNativeEvent),
        [aNativeEvent keyCode], [aNativeEvent keyCode],
        static_cast<unsigned long>([aNativeEvent modifierFlags]),
-       GetCharacters([aNativeEvent characters]),
-       GetCharacters([aNativeEvent charactersIgnoringModifiers]),
+       GetCharacters([aNativeEvent characters]).get(),
+       GetCharacters([aNativeEvent charactersIgnoringModifiers]).get(),
        TrueOrFalse(IsIMEComposing())));
 
   if (Destroyed()) {
@@ -2424,7 +2435,7 @@ void TextInputHandler::InsertText(NSString* aString,
        "IsIMEComposing()=%s, keyevent=%p, keydownDispatched=%s, "
        "keydownHandled=%s, keypressDispatched=%s, causedOtherKeyEvents=%s, "
        "compositionDispatched=%s",
-       this, GetCharacters(aString),
+       this, GetCharacters(aString).get(),
        aReplacementRange ? ToString(*aReplacementRange).c_str() : "nullptr",
        TrueOrFalse(IsIMEComposing()),
        currentKeyEvent ? currentKeyEvent->mKeyEvent : nullptr,
@@ -2497,10 +2508,11 @@ void TextInputHandler::InsertText(NSString* aString,
     }
 
     // Delete the selected range.
-    WidgetContentCommandEvent deleteCommandEvent(true, eContentCommandDelete,
-                                                 mWidget);
-    DispatchEvent(deleteCommandEvent);
-    NS_ENSURE_TRUE_VOID(deleteCommandEvent.mSucceeded);
+    const RefPtr<TextEventDispatcher> dispatcher(mDispatcher);
+    MOZ_ASSERT(dispatcher);
+    const Result<bool, nsresult> deleteCommandResult =
+        dispatcher->DispatchContentCommandEvent(eContentCommandDelete);
+    NS_ENSURE_TRUE_VOID(deleteCommandResult.isOk());
     // Be aware! The widget might be destroyed here.
     return;
   }
@@ -3218,12 +3230,13 @@ void IMEInputHandler::InitStaticMembers() {
   // Mac Dev Center's document doesn't say how to remove the observer if
   // the second parameter is NULL.
   ::CFNotificationCenterAddObserver(
-      center, NULL, OnCurrentTextInputSourceChange,
-      kTISNotifySelectedKeyboardInputSourceChanged, NULL,
+      center, nullptr, OnCurrentTextInputSourceChange,
+      kTISNotifySelectedKeyboardInputSourceChanged, nullptr,
       CFNotificationSuspensionBehaviorDeliverImmediately);
   // Initiailize with the current keyboard layout
-  OnCurrentTextInputSourceChange(
-      NULL, NULL, kTISNotifySelectedKeyboardInputSourceChanged, NULL, NULL);
+  OnCurrentTextInputSourceChange(nullptr, nullptr,
+                                 kTISNotifySelectedKeyboardInputSourceChanged,
+                                 nullptr, nullptr);
 }
 
 // static
@@ -3253,7 +3266,7 @@ void IMEInputHandler::OnCurrentTextInputSourceChange(
     }
     // 72 is kMaximumKeyStringLength in TelemetryScalar.cpp
     if (key.Length() > 72) {
-      if (NS_IS_SURROGATE_PAIR(key[72 - 2], key[72 - 1])) {
+      if (IsSurrogatePair(key[72 - 2], key[72 - 1])) {
         key.Truncate(72 - 2);
       } else {
         key.Truncate(72 - 1);
@@ -3289,25 +3302,26 @@ void IMEInputHandler::OnCurrentTextInputSourceChange(
       tis.GetPrimaryLanguage(lang0);
       tis.GetBundleID(bundleID0);
 
-      MOZ_LOG(
-          gIMELog, LogLevel::Info,
-          ("IMEInputHandler::OnCurrentTextInputSourceChange,\n"
-           "  Current Input Source is changed to:\n"
-           "    currentInputContext=%p\n"
-           "    %s\n"
-           "      type=%s %s\n"
-           "      overridden keyboard layout=%s\n"
-           "      used keyboard layout for translation=%s\n"
-           "    primary language=%s\n"
-           "    bundle ID=%s\n"
-           "    current ASCII capable Input Source=%s\n"
-           "    current Keyboard Layout=%s\n"
-           "    current ASCII capable Keyboard Layout=%s",
-           [NSTextInputContext currentInputContext], GetCharacters(is0),
-           GetCharacters(type0), tis.IsASCIICapable() ? "- ASCII capable " : "",
-           GetCharacters(is4), GetCharacters(is5), GetCharacters(lang0),
-           GetCharacters(bundleID0), GetCharacters(is2), GetCharacters(is1),
-           GetCharacters(is3)));
+      MOZ_LOG(gIMELog, LogLevel::Info,
+              ("IMEInputHandler::OnCurrentTextInputSourceChange,\n"
+               "  Current Input Source is changed to:\n"
+               "    currentInputContext=%p\n"
+               "    %s\n"
+               "      type=%s %s\n"
+               "      overridden keyboard layout=%s\n"
+               "      used keyboard layout for translation=%s\n"
+               "    primary language=%s\n"
+               "    bundle ID=%s\n"
+               "    current ASCII capable Input Source=%s\n"
+               "    current Keyboard Layout=%s\n"
+               "    current ASCII capable Keyboard Layout=%s",
+               [NSTextInputContext currentInputContext],
+               GetCharacters(is0).get(), GetCharacters(type0).get(),
+               tis.IsASCIICapable() ? "- ASCII capable " : "",
+               GetCharacters(is4).get(), GetCharacters(is5).get(),
+               GetCharacters(lang0).get(), GetCharacters(bundleID0).get(),
+               GetCharacters(is2).get(), GetCharacters(is1).get(),
+               GetCharacters(is3).get()));
     }
     sLastTIS = newTIS;
   }
@@ -3333,8 +3347,8 @@ void IMEInputHandler::FlushPendingMethods(nsITimer* aTimer, void* aClosure) {
 CFArrayRef IMEInputHandler::CreateAllIMEModeList() {
   const void* keys[] = {kTISPropertyInputSourceType};
   const void* values[] = {kTISTypeKeyboardInputMode};
-  CFDictionaryRef filter =
-      ::CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1, NULL, NULL);
+  CFDictionaryRef filter = ::CFDictionaryCreate(kCFAllocatorDefault, keys,
+                                                values, 1, nullptr, nullptr);
   NS_ASSERTION(filter, "failed to create the filter");
   CFArrayRef list = ::TISCreateInputSourceList(filter, true);
   ::CFRelease(filter);
@@ -3693,7 +3707,7 @@ uint32_t IMEInputHandler::GetRangeCount(NSAttributedString* aAttrString) {
 
   MOZ_LOG(gIMELog, LogLevel::Info,
           ("%p IMEInputHandler::GetRangeCount, aAttrString=\"%s\", count=%u",
-           this, GetCharacters([aAttrString string]), count));
+           this, GetCharacters([aAttrString string]).get(), count));
 
   return count;
 
@@ -3704,8 +3718,7 @@ already_AddRefed<mozilla::TextRangeArray> IMEInputHandler::CreateTextRangeArray(
     NSAttributedString* aAttrString, NSRange& aSelectedRange) {
   NS_OBJC_BEGIN_TRY_BLOCK_RETURN;
 
-  RefPtr<mozilla::TextRangeArray> textRangeArray =
-      new mozilla::TextRangeArray();
+  auto textRangeArray = MakeRefPtr<mozilla::TextRangeArray>();
 
   // Note that we shouldn't append ranges when composition string
   // is empty because it may cause TextComposition confused.
@@ -3822,15 +3835,15 @@ bool IMEInputHandler::DispatchCompositionChangeEvent(
     NSRange& aSelectedRange) {
   NS_OBJC_BEGIN_TRY_BLOCK_RETURN;
 
-  MOZ_LOG(
-      gIMELog, LogLevel::Info,
-      ("%p IMEInputHandler::DispatchCompositionChangeEvent, aText=\"%s\", "
-       "aAttrString=\"%s\", aSelectedRange=%s, Destroyed()=%s, mView=%p, "
-       "mWidget=%p, inputContext=%p, mIsIMEComposing=%s",
-       this, NS_ConvertUTF16toUTF8(aText).get(),
-       GetCharacters([aAttrString string]), ToString(aSelectedRange).c_str(),
-       TrueOrFalse(Destroyed()), mView, mWidget,
-       mView ? [mView inputContext] : nullptr, TrueOrFalse(mIsIMEComposing)));
+  MOZ_LOG(gIMELog, LogLevel::Info,
+          ("%p IMEInputHandler::DispatchCompositionChangeEvent, aText=\"%s\", "
+           "aAttrString=\"%s\", aSelectedRange=%s, Destroyed()=%s, mView=%p, "
+           "mWidget=%p, inputContext=%p, mIsIMEComposing=%s",
+           this, NS_ConvertUTF16toUTF8(aText).get(),
+           GetCharacters([aAttrString string]).get(),
+           ToString(aSelectedRange).c_str(), TrueOrFalse(Destroyed()), mView,
+           mWidget, mView ? [mView inputContext] : nullptr,
+           TrueOrFalse(mIsIMEComposing)));
 
   NS_ENSURE_TRUE(!Destroyed(), false);
 
@@ -4063,7 +4076,7 @@ void IMEInputHandler::InsertTextAsCommittingComposition(
           ("%p IMEInputHandler::InsertTextAsCommittingComposition, "
            "aAttrString=\"%s\", aReplacementRange=%s, Destroyed()=%s, "
            "IsIMEComposing()=%s, mMarkedRange=%s",
-           this, GetCharacters(aString),
+           this, GetCharacters(aString).get(),
            aReplacementRange ? ToString(*aReplacementRange).c_str() : "nullptr",
            TrueOrFalse(Destroyed()), TrueOrFalse(IsIMEComposing()),
            ToString(mMarkedRange).c_str()));
@@ -4123,15 +4136,23 @@ void IMEInputHandler::InsertTextAsCommittingComposition(
       NS_ENSURE_TRUE_VOID(SetSelection(*aReplacementRange));
     }
 
+    MOZ_LOG(gIMELog, LogLevel::Info,
+            ("%p   IMEInputHandler::InsertTextAsCommittingComposition, "
+             "inserting the text with %s",
+             this,
+             StaticPrefs::intl_ime_use_composition_events_for_insert_text()
+                 ? "composition events"
+                 : "an eContentCommandInsertText event"));
+
     if (!StaticPrefs::intl_ime_use_composition_events_for_insert_text()) {
       // In the default settings, we should not use composition events for
       // inserting text without key press nor IME composition because the
       // other browsers do so.   This will cause only a cancelable `beforeinput`
       // event whose `inputType` is `insertText`.
-      WidgetContentCommandEvent insertTextEvent(true, eContentCommandInsertText,
-                                                mWidget);
-      insertTextEvent.mString = Some(str);
-      DispatchEvent(insertTextEvent);
+
+      const RefPtr<TextEventDispatcher> dispatcher(mDispatcher);
+      MOZ_ASSERT(dispatcher);
+      (void)dispatcher->DispatchInsertTextCommandEvent(str);
       return;
     }
 
@@ -4175,7 +4196,7 @@ void IMEInputHandler::SetMarkedText(NSAttributedString* aAttrString,
        "IsIMEComposing()=%s, mMarkedRange=%s, keyevent=%p, "
        "keydownDispatched=%s, keydownHandled=%s, keypressDispatched=%s, "
        "causedOtherKeyEvents=%s, compositionDispatched=%s",
-       this, GetCharacters([aAttrString string]),
+       this, GetCharacters([aAttrString string]).get(),
        ToString(aSelectedRange).c_str(),
        aReplacementRange ? ToString(*aReplacementRange).c_str() : "nullptr",
        TrueOrFalse(Destroyed()), TrueOrFalse(IsIMEComposing()),
@@ -4750,6 +4771,21 @@ bool IMEInputHandler::OnDestroyWidget(nsCocoaWindow* aDestroyingWidget) {
     return false;
   }
 
+  // If the focused widget is being destroyed without a preceding resign-key or
+  // blur (e.g. a popup or window closed while a password field is focused while
+  // the app stays active), release Secure Event Input here.  Otherwise it can
+  // stay enabled process-wide and lock other apps out of keyboard input (bug
+  // 2050794, bug 556873).  Only the focused widget can own Secure Event Input,
+  // so scope the drain to it to avoid disabling input that another window
+  // holds.
+  if (sFocusedIMEHandler == this) {
+    EnsureSecureEventInputDisabled();
+    // The normal blur/resign-key path that would clear sFocusedIMEHandler via
+    // OnFocusChangeInGecko(false) was skipped, so clear it here too.  Otherwise
+    // it keeps pointing at this handler after its widget is gone.
+    sFocusedIMEHandler = nullptr;
+  }
+
   if (IsIMEComposing()) {
     // If our view is in the composition, we should clean up it.
     CancelIMEComposition();
@@ -4828,7 +4864,7 @@ void IMEInputHandler::CommitIMEComposition() {
 
   MOZ_LOG(gIMELog, LogLevel::Info,
           ("%p IMEInputHandler::CommitIMEComposition, mIMECompositionString=%s",
-           this, GetCharacters(mIMECompositionString)));
+           this, GetCharacters(mIMECompositionString).get()));
 
   // If this is called before dispatching eCompositionStart, IsIMEComposing()
   // returns false.  Even in such case, we need to commit composition *in*
@@ -4853,7 +4889,7 @@ void IMEInputHandler::CancelIMEComposition() {
 
   MOZ_LOG(gIMELog, LogLevel::Info,
           ("%p IMEInputHandler::CancelIMEComposition, mIMECompositionString=%s",
-           this, GetCharacters(mIMECompositionString)));
+           this, GetCharacters(mIMECompositionString).get()));
 
   // For canceling the current composing, we need to ignore the param of
   // insertText.  But this code is ugly...
@@ -4965,10 +5001,11 @@ void IMEInputHandler::OpenSystemPreferredLanguageIME() {
         if (MOZ_LOG_TEST(gIMELog, LogLevel::Info)) {
           CFStringRef foundTIS;
           tis.GetInputSourceID(foundTIS);
-          MOZ_LOG(gIMELog, LogLevel::Info,
-                  ("%p   IMEInputHandler::OpenSystemPreferredLanguageIME, "
-                   "foundTIS=%s, lang=%s",
-                   this, GetCharacters(foundTIS), GetCharacters(lang)));
+          MOZ_LOG(
+              gIMELog, LogLevel::Info,
+              ("%p   IMEInputHandler::OpenSystemPreferredLanguageIME, "
+               "foundTIS=%s, lang=%s",
+               this, GetCharacters(foundTIS).get(), GetCharacters(lang).get()));
         }
         tis.Select();
         changed = true;
@@ -5152,7 +5189,7 @@ void IMEInputHandler::OnTextSubstitution(uint32_t aStartOffset) {
 
   NSString* str;
   if (!queryTextContentEvent.mReply->DataRef().IsEmpty() &&
-      NS_IS_LOW_SURROGATE(queryTextContentEvent.mReply->DataRef().CharAt(0))) {
+      IsLowSurrogate(queryTextContentEvent.mReply->DataRef().CharAt(0))) {
     str = nsCocoaUtils::ToNSString(
         Substring(queryTextContentEvent.mReply->DataRef(), 1));
   } else {
@@ -5344,15 +5381,12 @@ void IMEInputHandler::ReplaceTextForTextSubstitution(
            this, NS_ConvertUTF16toUTF8(aOriginalString).get(),
            NS_ConvertUTF16toUTF8(insertStr).get(), ToString(aRange).c_str()));
 
-  WidgetContentCommandEvent replaceTextEvent(true, eContentCommandReplaceText,
-                                             mWidget);
-  replaceTextEvent.mString = Some(insertStr);
-  replaceTextEvent.mSelection.mReplaceSrcString = aOriginalString;
-  replaceTextEvent.mSelection.mOffset = aRange.location;
-  replaceTextEvent.mSelection.mPreventSetSelection =
-      aPreventSetSelection == PreventSetSelection::Yes;
-  DispatchEvent(replaceTextEvent);
-  if (!replaceTextEvent.mSucceeded || Destroyed()) {
+  const RefPtr<TextEventDispatcher> dispatcher(mDispatcher);
+  MOZ_ASSERT(dispatcher);
+  const Result<bool, nsresult> replaceTextResult =
+      dispatcher->DispatchReplaceTextCommandEvent(
+          insertStr, aOriginalString, aRange.location, aPreventSetSelection);
+  if (replaceTextResult.isErr() || Destroyed()) [[unlikely]] {
     MOZ_LOG(
         gIMELog, LogLevel::Error,
         ("%p   IMEInputHandler::ReplaceTextForTextsubstitution, FAILED", this));
@@ -5453,13 +5487,12 @@ void TextInputHandlerBase::InitKeyEvent(NSEvent* aNativeKeyEvent,
 
 nsresult TextInputHandlerBase::SynthesizeNativeKeyEvent(
     int32_t aNativeKeyboardLayout, int32_t aNativeKeyCode,
-    uint32_t aModifierFlags, const nsAString& aCharacters,
+    nsIWidget::NativeModifiers aModifierFlags, const nsAString& aCharacters,
     const nsAString& aUnmodifiedCharacters) {
   NS_OBJC_BEGIN_TRY_BLOCK_RETURN;
 
   uint32_t modifierFlags =
-      nsCocoaUtils::ConvertWidgetModifiersToMacModifierFlags(
-          static_cast<nsIWidget::Modifiers>(aModifierFlags));
+      nsCocoaUtils::ConvertWidgetModifiersToMacModifierFlags(aModifierFlags);
   NSInteger windowNumber = [[mView window] windowNumber];
   bool sendFlagsChangedEvent = IsModifierKey(aNativeKeyCode);
   NSEventType eventType =
@@ -5556,15 +5589,14 @@ TextInputHandlerBase::AttachNativeKeyEvent(WidgetKeyboardEvent& aKeyEvent) {
 
 bool TextInputHandlerBase::SetSelection(NSRange& aRange) {
   MOZ_ASSERT(!Destroyed());
+  MOZ_ASSERT(mDispatcher);
+  MOZ_ASSERT(mDispatcher->GetWidget() == mWidget);
 
-  RefPtr<TextInputHandlerBase> kungFuDeathGrip(this);
-  WidgetSelectionEvent selectionEvent(true, eSetSelection, mWidget);
-  selectionEvent.mOffset = aRange.location;
-  selectionEvent.mLength = aRange.length;
-  selectionEvent.mReversed = false;
-  selectionEvent.mExpandToClusterBoundary = false;
-  DispatchEvent(selectionEvent);
-  NS_ENSURE_TRUE(selectionEvent.mSucceeded, false);
+  RefPtr<TextEventDispatcher> dispatcher = mDispatcher;
+  NS_ENSURE_TRUE(dispatcher->DispatchSetSelectionEvent(
+                     aRange.location, aRange.length,
+                     ExpandToClusterBoundary::No, RangeDirection::Normal),
+                 false);
   return !Destroyed();
 }
 

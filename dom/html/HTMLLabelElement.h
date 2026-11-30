@@ -17,8 +17,7 @@ namespace dom {
 
 class HTMLLabelElement final : public nsGenericHTMLElement {
  public:
-  explicit HTMLLabelElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+  explicit HTMLLabelElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
       : nsGenericHTMLElement(std::move(aNodeInfo)), mHandlingEvent(false) {}
 
   NS_IMPL_FROMNODE_HTML_WITH_TAG(HTMLLabelElement, label)
@@ -38,6 +37,9 @@ class HTMLLabelElement final : public nsGenericHTMLElement {
     SetHTMLAttr(nsGkAtoms::_for, aHtmlFor);
   }
   nsGenericHTMLElement* GetControlForBindings() const;
+
+  nsChangeHint GetAttributeChangeHint(const nsAtom* aAttribute,
+                                      AttrModType aModType) const override;
 
   using nsGenericHTMLElement::Focus;
   virtual void Focus(const FocusOptions& aOptions,

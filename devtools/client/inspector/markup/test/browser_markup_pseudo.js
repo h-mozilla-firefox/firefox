@@ -5,26 +5,17 @@
 
 const TEST_URL = URL_ROOT + "doc_markup_pseudo.html";
 
-// Test that reloading the page when an element with sibling pseudo elements is selected
-// does not result in missing elements in the markup-view after reload.
-// Non-regression test for bug 1506792.
-add_task(async function testReload() {
+add_task(async function testPseudo() {
+  await pushPref("dom.select.customizable_select.enabled", true);
+
   const { inspector } = await openInspectorForURL(TEST_URL);
 
-  await selectNode("div", inspector);
-
-  info("Check that the markup-view shows the expected nodes before reload");
-  await checkMarkupView(inspector);
-
-  await reloadSelectedTab();
-
-  info("Check that the markup-view shows the expected nodes after reload");
-  await checkMarkupView(inspector);
-});
-
-// Test ::before::marker
-add_task(async function testMarkerOnPseudo() {
-  const { inspector } = await openInspectorForURL(TEST_URL);
+  // Count actual mutations received during the test.
+  let mutationsCounter = 0;
+  const countMutations = mutations => {
+    mutationsCounter += mutations.length;
+  };
+  inspector.on("markupmutation", countMutations);
 
   await selectNode("ul", inspector);
 
@@ -94,6 +85,7 @@ add_task(async function testMarkerOnPseudo() {
     "Expander button is not visible for ul::after"
   );
 
+  info("Test ::backdrop pseudo element");
   await selectNode("dialog", inspector);
 
   const dialogNodeFront = await getNodeFront("dialog", inspector);
@@ -118,6 +110,7 @@ add_task(async function testMarkerOnPseudo() {
         ul!ignore-children
         dialog
           p
+        select!ignore-children
       `.trim();
   await assertMarkupViewAsTree(tree, "html", inspector);
 
@@ -127,6 +120,10 @@ add_task(async function testMarkerOnPseudo() {
     content.document.querySelector("dialog").showModal();
   });
   await onMarkupMutation;
+  await waitFor(() => mutationsCounter === 3, {
+    toString: () =>
+      "Expected mutationsCounter to be 3, was " + mutationsCounter,
+  });
 
   info(
     "Check that both the ::backdrop and ::before element are now displayed under <dialog>"
@@ -141,6 +138,7 @@ add_task(async function testMarkerOnPseudo() {
           ::backdrop
           ::before
           p
+        select!ignore-children
       `.trim();
   await assertMarkupViewAsTree(tree, "html", inspector);
 
@@ -150,6 +148,10 @@ add_task(async function testMarkerOnPseudo() {
     content.document.querySelector("dialog").close();
   });
   await onMarkupMutation;
+  await waitFor(() => mutationsCounter === 6, {
+    toString: () =>
+      "Expected mutationsCounter to be 6, was " + mutationsCounter,
+  });
 
   info(
     "Check that both the <dialog> ::backdrop and ::before children gets removed"
@@ -162,8 +164,99 @@ add_task(async function testMarkerOnPseudo() {
         ul!ignore-children
         dialog
           p
+        select!ignore-children
       `.trim();
   await assertMarkupViewAsTree(tree, "html", inspector);
+  inspector.off("markupmutation", countMutations);
+  is(mutationsCounter, 6, "Expected number of mutations");
+
+  info("Test ::picker-icon pseudo element");
+  await selectNode("select", inspector);
+
+  const selectNodeFront = await getNodeFront("select", inspector);
+  const selectContainer = await getContainerForNodeFront(
+    selectNodeFront,
+    inspector
+  );
+  is(
+    selectContainer.expander.style.visibility,
+    "visible",
+    "Expander button is visible for <select>"
+  );
+
+  info("Click on the <select> parent expander and wait for children");
+  await toggleContainerByClick(inspector, selectContainer);
+  tree = `
+    html
+      head!ignore-children
+      body
+        article!ignore-children
+        ul!ignore-children
+        dialog!ignore-children
+        select
+          option
+          option
+          option
+          ::picker-icon
+      `.trim();
+  await assertMarkupViewAsTree(tree, "html", inspector);
+
+  info("Test ::checkmark pseudo element");
+
+  // The ::checkmark pseudo element only exists when the select is opened, so show the
+  // picker so we can see them
+  await showCustomizableSelectPicker(inspector, "select");
+
+  const optionNodeFront = await getNodeFront("option", inspector);
+  await selectNode(optionNodeFront, inspector);
+
+  const optionContainer = await getContainerForNodeFront(
+    optionNodeFront,
+    inspector
+  );
+  is(
+    optionContainer.expander.style.visibility,
+    "visible",
+    "Expander button is visible for <option>"
+  );
+
+  tree = `
+    html
+      head!ignore-children
+      body
+        article!ignore-children
+        ul!ignore-children
+        dialog!ignore-children
+        select
+          option
+            ::checkmark
+            Apricot
+          option
+            ::checkmark
+            Banana
+          option
+            ::checkmark
+            Cherry
+          ::picker-icon
+      `.trim();
+  await assertMarkupViewAsTree(tree, "html", inspector);
+});
+
+// Test that reloading the page when an element with sibling pseudo elements is selected
+// does not result in missing elements in the markup-view after reload.
+// Non-regression test for bug 1506792.
+add_task(async function testReload() {
+  const { inspector } = await openInspectorForURL(TEST_URL);
+
+  await selectNode("div", inspector);
+
+  info("Check that the markup-view shows the expected nodes before reload");
+  await checkMarkupView(inspector);
+
+  await reloadSelectedTab();
+
+  info("Check that the markup-view shows the expected nodes after reload");
+  await checkMarkupView(inspector);
 });
 
 async function checkMarkupView(inspector) {

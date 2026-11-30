@@ -8,8 +8,8 @@
 #include "mozilla/ResultExtensions.h"
 #include "mozilla/UniquePtr.h"
 #include "nsBaseChannel.h"
-#include "nsIChildChannel.h"
 #include "nsCOMPtr.h"
+#include "nsIChildChannel.h"
 
 class nsIChannel;
 class nsIInputStream;
@@ -113,7 +113,7 @@ inline already_AddRefed<nsIChannel> NS_NewSimpleChannel(
     F2&& aOpenContentStream) {
   using namespace mozilla;
 
-  auto callbacks = MakeUnique<net::SimpleChannelCallbacksImpl<F1, F2, T>>(
+  auto callbacks = std::make_unique<net::SimpleChannelCallbacksImpl<F1, F2, T>>(
       std::forward<F1>(aStartAsyncRead), std::forward<F2>(aOpenContentStream),
       context);
 

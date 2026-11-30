@@ -8,6 +8,7 @@
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/FunctionBinding.h"
 #include "mozilla/dom/PromiseNativeHandler.h"
+#include "mozilla/extensions/ExtensionBrowser.h"
 #include "mozilla/ErrorResult.h"
 
 class nsIGlobalObject;
@@ -50,7 +51,6 @@ class ExtensionAPICallFunctionNoReturn;
 class ExtensionAPICallSyncFunction;
 class ExtensionAPICallAsyncFunction;
 class ExtensionAPIGetProperty;
-class ExtensionBrowser;
 class ExtensionEventManager;
 class ExtensionPort;
 class ExtensionSetting;
@@ -87,6 +87,15 @@ class ExtensionAPIBase {
       JSContext* aCx, const nsAString& aApiMethod,
       const dom::Sequence<JS::Value>& aArgs, nsAString& aRetVal,
       ErrorResult& aRv);
+
+  virtual void CallWebExtMethodReturnsOptionalString(
+      JSContext* aCx, const nsAString& aApiMethod,
+      const dom::Sequence<JS::Value>& aArgs, nsAString& aRetVal,
+      ErrorResult& aRv);
+
+  virtual bool CallWebExtMethodReturnsBoolean(
+      JSContext* aCx, const nsAString& aApiMethod,
+      const dom::Sequence<JS::Value>& aArgs, ErrorResult& aRv);
 
   virtual already_AddRefed<ExtensionPort> CallWebExtMethodReturnsPort(
       JSContext* aCx, const nsAString& aApiMethod,
@@ -150,6 +159,11 @@ class ExtensionAPIBase {
                                      const RefPtr<dom::Function>& aCallback,
                                      JS::MutableHandle<JS::Value> aRetval,
                                      ErrorResult& aRv);
+
+  void CallWebExtMethodReturnsStringInternal(
+      JSContext* aCx, const nsAString& aApiMethod,
+      const dom::Sequence<JS::Value>& aArgs, const bool aRetOptional,
+      nsAString& aRetVal, ErrorResult& aRv);
 };
 
 class ExtensionAPINamespace : public ExtensionAPIBase {

@@ -20,7 +20,7 @@ add_setup(async function () {
   await gCUITestUtils.addSearchBar();
 
   await SpecialPowers.pushPrefEnv({
-    set: [["browser.search.separatePrivateDefault", false]],
+    set: [["browser.search.separatePrivateDefault.enabled", false]],
   });
 
   // Create two new search engines. Mark one as the default engine, so
@@ -38,8 +38,8 @@ add_setup(async function () {
 
   await SpecialPowers.pushPrefEnv({
     set: [
-      ["browser.search.separatePrivateDefault.ui.enabled", true],
-      ["browser.search.separatePrivateDefault", false],
+      ["browser.search.separatePrivateDefault.featureGate", true],
+      ["browser.search.separatePrivateDefault.enabled", false],
     ],
   });
 
@@ -111,7 +111,7 @@ add_task(async function test_default_search_private_no_separate() {
 
 add_task(async function test_default_search_private_no_separate() {
   await SpecialPowers.pushPrefEnv({
-    set: [["browser.search.separatePrivateDefault", true]],
+    set: [["browser.search.separatePrivateDefault.enabled", true]],
   });
 
   await SearchService.setDefaultPrivate(
@@ -198,7 +198,9 @@ add_task(async function test_form_history_delete() {
     "Should have selected the first entry"
   );
   Assert.equal(
-    searchPopup.children[2].selectedItems[0].getAttribute("ac-value"),
+    searchPopup.children[2].selectedItems[0].querySelector(
+      "autocomplete-row-item"
+    )?.value,
     "first",
     "Should have selected the expected first result"
   );
@@ -228,7 +230,9 @@ add_task(async function test_form_history_delete() {
     "Should have the second entry selected; now in the first index"
   );
   Assert.equal(
-    searchPopup.children[2].selectedItems[0].getAttribute("ac-value"),
+    searchPopup.children[2].selectedItems[0].querySelector(
+      "autocomplete-row-item"
+    )?.value,
     "second",
     "Should have selected the second item in the list"
   );

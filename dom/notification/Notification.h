@@ -105,6 +105,15 @@ class Notification : public DOMEventTargetHelper, public SupportsWeakPtr {
     iconUri->GetSpec(aRetval);
   }
 
+  void GetNavigate(nsACString& aRetval) {
+    nsIURI* navigateUri = mIPCNotification.options().navigate();
+    if (!navigateUri) {
+      aRetval.Truncate();
+      return;
+    }
+    navigateUri->GetSpec(aRetval);
+  }
+
   void MaybeNotifyClose();
 
   static bool RequestPermissionEnabledForScope(JSContext* aCx,
@@ -153,7 +162,7 @@ class Notification : public DOMEventTargetHelper, public SupportsWeakPtr {
 
   bool DispatchClickEvent();
 
-  nsresult DispatchToMainThread(already_AddRefed<nsIRunnable>&& aRunnable);
+  nsresult DispatchToMainThread(already_AddRefed<nsIRunnable> aRunnable);
 
  protected:
   Notification(nsIGlobalObject* aGlobal,
@@ -198,14 +207,17 @@ class Notification : public DOMEventTargetHelper, public SupportsWeakPtr {
     nsCOMPtr<nsIPrincipal> mEffectiveStoragePrincipal = nullptr;
     bool mIsSecureContext = false;
   };
-  ContextInfo GetContextInfo();
+  Maybe<ContextInfo> GetContextInfo();
 
-  bool CreateActor(const ContextInfo& aInfo);
-  void LoadImageAndShow(Promise* aPromise, ContextInfo&& aInfo);
-  void SendShow(Promise* aPromise, Maybe<IPCImage>&& aIcon);
+  WeakPtr<notification::NotificationChild> CreateActor(
+      const ContextInfo& aInfo);
+  void LoadImageAndShow(NotNull<Promise*> aPromise, ContextInfo&& aInfo);
+  void SendShow(NotNull<Promise*> aPromise, Maybe<IPCImage>&& aIcon,
+                ContextInfo&& aInfo);
 
-  static already_AddRefed<nsIURI> ResolveIconURL(nsIGlobalObject* aGlobal,
-                                                 const nsACString& aIconUrl);
+  // Resolve possibly-relative URL either for icon or navigate.
+  static already_AddRefed<nsIURI> ResolveURL(nsIGlobalObject* aGlobal,
+                                             const nsACString& aUrl);
 };
 
 }  // namespace mozilla::dom

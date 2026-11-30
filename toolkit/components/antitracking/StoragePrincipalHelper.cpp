@@ -314,7 +314,7 @@ nsresult StoragePrincipalHelper::GetPrincipal(nsIChannel* aChannel,
     case eForeignPartitionedPrincipal:
       // We only support foreign partitioned principal when dFPI is enabled.
       if (cjs->GetCookieBehavior() ==
-              nsICookieService::BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN &&
+              nsICookieService::BEHAVIOR_PARTITION_FOREIGN &&
           AntiTrackingUtils::IsThirdPartyChannel(aChannel)) {
         outPrincipal = partitionedPrincipal;
       }
@@ -353,7 +353,7 @@ nsresult StoragePrincipalHelper::GetPrincipal(nsPIDOMWindowInner* aWindow,
     case eForeignPartitionedPrincipal:
       // We only support foreign partitioned principal when dFPI is enabled.
       if (doc->CookieJarSettings()->GetCookieBehavior() ==
-              nsICookieService::BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN &&
+              nsICookieService::BEHAVIOR_PARTITION_FOREIGN &&
           AntiTrackingUtils::IsThirdPartyWindow(aWindow, nullptr)) {
         outPrincipal = doc->PartitionedPrincipal();
       } else {
@@ -370,12 +370,6 @@ nsresult StoragePrincipalHelper::GetPrincipal(nsPIDOMWindowInner* aWindow,
 bool StoragePrincipalHelper::ShouldUsePartitionPrincipalForServiceWorker(
     nsIDocShell* aDocShell) {
   MOZ_ASSERT(aDocShell);
-
-  // We don't use the partitioned principal for service workers if it's
-  // disabled.
-  if (!StaticPrefs::privacy_partition_serviceWorkers()) {
-    return false;
-  }
 
   RefPtr<dom::Document> document = aDocShell->GetExtantDocument();
 
@@ -405,7 +399,7 @@ bool StoragePrincipalHelper::ShouldUsePartitionPrincipalForServiceWorker(
 
   // We only support partitioned service workers when dFPI is enabled.
   if (cookieJarSettings->GetCookieBehavior() !=
-      nsICookieService::BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN) {
+      nsICookieService::BEHAVIOR_PARTITION_FOREIGN) {
     return false;
   }
 
@@ -422,18 +416,12 @@ bool StoragePrincipalHelper::ShouldUsePartitionPrincipalForServiceWorker(
     dom::WorkerPrivate* aWorkerPrivate) {
   MOZ_ASSERT(aWorkerPrivate);
 
-  // We don't use the partitioned principal for service workers if it's
-  // disabled.
-  if (!StaticPrefs::privacy_partition_serviceWorkers()) {
-    return false;
-  }
-
   nsCOMPtr<nsICookieJarSettings> cookieJarSettings =
       aWorkerPrivate->CookieJarSettings();
 
   // We only support partitioned service workers when dFPI is enabled.
   if (cookieJarSettings->GetCookieBehavior() !=
-      nsICookieService::BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN) {
+      nsICookieService::BEHAVIOR_PARTITION_FOREIGN) {
     return false;
   }
 
@@ -482,7 +470,7 @@ bool StoragePrincipalHelper::GetOriginAttributes(
       // We only support foreign partitioned principal when dFPI is enabled.
       // Otherwise, we will use the regular principal.
       if (cjs->GetCookieBehavior() ==
-              nsICookieService::BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN &&
+              nsICookieService::BEHAVIOR_PARTITION_FOREIGN &&
           AntiTrackingUtils::IsThirdPartyChannel(aChannel)) {
         ChooseOriginAttributes(aChannel, aAttributes, true);
       }
@@ -553,6 +541,16 @@ void StoragePrincipalHelper::GetOriginAttributesForNetworkState(
 void StoragePrincipalHelper::UpdateOriginAttributesForNetworkState(
     nsIURI* aFirstPartyURI, OriginAttributes& aAttributes) {
   aAttributes.SetPartitionKey(aFirstPartyURI, false);
+}
+
+// static
+bool StoragePrincipalHelper::GetOriginAttributesForHttpConnection(
+    nsIChannel* aChannel, bool aHasProxy, OriginAttributes& aAttributes) {
+  if (aHasProxy &&
+      !StaticPrefs::privacy_partition_network_state_connection_with_proxy()) {
+    return GetOriginAttributes(aChannel, aAttributes, eRegularPrincipal);
+  }
+  return GetOriginAttributesForNetworkState(aChannel, aAttributes);
 }
 
 enum SupportedScheme { HTTP, HTTPS };
@@ -723,6 +721,30 @@ nsString StoragePrincipalHelper::PartitionKeyForExpandedPrincipal(
   }
 
   return attrs.mPartitionKey;
+}
+
+// static
+already_AddRefed<nsICookieJarSettings>
+StoragePrincipalHelper::MaybeCreateCookieJarSettingsForContentScript(
+    nsIPrincipal* aTriggeringPrincipal, nsIPrincipal* aLoadingPrincipal,
+    nsContentPolicyType aContentPolicyType) {
+  if (nsContentUtils::IsNonSubresourceInternalPolicyType(aContentPolicyType) ||
+      !aTriggeringPrincipal ||
+      !StaticPrefs::privacy_antitracking_isolateContentScriptResources() ||
+      !nsContentUtils::IsExpandedPrincipal(aTriggeringPrincipal)) {
+    return nullptr;
+  }
+
+  bool shouldResistFingerprinting =
+      nsContentUtils::ShouldResistFingerprinting_dangerous(
+          aLoadingPrincipal,
+          "CookieJarSettings can't exist yet, we're creating it",
+          RFPTarget::IsAlwaysEnabledForPrecompute);
+  return net::CookieJarSettings::Create(
+      nsICookieService::BEHAVIOR_REJECT,
+      PartitionKeyForExpandedPrincipal(aTriggeringPrincipal),
+      OriginAttributes::IsFirstPartyEnabled(), false,
+      shouldResistFingerprinting);
 }
 
 }  // namespace mozilla

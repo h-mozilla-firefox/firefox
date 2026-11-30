@@ -215,6 +215,8 @@ class NetworkEventActor extends Actor {
       blockedReason = "unknown";
     }
 
+    const priority = lazy.NetworkUtils.getChannelPriority(channel);
+
     const resource = {
       resourceId: this._channelId,
       resourceType: NETWORK_EVENT,
@@ -231,7 +233,7 @@ class NetworkEventActor extends Actor {
         lazy.NetworkUtils.isThirdPartyTrackingResource(channel),
       isXHR,
       method,
-      priority: lazy.NetworkUtils.getChannelPriority(channel),
+      priority,
       private: lazy.NetworkUtils.isChannelPrivate(channel),
       referrerPolicy: lazy.NetworkUtils.getReferrerPolicy(channel),
       stacktraceResourceId,
@@ -452,8 +454,7 @@ class NetworkEventActor extends Actor {
         // corresponding cache entry.
         const text = ChromeUtils.getCachedJavaScriptSource(
           data.key,
-          this._resource.url,
-          data.charset
+          this._resource.url
         );
         if (text !== undefined) {
           this._response.content.text = text;
@@ -531,14 +532,9 @@ class NetworkEventActor extends Actor {
     });
   }
 
-  addMemoryCacheData(channel, memoryCacheKey) {
-    let charset = "";
-    if (channel instanceof Ci.nsIHttpChannel) {
-      charset = channel.classicScriptHintCharset || "";
-    }
+  addMemoryCacheData(memoryCacheKey) {
     this._memoryCacheData = {
       key: memoryCacheKey,
-      charset,
     };
   }
 
@@ -662,6 +658,8 @@ class NetworkEventActor extends Actor {
       proxyInfo = proxyResponseRawHeaders.split("\r\n")[0].split(" ");
     }
 
+    const priority = lazy.NetworkUtils.getChannelPriority(channel);
+
     this._onEventUpdate(lazy.NetworkUtils.NETWORK_EVENT_TYPES.RESPONSE_START, {
       httpVersion: isDataOrFile
         ? null
@@ -675,6 +673,7 @@ class NetworkEventActor extends Actor {
       earlyHintsStatus: earlyHintsResponseRawHeaders ? "103" : "",
       waitingTime,
       isResolvedByTRR: channel.isResolvedByTRR,
+      priority,
       proxyHttpVersion: proxyInfo[0],
       proxyStatus: proxyInfo[1],
       proxyStatusText: proxyInfo[2],
@@ -705,18 +704,30 @@ class NetworkEventActor extends Actor {
    *
    * @param object
    */
-  addResponseContentComplete({ blockedReason, extension }) {
+  addResponseContentComplete({ blockedReason, extension, channel, truncated }) {
     // Ignore calls when this actor is already destroyed
     if (this.isDestroyed()) {
       return;
     }
 
+    const changed = {
+      blockedReason,
+      extension,
+      truncated,
+    };
+
+    if (channel) {
+      // Get the final priority. It can't change after now.
+      const priority = lazy.NetworkUtils.getChannelPriority(channel);
+
+      if (Number.isInteger(priority) && priority != this._resource.priority) {
+        changed.priority = priority;
+      }
+    }
+
     this._onEventUpdate(
       lazy.NetworkUtils.NETWORK_EVENT_TYPES.RESPONSE_CONTENT_COMPLETE,
-      {
-        blockedReason,
-        extension,
-      }
+      changed
     );
   }
 

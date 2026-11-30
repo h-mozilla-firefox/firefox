@@ -232,11 +232,34 @@ void js::gc::GCRuntime::traceRuntimeForMajorGC(JSTracer* trc,
     // Trace incoming cross compartment edges from uncollected compartments,
     // skipping gray edges which are traced later.
     gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::MARK_CCWS);
-    Compartment::traceIncomingCrossCompartmentEdgesForZoneGC(
-        trc, Compartment::NonGrayEdges);
+    traceIncomingCrossCompartmentEdgesForZoneGC(trc, NonGrayEdges);
   }
 
   traceRuntimeCommon(trc, MarkRuntime);
+}
+
+void js::gc::GCRuntime::traceIncomingCrossCompartmentEdgesForZoneGC(
+    JSTracer* trc, gc::EdgeSelector whichEdges) {
+  MOZ_ASSERT(JS::RuntimeHeapIsMajorCollecting());
+
+  for (ZonesIter zone(trc->runtime(), SkipAtoms); !zone.done(); zone.next()) {
+    if (zone->isCollectingFromAnyThread()) {
+      continue;
+    }
+
+    for (CompartmentsInZoneIter c(zone); !c.done(); c.next()) {
+      c->traceWrapperTargetsInCollectedZones(trc, whichEdges);
+    }
+
+    if (atomsZone()->isGCMarking()) {
+      zone->traceIncomingSymbolEdgesForZoneGC(trc, whichEdges);
+    }
+  }
+
+  // Currently we trace all debugger edges as black.
+  if (whichEdges != gc::GrayEdges) {
+    DebugAPI::traceCrossCompartmentEdges(trc);
+  }
 }
 
 void js::gc::GCRuntime::traceRuntimeForMinorGC(JSTracer* trc,
@@ -296,8 +319,10 @@ void js::gc::GCRuntime::traceRuntimeCommon(JSTracer* trc,
     JSContext* cx = rt->mainContextFromOwnThread();
 
     // Trace active interpreter and JIT stack roots.
-    TraceInterpreterActivations(cx, trc);
-    jit::TraceJitActivations(cx, trc);
+    TraceActivations(cx, trc);
+#ifdef ENABLE_WASM_JSPI
+    jit::TraceWasmSuspendedContStacks(cx, trc);
+#endif
 
     // Trace legacy C stack roots.
     cx->traceAllGCRooters(trc);
@@ -332,14 +357,13 @@ void js::gc::GCRuntime::traceRuntimeCommon(JSTracer* trc,
     // Trace the self-hosting stencil. The contents of this are always tenured.
     rt->traceSelfHostingStencil(trc);
 
+    // Trace JitCode kept alive by BaselineFrames with pending returns into
+    // BaselineScripts recompiled by BaselineDebugModeOSR.
+    jit::JitRuntime::TraceDebugModeOSRReturnSites(trc);
+
     for (ZonesIter zone(this, ZoneSelector::SkipAtoms); !zone.done();
          zone.next()) {
       zone->traceRootsInMajorGC(trc);
-    }
-
-    // Trace interpreter entry code generated with --emit-interpreter-entry
-    if (rt->hasJitRuntime() && rt->jitRuntime()->hasInterpreterEntryMap()) {
-      rt->jitRuntime()->getInterpreterEntryMap()->traceTrampolineCode(trc);
     }
   }
 
@@ -401,7 +425,7 @@ IncrementalProgress GCRuntime::traceEmbeddingGrayRoots(JSTracer* trc,
 
 #ifdef DEBUG
 class AssertNoRootsTracer final : public JS::CallbackTracer {
-  void onChild(JS::GCCellPtr thing, const char* name) override {
+  bool onChild(JS::GCCellPtr thing, const char* name) override {
     MOZ_CRASH("There should not be any roots during runtime shutdown");
   }
 
@@ -432,9 +456,6 @@ void js::gc::GCRuntime::finishRoots() {
 #ifdef JS_GC_ZEAL
   clearSelectedForMarking();
 #endif
-
-  // Clear out the interpreter entry map before the final gc.
-  ClearInterpreterEntryMap(rt);
 
   // Clear any remaining roots from the embedding (as otherwise they will be
   // left dangling after we shut down) and remove the callbacks.

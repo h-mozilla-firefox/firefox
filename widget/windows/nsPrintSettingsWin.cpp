@@ -3,10 +3,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 #include "nsPrintSettingsWin.h"
 
+#include "WinUtils.h"
 #include "nsCRT.h"
 #include "nsDeviceContextSpecWin.h"
 #include "nsPrintSettingsImpl.h"
-#include "WinUtils.h"
 
 using namespace mozilla;
 
@@ -350,16 +350,15 @@ void nsPrintSettingsWin::CopyFromNative(HDC aHdc, DEVMODEW* aDevMode) {
 
   // Get the paper size from the device context rather than the DEVMODE, because
   // it is always available.
-  double paperHeightInch = mOrientation == kPortraitOrientation
-                               ? physicalHeightInch
-                               : physicalWidthInch;
+  const bool isSheetPortrait = GetSheetOrientation() == kPortraitOrientation;
+  double paperHeightInch =
+      isSheetPortrait ? physicalHeightInch : physicalWidthInch;
   mPaperHeight = mPaperSizeUnit == kPaperSizeInches
                      ? paperHeightInch
                      : paperHeightInch * MM_PER_INCH_FLOAT;
 
-  double paperWidthInch = mOrientation == kPortraitOrientation
-                              ? physicalWidthInch
-                              : physicalHeightInch;
+  double paperWidthInch =
+      isSheetPortrait ? physicalWidthInch : physicalHeightInch;
   mPaperWidth = mPaperSizeUnit == kPaperSizeInches
                     ? paperWidthInch
                     : paperWidthInch * MM_PER_INCH_FLOAT;
@@ -436,7 +435,7 @@ void nsPrintSettingsWin::CopyToNative(DEVMODEW* aDevMode) {
 
 //-------------------------------------------
 nsresult nsPrintSettingsWin::_Clone(nsIPrintSettings** _retval) {
-  RefPtr<nsPrintSettingsWin> printSettings = new nsPrintSettingsWin(*this);
+  auto printSettings = MakeRefPtr<nsPrintSettingsWin>(*this);
   printSettings.forget(_retval);
   return NS_OK;
 }

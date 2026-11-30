@@ -5,6 +5,7 @@
 #include "mozilla/dom/Text.h"
 
 #include "mozAutoDocUpdate.h"
+#include "mozilla/dom/DirectionalityUtils.h"
 #include "nsTextNode.h"
 
 namespace mozilla::dom {
@@ -34,9 +35,9 @@ already_AddRefed<Text> Text::SplitText(uint32_t aOffset, ErrorResult& aRv) {
   MOZ_ASSERT(clone && clone->IsText());
   RefPtr<Text> newContent = static_cast<Text*>(clone.get());
 
-  // nsRange expects the CharacterDataChanged notification is followed
+  // Range expects the CharacterDataChanged notification is followed
   // by an insertion of |newContent|. If you change this code,
-  // make sure you make the appropriate changes in nsRange.
+  // make sure you make the appropriate changes in Range.
   newContent->SetText(cutText, true);  // XXX should be false?
 
   CharacterDataChangeInfo::Details details = {
@@ -67,7 +68,7 @@ static Text* FirstLogicallyAdjacentTextNode(Text* aNode) {
       return aNode;
     }
     aNode = static_cast<Text*>(sibling);
-  } while (1);  // Must run out of previous siblings eventually!
+  } while (true);  // Must run out of previous siblings eventually!
 }
 
 static Text* LastLogicallyAdjacentTextNode(Text* aNode) {
@@ -78,7 +79,7 @@ static Text* LastLogicallyAdjacentTextNode(Text* aNode) {
     }
 
     aNode = static_cast<Text*>(sibling);
-  } while (1);  // Must run out of next siblings eventually!
+  } while (true);  // Must run out of next siblings eventually!
 }
 
 void Text::GetWholeText(nsAString& aWholeText) {
@@ -130,7 +131,7 @@ nsresult Text::BindToTree(BindContext& aContext, nsINode& aParent) {
   nsresult rv = CharacterData::BindToTree(aContext, aParent);
   NS_ENSURE_SUCCESS(rv, rv);
 
-  SetDirectionFromNewTextNode(this);
+  SetDirectionFromNewTextNode(this, &aParent);
 
   return NS_OK;
 }

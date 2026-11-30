@@ -6,18 +6,18 @@
 #define mozilla_net_HttpChannelParent_h
 
 #include "HttpBaseChannel.h"
-#include "nsHttp.h"
-#include "mozilla/net/PHttpChannelParent.h"
+#include "mozilla/MozPromise.h"
+#include "mozilla/dom/ipc/IdType.h"
 #include "mozilla/net/NeckoCommon.h"
 #include "mozilla/net/NeckoParent.h"
-#include "mozilla/MozPromise.h"
+#include "mozilla/net/PHttpChannelParent.h"
+#include "nsHttp.h"
+#include "nsHttpChannel.h"
+#include "nsIChannelEventSink.h"
+#include "nsIMultiPartChannel.h"
 #include "nsIParentRedirectingChannel.h"
 #include "nsIProgressEventSink.h"
-#include "nsIChannelEventSink.h"
 #include "nsIRedirectResultListener.h"
-#include "nsHttpChannel.h"
-#include "mozilla/dom/ipc/IdType.h"
-#include "nsIMultiPartChannel.h"
 #include "nsIURI.h"
 
 class nsICacheEntry;
@@ -102,6 +102,11 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
                                 const nsACString& aPromptAction,
                                 const nsACString& aTopLevelSite);
 
+  // The content process this channel parent belongs to. Used by
+  // BackgroundChannelRegistrar to ensure a background channel is only linked
+  // to a channel from the same process.
+  dom::ContentParentId GetContentParentId() const;
+
   // Callback while background channel is ready.
   void OnBackgroundParentReady(HttpBackgroundChannelParent* aBgParent);
   // Callback while background channel is destroyed.
@@ -140,12 +145,11 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
 
   [[nodiscard]] bool DoAsyncOpen(
       nsIURI* uri, nsIURI* originalUri, nsIURI* docUri,
-      nsIReferrerInfo* aReferrerInfo, nsIURI* aAPIRedirectToURI,
-      nsIURI* topWindowUri, const uint32_t& loadFlags,
-      const RequestHeaderTuples& requestHeaders, const nsCString& requestMethod,
-      const Maybe<IPCStream>& uploadStream, const bool& uploadStreamHasHeaders,
-      const int16_t& priority, const ClassOfService& classOfService,
-      const uint8_t& redirectionLimit, const bool& allowSTS,
+      nsIReferrerInfo* aReferrerInfo, nsIURI* topWindowUri,
+      const uint32_t& loadFlags, const RequestHeaderTuples& requestHeaders,
+      const nsCString& requestMethod, const Maybe<IPCStream>& uploadStream,
+      const bool& uploadStreamIsStreaming, const int16_t& priority,
+      const ClassOfService& classOfService, const uint8_t& redirectionLimit,
       const uint32_t& thirdPartyFlags, const bool& doResumeAt,
       const uint64_t& startPos, const nsCString& entityID,
       const bool& allowSpdy, const bool& allowHttp3, const bool& allowAltSvc,
@@ -166,7 +170,6 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
       const TimeStamp& aDispatchFetchEventEnd,
       const TimeStamp& aHandleFetchEventStart,
       const TimeStamp& aHandleFetchEventEnd,
-      const bool& aForceMainDocumentChannel,
       const TimeStamp& aNavigationStartTimeStamp,
       const uint64_t& aEarlyHintPreloaderId,
       const nsAString& aClassicScriptHintCharset,
@@ -188,7 +191,6 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
       const uint32_t& aSourceRequestBlockingReason,
       const Maybe<ChildLoadInfoForwarderArgs>& aTargetLoadInfoForwarder,
       const uint32_t& loadFlags, nsIReferrerInfo* aReferrerInfo,
-      nsIURI* apiRedirectUri,
       const Maybe<CorsPreflightArgs>& aCorsPreflightArgs) override;
   virtual mozilla::ipc::IPCResult RecvDocumentChannelCleanup(
       const bool& clearCacheEntry) override;
@@ -253,6 +255,10 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
 
   bool IsRedirectDueToAuthRetry(uint32_t redirectFlags);
 
+  // Sets mAltDataBindingOrigin from aChannel's principal, or clears it if the
+  // content process has not loaded that principal's origin.
+  void UpdateAltDataBindingOrigin(HttpBaseChannel* aChannel);
+
   int32_t mSendWindowSize;
 
   friend class HttpBackgroundChannelParent;
@@ -261,6 +267,10 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
 
   RefPtr<HttpBaseChannel> mChannel;
   nsCOMPtr<nsICacheEntry> mCacheEntry;
+  // Origin of the load's principal, captured while the channel is still alive
+  // (mChannel is cleared on document channel cleanup, before alt-data is
+  // written). Used to bind child-written alt-data to the producing principal.
+  nsCString mAltDataBindingOrigin;
 
   nsCOMPtr<nsIChannel> mRedirectChannel;
   nsCOMPtr<nsIAsyncVerifyRedirectCallback> mRedirectCallback;
@@ -320,10 +330,6 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
   // increase 1 to mAsyncOpenBarrier and invoke TryInvokeAsyncOpen after
   // finished. This attribute is main thread only.
   uint8_t mAsyncOpenBarrier = 0;
-
-  // When true, ODAs are sent from the socket process to the child process
-  // directly.
-  uint8_t mDataSentToChildProcess : 1;
 };
 
 }  // namespace net

@@ -24,6 +24,7 @@
 #include "fdlibm.h"
 
 #include "builtin/Math.h"
+#include "gc/GC.h"
 #include "jit/AtomicOperations.h"
 #include "jit/InlinableNatives.h"
 #include "jit/JitRuntime.h"
@@ -35,6 +36,7 @@
 #include "js/friend/StackLimits.h"    // js::AutoCheckRecursionLimit
 #include "js/Printf.h"                // JS_smprintf
 #include "threading/Mutex.h"
+#include "util/Denormals.h"
 #include "util/Memory.h"
 #include "util/Poison.h"
 #include "util/PortableMath.h"
@@ -93,24 +95,6 @@ static const unsigned BUILTIN_THUNK_LIFO_SIZE = 64 * 1024;
 namespace js {
 namespace wasm {
 
-constexpr SymbolicAddressSignature SASigSinNativeD = {
-    SymbolicAddress::SinNativeD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigSinFdlibmD = {
-    SymbolicAddress::SinFdlibmD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigCosNativeD = {
-    SymbolicAddress::CosNativeD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigCosFdlibmD = {
-    SymbolicAddress::CosFdlibmD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigTanNativeD = {
-    SymbolicAddress::TanNativeD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigTanFdlibmD = {
-    SymbolicAddress::TanFdlibmD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigASinD = {
-    SymbolicAddress::ASinD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigACosD = {
-    SymbolicAddress::ACosD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigATanD = {
-    SymbolicAddress::ATanD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
 constexpr SymbolicAddressSignature SASigCeilD = {
     SymbolicAddress::CeilD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
 constexpr SymbolicAddressSignature SASigCeilF = {
@@ -127,15 +111,6 @@ constexpr SymbolicAddressSignature SASigNearbyIntD = {
     SymbolicAddress::NearbyIntD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
 constexpr SymbolicAddressSignature SASigNearbyIntF = {
     SymbolicAddress::NearbyIntF, _F32, _Infallible, _NoTrap, 1, {_F32, _END}};
-constexpr SymbolicAddressSignature SASigExpD = {
-    SymbolicAddress::ExpD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigLogD = {
-    SymbolicAddress::LogD, _F64, _Infallible, _NoTrap, 1, {_F64, _END}};
-constexpr SymbolicAddressSignature SASigPowD = {
-    SymbolicAddress::PowD, _F64, _Infallible, _NoTrap, 2, {_F64, _F64, _END}};
-constexpr SymbolicAddressSignature SASigATan2D = {
-    SymbolicAddress::ATan2D, _F64, _Infallible, _NoTrap, 2, {_F64, _F64, _END}};
-
 constexpr SymbolicAddressSignature SASigAddSubI128 = {
     SymbolicAddress::AddSubI128, _VOID, _Infallible, _NoTrap, 2,
     {_PTR, _I32, _END}};
@@ -433,7 +408,7 @@ constexpr SymbolicAddressSignature SASigArrayCopy = {
 #ifdef ENABLE_WASM_JSPI
 constexpr SymbolicAddressSignature SASigContNew = {
     SymbolicAddress::ContNew, _RoN, _FailOnNullPtr,
-    _ThrowReported,           2,    {_PTR, _RoN, _END}};
+    _ThrowReported,           3,    {_PTR, _RoN, _PTR, _END}};
 constexpr SymbolicAddressSignature SASigContNewEmpty = {
     SymbolicAddress::ContNewEmpty,
     _RoN,
@@ -598,7 +573,7 @@ static bool WasmHandleDebugTrap() {
   }
 
   DebugState& debug = instance->debug();
-  MOZ_ASSERT(debug.hasBreakpointTrapAtOffset(site.lineOrBytecode()));
+  MOZ_ASSERT(debug.hasBreakpointTrapAtOffset(site.bytecodeOffset()));
   if (debug.stepModeEnabled(debugFrame->funcIndex())) {
     if (!DebugAPI::onSingleStep(cx)) {
       if (cx->isPropagatingForcedReturn()) {
@@ -610,7 +585,7 @@ static bool WasmHandleDebugTrap() {
       return false;
     }
   }
-  if (debug.hasBreakpointSite(site.lineOrBytecode())) {
+  if (debug.hasBreakpointSite(site.bytecodeOffset())) {
     if (!DebugAPI::onTrap(cx)) {
       if (cx->isPropagatingForcedReturn()) {
         cx->clearPropagatingForcedReturn();
@@ -634,8 +609,10 @@ static WasmExceptionObject* GetOrWrapWasmException(JitActivation* activation,
   // Traps are generally not catchable as wasm exceptions. The only case in
   // which they are catchable is for Trap::ThrowReported, which the wasm
   // compiler uses to throw exceptions and is the source of exceptions from C++.
-  if (activation->isWasmTrapping() &&
-      activation->wasmTrapData().trap != Trap::ThrowReported
+  bool isTrapThrowReported =
+      activation->isWasmTrapping() &&
+      activation->wasmTrapData().trap == Trap::ThrowReported;
+  if (activation->isWasmTrapping() && !isTrapThrowReported
 #ifdef ENABLE_WASM_JSPI
       && activation->wasmTrapData().trap != Trap::ThrowSuspendError
 #endif
@@ -645,6 +622,11 @@ static WasmExceptionObject* GetOrWrapWasmException(JitActivation* activation,
 
   if (cx->isThrowingOverRecursed() || cx->isThrowingOutOfMemory()) {
     return nullptr;
+  }
+
+  mozilla::Maybe<gc::AutoSuppressGC> suppress;
+  if (isTrapThrowReported) {
+    suppress.emplace(cx);
   }
 
   // Write the exception out here to exn to avoid having to get the pending
@@ -787,6 +769,20 @@ static void WasmHandleRequestTierUp(Instance* instance) {
   }
 }
 
+#ifdef JS_HW_SHADOW_STACK
+// Advance the tracked shadow stack pointer by exactly one entry with the
+// provided return address.
+static void UnwindShadowStackEntry(ResumeFromException* rfe,
+                                   uintptr_t returnAddress) {
+  if (!rfe->shadowStackPointer) {
+    return;
+  }
+
+  MOZ_RELEASE_ASSERT(*rfe->shadowStackPointer == returnAddress);
+  rfe->shadowStackPointer++;
+}
+#endif
+
 // Unwind the activation in response to a thrown exception. This function is
 // responsible for notifying the debugger of each unwound frame.
 //
@@ -827,6 +823,21 @@ void wasm::HandleExceptionWasm(JSContext* cx, JitFrameIter& iter,
   // re-added to the map of live frames, right as it becomes trash).
   iter.asWasm().setIsLeavingFrames();
 
+#ifdef JS_HW_SHADOW_STACK
+  if (activation->isWasmTrapping()) {
+    const TrapData& trapData = activation->wasmTrapData();
+    if (trapData.unwoundFrame) {
+      // wasm::StartUnwinding() unwound the frame where the trap occurred.
+      UnwindShadowStackEntry(rfe,
+                             reinterpret_cast<uintptr_t>(trapData.unwoundPC));
+    }
+  } else {
+    // Non-trapping iteration starts after the Wasm exit frame.
+    UnwindShadowStackEntry(rfe, reinterpret_cast<uintptr_t>(
+                                    iter.asWasm().resumePCinCurrentFrame()));
+  }
+#endif
+
   // Get (or wrap) the exception that we'll search for catch handlers for.
   Rooted<WasmExceptionObject*> wasmExn(cx,
                                        GetOrWrapWasmException(activation, cx));
@@ -834,10 +845,29 @@ void wasm::HandleExceptionWasm(JSContext* cx, JitFrameIter& iter,
 #ifdef ENABLE_WASM_JSPI
   // Track the previous stack we were on so that we can free it once we've
   // unwound past it.
-  wasm::ContStack* wasmPreviousStack = nullptr;
+  // Initialize it with any continuation stack the trap unwound out
+  // of without leaving a frame to visit (a return_call signature mismatch
+  // in a continuation's entry function): it has no iterated frame, so it must
+  // be freed when we cross the first stack switch.
+  wasm::ContStack* wasmPreviousStack = iter.asWasm().unwoundContStack();
 #endif
 
-  for (; !iter.done() && iter.isWasm(); ++iter) {
+  auto advanceFrame = [&] {
+#ifdef JS_HW_SHADOW_STACK
+    auto returnAddress =
+        reinterpret_cast<uintptr_t>(iter.asWasm().frame()->returnAddress());
+#endif
+    ++iter;
+#ifdef JS_HW_SHADOW_STACK
+    // We don't want to unwind past the shadow stack entry of the frame
+    // we will resume in.
+    if (!iter.done()) {
+      UnwindShadowStackEntry(rfe, returnAddress);
+    }
+#endif
+  };
+
+  for (; !iter.done() && iter.isWasm(); advanceFrame()) {
     // Wasm code can enter same-compartment realms, so reset cx->realm to
     // this frame's realm.
     WasmFrameIter& wasmFrame = iter.asWasm();
@@ -968,6 +998,7 @@ void wasm::HandleExceptionWasm(JSContext* cx, JitFrameIter& iter,
 static void* WasmHandleThrow(jit::ResumeFromException* rfe) {
   // Return a pointer to the exception handler trampoline code to jump to from
   // the throw stub.
+  MOZ_ASSERT(!DenormalsDisabled());
   JSContext* cx = TlsContext.get();
 #ifdef ENABLE_WASM_JSPI
   MOZ_ASSERT(!cx->wasm().onContStack());
@@ -998,6 +1029,7 @@ static void* CheckInterrupt(JSContext* cx, JitActivation* activation) {
 //   - return the (non-null) resumePC that should be jumped if execution should
 //     resume after the trap.
 static void* WasmHandleTrap() {
+  MOZ_RELEASE_ASSERT(!DenormalsDisabled());
   JSContext* cx = TlsContext.get();  // Cold code
   JitActivation* activation = CallingActivation(cx);
 #ifdef ENABLE_WASM_JSPI
@@ -1091,12 +1123,6 @@ static void* WasmHandleTrap() {
   }
 
   MOZ_CRASH("unexpected trap");
-}
-
-static void WasmReportV128JSCall() {
-  JSContext* cx = TlsContext.get();  // Cold code
-  JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
-                           JSMSG_WASM_BAD_VAL_TYPE);
 }
 
 static int32_t CoerceInPlace_ToInt32(Value* rawVal) {
@@ -1461,9 +1487,6 @@ void* wasm::AddressOf(SymbolicAddress imm, ABIFunctionType* abiType) {
     case SymbolicAddress::HandleTrap:
       *abiType = Args_General0;
       return FuncCast(WasmHandleTrap, *abiType);
-    case SymbolicAddress::ReportV128JSCall:
-      *abiType = Args_General0;
-      return FuncCast(WasmReportV128JSCall, *abiType);
     case SymbolicAddress::CallImport_General:
       *abiType = Args_Int32_GeneralInt32Int32General;
       return FuncCast(Instance::callImport_general, *abiType);
@@ -1535,33 +1558,6 @@ void* wasm::AddressOf(SymbolicAddress imm, ABIFunctionType* abiType) {
     case SymbolicAddress::ModD:
       *abiType = Args_Double_DoubleDouble;
       return FuncCast(NumberMod, *abiType);
-    case SymbolicAddress::SinNativeD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(sin, *abiType);
-    case SymbolicAddress::SinFdlibmD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_sin, *abiType);
-    case SymbolicAddress::CosNativeD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(cos, *abiType);
-    case SymbolicAddress::CosFdlibmD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_cos, *abiType);
-    case SymbolicAddress::TanNativeD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(tan, *abiType);
-    case SymbolicAddress::TanFdlibmD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_tan, *abiType);
-    case SymbolicAddress::ASinD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_asin, *abiType);
-    case SymbolicAddress::ACosD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_acos, *abiType);
-    case SymbolicAddress::ATanD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_atan, *abiType);
     case SymbolicAddress::CeilD:
       *abiType = Args_Double_Double;
       return FuncCast<double(double)>(Ceil, *abiType);
@@ -1586,18 +1582,6 @@ void* wasm::AddressOf(SymbolicAddress imm, ABIFunctionType* abiType) {
     case SymbolicAddress::NearbyIntF:
       *abiType = Args_Float32_Float32;
       return FuncCast<float(float)>(NearbyInt, *abiType);
-    case SymbolicAddress::ExpD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_exp, *abiType);
-    case SymbolicAddress::LogD:
-      *abiType = Args_Double_Double;
-      return FuncCast<double(double)>(fdlibm_log, *abiType);
-    case SymbolicAddress::PowD:
-      *abiType = Args_Double_DoubleDouble;
-      return FuncCast(ecmaPow, *abiType);
-    case SymbolicAddress::ATan2D:
-      *abiType = Args_Double_DoubleDouble;
-      return FuncCast(ecmaAtan2, *abiType);
     case SymbolicAddress::AddSubI128:
       *abiType = Args_Void_GeneralInt32;
       return FuncCast(Instance::addSubI128, *abiType);
@@ -1815,7 +1799,7 @@ void* wasm::AddressOf(SymbolicAddress imm, ABIFunctionType* abiType) {
       return FuncCast(Instance::arrayCopy, *abiType);
 #ifdef ENABLE_WASM_JSPI
     case SymbolicAddress::ContNew:
-      *abiType = Args_General2;
+      *abiType = Args_General3;
       MOZ_ASSERT(*abiType == ToABIType(SASigContNew));
       return FuncCast(Instance::contNew, *abiType);
     case SymbolicAddress::ContNewEmpty:
@@ -1953,15 +1937,6 @@ bool wasm::NeedsBuiltinThunk(SymbolicAddress sym) {
 #endif
     case SymbolicAddress::AllocateBigInt:
     case SymbolicAddress::ModD:
-    case SymbolicAddress::SinNativeD:
-    case SymbolicAddress::SinFdlibmD:
-    case SymbolicAddress::CosNativeD:
-    case SymbolicAddress::CosFdlibmD:
-    case SymbolicAddress::TanNativeD:
-    case SymbolicAddress::TanFdlibmD:
-    case SymbolicAddress::ASinD:
-    case SymbolicAddress::ACosD:
-    case SymbolicAddress::ATanD:
     case SymbolicAddress::CeilD:
     case SymbolicAddress::CeilF:
     case SymbolicAddress::FloorD:
@@ -1970,10 +1945,6 @@ bool wasm::NeedsBuiltinThunk(SymbolicAddress sym) {
     case SymbolicAddress::TruncF:
     case SymbolicAddress::NearbyIntD:
     case SymbolicAddress::NearbyIntF:
-    case SymbolicAddress::ExpD:
-    case SymbolicAddress::LogD:
-    case SymbolicAddress::PowD:
-    case SymbolicAddress::ATan2D:
     case SymbolicAddress::AddSubI128:
     case SymbolicAddress::MulI64Wide:
     case SymbolicAddress::ArrayMemMove:
@@ -1989,7 +1960,6 @@ bool wasm::NeedsBuiltinThunk(SymbolicAddress sym) {
     case SymbolicAddress::WakeM32:
     case SymbolicAddress::WakeM64:
     case SymbolicAddress::CoerceInPlace_JitEntry:
-    case SymbolicAddress::ReportV128JSCall:
     case SymbolicAddress::MemCopyM32:
     case SymbolicAddress::MemCopySharedM32:
     case SymbolicAddress::MemCopyM64:

@@ -4,12 +4,12 @@
 
 #include "DcompSurfaceImage.h"
 
-#include "mozilla/ipc/FileDescriptor.h"
 #include "mozilla/gfx/gfxVars.h"
+#include "mozilla/ipc/FileDescriptor.h"
 #include "mozilla/layers/CompositorTypes.h"
+#include "mozilla/layers/KnowsCompositor.h"
 #include "mozilla/layers/LayersSurfaces.h"
 #include "mozilla/layers/TextureForwarder.h"
-#include "mozilla/layers/KnowsCompositor.h"
 #include "mozilla/webrender/RenderDcompSurfaceTextureHost.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 
@@ -56,7 +56,7 @@ already_AddRefed<TextureHost> CreateTextureHostDcompSurface(
           aDesc.get_SurfaceDescriptorDcompSurface())) {
     return nullptr;
   }
-  RefPtr<TextureHost> result = new DcompSurfaceHandleHost(
+  RefPtr result = MakeRefPtr<DcompSurfaceHandleHost>(
       aFlags, aDesc.get_SurfaceDescriptorDcompSurface());
   return result.forget();
 }
@@ -82,12 +82,6 @@ bool DcompSurfaceTexture::Serialize(SurfaceDescriptor& aOutDescriptor) {
   return true;
 }
 
-void DcompSurfaceTexture::GetSubDescriptor(
-    RemoteDecoderVideoSubDescriptor* aOutDesc) {
-  *aOutDesc = SurfaceDescriptorDcompSurface(ipc::FileDescriptor(mHandle), mSize,
-                                            mFormat);
-}
-
 DcompSurfaceImage::DcompSurfaceImage(HANDLE aHandle, gfx::IntSize aSize,
                                      gfx::SurfaceFormat aFormat,
                                      KnowsCompositor* aKnowsCompositor)
@@ -109,6 +103,7 @@ TextureClient* DcompSurfaceImage::GetTextureClient(
 DcompSurfaceHandleHost::DcompSurfaceHandleHost(
     TextureFlags aFlags, const SurfaceDescriptorDcompSurface& aDescriptor)
     : TextureHost(TextureHostType::DcompSurface, aFlags),
+      mDescriptor(aDescriptor),
       mHandle(const_cast<ipc::FileDescriptor&>(aDescriptor.handle())
                   .TakePlatformHandle()),
       mSize(aDescriptor.size()),
@@ -125,8 +120,8 @@ void DcompSurfaceHandleHost::CreateRenderTexture(
   MOZ_ASSERT(mExternalImageId.isSome());
   LOG("DcompSurfaceHandleHost %p CreateRenderTexture, ext-id=%" PRIu64, this,
       wr::AsUint64(aExternalImageId));
-  RefPtr<wr::RenderTextureHost> texture =
-      new wr::RenderDcompSurfaceTextureHost(mHandle.get(), mSize, mFormat);
+  RefPtr texture = MakeRefPtr<wr::RenderDcompSurfaceTextureHost>(
+      mHandle.get(), mSize, mFormat);
   wr::RenderThread::Get()->RegisterExternalImage(aExternalImageId,
                                                  texture.forget());
 }
@@ -149,11 +144,16 @@ void DcompSurfaceHandleHost::PushResourceUpdates(
   auto method = aOp == TextureHost::ADD_IMAGE
                     ? &wr::TransactionBuilder::AddExternalImage
                     : &wr::TransactionBuilder::UpdateExternalImage;
-  wr::ImageDescriptor descriptor(mSize, GetFormat());
+  auto format = wr::SurfaceFormatToImageFormat(GetFormat());
+  if (NS_WARN_IF(!format)) {
+    return;
+  }
+  wr::ImageDescriptor descriptor(mSize, *format,
+                                 wr::ToOpacityType(GetFormat()));
   // Prefer TextureExternal unless the backend requires TextureRect.
   TextureHost::NativeTexturePolicy policy =
-      TextureHost::BackendNativeTexturePolicy(aResources.GetBackendType(),
-                                              mSize);
+      TextureHost::BackendNativeTexturePolicy(
+          aResources.GetCapabilities().mBackendType, mSize);
   auto imageType = policy == TextureHost::NativeTexturePolicy::REQUIRE
                        ? wr::ExternalImageType::TextureHandle(
                              wr::ImageBufferKind::TextureRect)
@@ -186,6 +186,10 @@ void DcompSurfaceHandleHost::PushDisplayItems(
       wr::ColorF{1.0f, 1.0f, 1.0f, 1.0f},
       aFlags.contains(PushDisplayItemFlag::PREFER_COMPOSITOR_SURFACE),
       SupportsExternalCompositing(aBuilder.GetBackendType()));
+}
+
+SurfaceDescriptor DcompSurfaceHandleHost::GetSurfaceDescriptor() {
+  return mDescriptor;
 }
 
 }  // namespace mozilla::layers

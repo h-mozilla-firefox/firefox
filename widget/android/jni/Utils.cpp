@@ -3,17 +3,16 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "Utils.h"
-#include "Types.h"
 
 #include <android/log.h>
 #include <pthread.h>
 #include <sys/prctl.h>
 
+#include "AndroidBuild.h"
+#include "Types.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/java/GeckoAppShellWrappers.h"
 #include "mozilla/java/GeckoThreadWrappers.h"
-
-#include "AndroidBuild.h"
 #include "nsAppShell.h"
 #include "nsExceptionHandler.h"
 
@@ -327,7 +326,7 @@ void DispatchToGeckoPriorityQueue(already_AddRefed<nsIRunnable> aCall) {
     void Run() override { NS_ENSURE_SUCCESS_VOID(mCall->Run()); }
   };
 
-  nsAppShell::PostEvent(MakeUnique<RunnableEvent>(std::move(aCall)));
+  nsAppShell::PostEvent(std::make_unique<RunnableEvent>(std::move(aCall)));
 }
 
 int GetAPIVersion() {

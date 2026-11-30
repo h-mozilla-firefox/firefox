@@ -5,6 +5,8 @@
 #ifndef mozilla_dom_HTMLHeadingElement_h
 #define mozilla_dom_HTMLHeadingElement_h
 
+#include <cstdint>
+
 #include "nsGenericHTMLElement.h"
 
 namespace mozilla::dom {
@@ -12,9 +14,20 @@ namespace mozilla::dom {
 class HTMLHeadingElement final : public nsGenericHTMLElement {
  public:
   explicit HTMLHeadingElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+      already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
       : nsGenericHTMLElement(std::move(aNodeInfo)) {
     MOZ_ASSERT(IsHTMLHeadingElement());
+    UpdateLevel(false);
+  }
+
+  nsresult BindToTree(BindContext& aContext, nsINode& aParent) override {
+    nsresult rv = nsGenericHTMLElement::BindToTree(aContext, aParent);
+    UpdateLevel(true);
+    return rv;
+  }
+
+  void UnbindFromTree(UnbindContext& aContext) override {
+    nsGenericHTMLElement::UnbindFromTree(aContext);
     UpdateLevel(false);
   }
 
@@ -22,7 +35,7 @@ class HTMLHeadingElement final : public nsGenericHTMLElement {
                       const nsAString& aValue,
                       nsIPrincipal* aMaybeScriptedPrincipal,
                       nsAttrValue& aResult) override;
-  NS_IMETHOD_(bool) IsAttributeMapped(const nsAtom* aAttribute) const override;
+  bool IsNoNamespaceAttrMapped(const nsAtom* aAttribute) const override;
   nsMapRuleToAttributesFunc GetAttributeMappingFunction() const override;
   nsresult Clone(dom::NodeInfo*, nsINode** aResult) const override;
 
@@ -33,26 +46,11 @@ class HTMLHeadingElement final : public nsGenericHTMLElement {
     return GetHTMLAttr(nsGkAtoms::align, aAlign);
   }
 
-  uint32_t ComputedLevel() const {
-    nsAtom* name = NodeInfo()->NameAtom();
-    if (name == nsGkAtoms::h1) {
-      return 1;
-    }
-    if (name == nsGkAtoms::h2) {
-      return 2;
-    }
-    if (name == nsGkAtoms::h3) {
-      return 3;
-    }
-    if (name == nsGkAtoms::h4) {
-      return 4;
-    }
-    if (name == nsGkAtoms::h5) {
-      return 5;
-    }
-    MOZ_ASSERT(name == nsGkAtoms::h6);
-    return 6;
-  }
+  // https://html.spec.whatwg.org/#get-an-element's-computed-heading-level
+  uint32_t ComputedLevel() const;
+
+  // https://html.spec.whatwg.org/#get-an-element's-computed-heading-offset
+  uint32_t GetComputedHeadingOffset(uint32_t aMax) const;
 
   void UpdateLevel(bool aNotify);
 

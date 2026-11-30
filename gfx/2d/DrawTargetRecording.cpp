@@ -3,22 +3,24 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "DrawTargetRecording.h"
-#include "DrawTargetSkia.h"
-#include "PathRecording.h"
+
 #include <stdio.h>
 
-#include "ImageContainer.h"
-#include "Logging.h"
-#include "Tools.h"
+#include "DrawTargetSkia.h"
 #include "Filters.h"
+#include "ImageContainer.h"
+#include "InlineTranslator.h"
+#include "Logging.h"
+#include "PathRecording.h"
+#include "RecordedEventImpl.h"
+#include "RecordingTypes.h"
+#include "Tools.h"
 #include "mozilla/gfx/DataSurfaceHelpers.h"
 #include "mozilla/layers/CanvasDrawEventRecorder.h"
 #include "mozilla/layers/RecordedCanvasEventImpl.h"
 #include "mozilla/layers/SourceSurfaceSharedData.h"
 #include "mozilla/layers/TextureRecorded.h"
 #include "nsXULAppAPI.h"  // for XRE_IsContentProcess()
-#include "RecordingTypes.h"
-#include "RecordedEventImpl.h"
 
 namespace mozilla {
 namespace gfx {
@@ -69,14 +71,14 @@ static bool EnsureSurfaceStoredRecording(DrawEventRecorderPrivate* aRecorder,
   return true;
 }
 
-class SourceSurfaceRecording : public SourceSurface {
+class SourceSurfaceRecording final : public SourceSurface {
  public:
   MOZ_DECLARE_REFCOUNTED_VIRTUAL_TYPENAME(SourceSurfaceRecording, override)
 
-  SourceSurfaceRecording(IntSize aSize, SurfaceFormat aFormat,
+  SourceSurfaceRecording(const IntRect& aRect, SurfaceFormat aFormat,
                          DrawEventRecorderPrivate* aRecorder,
                          SourceSurface* aOriginalSurface = nullptr)
-      : mSize(aSize),
+      : mRect(aRect),
         mFormat(aFormat),
         mRecorder(aRecorder),
         mOriginalSurface(aOriginalSurface) {
@@ -84,13 +86,24 @@ class SourceSurfaceRecording : public SourceSurface {
   }
 
   ~SourceSurfaceRecording() {
-    mRecorder->RemoveStoredObject(this);
-    mRecorder->RecordEvent(
-        RecordedSourceSurfaceDestruction(ReferencePtr(this)));
+    ReferencePtr self(this);
+    if (NS_IsMainThread()) {
+      mRecorder->RemoveStoredObject(self);
+      mRecorder->RecordEvent(RecordedSourceSurfaceDestruction(self));
+      return;
+    }
+
+    // The recorder owns the deletion so no need to hold a strong ref to it.
+    mRecorder->AddPendingDeletion(
+        [recorder = MOZ_KnownLive(mRecorder.get()), self]() {
+          recorder->RemoveStoredObject(self);
+          recorder->RecordEvent(RecordedSourceSurfaceDestruction(self));
+        });
   }
 
   SurfaceType GetType() const override { return SurfaceType::RECORDING; }
-  IntSize GetSize() const override { return mSize; }
+  IntSize GetSize() const override { return mRect.Size(); }
+  IntRect GetRect() const override { return mRect; }
   SurfaceFormat GetFormat() const override { return mFormat; }
   already_AddRefed<DataSourceSurface> GetDataSurface() override {
     if (mOriginalSurface) {
@@ -102,7 +115,7 @@ class SourceSurfaceRecording : public SourceSurface {
 
   already_AddRefed<SourceSurface> ExtractSubrect(const IntRect& aRect) override;
 
-  IntSize mSize;
+  IntRect mRect;
   SurfaceFormat mFormat;
   RefPtr<DrawEventRecorderPrivate> mRecorder;
   // If a SourceSurfaceRecording is returned from an OptimizeSourceSurface call
@@ -279,6 +292,21 @@ void DrawTargetRecording::StrokeLine(const Point& aBegin, const Point& aEnd,
       RecordedStrokeLine(aBegin, aEnd, aPattern, aStrokeOptions, aOptions));
 }
 
+void DrawTargetRecording::StrokeCircle(const Point& aOrigin, float aRadius,
+                                       const Pattern& aPattern,
+                                       const StrokeOptions& aStrokeOptions,
+                                       const DrawOptions& aOptions) {
+  if (aRadius > 0.0f) {
+    MarkChanged();
+    EnsurePatternDependenciesStored(aPattern);
+    RecordEventSelf(RecordedStrokeCircle(Path::Circle{aOrigin, aRadius, true},
+                                         aPattern, aStrokeOptions, aOptions));
+  } else {
+    DrawTarget::StrokeCircle(aOrigin, aRadius, aPattern, aStrokeOptions,
+                             aOptions);
+  }
+}
+
 void DrawTargetRecording::Fill(const Path* aPath, const Pattern& aPattern,
                                const DrawOptions& aOptions) {
   if (!aPath) {
@@ -287,19 +315,30 @@ void DrawTargetRecording::Fill(const Path* aPath, const Pattern& aPattern,
 
   MarkChanged();
 
-  if (aPath->GetBackendType() == BackendType::RECORDING) {
-    const PathRecording* path = static_cast<const PathRecording*>(aPath);
-    auto circle = path->AsCircle();
-    if (circle) {
-      EnsurePatternDependenciesStored(aPattern);
-      RecordEventSelf(RecordedFillCircle(circle.value(), aPattern, aOptions));
-      return;
-    }
+  auto circle = aPath->AsCircle();
+  if (circle) {
+    EnsurePatternDependenciesStored(aPattern);
+    RecordEventSelf(RecordedFillCircle(circle.value(), aPattern, aOptions));
+    return;
   }
 
   RefPtr<PathRecording> pathRecording = EnsurePathStored(aPath);
   EnsurePatternDependenciesStored(aPattern);
   RecordEventSelf(RecordedFill(pathRecording, aPattern, aOptions));
+}
+
+void DrawTargetRecording::FillCircle(const Point& aOrigin, float aRadius,
+                                     const Pattern& aPattern,
+                                     const DrawOptions& aOptions) {
+  if (aRadius > 0.0f) {
+    // For circles with valid, positive radii, generate FillCircle events.
+    MarkChanged();
+    EnsurePatternDependenciesStored(aPattern);
+    RecordEventSelf(RecordedFillCircle(Path::Circle{aOrigin, aRadius, true},
+                                       aPattern, aOptions));
+  } else {
+    DrawTarget::FillCircle(aOrigin, aRadius, aPattern, aOptions);
+  }
 }
 
 struct RecordingFontUserData {
@@ -374,13 +413,14 @@ void DrawTargetRecording::DrawGlyphs(ScaledFont* aFont,
     userData->recorder->AddScaledFont(aFont);
   }
 
+  MOZ_ASSERT(!aBuffer.mText || mRecorder->SupportsGlyphSourceText(),
+             "Glyph source text provided to a recorder which doesn't support "
+             "it");
   if (aStrokeOptions) {
     RecordEventSelf(RecordedStrokeGlyphs(aFont, aPattern, *aStrokeOptions,
-                                         aOptions, aBuffer.mGlyphs,
-                                         aBuffer.mNumGlyphs));
+                                         aOptions, aBuffer));
   } else {
-    RecordEventSelf(RecordedFillGlyphs(aFont, aPattern, aOptions,
-                                       aBuffer.mGlyphs, aBuffer.mNumGlyphs));
+    RecordEventSelf(RecordedFillGlyphs(aFont, aPattern, aOptions, aBuffer));
   }
 }
 
@@ -429,23 +469,20 @@ void DrawTargetRecording::Stroke(const Path* aPath, const Pattern& aPattern,
                                  const DrawOptions& aOptions) {
   MarkChanged();
 
-  if (aPath->GetBackendType() == BackendType::RECORDING) {
-    const PathRecording* path = static_cast<const PathRecording*>(aPath);
-    auto circle = path->AsCircle();
-    if (circle && circle->closed) {
-      EnsurePatternDependenciesStored(aPattern);
-      RecordEventSelf(RecordedStrokeCircle(circle.value(), aPattern,
-                                           aStrokeOptions, aOptions));
-      return;
-    }
+  auto circle = aPath->AsCircle();
+  if (circle && circle->closed) {
+    EnsurePatternDependenciesStored(aPattern);
+    RecordEventSelf(RecordedStrokeCircle(circle.value(), aPattern,
+                                         aStrokeOptions, aOptions));
+    return;
+  }
 
-    auto line = path->AsLine();
-    if (line) {
-      EnsurePatternDependenciesStored(aPattern);
-      RecordEventSelf(RecordedStrokeLine(line->origin, line->destination,
-                                         aPattern, aStrokeOptions, aOptions));
-      return;
-    }
+  auto line = aPath->AsLine();
+  if (line) {
+    EnsurePatternDependenciesStored(aPattern);
+    RecordEventSelf(RecordedStrokeLine(line->origin, line->destination,
+                                       aPattern, aStrokeOptions, aOptions));
+    return;
   }
 
   RefPtr<PathRecording> pathRecording = EnsurePathStored(aPath);
@@ -475,8 +512,8 @@ void DrawTargetRecording::MarkChanged() {
 }
 
 already_AddRefed<SourceSurface> DrawTargetRecording::Snapshot() {
-  RefPtr<SourceSurface> retSurf =
-      new SourceSurfaceRecording(mRect.Size(), mFormat, mRecorder);
+  RefPtr retSurf =
+      MakeRefPtr<SourceSurfaceRecording>(mRect, mFormat, mRecorder);
 
   RecordEventSelfSkipFlushTransform(RecordedSnapshot(ReferencePtr(retSurf)));
 
@@ -486,8 +523,8 @@ already_AddRefed<SourceSurface> DrawTargetRecording::Snapshot() {
 already_AddRefed<SourceSurface>
 DrawTargetRecording::CreateExternalSourceSurface(const IntSize& aSize,
                                                  SurfaceFormat aFormat) {
-  RefPtr<SourceSurface> retSurf =
-      new SourceSurfaceRecording(aSize, aFormat, mRecorder);
+  RefPtr retSurf = MakeRefPtr<SourceSurfaceRecording>(
+      IntRect(IntPoint(), aSize), aFormat, mRecorder);
 
   return retSurf.forget();
 }
@@ -503,8 +540,8 @@ already_AddRefed<SourceSurface> DrawTargetRecording::SnapshotExternalCanvas(
 
 already_AddRefed<SourceSurface> DrawTargetRecording::IntoLuminanceSource(
     LuminanceType aLuminanceType, float aOpacity) {
-  RefPtr<SourceSurface> retSurf =
-      new SourceSurfaceRecording(mRect.Size(), SurfaceFormat::A8, mRecorder);
+  RefPtr retSurf =
+      MakeRefPtr<SourceSurfaceRecording>(mRect, SurfaceFormat::A8, mRecorder);
 
   RecordEventSelfSkipFlushTransform(
       RecordedIntoLuminanceSource(retSurf, aLuminanceType, aOpacity));
@@ -518,8 +555,8 @@ already_AddRefed<SourceSurface> SourceSurfaceRecording::ExtractSubrect(
     return nullptr;
   }
 
-  RefPtr<SourceSurface> subSurf =
-      new SourceSurfaceRecording(aRect.Size(), mFormat, mRecorder);
+  RefPtr subSurf = MakeRefPtr<SourceSurfaceRecording>(
+      IntRect(IntPoint(), aRect.Size()), mFormat, mRecorder);
   mRecorder->RecordEvent(RecordedExtractSubrect(subSurf, this, aRect));
   return subSurf.forget();
 }
@@ -540,12 +577,70 @@ void DrawTargetRecording::DrawSurface(SourceSurface* aSurface,
     return;
   }
 
+  // TODO: Should we TryToReplaySurface here (and in other entrypoints)?
+
   MarkChanged();
 
   EnsureSurfaceStoredRecording(mRecorder, aSurface, "DrawSurface");
 
   RecordEventSelf(
       RecordedDrawSurface(aSurface, aDest, aSource, aSurfOptions, aOptions));
+}
+
+bool DrawTarget::TryToReplaySurface(SourceSurface* aSurface, const Rect& aDest,
+                                    const Rect& aSource) {
+  if (aSurface->GetType() != SurfaceType::RECORDING) {
+    return false;
+  }
+  auto* recordingSurface = static_cast<SourceSurfaceRecording*>(aSurface);
+  if (!recordingSurface->mRecorder ||
+      recordingSurface->mRecorder->GetRecorderType() != RecorderType::MEMORY) {
+    return false;
+  }
+  if (aSource.IsEmpty() || aDest.IsEmpty()) {
+    return true;
+  }
+
+  auto* memRecorder =
+      static_cast<DrawEventRecorderMemory*>(recordingSurface->mRecorder.get());
+  if (!memRecorder->mOutputStream.mValid || !memRecorder->mOutputStream.mData) {
+    return true;
+  }
+
+  // Map points in the source surface's content space to our current user
+  // space (aSource -> aDest). Pre* methods prepend, so build right-to-left:
+  // first the destination translation, then the scaling, then the source
+  // translation, giving: Translate(-aSource) * Scale * Translate(aDest).
+  Matrix mapping;
+  mapping.PreTranslate(aDest.X(), aDest.Y());
+  mapping.PreScale(aDest.Width() / aSource.Width(),
+                   aDest.Height() / aSource.Height());
+  mapping.PreTranslate(-aSource.X(), -aSource.Y());
+
+  const Matrix savedTransform = GetTransform();
+  const Matrix combined = mapping * savedTransform;
+
+  PushClipRect(aDest);
+
+  // The recording may have filtered out SetTransform calls with the same value
+  // so we need to apply the mapping ourselves to ensure it gets used even if
+  // the recording never emits a SetTransform of its own.
+  // See Translator::DrawDependentSurface.
+  SetTransform(combined);
+
+  InlineTranslator translator(this);
+  // RecordedSetTransform composes its recorded transform with this reference
+  // transform whenever it targets the reference DT (which is |this|), so
+  // every recorded inner SetTransform M ends up effectively as
+  //   M * mapping * savedTransform
+  // on the playback target.
+  translator.SetReferenceDrawTargetTransform(combined);
+  translator.TranslateRecording(memRecorder->mOutputStream.mData,
+                                memRecorder->mOutputStream.mLength);
+
+  PopClip();
+  SetTransform(savedTransform);
+  return true;
 }
 
 void DrawTargetRecording::DrawSurfaceDescriptor(
@@ -601,7 +696,7 @@ void DrawTargetRecording::DrawFilter(FilterNode* aNode, const Rect& aSourceRect,
 
 already_AddRefed<FilterNode> DrawTargetRecording::CreateFilter(
     FilterType aType) {
-  RefPtr<FilterNode> retNode = new FilterNodeRecording(mRecorder);
+  RefPtr retNode = MakeRefPtr<FilterNodeRecording>(mRecorder);
 
   RecordEventSelfSkipFlushTransform(RecordedFilterNodeCreation(retNode, aType));
 
@@ -612,7 +707,7 @@ already_AddRefed<FilterNode> DrawTargetRecording::DeferFilterInput(
     const Path* aPath, const Pattern& aPattern, const IntRect& aSourceRect,
     const IntPoint& aDestOffset, const DrawOptions& aOptions,
     const StrokeOptions* aStrokeOptions) {
-  RefPtr<FilterNode> retNode = new FilterNodeRecording(mRecorder);
+  RefPtr retNode = MakeRefPtr<FilterNodeRecording>(mRecorder);
 
   RefPtr<PathRecording> pathRecording = EnsurePathStored(aPath);
   EnsurePatternDependenciesStored(aPattern);
@@ -672,8 +767,22 @@ void DrawTargetRecording::PopClip() {
 }
 
 bool DrawTargetRecording::RemoveAllClips() {
+  if (!mPushedLayers.empty()) {
+    return false;
+  }
   RecordEventSelfSkipFlushTransform(RecordedRemoveAllClips());
   return true;
+}
+
+// Layer bounds are recorded in user space rather than device space, since the
+// draw target played back onto might not be in our device space.
+Rect DrawTargetRecording::DeviceToUserLayerBounds(
+    const IntRect& aBounds) const {
+  Matrix inverse = mTransform;
+  if (aBounds.IsEmpty() || !inverse.Invert()) {
+    return Rect();
+  }
+  return inverse.TransformBounds(Rect(aBounds));
 }
 
 void DrawTargetRecording::PushLayer(bool aOpaque, Float aOpacity,
@@ -686,7 +795,8 @@ void DrawTargetRecording::PushLayer(bool aOpaque, Float aOpacity,
   }
 
   RecordEventSelf(RecordedPushLayer(aOpaque, aOpacity, aMask, aMaskTransform,
-                                    aBounds, aCopyBackground));
+                                    DeviceToUserLayerBounds(aBounds),
+                                    aCopyBackground));
 
   PushedLayer layer(GetPermitSubpixelAA());
   mPushedLayers.push_back(layer);
@@ -703,9 +813,9 @@ void DrawTargetRecording::PushLayerWithBlend(bool aOpaque, Float aOpacity,
     EnsureSurfaceStoredRecording(mRecorder, aMask, "PushLayer");
   }
 
-  RecordEventSelf(RecordedPushLayerWithBlend(aOpaque, aOpacity, aMask,
-                                             aMaskTransform, aBounds,
-                                             aCopyBackground, aCompositionOp));
+  RecordEventSelf(RecordedPushLayerWithBlend(
+      aOpaque, aOpacity, aMask, aMaskTransform,
+      DeviceToUserLayerBounds(aBounds), aCopyBackground, aCompositionOp));
 
   PushedLayer layer(GetPermitSubpixelAA());
   mPushedLayers.push_back(layer);
@@ -753,7 +863,7 @@ already_AddRefed<SourceSurface> DrawTargetRecording::OptimizeSourceSurface(
                                       "OptimizeSourceSurface")) {
       // Surface was already stored, but doesn't have UserData so must be one
       // of our recording surfaces.
-      MOZ_ASSERT(aSurface->GetType() == SurfaceType::RECORDING);
+      MOZ_ASSERT(aSurface->GetUnderlyingType() == SurfaceType::RECORDING);
       return do_AddRef(aSurface);
     }
 
@@ -764,8 +874,9 @@ already_AddRefed<SourceSurface> DrawTargetRecording::OptimizeSourceSurface(
                "EnsureSurfaceStoredRecording.");
   }
 
-  RefPtr<SourceSurface> retSurf = new SourceSurfaceRecording(
-      aSurface->GetSize(), aSurface->GetFormat(), mRecorder, aSurface);
+  RefPtr retSurf = MakeRefPtr<SourceSurfaceRecording>(
+      IntRect(IntPoint(), aSurface->GetSize()), aSurface->GetFormat(),
+      mRecorder, aSurface);
   RecordEventSelfSkipFlushTransform(
       RecordedOptimizeSourceSurface(aSurface, retSurf));
   userData->optimizedSurface = retSurf;
@@ -835,12 +946,28 @@ bool DrawTargetRecording::CanCreateSimilarDrawTarget(
 
 RefPtr<DrawTarget> DrawTargetRecording::CreateClippedDrawTarget(
     const Rect& aBounds, SurfaceFormat aFormat) {
+  IntRect rect = mRect;
+  if (!aBounds.IsEmpty()) {
+    rect = rect.Intersect(RoundedOut(mTransform.TransformBounds(aBounds)));
+  }
+  if (rect.IsEmpty()) {
+    rect.SizeTo(1, 1);
+  }
+  RefPtr<DrawTarget> similarDT = CreateClippedDrawTargetForRect(rect, aFormat);
+  similarDT->SetTransform(mTransform);
+  return similarDT;
+}
+
+RefPtr<DrawTarget> DrawTargetRecording::CreateClippedDrawTargetForRect(
+    const IntRect& aRect, SurfaceFormat aFormat) {
+  // We can't use the generic DrawTargetOffset implementation, since it's
+  // snapshots would be SourceSurfaceOffsets wrapping our recording surfaces,
+  // which we can't record.
   RefPtr<DrawTargetRecording> similarDT =
-      new DrawTargetRecording(this, mRect, aFormat);
+      new DrawTargetRecording(this, aRect, aFormat);
   similarDT->SetOptimizeTransform(mOptimizeTransform);
   RecordEventSelf(
-      RecordedCreateClippedDrawTarget(similarDT.get(), aBounds, aFormat));
-  similarDT->mTransform = similarDT->mRecordedTransform = mTransform;
+      RecordedCreateClippedDrawTarget(similarDT.get(), aRect, aFormat));
   return similarDT;
 }
 
@@ -875,7 +1002,7 @@ already_AddRefed<PathBuilder> DrawTargetRecording::CreatePathBuilder(
 
 already_AddRefed<GradientStops> DrawTargetRecording::CreateGradientStops(
     GradientStop* aStops, uint32_t aNumStops, ExtendMode aExtendMode) const {
-  RefPtr<GradientStops> retStops = new GradientStopsRecording(mRecorder);
+  RefPtr retStops = MakeRefPtr<GradientStopsRecording>(mRecorder);
 
   RecordEventSelfSkipFlushTransform(
       RecordedGradientStopsCreation(retStops, aStops, aNumStops, aExtendMode));
@@ -917,8 +1044,8 @@ already_AddRefed<PathRecording> DrawTargetRecording::EnsurePathStored(
   } else {
     MOZ_ASSERT(!mRecorder->HasStoredObject(aPath));
     FillRule fillRule = aPath->GetFillRule();
-    RefPtr<PathBuilderRecording> builderRecording =
-        new PathBuilderRecording(mFinalDT->GetBackendType(), fillRule);
+    RefPtr builderRecording =
+        MakeRefPtr<PathBuilderRecording>(mFinalDT->GetBackendType(), fillRule);
     aPath->StreamToSink(builderRecording);
     pathRecording = builderRecording->Finish().downcast<PathRecording>();
     mRecorder->AddStoredObject(pathRecording);
@@ -988,10 +1115,10 @@ void DrawTargetRecording::EnsurePatternDependenciesStored(
   }
 }
 
-void DrawTargetRecording::AccessibleId(uint64_t aBrowsingContextId,
+void DrawTargetRecording::AccessibleId(uint64_t aInnerWindowId,
                                        uint64_t aAccId) {
   MarkChanged();
-  RecordEventSelf(RecordedAccessibleId(aBrowsingContextId, aAccId));
+  RecordEventSelf(RecordedAccessibleId(aInnerWindowId, aAccId));
 }
 
 }  // namespace gfx

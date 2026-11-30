@@ -5,9 +5,11 @@
 #ifndef nsHttpHeaderArray_h_
 #define nsHttpHeaderArray_h_
 
+#include "mozilla/FunctionRef.h"
+#include "nsCharSeparatedTokenizer.h"
 #include "nsHttp.h"
-#include "nsTArray.h"
 #include "nsString.h"
+#include "nsTArray.h"
 
 class nsIHttpHeaderVisitor;
 
@@ -105,13 +107,21 @@ class nsHttpHeaderArray {
   [[nodiscard]] nsresult VisitHeaders(nsIHttpHeaderVisitor* visitor,
                                       VisitorFilter filter = eFilterAll);
 
+  using VisitorCallback = FunctionRef<nsresult(const nsACString& aHeader,
+                                               const nsACString& aValue)>;
+
+  // Calls aCallback for every header matching aFilter. Returning a failure
+  // code from aCallback stops the iteration.
+  [[nodiscard]] nsresult VisitHeaders(VisitorFilter aFilter,
+                                      VisitorCallback aCallback);
+
   // parse a header line, return the header atom, the header name, and the
   // header value
   [[nodiscard]] static nsresult ParseHeaderLine(
       const nsACString& line, nsHttpAtom* hdr = nullptr,
       nsACString* headerNameOriginal = nullptr, nsACString* value = nullptr);
 
-  void Flatten(nsACString&, bool pruneProxyHeaders, bool pruneTransients);
+  void Flatten(nsACString&, bool pruneProxyHeaders, bool pruneTransients) const;
   void FlattenOriginalHeader(nsACString&);
 
   uint32_t Count() const { return mHeaders.Length(); }

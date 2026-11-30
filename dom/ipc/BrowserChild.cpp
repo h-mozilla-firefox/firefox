@@ -5,7 +5,6 @@
 #include "BrowserChild.h"
 
 #ifdef ACCESSIBILITY
-#  include "mozilla/a11y/DocAccessibleChild.h"
 #  include "nsAccessibilityService.h"
 #endif
 #include <utility>
@@ -76,6 +75,7 @@
 #include "mozilla/layers/IAPZCTreeManager.h"
 #include "mozilla/layers/ImageBridgeChild.h"
 #include "mozilla/layers/InputAPZContext.h"
+#include "mozilla/layers/LayerTreeLog.h"
 #include "mozilla/layers/TouchActionHelper.h"
 #include "mozilla/layers/WebRenderLayerManager.h"
 #include "mozilla/widget/ScreenManager.h"
@@ -124,12 +124,10 @@
 #  include "nsAppRunner.h"
 #endif
 
-#ifdef NS_PRINTING
-#  include "mozilla/layout/RemotePrintJobChild.h"
-#  include "nsIPrintSettings.h"
-#  include "nsIPrintSettingsService.h"
-#  include "nsIWebBrowserPrint.h"
-#endif
+#include "mozilla/layout/RemotePrintJobChild.h"
+#include "nsIPrintSettings.h"
+#include "nsIPrintSettingsService.h"
+#include "nsIWebBrowserPrint.h"
 
 static mozilla::LazyLogModule sApzChildLog("apz.child");
 
@@ -362,9 +360,6 @@ BrowserChild::BrowserChild(ContentChild* aManager, const TabId& aTabId,
       mShouldSendWebProgressEventsToParent(false),
       mRenderLayers(true),
       mIsPreservingLayers(false),
-#if defined(XP_WIN) && defined(ACCESSIBILITY)
-      mNativeWindowHandle(0),
-#endif
       mCancelContentJSEpoch(0) {
   mozilla::HoldJSObjects(this);
 
@@ -432,6 +427,14 @@ void BrowserChild::SetTargetAPZC(
     const nsTArray<ScrollableLayerGuid>& aTargets) const {
   if (mApzcTreeManager) {
     mApzcTreeManager->SetTargetAPZC(aInputBlockId, aTargets);
+  }
+}
+
+void BrowserChild::NotifyApzAwareListenerAdded(
+    ScrollableLayerGuid::ViewID aScrollId) const {
+  if (mApzcTreeManager) {
+    mApzcTreeManager->NotifyApzAwareListenerAdded(
+        ScrollableLayerGuid(mLayersId, 0, aScrollId));
   }
 }
 
@@ -509,13 +512,6 @@ nsresult BrowserChild::Init(mozIDOMWindowProxy* aParent,
   nsCOMPtr<EventTarget> chromeHandler = window->GetChromeEventHandler();
   docShell->SetChromeEventHandler(chromeHandler);
 
-  // Window scrollbar flags only affect top level remote frames, not fission
-  // frames.
-  if (mIsTopLevel) {
-    nsContentUtils::SetScrollbarsVisibility(
-        docShell, !!(mChromeFlags & nsIWebBrowserChrome::CHROME_SCROLLBARS));
-  }
-
   nsWeakPtr weakPtrThis = do_GetWeakReference(
       static_cast<nsIBrowserChild*>(this));  // for capture by the lambda
   ContentReceivedInputBlockCallback callback(
@@ -587,13 +583,6 @@ NS_IMETHODIMP
 BrowserChild::GetChromeFlags(uint32_t* aChromeFlags) {
   *aChromeFlags = mChromeFlags;
   return NS_OK;
-}
-
-NS_IMETHODIMP
-BrowserChild::SetChromeFlags(uint32_t aChromeFlags) {
-  NS_WARNING("trying to SetChromeFlags from content process?");
-
-  return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
@@ -918,7 +907,6 @@ mozilla::ipc::IPCResult BrowserChild::RecvResumeLoad(
 nsresult BrowserChild::CloneDocumentTreeIntoSelf(
     const MaybeDiscarded<BrowsingContext>& aSourceBC,
     const embedding::PrintData& aPrintData) {
-#ifdef NS_PRINTING
   if (NS_WARN_IF(aSourceBC.IsNullOrDiscarded())) {
     return NS_ERROR_FAILURE;
   }
@@ -970,7 +958,6 @@ nsresult BrowserChild::CloneDocumentTreeIntoSelf(
     return rv;
   }
 
-#endif
   return NS_OK;
 }
 
@@ -980,9 +967,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvCloneDocumentTreeIntoSelf(
     CloneDocumentTreeIntoSelfResolver&& aResolve) {
   nsresult rv = NS_OK;
 
-#ifdef NS_PRINTING
   rv = CloneDocumentTreeIntoSelf(aSourceBC, aPrintData);
-#endif
 
   aResolve(NS_SUCCEEDED(rv));
   return IPC_OK();
@@ -990,7 +975,6 @@ mozilla::ipc::IPCResult BrowserChild::RecvCloneDocumentTreeIntoSelf(
 
 nsresult BrowserChild::UpdateRemotePrintSettings(
     const embedding::PrintData& aPrintData) {
-#ifdef NS_PRINTING
   nsCOMPtr<nsIDocShell> ourDocShell = do_GetInterface(WebNavigation());
   if (NS_WARN_IF(!ourDocShell)) {
     return NS_ERROR_FAILURE;
@@ -1046,16 +1030,13 @@ nsresult BrowserChild::UpdateRemotePrintSettings(
     }
     return BrowsingContext::WalkFlag::Next;
   });
-#endif
 
   return NS_OK;
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvUpdateRemotePrintSettings(
     const embedding::PrintData& aPrintData) {
-#ifdef NS_PRINTING
   UpdateRemotePrintSettings(aPrintData);
-#endif
 
   return IPC_OK();
 }
@@ -1134,8 +1115,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvInitRendering(
 mozilla::ipc::IPCResult BrowserChild::RecvScrollbarPreferenceChanged(
     ScrollbarPreference aPreference) {
   MOZ_ASSERT(!mIsTopLevel,
-             "Scrollbar visibility should be derived from chrome flags for "
-             "top-level windows");
+             "Top-level windows use the default scrollbar preference");
   if (nsCOMPtr<nsIDocShell> docShell = do_GetInterface(WebNavigation())) {
     nsDocShell::Cast(docShell)->SetScrollbarPreference(aPreference);
   }
@@ -1518,10 +1498,10 @@ void BrowserChild::ProcessPendingCoalescedTouchData() {
 
   UniquePtr<WidgetTouchEvent> touchMoveEvent =
       mCoalescedTouchData.TakeCoalescedEvent();
-  (void)RecvRealTouchEvent(*touchMoveEvent,
-                           mCoalescedTouchData.GetScrollableLayerGuid(),
-                           mCoalescedTouchData.GetInputBlockId(),
-                           mCoalescedTouchData.GetApzResponse());
+  HandleRealTouchEvent(*touchMoveEvent,
+                       mCoalescedTouchData.GetScrollableLayerGuid(),
+                       mCoalescedTouchData.GetInputBlockId(),
+                       mCoalescedTouchData.GetApzResponse());
 }
 
 void BrowserChild::ProcessPendingCoalescedMouseDataAndDispatchEvents() {
@@ -1597,8 +1577,7 @@ void BrowserChild::FlushAllCoalescedMouseData() {
     if (!data || data->IsEmpty()) {
       continue;
     }
-    UniquePtr<CoalescedMouseData> dispatchData =
-        MakeUnique<CoalescedMouseData>();
+    auto dispatchData = std::make_unique<CoalescedMouseData>();
 
     dispatchData->RetrieveDataFrom(*data);
     mToBeDispatchedMouseData.Push(dispatchData.release());
@@ -1639,8 +1618,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealMouseMoveEvent(
     // Can't coalesce current mousemove event. Put the coalesced mousemove data
     // with the same pointer id to mToBeDispatchedMouseData, coalesce the
     // current one, and process all pending data in mToBeDispatchedMouseData.
-    UniquePtr<CoalescedMouseData> dispatchData =
-        MakeUnique<CoalescedMouseData>();
+    auto dispatchData = std::make_unique<CoalescedMouseData>();
 
     dispatchData->RetrieveDataFrom(*data);
     mToBeDispatchedMouseData.Push(dispatchData.release());
@@ -1649,7 +1627,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealMouseMoveEvent(
     CoalescedMouseData* newData =
         mCoalescedMouseData
             .InsertOrUpdate(aMouseEvent.pointerId,
-                            MakeUnique<CoalescedMouseData>())
+                            std::make_unique<CoalescedMouseData>())
             .get();
     // We don't want to dispatch aEvent immediately.  However, we need to
     // dispatch eMouseRawUpdate immediately if there is a `pointerrawupdate`
@@ -1755,8 +1733,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealMouseButtonEvent(
     // events in the end of the nsQueue and dispatch events from the beginning.
     FlushAllCoalescedMouseData();
 
-    UniquePtr<CoalescedMouseData> dispatchData =
-        MakeUnique<CoalescedMouseData>();
+    auto dispatchData = std::make_unique<CoalescedMouseData>();
 
     // We'll dispatch aEvent immediately via
     // ProcessPendingCoalescedMouseDataAndDispatchEvents().
@@ -1961,6 +1938,14 @@ mozilla::ipc::IPCResult BrowserChild::RecvNormalPriorityMouseWheelEvent(
 mozilla::ipc::IPCResult BrowserChild::RecvRealTouchEvent(
     const WidgetTouchEvent& aEvent, const ScrollableLayerGuid& aGuid,
     const uint64_t& aInputBlockId, const nsEventStatus& aApzResponse) {
+  HandleRealTouchEvent(aEvent, aGuid, aInputBlockId, aApzResponse);
+  return IPC_OK();
+}
+
+void BrowserChild::HandleRealTouchEvent(const WidgetTouchEvent& aEvent,
+                                        const ScrollableLayerGuid& aGuid,
+                                        const uint64_t& aInputBlockId,
+                                        const nsEventStatus& aApzResponse) {
   MOZ_LOG(sApzChildLog, LogLevel::Debug,
           ("Receiving touch event of type %d\n", aEvent.mMessage));
 
@@ -2010,7 +1995,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealTouchEvent(
     // We shouldn't have any e10s platforms that have touch events enabled
     // without APZ.
     MOZ_ASSERT(false);
-    return IPC_OK();
+    return;
   }
 
   if (mAPZEventState) {
@@ -2018,7 +2003,6 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealTouchEvent(
                                       aApzResponse, status,
                                       std::move(allowedTouchBehaviors));
   }
-  return IPC_OK();
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvNormalPriorityRealTouchEvent(
@@ -2047,9 +2031,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealTouchMoveEvent(
       // failures.
       if (aEvent.mFlags.mIsSynthesizedForTests) {
         ProcessPendingCoalescedTouchData();
-        if (!RecvRealTouchEvent(aEvent, aGuid, aInputBlockId, aApzResponse)) {
-          return IPC_FAIL_NO_REASON(this);
-        }
+        HandleRealTouchEvent(aEvent, aGuid, aInputBlockId, aApzResponse);
         return IPC_OK();
       }
       if (mCoalescedTouchData.IsEmpty() ||
@@ -2103,13 +2085,11 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealTouchMoveEvent(
         // dispatching the touchMoveEvent.
         MOZ_ASSERT(!touchMoveEvent->CanConvertToPointerRawUpdate());
         const uint32_t generation = mCoalescedTouchData.Generation();
-        if (!RecvRealTouchEvent(*touchMoveEvent,
-                                mCoalescedTouchData.GetScrollableLayerGuid(),
-                                mCoalescedTouchData.GetInputBlockId(),
-                                mCoalescedTouchData.GetApzResponse())) {
-          return IPC_FAIL_NO_REASON(this);
-        }
-        // RecvRealTouchEvent() may have caused spinning the event loop and
+        HandleRealTouchEvent(*touchMoveEvent,
+                             mCoalescedTouchData.GetScrollableLayerGuid(),
+                             mCoalescedTouchData.GetInputBlockId(),
+                             mCoalescedTouchData.GetApzResponse());
+        // HandleRealTouchEvent() may have caused spinning the event loop and
         // changed sConsecutiveTouchMoveCount.  So, we need to check it now.
         if (PostponeDispatchingTouchMove()) {
           mCoalescedTouchMoveEventFlusher->StartObserver();
@@ -2132,9 +2112,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvRealTouchMoveEvent(
     }
   }
 
-  if (!RecvRealTouchEvent(aEvent, aGuid, aInputBlockId, aApzResponse)) {
-    return IPC_FAIL_NO_REASON(this);
-  }
+  HandleRealTouchEvent(aEvent, aGuid, aInputBlockId, aApzResponse);
   return IPC_OK();
 }
 
@@ -2159,7 +2137,7 @@ void BrowserChild::HandleTouchRawUpdateEvent(
     // the debugger, we should set this to `true`.
     touch->convertToPointerRawUpdate = true;
   }
-  RecvRealTouchEvent(touchRawUpdateEvent, aGuid, aInputBlockId, aApzResponse);
+  HandleRealTouchEvent(touchRawUpdateEvent, aGuid, aInputBlockId, aApzResponse);
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvNormalPriorityRealTouchMoveEvent(
@@ -2220,7 +2198,7 @@ already_AddRefed<DataTransfer> BrowserChild::ConvertToDataTransfer(
   // the principal permits it (and dom.events.datatransfer.protected.enabled is
   // false).  Otherwise, protected DataTransfer access should only be given to
   // the system.
-  if (!aPrincipal || Manager()->GetRemoteType() != EXTENSION_REMOTE_TYPE) {
+  if (!aPrincipal || !Manager()->GetRemoteType().IsExtension()) {
     aPrincipal = nsContentUtils::GetSystemPrincipal();
   }
 
@@ -2413,6 +2391,7 @@ void BrowserChild::RequestEditCommands(NativeKeyBindingsType aType,
 
   // Don't send aEvent to the parent process directly because it'll be marked
   // as posted to remote process.
+  // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
   WidgetKeyboardEvent localEvent(aEvent);
   SendRequestNativeKeyBindings(aType, localEvent, &aCommands);
 }
@@ -2669,6 +2648,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvNormalPrioritySelectionEvent(
 mozilla::ipc::IPCResult BrowserChild::RecvSimpleContentCommandEvent(
     const EventMessage& aMessage) {
   WidgetContentCommandEvent localEvent(true, aMessage, mPuppetWidget);
+  localEvent.MarkAsComingFromAnotherProcess();
   DispatchWidgetEventViaAPZ(localEvent);
   (void)SendOnEventNeedingAckHandled(aMessage, 0u);
   return IPC_OK();
@@ -2686,6 +2666,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvInsertText(
   WidgetContentCommandEvent localEvent(true, eContentCommandInsertText,
                                        mPuppetWidget);
   localEvent.mString = Some(nsString(aStringToInsert));
+  localEvent.MarkAsComingFromAnotherProcess();
   DispatchWidgetEventViaAPZ(localEvent);
   (void)SendOnEventNeedingAckHandled(eContentCommandInsertText, 0u);
   return IPC_OK();
@@ -2698,7 +2679,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvNormalPriorityInsertText(
 
 mozilla::ipc::IPCResult BrowserChild::RecvReplaceText(
     const nsString& aReplaceSrcString, const nsString& aStringToInsert,
-    uint32_t aOffset, bool aPreventSetSelection) {
+    uint32_t aOffset, PreventSetSelection aPreventSetSelection) {
   // Use normal event path to reach focused document.
   WidgetContentCommandEvent localEvent(true, eContentCommandReplaceText,
                                        mPuppetWidget);
@@ -2706,6 +2687,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvReplaceText(
   localEvent.mSelection.mReplaceSrcString = aReplaceSrcString;
   localEvent.mSelection.mOffset = aOffset;
   localEvent.mSelection.mPreventSetSelection = aPreventSetSelection;
+  localEvent.MarkAsComingFromAnotherProcess();
   DispatchWidgetEventViaAPZ(localEvent);
   (void)SendOnEventNeedingAckHandled(eContentCommandReplaceText, 0u);
   return IPC_OK();
@@ -2713,7 +2695,7 @@ mozilla::ipc::IPCResult BrowserChild::RecvReplaceText(
 
 mozilla::ipc::IPCResult BrowserChild::RecvNormalPriorityReplaceText(
     const nsString& aReplaceSrcString, const nsString& aStringToInsert,
-    uint32_t aOffset, bool aPreventSetSelection) {
+    uint32_t aOffset, PreventSetSelection aPreventSetSelection) {
   return RecvReplaceText(aReplaceSrcString, aStringToInsert, aOffset,
                          aPreventSetSelection);
 }
@@ -2743,21 +2725,6 @@ mozilla::ipc::IPCResult BrowserChild::RecvPasteTransferable(
   ourDocShell->DoCommandWithParams("cmd_pasteTransferable", params);
   return IPC_OK();
 }
-
-#ifdef ACCESSIBILITY
-a11y::PDocAccessibleChild* BrowserChild::AllocPDocAccessibleChild(
-    PDocAccessibleChild*, const uint64_t&,
-    const MaybeDiscardedBrowsingContext&) {
-  MOZ_ASSERT(false, "should never call this!");
-  return nullptr;
-}
-
-bool BrowserChild::DeallocPDocAccessibleChild(
-    a11y::PDocAccessibleChild* aChild) {
-  delete static_cast<mozilla::a11y::DocAccessibleChild*>(aChild);
-  return true;
-}
-#endif
 
 RefPtr<VsyncMainChild> BrowserChild::GetVsyncChild() {
   // Initializing VsyncMainChild here turns on per-BrowserChild Vsync for a
@@ -2901,7 +2868,6 @@ mozilla::ipc::IPCResult BrowserChild::RecvHandleAccessKey(
 mozilla::ipc::IPCResult BrowserChild::RecvPrintPreview(
     const PrintData& aPrintData, const MaybeDiscardedBrowsingContext& aSourceBC,
     PrintPreviewResolver&& aCallback) {
-#ifdef NS_PRINTING
   // If we didn't succeed in passing off ownership of aCallback, then something
   // went wrong.
   auto sendCallbackError = MakeScopeExit([&] {
@@ -2955,26 +2921,22 @@ mozilla::ipc::IPCResult BrowserChild::RecvPrintPreview(
                       nsGlobalWindowOuter::IsPreview::Yes,
                       nsGlobalWindowOuter::IsForWindowDotPrint::No,
                       std::move(aCallback), nullptr, IgnoreErrors());
-#endif
   return IPC_OK();
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvExitPrintPreview() {
-#ifdef NS_PRINTING
   nsCOMPtr<nsIWebBrowserPrint> webBrowserPrint =
       do_GetInterface(ToSupports(WebNavigation()));
   if (NS_WARN_IF(!webBrowserPrint)) {
     return IPC_OK();
   }
   webBrowserPrint->ExitPrintPreview();
-#endif
   return IPC_OK();
 }
 
 mozilla::ipc::IPCResult BrowserChild::CommonPrint(
     const MaybeDiscardedBrowsingContext& aBc, const PrintData& aPrintData,
     RefPtr<BrowsingContext>* aCachedBrowsingContext) {
-#ifdef NS_PRINTING
   if (NS_WARN_IF(aBc.IsNullOrDiscarded())) {
     return IPC_OK();
   }
@@ -3012,42 +2974,31 @@ mozilla::ipc::IPCResult BrowserChild::CommonPrint(
       return IPC_OK();
     }
   }
-#endif
   return IPC_OK();
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvPrint(
     const MaybeDiscardedBrowsingContext& aBc, const PrintData& aPrintData,
     bool aReturnStaticClone, PrintResolver&& aResolve) {
-#ifdef NS_PRINTING
   RefPtr<BrowsingContext> browsingContext;
   auto result = CommonPrint(aBc, aPrintData,
                             aReturnStaticClone ? &browsingContext : nullptr);
   aResolve(browsingContext);
   return result;
-#else
-  aResolve(nullptr);
-  return IPC_OK();
-#endif
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvPrintClonedPage(
     const MaybeDiscardedBrowsingContext& aBc, const PrintData& aPrintData,
     const MaybeDiscardedBrowsingContext& aClonedBc) {
-#ifdef NS_PRINTING
   if (aClonedBc.IsNullOrDiscarded()) {
     return IPC_OK();
   }
   RefPtr<BrowsingContext> clonedBc = aClonedBc.get();
   return CommonPrint(aBc, aPrintData, &clonedBc);
-#else
-  return IPC_OK();
-#endif
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvDestroyPrintClone(
     const MaybeDiscardedBrowsingContext& aCachedPage) {
-#ifdef NS_PRINTING
   if (aCachedPage) {
     RefPtr<nsPIDOMWindowOuter> window = aCachedPage->GetDOMWindow();
     if (NS_WARN_IF(!window)) {
@@ -3055,33 +3006,21 @@ mozilla::ipc::IPCResult BrowserChild::RecvDestroyPrintClone(
     }
     window->Close();
   }
-#endif
   return IPC_OK();
-}
-
-mozilla::ipc::IPCResult BrowserChild::RecvUpdateNativeWindowHandle(
-    const uintptr_t& aNewHandle) {
-#if defined(XP_WIN) && defined(ACCESSIBILITY)
-  mNativeWindowHandle = aNewHandle;
-  return IPC_OK();
-#else
-  return IPC_FAIL_NO_REASON(this);
-#endif
 }
 
 mozilla::ipc::IPCResult BrowserChild::RecvDestroy() {
   MOZ_ASSERT(!mDestroyed);
   mDestroyed = true;
 
-  nsTArray<PContentPermissionRequestChild*> childArray =
+  nsTArray<RefPtr<RemotePermissionRequest>> childArray =
       nsContentPermissionUtils::GetContentPermissionRequestChildById(
           GetTabId());
 
   // Need to close undeleted ContentPermissionRequestChilds before tab is
   // closed.
   for (auto& permissionRequestChild : childArray) {
-    auto* child = static_cast<RemotePermissionRequest*>(permissionRequestChild);
-    child->Destroy();
+    permissionRequestChild->Destroy();
   }
 
   if (mBrowserChildMessageManager) {
@@ -3162,8 +3101,8 @@ mozilla::ipc::IPCResult BrowserChild::RecvRenderLayers(const bool& aEnabled) {
   } else {
     // NOTE: We want to call in even without a root frame (we might paint the
     // canvas background in that case).
-    presShell->PaintAndRequestComposite(presShell->GetRootFrame(),
-                                        mPuppetWidget->GetWindowRenderer(),
+    RefPtr<WindowRenderer> renderer = mPuppetWidget->GetWindowRenderer();
+    presShell->PaintAndRequestComposite(presShell->GetRootFrame(), renderer,
                                         PaintFlags::None);
   }
   presShell->SuppressDisplayport(false);
@@ -3286,6 +3225,8 @@ void BrowserChild::InitRenderingState(
   } else {
     mLayersConnected = Some(false);
   }
+  LAYERTREE_LOG("BrowserChild layer tree {:x} initialized, connected {}",
+                aLayersId, success);
 
   nsCOMPtr<nsIObserverService> observerService =
       mozilla::services::GetObserverService();
@@ -3635,6 +3576,8 @@ void BrowserChild::ReinitRendering() {
     }
   }
 
+  LAYERTREE_LOG("BrowserChild layer tree {:x} reinitialized, connected {}",
+                mLayersId, success);
   if (!success) {
     NS_WARNING("failed to recreate layer manager");
     return;
@@ -3655,6 +3598,8 @@ void BrowserChild::ReinitRendering() {
 }
 
 void BrowserChild::ReinitRenderingForDeviceReset() {
+  LAYERTREE_LOG("BrowserChild layer tree {:x} reinitializing for device reset",
+                mLayersId);
   RefPtr<WebRenderLayerManager> lm =
       mPuppetWidget->GetWindowRenderer()->AsWebRender();
   if (lm) {
@@ -4244,12 +4189,10 @@ void BrowserChild::OnPointerRawUpdateEventListenerRemoved(
            mPointerRawUpdateWindowCount));
 }
 
-#if defined(ACCESSIBILITY) && defined(MOZ_ENABLE_SKIA_PDF)
+#ifdef ACCESSIBILITY
 mozilla::ipc::IPCResult BrowserChild::RecvRequestDocAccessibleForPrint() {
   if (RefPtr<Document> doc = GetTopLevelDocument()) {
-    if (nsAccessibilityService* serv = GetAccService()) {
-      serv->NotifyOfPrintDocument(doc);
-    }
+    a11y::DocManager::NotifyOfPrintDocument(doc);
   }
   return IPC_OK();
 }
@@ -4328,6 +4271,6 @@ BrowserChildMessageManager::GetTabEventTarget() {
 }
 
 nsresult BrowserChildMessageManager::Dispatch(
-    already_AddRefed<nsIRunnable>&& aRunnable) const {
+    already_AddRefed<nsIRunnable> aRunnable) const {
   return SchedulerGroup::Dispatch(std::move(aRunnable));
 }

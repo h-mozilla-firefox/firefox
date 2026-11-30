@@ -17,6 +17,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
   print: "chrome://remote/content/shared/PDF.sys.mjs",
 });
 
+ChromeUtils.defineLazyGetter(lazy, "aboutBlankURI", () =>
+  Services.io.newURI("about:blank")
+);
+
 ChromeUtils.defineLazyGetter(lazy, "logger", () =>
   lazy.Log.get(lazy.Log.TYPES.MARIONETTE)
 );
@@ -69,7 +73,6 @@ reftest.Runner = class {
     this.windowUtils = null;
     this.lastURL = null;
     this.useRemoteTabs = lazy.AppInfo.browserTabsRemoteAutostart;
-    this.useRemoteSubframes = lazy.AppInfo.fissionAutostart;
     this.cacheScreenshots = true;
     this.useDrawSnapshot = Services.prefs.getBoolPref(
       "reftest.use-draw-snapshot",
@@ -93,7 +96,10 @@ reftest.Runner = class {
   setup(urlCount, screenshotMode, isPrint = false, cacheScreenshots = true) {
     this.isPrint = isPrint;
 
-    lazy.assert.open(this.driver.getBrowsingContext({ top: true }));
+    // The reftest harness controls the window and the content it loads.
+    lazy.assert.open(
+      this.driver.getBrowsingContext({ skipPrivilegeCheck: true, top: true })
+    );
     this.parentWindow = this.driver.getCurrentWindow();
 
     this.screenshotMode =
@@ -111,7 +117,6 @@ reftest.Runner = class {
     this.cacheScreenshots = cacheScreenshots;
 
     ChromeUtils.registerWindowActor("MarionetteReftest", {
-      kind: "JSWindowActor",
       parent: {
         esModuleURI:
           "chrome://remote/content/marionette/actors/MarionetteReftestParent.sys.mjs",
@@ -124,6 +129,7 @@ reftest.Runner = class {
         },
       },
       allFrames: true,
+      safeForUntrustedWebProcess: true,
     });
   }
 
@@ -154,8 +160,11 @@ reftest.Runner = class {
       lazy.logger.debug("Using current window");
       reftestWin = this.parentWindow;
       await lazy.navigate.waitForNavigationCompleted(this.driver, () => {
-        const browsingContext = this.driver.getBrowsingContext();
-        lazy.navigate.navigateTo(browsingContext, "about:blank");
+        // The reftest harness controls the window and the content it loads.
+        const browsingContext = this.driver.getBrowsingContext({
+          skipPrivilegeCheck: true,
+        });
+        lazy.navigate.navigateTo(browsingContext, lazy.aboutBlankURI);
       });
     } else {
       lazy.logger.debug("Using separate window");
@@ -633,15 +642,9 @@ reftest.Runner = class {
     if (lazy.AppInfo.isAndroid) {
       return;
     }
-    let oa = lazy.E10SUtils.predictOriginAttributes({ browser });
-    let remoteType = lazy.E10SUtils.getRemoteTypeForURI(
-      url,
-      this.useRemoteTabs,
-      this.useRemoteSubframes,
-      lazy.E10SUtils.DEFAULT_REMOTE_TYPE,
-      null,
-      oa
-    );
+    let remoteType = ChromeUtils.predictRemoteTypeForURI(url, {
+      window: browser.documentGlobal,
+    });
 
     // Only re-construct the browser if its remote type needs to change.
     if (browser.remoteType !== remoteType) {
@@ -659,7 +662,11 @@ reftest.Runner = class {
   }
 
   async loadTestUrl(win, url, timeout, warnOnOverflow = true) {
-    const browsingContext = this.driver.getBrowsingContext({ top: true });
+    // The reftest harness controls the window and the content it loads.
+    const browsingContext = this.driver.getBrowsingContext({
+      skipPrivilegeCheck: true,
+      top: true,
+    });
     const webProgress = browsingContext.webProgress;
 
     lazy.logger.debug(`Starting load of ${url}`);
@@ -676,7 +683,7 @@ reftest.Runner = class {
       //
       // See bug 1636169.
       this.updateBrowserRemotenessByURL(win.gBrowser, url);
-      lazy.navigate.navigateTo(browsingContext, url);
+      lazy.navigate.navigateTo(browsingContext, Services.io.newURI(url));
 
       this.lastURL = url;
     }
@@ -767,7 +774,13 @@ reftest.Runner = class {
         0, // top
         browserRect.width,
         browserRect.height,
-        { canvas, flags, readback: !this.useDrawSnapshot }
+        {
+          canvas,
+          flags,
+          readback: !this.useDrawSnapshot,
+          // Match the DRAWWINDOW_DRAW_VIEW readback path above.
+          drawView: true,
+        }
       );
     }
     if (
@@ -809,13 +822,13 @@ reftest.Runner = class {
     });
     const printSettings = lazy.print.getPrintSettings(settings);
 
-    const binaryString = await lazy.print.printToBinaryString(
+    const bytes = await lazy.print.printToBytes(
       win.gBrowser.browsingContext,
       printSettings
     );
 
     try {
-      const pdf = await this.loadPdf(binaryString);
+      const pdf = await this.loadPdf(bytes);
       let pages = this.getPages(pageRanges, url, pdf.numPages);
       return [this.renderPages(pdf, pages), pages.size];
     } catch (e) {

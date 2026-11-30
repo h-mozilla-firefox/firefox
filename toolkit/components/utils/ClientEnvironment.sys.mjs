@@ -17,8 +17,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   TelemetryArchive: "resource://gre/modules/TelemetryArchive.sys.mjs",
   TelemetryController: "resource://gre/modules/TelemetryController.sys.mjs",
   UpdateUtils: "resource://gre/modules/UpdateUtils.sys.mjs",
-  WindowsVersionInfo:
-    "resource://gre/modules/components-utils/WindowsVersionInfo.sys.mjs",
+  WindowsRegistry: "resource://gre/modules/WindowsRegistry.sys.mjs",
 });
 
 function getOsVersion() {
@@ -123,7 +122,7 @@ export class ClientEnvironmentBase {
   }
 
   // Note that we intend to replace usages of this with client_id in https://bugzilla.mozilla.org/show_bug.cgi?id=1542955
-  static get randomizationId() {
+  static get legacyRandomizationId() {
     let id = Services.prefs.getCharPref("app.normandy.user_id", "");
     if (!id) {
       id = lazy.NormandyUtils.generateUuid();
@@ -141,7 +140,7 @@ export class ClientEnvironmentBase {
   }
 
   static get isDefaultBrowser() {
-    return lazy.ShellService.isDefaultBrowser();
+    return lazy.ShellService.isDefaultBrowserAsync();
   }
 
   static get searchEngine() {
@@ -252,7 +251,30 @@ export class ClientEnvironmentBase {
           return null;
         }
 
-        return lazy.WindowsVersionInfo.get({ throwOnError: false }).buildNumber;
+        let build = Number(Services.sysinfo.get("build"));
+        return Number.isInteger(build) ? build : null;
+      },
+
+      /**
+       * Gets the Windows Update Build Revision (UBR), the minor build number
+       * shown alongside the build number (eg. the `3693` in `19045.3693`). Only
+       * present on Windows 10 and later.
+       *
+       * @returns {number | null} The UBR, or null on non-Windows platforms,
+       *    older Windows versions, or if there is an error.
+       */
+      get windowsUBR() {
+        if (!osInfo.isWindows) {
+          return null;
+        }
+
+        const ubr = lazy.WindowsRegistry.readRegKey(
+          Ci.nsIWindowsRegKey.ROOT_KEY_LOCAL_MACHINE,
+          "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+          "UBR",
+          Ci.nsIWindowsRegKey.WOW64_64
+        );
+        return Number.isInteger(ubr) ? ubr : null;
       },
 
       get macVersion() {

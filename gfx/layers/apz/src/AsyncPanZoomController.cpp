@@ -7,8 +7,9 @@
 #include <math.h>       // for fabsf, fabs, atan2
 #include <stdint.h>     // for uint32_t, uint64_t
 #include <sys/types.h>  // for int32_t
-#include <algorithm>    // for max, min
-#include <utility>      // for std::make_pair
+
+#include <algorithm>  // for max, min
+#include <utility>    // for std::make_pair
 
 #include "APZCTreeManager.h"            // for APZCTreeManager
 #include "AsyncPanZoomAnimation.h"      // for AsyncPanZoomAnimation
@@ -22,14 +23,14 @@
 #include "GenericFlingAnimation.h"      // for GenericFlingAnimation
 #include "GestureEventListener.h"       // for GestureEventListener
 #include "HitTestingTreeNode.h"         // for HitTestingTreeNode
-#include "InputData.h"                  // for MultiTouchInput, etc
 #include "InputBlockState.h"            // for InputBlockState, TouchBlockState
+#include "InputData.h"                  // for MultiTouchInput, etc
 #include "InputQueue.h"                 // for InputQueue
 #include "Overscroll.h"                 // for OverscrollAnimation
 #include "OverscrollHandoffState.h"     // for OverscrollHandoffState
 #include "SimpleVelocityTracker.h"      // for SimpleVelocityTracker
-#include "Units.h"                      // for CSSRect, CSSPoint, etc
 #include "UnitTransforms.h"             // for TransformTo
+#include "Units.h"                      // for CSSRect, CSSPoint, etc
 #include "apz/public/CompositorScrollUpdate.h"
 #include "base/message_loop.h"          // for MessageLoop
 #include "base/task.h"                  // for NewRunnableMethod, etc
@@ -37,43 +38,46 @@
 #include "mozilla/Assertions.h"         // for MOZ_ASSERT, etc
 #include "mozilla/BasicEvents.h"        // for Modifiers, MODIFIER_*
 #include "mozilla/ClearOnShutdown.h"    // for ClearOnShutdown
-#include "mozilla/ServoStyleConsts.h"   // for StyleComputedTimingFunction
 #include "mozilla/EventForwards.h"      // for nsEventStatus_*
 #include "mozilla/EventStateManager.h"  // for EventStateManager
-#include "mozilla/glean/GfxMetrics.h"
-#include "mozilla/MouseEvents.h"     // for WidgetWheelEvent
-#include "mozilla/Preferences.h"     // for Preferences
-#include "mozilla/RecursiveMutex.h"  // for RecursiveMutexAutoLock, etc
-#include "mozilla/RefPtr.h"          // for RefPtr
+#include "mozilla/MouseEvents.h"        // for WidgetWheelEvent
+#include "mozilla/Preferences.h"        // for Preferences
+#include "mozilla/RecursiveMutex.h"     // for RecursiveMutexAutoLock, etc
+#include "mozilla/RefPtr.h"             // for RefPtr
 #include "mozilla/ScrollTypes.h"
+#include "mozilla/ServoStyleConsts.h"  // for StyleComputedTimingFunction
 #include "mozilla/StaticPrefs_apz.h"
 #include "mozilla/StaticPrefs_general.h"
 #include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/StaticPrefs_mousewheel.h"
 #include "mozilla/StaticPrefs_layers.h"
 #include "mozilla/StaticPrefs_layout.h"
+#include "mozilla/StaticPrefs_mousewheel.h"
 #include "mozilla/StaticPrefs_slider.h"
 #include "mozilla/StaticPrefs_test.h"
 #include "mozilla/StaticPrefs_toolkit.h"
 #include "mozilla/Telemetry.h"  // for Telemetry
 #include "mozilla/TimeStamp.h"  // for TimeDuration, TimeStamp
 #include "mozilla/dom/CheckerboardReportService.h"  // for CheckerboardEventStorage
+#include "mozilla/glean/GfxMetrics.h"
 // note: CheckerboardReportService.h actually lives in gfx/layers/apz/util/
+#include "ScrollAnimationPhysics.h"  // for ComputeAcceleratedWheelDelta
+#include "ScrollSnap.h"              // for ScrollSnapUtils
+#include "SmoothScrollAnimation.h"
 #include "mozilla/dom/Touch.h"              // for Touch
-#include "mozilla/gfx/gfxVars.h"            // for gfxVars
 #include "mozilla/gfx/BasePoint.h"          // for BasePoint
 #include "mozilla/gfx/BaseRect.h"           // for BaseRect
 #include "mozilla/gfx/Point.h"              // for Point, RoundedToInt, etc
 #include "mozilla/gfx/Rect.h"               // for RoundedIn
 #include "mozilla/gfx/ScaleFactor.h"        // for ScaleFactor
+#include "mozilla/gfx/gfxVars.h"            // for gfxVars
+#include "mozilla/layers/APZPublicUtils.h"  // for GetScrollMode
 #include "mozilla/layers/APZThreadUtils.h"  // for AssertOnControllerThread, etc
 #include "mozilla/layers/APZUtils.h"        // for AsyncTransform
 #include "mozilla/layers/CompositorController.h"  // for CompositorController
 #include "mozilla/layers/DirectionUtils.h"  // for GetAxis{Start,End,Length,Scale}
 #include "mozilla/layers/DoubleTapToZoom.h"  // for ZoomTarget
-#include "mozilla/layers/APZPublicUtils.h"   // for GetScrollMode
-#include "mozilla/webrender/WebRenderAPI.h"  // for MinimapData
 #include "mozilla/mozalloc.h"                // for operator new, etc
+#include "mozilla/webrender/WebRenderAPI.h"  // for MinimapData
 #include "mozilla/webrender/WebRenderTypes.h"
 #include "nsCOMPtr.h"  // for already_AddRefed
 #include "nsDebug.h"   // for NS_WARNING
@@ -85,9 +89,6 @@
 #include "nsThreadUtils.h"   // for NS_IsMainThread
 #include "nsViewportInfo.h"  // for ViewportMinScale(), ViewportMaxScale()
 #include "prsystem.h"        // for PR_GetPhysicalMemorySize
-#include "ScrollSnap.h"      // for ScrollSnapUtils
-#include "ScrollAnimationPhysics.h"  // for ComputeAcceleratedWheelDelta
-#include "SmoothScrollAnimation.h"
 #if defined(MOZ_WIDGET_ANDROID)
 #  include "AndroidAPZ.h"
 #endif  // defined(MOZ_WIDGET_ANDROID)
@@ -398,6 +399,13 @@ typedef PlatformSpecificStateBase
  * the main thread doesn't actually need to do a repaint. This pref allows the
  * main thread to skip doing those repaints in cases where it doesn't need to.
  *
+ * \li\b apz.pan_gesture.buffer_max_age
+ * To ensure that axis lock breakout calculations for pan gestures are not
+ * affected by the size of individual pan gesture deltas, calculations draw
+ * from a buffer of recent events. This preference specifies the maximum time
+ * that events are held in this buffer.
+ * Units: milliseconds
+ *
  * \li\b apz.pinch_lock.mode
  * The preferred pinch locking style. See PinchLockMode for possible values.
  *
@@ -554,7 +562,7 @@ AsyncPanZoomAnimation* PlatformSpecificStateBase::CreateFlingAnimation(
 
 UniquePtr<VelocityTracker> PlatformSpecificStateBase::CreateVelocityTracker(
     Axis* aAxis) {
-  return MakeUnique<SimpleVelocityTracker>(aAxis);
+  return std::make_unique<SimpleVelocityTracker>(aAxis);
 }
 
 // This is a helper class for populating
@@ -576,8 +584,8 @@ UniquePtr<VelocityTracker> PlatformSpecificStateBase::CreateVelocityTracker(
 // parameter). This is necessary because otherwise, the class could record
 // a change to the scroll offset or zoom made by another thread in between
 // construction and destruction, for which the source would be incorrect.
-class MOZ_STACK_CLASS AsyncPanZoomController::AutoRecordCompositorScrollUpdate
-    final {
+class MOZ_STACK_CLASS
+AsyncPanZoomController::AutoRecordCompositorScrollUpdate final {
  public:
   AutoRecordCompositorScrollUpdate(
       AsyncPanZoomController* aApzc, CompositorScrollUpdate::Source aSource,
@@ -597,7 +605,7 @@ class MOZ_STACK_CLASS AsyncPanZoomController::AutoRecordCompositorScrollUpdate
     CompositorScrollUpdate::Metrics newMetrics =
         mApzc->GetCurrentMetricsForCompositorScrollUpdate(mProofOfApzcLock);
     if (newMetrics != mPreviousMetrics) {
-      mApzc->mUpdatesSinceLastSample.push_back({newMetrics, mSource});
+      mApzc->mUpdatesSinceLastSample.EmplaceBack(newMetrics, mSource);
     }
   }
 
@@ -826,7 +834,7 @@ void AsyncPanZoomController::InitializeGlobalState() {
   if (sInitialized) return;
   sInitialized = true;
 
-  MOZ_ASSERT(NS_IsMainThread());
+  MOZ_RELEASE_ASSERT(NS_IsMainThread());
 
   gZoomAnimationFunction = new StyleComputedTimingFunction(
       StyleComputedTimingFunction::Keyword(StyleTimingKeyword::Ease));
@@ -865,6 +873,8 @@ AsyncPanZoomController::AsyncPanZoomController(
           TimeDuration::FromMilliseconds(
               StaticPrefs::apz_touch_scroll_buffer_max_age_AtStartup()),
           2),
+      mPanGestureEventBuffer(TimeDuration::FromMilliseconds(
+          StaticPrefs::apz_pan_gesture_buffer_max_age_AtStartup())),
       mZoomConstraints(false, false,
                        mScrollMetadata.GetMetrics().GetDevPixelsPerCSSPixel() *
                            ViewportMinScale() / ParentLayerToScreenScale(1),
@@ -872,7 +882,7 @@ AsyncPanZoomController::AsyncPanZoomController(
                            ViewportMaxScale() / ParentLayerToScreenScale(1)),
       mLastSampleTime(GetFrameTime()),
       mLastCheckerboardReport(GetFrameTime()),
-      mOverscrollEffect(MakeUnique<OverscrollEffect>(*this)),
+      mOverscrollEffect(std::make_unique<OverscrollEffect>(*this)),
       mState(NOTHING),
       mX(this),
       mY(this),
@@ -895,7 +905,7 @@ AsyncPanZoomController::~AsyncPanZoomController() { MOZ_ASSERT(IsDestroyed()); }
 
 PlatformSpecificStateBase* AsyncPanZoomController::GetPlatformSpecificState() {
   if (!mPlatformSpecificState) {
-    mPlatformSpecificState = MakeUnique<PlatformSpecificState>();
+    mPlatformSpecificState = std::make_unique<PlatformSpecificState>();
   }
   return mPlatformSpecificState.get();
 }
@@ -1386,6 +1396,7 @@ void AsyncPanZoomController::StartAutoscroll(const ScreenPoint& aPoint) {
 
   SetState(AUTOSCROLL);
   StartAnimation(do_AddRef(new AutoscrollAnimation(*this, aPoint)));
+  mAutoscrollStartTime = GetFrameTime().Time();
 }
 
 void AsyncPanZoomController::StopAutoscroll() {
@@ -2599,6 +2610,18 @@ static void AdjustDeltaForAllowedScrollDirections(
 
 nsEventStatus AsyncPanZoomController::OnScrollWheel(
     const ScrollWheelInput& aEvent) {
+  // Check that scrolling has not occurred too soon after an autoscroll
+  // started. To avoid accidental cancelling after activating it.
+
+  if (GetState() == AUTOSCROLL) {
+    const auto scrollCooldown = TimeDuration::FromMilliseconds(
+        StaticPrefs::apz_autoscroll_scroll_wheel_cooldown());
+    const auto timeElapsed = GetFrameTime().Time() - mAutoscrollStartTime;
+    if (timeElapsed < scrollCooldown) {
+      return nsEventStatus_eConsumeNoDefault;
+    }
+  }
+
   // Get the scroll wheel's delta values in parent-layer pixels. But before
   // getting the values, we need to check if it is an auto-dir scroll and if it
   // should be adjusted, if both answers are yes, let's adjust X and Y values
@@ -2833,6 +2856,7 @@ nsEventStatus AsyncPanZoomController::OnPanBegin(
       ExcludeOverscroll);
 
   StartTouch(aEvent.mLocalPanStartPoint, aEvent.mTimeStamp);
+  mPanGestureEventBuffer.clear();
 
   if (!UsingStatefulAxisLock()) {
     SetState(PANNING);
@@ -3036,7 +3060,12 @@ nsEventStatus AsyncPanZoomController::OnPan(
     }
   }
 
-  HandlePanningUpdate(physicalPanDisplacement);
+  mPanGestureEventBuffer.push({aEvent.mTimeStamp, physicalPanDisplacement});
+  ScreenPoint recentPanDisplacement;
+  for (const PanGestureDisplacement& entry : mPanGestureEventBuffer) {
+    recentPanDisplacement += entry.mDisplacement;
+  }
+  HandlePanningUpdate(recentPanDisplacement);
 
   MOZ_ASSERT(GetCurrentPanGestureBlock());
   ScreenPoint panDistance(fabs(physicalPanDisplacement.x),
@@ -3125,6 +3154,7 @@ nsEventStatus AsyncPanZoomController::OnPanEnd(const PanGestureInput& aEvent) {
     // Call into OnPan in order to process the delta included in this event.
     OnPan(aEvent, FingersOnTouchpad::Yes);
   }
+  mPanGestureEventBuffer.clear();
 
   // Do not unlock the axis lock at the end of a pan gesture. The axis lock
   // should extend into the momentum scroll.
@@ -3746,6 +3776,12 @@ void AsyncPanZoomController::HandlePanningUpdate(
 
 void AsyncPanZoomController::HandlePinchLocking(
     const PinchGestureInput& aEvent) {
+  // Pinch locking is only applicable to PinchGestureInput events
+  // created from multi-touch input.
+  if (aEvent.mSource != PinchGestureInput::TOUCH) {
+    return;
+  }
+
   // Focus change and span distance calculated from an event buffer
   // Used to handle pinch locking irrespective of touch screen sensitivity
   // Note: both values fall back to the same value as
@@ -3921,7 +3957,7 @@ bool AsyncPanZoomController::AttemptScroll(
           }
         }
         if (displacementIsUserVisible) {
-          block->SetScrolledApzc(this);
+          block->SetScrolledApzc(this, aOverscrollHandoffState);
         }
       }
       // Note that in the case of instant scrolling, the last snap target ids
@@ -3969,8 +4005,9 @@ bool AsyncPanZoomController::AttemptScroll(
 
   // If there is no APZC later in the handoff chain that accepted the
   // overscroll, try to accept it ourselves. We only accept it if we
-  // are pannable.
-  if (ScrollSourceAllowsOverscroll(aOverscrollHandoffState.mScrollSource)) {
+  // are pannable and we were allowed to scroll in this input block.
+  if (scrollThisApzc &&
+      ScrollSourceAllowsOverscroll(aOverscrollHandoffState.mScrollSource)) {
     APZC_LOG("%p taking overscroll during panning\n", this);
 
     ParentLayerPoint prevVisualOverscroll = GetOverscrollAmount();
@@ -4205,6 +4242,20 @@ void AsyncPanZoomController::HandleFlingOverscroll(
       // start an overscroll animation which will enter overscroll
       // and then relieve it.
       if (!IsZero(residualVelocity)) {
+        // Another APZC in this chain may already have started an overscroll
+        // animation on this APZC through the
+        // SnapBackOverscrolledApzcForMomentum() call below. While that call
+        // hands out that another APZC's velocity, this call uses this APZC's
+        // velocity properly. So this call always overwrites that, i.e. cancel
+        // the existing animation and start over. ExcludeOverscroll preserves
+        // the overscroll amount the new animation starts from. Also, the
+        // blocker is necessary to prevent a scrollend event from being
+        // triggered, because without it setState(NOTHING) in CancelAnimation()
+        // would deliver APZStateChange::eTransformEnd.
+        StateChangeNotificationBlocker blocker(this);
+        if (mState == OVERSCROLL_ANIMATION) {
+          CancelAnimation(ExcludeOverscroll);
+        }
         mOverscrollEffect->RelieveOverscroll(residualVelocity,
                                              aOverscrollSideBits);
       }
@@ -4326,8 +4377,11 @@ bool AsyncPanZoomController::CallDispatchScroll(
     }
   }
 
-  return treeManagerLocal->DispatchScroll(this, aStartPoint, endPoint,
-                                          aOverscrollHandoffState);
+  const ParentLayerPoint delta = aEndPoint - endPoint;
+  const bool result = treeManagerLocal->DispatchScroll(
+      this, aStartPoint, endPoint, aOverscrollHandoffState);
+  aEndPoint = endPoint + delta;
+  return result;
 }
 
 void AsyncPanZoomController::RecordScrollPayload(const TimeStamp& aTimeStamp) {
@@ -4835,7 +4889,7 @@ void AsyncPanZoomController::RequestContentRepaint(
     return;
   }
 
-  MOZ_ASSERT(controller->IsRepaintThread());
+  MOZ_RELEASE_ASSERT(controller->IsRepaintThread());
 
   RecursiveMutexAutoLock lock(mRecursiveMutex);
   ParentLayerPoint velocity = GetVelocityVector();
@@ -4872,7 +4926,7 @@ void AsyncPanZoomController::RequestContentRepaint(
   if (!controller) {
     return;
   }
-  MOZ_ASSERT(controller->IsRepaintThread());
+  MOZ_RELEASE_ASSERT(controller->IsRepaintThread());
 
   APZScrollAnimationType animationType = APZScrollAnimationType::No;
   if (mAnimation) {
@@ -4910,7 +4964,9 @@ void AsyncPanZoomController::RequestContentRepaint(
       request.GetScrollAnimationType() ==
           mLastPaintRequestMetrics.GetScrollAnimationType() &&
       request.GetLastSnapTargetIds() ==
-          mLastPaintRequestMetrics.GetLastSnapTargetIds()) {
+          mLastPaintRequestMetrics.GetLastSnapTargetIds() &&
+      request.IsInScrollingGesture() ==
+          mLastPaintRequestMetrics.IsInScrollingGesture()) {
     return;
   }
 
@@ -5377,6 +5433,20 @@ void AsyncPanZoomController::UnapplyAsyncTestAttributes(
   }
 }
 
+void AsyncPanZoomController::SetScrolledByHandedOffGesture(bool aState) {
+  RecursiveMutexAutoLock lock(mRecursiveMutex);
+  mScrolledByHandedOffGesture = aState;
+}
+
+void AsyncPanZoomController::ClearScrolledByHandedOffGestureOnChain() {
+  if (InputBlockState* block = GetCurrentInputBlock()) {
+    if (RefPtr<const OverscrollHandoffChain> chain =
+            block->GetOverscrollHandoffChain()) {
+      chain->ClearScrolledByHandedOffGesture();
+    }
+  }
+}
+
 Matrix4x4 AsyncPanZoomController::GetTransformToLastDispatchedPaint(
     const AsyncTransformComponents& aComponents, LayersId aForLayersId) const {
   RecursiveMutexAutoLock lock(mRecursiveMutex);
@@ -5518,7 +5588,7 @@ void AsyncPanZoomController::ReportCheckerboard(
 
   MutexAutoLock lock(mCheckerboardEventLock);
   if (!mCheckerboardEvent && (recordTrace || forTelemetry)) {
-    mCheckerboardEvent = MakeUnique<CheckerboardEvent>(recordTrace);
+    mCheckerboardEvent = std::make_unique<CheckerboardEvent>(recordTrace);
   }
   mPotentialCheckerboardTracker.InTransform(inTransformingState,
                                             recordTrace || forTelemetry);
@@ -5879,7 +5949,7 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
   for (const auto& scrollUpdate : aScrollMetadata.GetScrollUpdates()) {
     APZC_LOG("%p processing scroll update %s\n", this,
              ToString(scrollUpdate).c_str());
-    if (!(Metrics().GetScrollGeneration() < scrollUpdate.GetGeneration())) {
+    if (Metrics().GetScrollGeneration() >= scrollUpdate.GetGeneration()) {
       // This is stale, let's ignore it
       APZC_LOG("%p scrollupdate generation stale, dropping\n", this);
       continue;
@@ -5920,6 +5990,14 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
         APZC_LOG("%p pure-relative smooth scrolling from %s by %s\n", this,
                  ToString(base).c_str(), ToString(delta).c_str());
         destination = Metrics().CalculateScrollRange().ClampPoint(base + delta);
+      } else if (scrollUpdate.GetType() ==
+                 ScrollUpdateType::ZeroDeltaLayoutScroll) {
+        if (InScrollAnimationTriggeredByScript()) {
+          APZC_LOG("%p cancelling the smooth animation triggered by script",
+                   this);
+          CancelAnimation();
+        }
+        continue;
       } else {
         MOZ_ASSERT(scrollUpdate.GetType() != ScrollUpdateType::Relative,
                    "Smooth relative update should never happen");
@@ -5951,14 +6029,14 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
     // If the layout update is of a higher priority than the visual update, then
     // we don't want to apply the visual update.
     // If the layout update is of a clobbering type (or a smooth scroll request,
-    // which is handled above) then it takes precedence over an eRestore visual
+    // which is handled above) then it takes precedence over a Restore visual
     // update. But we also allow the possibility for the main thread to ask us
     // to scroll both the layout and visual viewports to distinct (but
     // compatible) locations (via e.g. both updates being of a non-clobbering/
-    // eRestore type).
+    // Restore type).
     if (nsLayoutUtils::CanScrollOriginClobberApz(scrollUpdate.GetOrigin()) &&
         aLayerMetrics.GetVisualScrollUpdateType() !=
-            FrameMetrics::eMainThread) {
+            ScrollOffsetUpdateType::MainThread) {
       ignoreVisualUpdate = true;
     }
 
@@ -5978,7 +6056,7 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
       // When this happens, we need to send a new scroll offset update with
       // the combined scroll offset or else the main thread may have an
       // incorrect scroll offset for a period of time.
-      if (Metrics().HasPendingScroll(aLayerMetrics)) {
+      if (aScrollMetadata.GetScrollGenerationOnApz() != mScrollGeneration) {
         needContentRepaint = true;
         contentRepaintType = RepaintUpdateType::eUserAction;
       }
@@ -5986,6 +6064,7 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
       relativeDelta = Some(Metrics().ApplyRelativeScrollUpdateFrom(
           scrollUpdate, FrameMetrics::IsDefaultApzc{isDefault}));
       Metrics().RecalculateLayoutViewportOffset();
+      needToReclampScroll = true;
     } else if (scrollUpdate.GetType() == ScrollUpdateType::PureRelative) {
       APZC_LOG("%p pure-relative updating scroll offset from %s by %s\n", this,
                ToString(Metrics().GetVisualScrollOffset()).c_str(),
@@ -6012,6 +6091,11 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
       relativeDelta =
           Some(Metrics().ApplyPureRelativeScrollUpdateFrom(scrollUpdate));
       Metrics().RecalculateLayoutViewportOffset();
+    } else if (scrollUpdate.GetType() ==
+               ScrollUpdateType::ZeroDeltaLayoutScroll) {
+      MOZ_ASSERT_UNREACHABLE(
+          "instant zero delta layout scroll offset update is not yet "
+          "supported");
     } else {
       APZC_LOG("%p updating scroll offset from %s to %s\n", this,
                ToString(Metrics().GetVisualScrollOffset()).c_str(),
@@ -6127,8 +6211,8 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
   // the visual update with a layout update.
   bool visualScrollOffsetUpdated =
       !ignoreVisualUpdate &&
-      (isDefault ||
-       aLayerMetrics.GetVisualScrollUpdateType() != FrameMetrics::eNone);
+      (isDefault || aLayerMetrics.GetVisualScrollUpdateType() !=
+                        ScrollOffsetUpdateType::None);
 
   if (visualScrollOffsetUpdated) {
     APZC_LOG("%p updating visual scroll offset from %s to %s (updateType %d)\n",
@@ -6143,7 +6227,8 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
     // to do anything. This is important because we don't want to request
     // repaint on the initial NotifyMainThreadTransaction for every content and
     // thus set a full display port.
-    if (aLayerMetrics.GetVisualScrollUpdateType() == FrameMetrics::eNone &&
+    if (aLayerMetrics.GetVisualScrollUpdateType() ==
+            ScrollOffsetUpdateType::None &&
         !offsetChanged) {
       visualScrollOffsetUpdated = false;
     }
@@ -6174,11 +6259,11 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
     // visual offset, so we need to ask it to repaint. We need to set the
     // contentRepaintType to something other than eNone, otherwise the main
     // thread will short-circuit the repaint request.
-    // Don't do this for eRestore visual updates as a repaint coming from APZ
+    // Don't do this for Restore visual updates as a repaint coming from APZ
     // breaks the scroll offset restoration mechanism.
     needContentRepaint = true;
     if (aLayerMetrics.GetVisualScrollUpdateType() ==
-        FrameMetrics::eMainThread) {
+        ScrollOffsetUpdateType::MainThread) {
       contentRepaintType = RepaintUpdateType::eVisualUpdate;
     }
     ScheduleComposite();
@@ -6244,11 +6329,11 @@ bool CompositorScrollUpdate::operator==(
   return mMetrics == aOther.mMetrics && mSource == aOther.mSource;
 }
 
-std::vector<CompositorScrollUpdate>
+nsTArray<CompositorScrollUpdate>
 AsyncPanZoomController::GetCompositorScrollUpdates() {
   RecursiveMutexAutoLock lock(mRecursiveMutex);
   MOZ_ASSERT(Metrics().IsRootContent());
-  return mSampledState[0].Updates();
+  return mSampledState[0].Updates().Clone();
 }
 
 CompositorScrollUpdate::Metrics
@@ -6330,16 +6415,17 @@ void AsyncPanZoomController::ZoomToRect(const ZoomTarget& aZoomTarget,
   {
     RecursiveMutexAutoLock lock(mRecursiveMutex);
 
+    // Long and short viewport heights, corresponding to CSS length values of
+    // 100lvh and 100svh.
+    const CSSCoord lvh = ToCSSPixels(Metrics().GetCompositionBounds().height);
+    const CSSCoord svh =
+        ToCSSPixels(Metrics().GetCompositionSizeWithoutDynamicToolbar().height);
+
     // If we are zooming to focus an input element near the bottom of the
     // scrollable rect, it may be covered up by the dynamic toolbar and we may
     // not have room to scroll it into view. In such cases, trigger hiding of
     // the dynamic toolbar to ensure the input element is visible.
     if (aFlags & ZOOM_TO_FOCUSED_INPUT) {
-      // Long and short viewport heights, corresponding to CSS length values of
-      // 100lvh and 100svh.
-      const CSSCoord lvh = ToCSSPixels(Metrics().GetCompositionBounds().height);
-      const CSSCoord svh = ToCSSPixels(
-          Metrics().GetCompositionSizeWithoutDynamicToolbar().height);
       const CSSCoord scrollableRectHeight =
           Metrics().GetScrollableRect().height;
 
@@ -6386,10 +6472,16 @@ void AsyncPanZoomController::ZoomToRect(const ZoomTarget& aZoomTarget,
     // page), then the CSS content rect, in layers pixels, will be smaller than
     // the composition bounds. If this happens, we can't fill the target
     // composited area with this frame.
-    const CSSRect cssExpandedPageRect = Metrics().GetExpandedScrollableRect();
+    // A page shorter than 100lvh only needs to fill the composition bounds
+    // without the dynamic toolbar.
+    const ParentLayerCoord heightToFill =
+        cssPageRect.Height() < lvh
+            ? ParentLayerCoord(
+                  Metrics().GetCompositionSizeWithoutDynamicToolbar().height)
+            : ParentLayerCoord(compositionBounds.Height());
     CSSToParentLayerScale localMinZoom(
-        std::max(compositionBounds.Width() / cssExpandedPageRect.Width(),
-                 compositionBounds.Height() / cssExpandedPageRect.Height()));
+        std::max(compositionBounds.Width() / cssPageRect.Width(),
+                 heightToFill.value / cssPageRect.Height()));
 
     localMinZoom.scale =
         std::clamp(localMinZoom.scale, mZoomConstraints.mMinZoom.scale,
@@ -6716,7 +6808,19 @@ void AsyncPanZoomController::SetState(PanZoomState aNewState) {
     }
   }
 
+  bool wasInScrollingGesture = IsInScrollingGesture();
   PanZoomState oldState = SetStateNoContentControllerDispatch(aNewState);
+
+  // If this state change ended a scrolling gesture, clear the handed-off
+  // gesture flag along the whole handoff chain so that any ancestor APZC that
+  // was being scrolled by this gesture stops reporting itself as being in a
+  // scrolling gesture.
+  if (wasInScrollingGesture && !IsInScrollingGesture()) {
+    APZThreadUtils::RunOnControllerThread(NewRunnableMethod(
+        "layers::AsyncPanZoomController::"
+        "ClearScrolledByHandedOffGestureOnChain",
+        this, &AsyncPanZoomController::ClearScrolledByHandedOffGestureOnChain));
+  }
 
   DispatchStateChangeNotification(oldState, aNewState);
 }
@@ -6775,7 +6879,19 @@ bool AsyncPanZoomController::IsInPanningState() const {
 
 bool AsyncPanZoomController::IsInScrollingGesture() const {
   return IsPanningState(mState) || mState == SCROLLBAR_DRAG ||
-         mState == TOUCHING || mState == PINCHING;
+         mState == TOUCHING || mState == PINCHING ||
+         mScrolledByHandedOffGesture;
+}
+
+void AsyncPanZoomController::ClearScrolledByHandedOffGesture() {
+  RecursiveMutexAutoLock lock(mRecursiveMutex);
+  if (!mScrolledByHandedOffGesture) {
+    return;
+  }
+  mScrolledByHandedOffGesture = false;
+  // The scroll offset may not change when the gesture ends, so explicitly
+  // request a repaint to deliver the flag change to the main thread.
+  RequestContentRepaint();
 }
 
 bool AsyncPanZoomController::IsDelayedTransformEndSet() {

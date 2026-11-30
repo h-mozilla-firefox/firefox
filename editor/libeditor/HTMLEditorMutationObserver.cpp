@@ -18,13 +18,13 @@
 #include "mozilla/RefPtr.h"
 #include "mozilla/dom/AncestorIterator.h"
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/Range.h"
 #include "mozInlineSpellChecker.h"
 #include "nsContentUtils.h"
 #include "nsIContent.h"
 #include "nsIContentInlines.h"
 #include "nsIMutationObserver.h"
 #include "nsINode.h"
-#include "nsRange.h"
 #include "nsThreadUtils.h"
 
 namespace mozilla {
@@ -374,7 +374,10 @@ void HTMLEditor::DoContentInserted(nsIContent* aChild,
   }
 
   // We don't need to handle our own modifications
-  if (!GetTopLevelEditSubAction() && container->IsEditable()) {
+  // (If firing textupdate, then we do want to run spell check,
+  //  since the textupdate handler may update the DOM arbitrarily.)
+  if ((!GetTopLevelEditSubAction() || IsFiringTextUpdate()) &&
+      container->IsEditable()) {
     if (EditorUtils::IsPaddingBRElementForEmptyEditor(*aChild)) {
       // Ignore insertion of the padding <br> element.
       return;
@@ -408,10 +411,10 @@ void HTMLEditor::DoContentInserted(nsIContent* aChild,
         return;
       }
 
-      RefPtr<nsRange> range = nsRange::Create(aChild);
+      RefPtr<dom::Range> range = dom::Range::Create(aChild);
       range->SelectNodesInContainer(container, aChild, endContent);
       DebugOnly<nsresult> rvIgnored =
-          mInlineSpellChecker->SpellCheckRange(range);
+          mInlineSpellChecker->SpellCheckRangeIgnoringWordAtCaret(range);
       NS_WARNING_ASSERTION(
           rvIgnored == NS_ERROR_NOT_INITIALIZED || NS_SUCCEEDED(rvIgnored),
           "mozInlineSpellChecker::SpellCheckRange() failed, but ignored");
@@ -485,8 +488,12 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY void HTMLEditor::CharacterDataChanged(
   if (MOZ_LOG_TEST(gHTMLEditorMutationLog, LogLevel::Info)) {
     MaybeLogCharacterDataChanged(aContent, aInfo);
   }
+  // We don't need to handle our own modifications
+  // (If firing textupdate, then we do want to run spell check,
+  //  since the textupdate handler may update the DOM arbitrarily.)
   if (!mInlineSpellChecker || !aContent->IsEditable() ||
-      GetTopLevelEditSubAction() != EditSubAction::eNone) {
+      (GetTopLevelEditSubAction() != EditSubAction::eNone &&
+       !IsFiringTextUpdate())) {
     return;
   }
 
@@ -495,9 +502,10 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY void HTMLEditor::CharacterDataChanged(
     return;
   }
 
-  RefPtr<nsRange> range = nsRange::Create(aContent);
+  RefPtr<dom::Range> range = dom::Range::Create(aContent);
   range->SelectNodesInContainer(parent, aContent, aContent);
-  DebugOnly<nsresult> rvIgnored = mInlineSpellChecker->SpellCheckRange(range);
+  DebugOnly<nsresult> rvIgnored =
+      mInlineSpellChecker->SpellCheckRangeIgnoringWordAtCaret(range);
 }
 
 nsresult HTMLEditor::RunOrScheduleOnModifyDocument(

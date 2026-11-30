@@ -6,7 +6,6 @@
 #define A64_ASSEMBLER_A64_H_
 
 #include "jit/arm64/vixl/Assembler-vixl.h"
-
 #include "jit/CompactBuffer.h"
 #include "jit/shared/Disassembler-shared.h"
 #include "wasm/WasmTypeDecls.h"
@@ -54,7 +53,7 @@ struct ScratchFloat32Scope : public AutoFloatRegisterScope {
       : AutoFloatRegisterScope(masm, ScratchFloat32Reg_) {}
 };
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 static constexpr FloatRegister ReturnSimd128Reg = {FloatRegisters::v0,
                                                    FloatRegisters::Simd128};
 static constexpr FloatRegister ScratchSimd128Reg = {FloatRegisters::v31,
@@ -91,6 +90,7 @@ static constexpr Register ReturnReg{Registers::x0};
 static constexpr Register64 ReturnReg64(ReturnReg);
 static constexpr Register JSReturnReg{Registers::x2};
 static constexpr Register FramePointer{Registers::fp};
+static constexpr Register LinkRegister{Registers::x30};
 static constexpr ARMRegister FramePointer64{FramePointer, 64};
 static constexpr Register ZeroRegister{Registers::sp};
 static constexpr ARMRegister ZeroRegister64{Registers::sp, 64};
@@ -403,6 +403,10 @@ static constexpr Register RegExpSearcherRegExpReg = CallTempReg0;
 static constexpr Register RegExpSearcherStringReg = CallTempReg1;
 static constexpr Register RegExpSearcherLastIndexReg = CallTempReg2;
 
+// Register used by the bailout tail and bailout stubs during stack
+// reconstruction.
+static constexpr Register BailoutStubHandlerReg = CallTempReg0;
+
 static constexpr Register JSReturnReg_Type = r3;
 static constexpr Register JSReturnReg_Data = r2;
 
@@ -456,14 +460,13 @@ class Assembler : public vixl::Assembler {
   void executableCopy(uint8_t* buffer);
 
   BufferOffset immPool(ARMRegister dest, uint8_t* value, vixl::LoadLiteralOp op,
-                       const LiteralDoc& doc,
-                       ARMBuffer::PoolEntry* pe = nullptr);
-  BufferOffset immPool64(ARMRegister dest, uint64_t value,
-                         ARMBuffer::PoolEntry* pe = nullptr);
+                       PoolEntryKind kind, const LiteralDoc& doc);
+  BufferOffset immPool64(ARMRegister dest, uint64_t value, PoolEntryKind kind);
   BufferOffset fImmPool(ARMFPRegister dest, uint8_t* value,
                         vixl::LoadLiteralOp op, const LiteralDoc& doc);
   BufferOffset fImmPool64(ARMFPRegister dest, double value);
   BufferOffset fImmPool32(ARMFPRegister dest, float value);
+  BufferOffset fImmPool128(ARMFPRegister dest, const uint8_t* value);
 
   uint32_t currentOffset() const { return nextOffset().getOffset(); }
 
@@ -766,24 +769,31 @@ static inline bool GetTempRegForIntArg(uint32_t usedIntArgs,
 // Forbids nop filling for testing purposes.  Nestable, but nested calls have
 // no effect on the no-nops status; it is only the top level one that counts.
 class AutoForbidNops {
- protected:
-  Assembler* asm_;
+  vixl::MozBaseAssembler* asm_;
 
  public:
-  explicit AutoForbidNops(Assembler* asm_) : asm_(asm_) { asm_->enterNoNops(); }
+  explicit AutoForbidNops(vixl::MozBaseAssembler* asm_) : asm_(asm_) {
+    asm_->enterNoNops();
+  }
   ~AutoForbidNops() { asm_->leaveNoNops(); }
 };
 
 // Forbids pool generation during a specified interval.  Nestable, but nested
 // calls must imply a no-pool area of the assembler buffer that is completely
 // contained within the area implied by the outermost level call.
-class AutoForbidPoolsAndNops : public AutoForbidNops {
+class AutoForbidPoolsAndNops {
+  vixl::MozBaseAssembler* asm_;
+
  public:
-  AutoForbidPoolsAndNops(Assembler* asm_, size_t maxInst)
-      : AutoForbidNops(asm_) {
+  AutoForbidPoolsAndNops(vixl::MozBaseAssembler* asm_, size_t maxInst)
+      : asm_(asm_) {
     asm_->enterNoPool(maxInst);
+    asm_->enterNoNops();
   }
-  ~AutoForbidPoolsAndNops() { asm_->leaveNoPool(); }
+  ~AutoForbidPoolsAndNops() {
+    asm_->leaveNoNops();
+    asm_->leaveNoPool();
+  }
 };
 
 }  // namespace jit

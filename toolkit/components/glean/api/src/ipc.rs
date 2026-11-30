@@ -135,9 +135,6 @@ fn register_process_shutdown(process_type: u32) {
         nsIXULRuntime::PROCESS_TYPE_RDD => {
             // RDD process shutdown is handled in RDDParent::ActorDestroy.
         }
-        nsIXULRuntime::PROCESS_TYPE_SOCKET => {
-            // Socket process shutdown is handled in SocketProcessChild::ActorDestroy.
-        }
         nsIXULRuntime::PROCESS_TYPE_UTILITY => {
             // Utility process shutdown is handled in UtilityProcessChild::ActorDestroy.
         }
@@ -223,11 +220,7 @@ pub fn is_in_automation() -> bool {
 
 #[cfg(feature = "with_gecko")]
 pub fn is_in_automation() -> bool {
-    extern "C" {
-        fn FOG_IPCIsInAutomation() -> bool;
-    }
-    // SAFETY NOTE: Safe because it returns a primitive by value.
-    unsafe { FOG_IPCIsInAutomation() }
+    xpcom::is_in_automation()
 }
 
 // Reason: We instrument the error counts,

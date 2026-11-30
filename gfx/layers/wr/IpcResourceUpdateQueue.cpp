@@ -3,8 +3,12 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "IpcResourceUpdateQueue.h"
+
 #include <string.h>
+
 #include <algorithm>
+
+#include "mozilla/CheckedInt.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/layers/PTextureChild.h"
 #include "mozilla/layers/WebRenderBridgeChild.h"
@@ -217,7 +221,8 @@ bool ShmSegmentsReader::Read(const layers::OffsetRange& aRange,
     return false;
   }
 
-  if (aRange.start() + aRange.length() > mChunkSize * mSmallAllocs.Length()) {
+  CheckedInt<size_t> end = CheckedInt<size_t>(aRange.start()) + aRange.length();
+  if (!end.isValid() || end.value() > mChunkSize * mSmallAllocs.Length()) {
     return false;
   }
 
@@ -269,8 +274,9 @@ Maybe<Range<uint8_t>> ShmSegmentsReader::GetReadPointer(
     return GetReadPointerLarge(aRange);
   }
 
-  if (mChunkSize == 0 ||
-      aRange.start() + aRange.length() > mChunkSize * mSmallAllocs.Length()) {
+  CheckedInt<size_t> end = CheckedInt<size_t>(aRange.start()) + aRange.length();
+  if (mChunkSize == 0 || !end.isValid() ||
+      end.value() > mChunkSize * mSmallAllocs.Length()) {
     return Nothing();
   }
 
@@ -324,6 +330,11 @@ void IpcResourceUpdateQueue::AddSnapshotImage(SnapshotImageKey aKey) {
   mUpdates.AppendElement(layers::OpAddSnapshotImage(aKey));
 }
 
+void IpcResourceUpdateQueue::AdoptSnapshotImage(SnapshotImageKey aFrom,
+                                                SnapshotImageKey aKey) {
+  mUpdates.AppendElement(layers::OpAdoptSnapshotImage(aFrom, aKey));
+}
+
 bool IpcResourceUpdateQueue::AddBlobImage(BlobImageKey key,
                                           const ImageDescriptor& aDescriptor,
                                           Range<uint8_t> aBytes,
@@ -352,16 +363,6 @@ void IpcResourceUpdateQueue::PushExternalImageForTexture(
                      mWriter.WrBridge()->GetIPCChannel());
   mUpdates.AppendElement(layers::OpPushExternalImageForTexture(
       aExtId, aKey, WrapNotNull(aTexture->GetIPDLActor()), aIsUpdate));
-}
-
-bool IpcResourceUpdateQueue::UpdateImageBuffer(
-    ImageKey aKey, const ImageDescriptor& aDescriptor, Range<uint8_t> aBytes) {
-  auto bytes = mWriter.Write(aBytes);
-  if (!bytes.length()) {
-    return false;
-  }
-  mUpdates.AppendElement(layers::OpUpdateImage(aDescriptor, bytes, aKey));
-  return true;
 }
 
 bool IpcResourceUpdateQueue::UpdateBlobImage(BlobImageKey aKey,
@@ -432,7 +433,7 @@ void IpcResourceUpdateQueue::AddFontInstance(
     wr::FontInstanceKey aKey, wr::FontKey aFontKey, float aGlyphSize,
     const wr::FontInstanceOptions* aOptions,
     const wr::FontInstancePlatformOptions* aPlatformOptions,
-    Range<const gfx::FontVariation> aVariations) {
+    Range<const wr::FontVariation> aVariations) {
   auto bytes = mWriter.WriteAsBytes(aVariations);
   mUpdates.AppendElement(layers::OpAddFontInstance(
       aOptions ? Some(*aOptions) : Nothing(),

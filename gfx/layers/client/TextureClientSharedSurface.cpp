@@ -5,11 +5,11 @@
 #include "TextureClientSharedSurface.h"
 
 #include "GLContext.h"
+#include "SharedSurface.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/Logging.h"  // for gfxDebug
 #include "mozilla/layers/ISurfaceAllocator.h"
 #include "nsThreadUtils.h"
-#include "SharedSurface.h"
 
 #ifdef MOZ_WIDGET_ANDROID
 #  include "mozilla/layers/AndroidHardwareBuffer.h"
@@ -24,7 +24,7 @@ namespace layers {
 already_AddRefed<TextureClient> SharedSurfaceTextureData::CreateTextureClient(
     const layers::SurfaceDescriptor& aDesc, const gfx::SurfaceFormat aFormat,
     gfx::IntSize aSize, TextureFlags aFlags, LayersIPCChannel* aAllocator) {
-  auto data = MakeUnique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);
+  auto data = std::make_unique<SharedSurfaceTextureData>(aDesc, aFormat, aSize);
   return TextureClient::CreateWithData(data.release(), aFlags, aAllocator);
 }
 

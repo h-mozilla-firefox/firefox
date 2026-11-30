@@ -164,10 +164,10 @@ void FontFace::SetWeight(const nsACString& aValue, ErrorResult& aRv) {
   mImpl->SetWeight(aValue, aRv);
 }
 
-void FontFace::GetStretch(nsACString& aResult) { mImpl->GetStretch(aResult); }
+void FontFace::GetWidth(nsACString& aResult) { mImpl->GetWidth(aResult); }
 
-void FontFace::SetStretch(const nsACString& aValue, ErrorResult& aRv) {
-  mImpl->SetStretch(aValue, aRv);
+void FontFace::SetWidth(const nsACString& aValue, ErrorResult& aRv) {
+  mImpl->SetWidth(aValue, aRv);
 }
 
 void FontFace::GetUnicodeRange(nsACString& aResult) {
@@ -270,7 +270,7 @@ Promise* FontFace::GetLoaded(ErrorResult& aRv) {
 }
 
 void FontFace::MaybeResolve() {
-  gfxFontUtils::AssertSafeThreadOrServoFontMetricsLocked();
+  gfxFontUtils::AssertSafeThreadOrServoFFILocked();
   MOZ_ASSERT(!NS_IsMainThread() || nsContentUtils::IsSafeToRunScript());
   MOZ_ASSERT(!gfxFontUtils::CurrentServoStyleSet());
 
@@ -281,7 +281,7 @@ void FontFace::MaybeResolve() {
 
 void FontFace::MaybeReject(FontFaceLoadedRejectReason aReason,
                            nsCString&& aMessage) {
-  gfxFontUtils::AssertSafeThreadOrServoFontMetricsLocked();
+  gfxFontUtils::AssertSafeThreadOrServoFFILocked();
   MOZ_ASSERT(!NS_IsMainThread() || nsContentUtils::IsSafeToRunScript());
   MOZ_ASSERT(!gfxFontUtils::CurrentServoStyleSet());
 
@@ -295,7 +295,7 @@ void FontFace::MaybeReject(FontFaceLoadedRejectReason aReason,
         break;
     }
   } else if (!mLoadedRejection) {
-    mLoadedRejection = MakeUnique<FontFaceLoadedRejection>(
+    mLoadedRejection = std::make_unique<FontFaceLoadedRejection>(
         FontFaceLoadedRejection{aReason, std::move(aMessage)});
   }
 }

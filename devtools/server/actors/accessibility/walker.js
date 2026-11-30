@@ -116,7 +116,7 @@ const NAME_FROM_SUBTREE_RULE_ROLES = new Set([
   Ci.nsIAccessibleRole.ROLE_MATHML_NUMBER,
   Ci.nsIAccessibleRole.ROLE_MATHML_OPERATOR,
   Ci.nsIAccessibleRole.ROLE_MATHML_TEXT,
-  Ci.nsIAccessibleRole.ROLE_MATHML_STRING_LITERAL,
+  Ci.nsIAccessibleRole.ROLE_MATHML_LINK,
   Ci.nsIAccessibleRole.ROLE_MATHML_GLYPH,
   Ci.nsIAccessibleRole.ROLE_MENUITEM,
   Ci.nsIAccessibleRole.ROLE_OPTION,
@@ -854,7 +854,17 @@ class AccessibleWalkerActor extends Actor {
 
     const shown = highlighter.show(
       { rawNode },
-      { ...options, ...bounds, name, role, audit, isXUL: this.isXUL }
+      {
+        ...options,
+        ...bounds,
+        name,
+        role:
+          role === "heading"
+            ? `${role} (level ${accessible.attributes.level})`
+            : role,
+        audit,
+        isXUL: this.isXUL,
+      }
     );
     this._highlightingAccessible = null;
 

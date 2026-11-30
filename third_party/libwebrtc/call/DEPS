@@ -11,6 +11,7 @@ include_rules = [
   "+modules/video_coding",
   "+modules/pacing",
   "+modules/rtp_rtcp",
+  "+modules/sframe",
   "+modules/utility",
   "+system_wrappers",
   "+video",
@@ -73,5 +74,6 @@ specific_include_rules = {
   ],
   "fake_payload_type_suggester\\.h": [
     "+media/base/codec.h",
+    "+media/base/codec_comparators.h",
   ]
 }

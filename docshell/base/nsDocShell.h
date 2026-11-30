@@ -5,6 +5,8 @@
 #ifndef nsDocShell_h_
 #define nsDocShell_h_
 
+#include <functional>
+
 #include "Units.h"
 #include "mozilla/Encoding.h"
 #include "mozilla/Maybe.h"
@@ -55,6 +57,7 @@ enum class NavigationHistoryBehavior : uint8_t;
 struct NavigationAPIMethodTracker;
 class SessionHistoryInfo;
 struct LoadingSessionHistoryInfo;
+struct ViewTransitionParams;
 struct Wireframe;
 }  // namespace dom
 namespace net {
@@ -127,7 +130,6 @@ class nsDocShell final : public nsDocLoader,
     INTERNAL_LOAD_FLAGS_LOADURI_SETUP_FLAGS = 0xf,
 
     INTERNAL_LOAD_FLAGS_BYPASS_CLASSIFIER = 0x10,
-    INTERNAL_LOAD_FLAGS_FORCE_ALLOW_COOKIES = 0x20,
 
     // Whether the load should be treated as srcdoc load, rather than a URI one.
     INTERNAL_LOAD_FLAGS_IS_SRCDOC = 0x40,
@@ -240,33 +242,16 @@ class nsDocShell final : public nsDocLoader,
                        mozilla::dom::UserNavigationInvolvement aUserInvolvement,
                        nsIPrincipal* aTriggeringPrincipal,
                        nsIPolicyContainer* aPolicyContainer);
-  /**
-   * Process a click on a link.
-   *
-   * Works the same as OnLinkClick() except it happens immediately rather than
-   * through an event.
-   *
-   * @param aContent the content object used for triggering the link.
-   * @param aDocShellLoadState the extended load info for this load.
-   * @param aNoOpenerImplied if the link implies "noopener"
-   * @param aTriggeringPrincipal, if not passed explicitly we fall back to
-   *        the document's principal.
-   */
-  nsresult OnLinkClickSync(nsIContent* aContent,
-                           nsDocShellLoadState* aLoadState,
-                           bool aNoOpenerImplied,
-                           nsIPrincipal* aTriggeringPrincipal);
+  nsresult OnFormSubmit(mozilla::dom::HTMLFormElement* aForm,
+                        nsDocShellLoadState* aLoadState);
 
   /**
    * Process a mouse-over a link.
    *
    * @param aContent the linked content.
    * @param aURI an URI object that defines the destination for the link
-   * @param aTargetSpec indicates where the link is targeted (it may be an empty
-   *        string)
    */
-  nsresult OnOverLink(nsIContent* aContent, nsIURI* aURI,
-                      const nsAString& aTargetSpec);
+  nsresult OnOverLink(nsIContent* aContent, nsIURI* aURI);
   /**
    * Process the mouse leaving a link.
    */
@@ -305,6 +290,7 @@ class nsDocShell final : public nsDocLoader,
   // ForceRefreshURI method on nsIRefreshURI, but makes sure to take
   // the timer involved out of mRefreshURIList if it's there.
   // aTimer must not be null.
+  MOZ_CAN_RUN_SCRIPT
   nsresult ForceRefreshURIFromTimer(nsIURI* aURI, nsIPrincipal* aPrincipal,
                                     uint32_t aDelay, nsITimer* aTimer);
 
@@ -414,7 +400,7 @@ class nsDocShell final : public nsDocLoader,
   static bool CreateAndConfigureRealChannelForLoadState(
       mozilla::dom::BrowsingContext* aBrowsingContext,
       nsDocShellLoadState* aLoadState, mozilla::net::LoadInfo* aLoadInfo,
-      nsIInterfaceRequestor* aCallbacks, nsDocShell* aDocShell,
+      nsIInterfaceRequestor* aCallbacks,
       const mozilla::OriginAttributes& aOriginAttributes,
       nsLoadFlags aLoadFlags, uint32_t aCacheKey, nsresult& rv,
       nsIChannel** aChannel);
@@ -452,8 +438,7 @@ class nsDocShell final : public nsDocLoader,
       bool* aSkippedUnknownProtocolNavigation = nullptr);
 
   // Notify consumers of a search being loaded through the observer service:
-  static void MaybeNotifyKeywordSearchLoading(const nsString& aProvider,
-                                              const nsString& aKeyword);
+  static void MaybeNotifyKeywordSearchLoading(nsIURIFixupInfo* aInfo);
 
   nsDocShell* GetInProcessChildAt(int32_t aIndex);
 
@@ -495,6 +480,11 @@ class nsDocShell final : public nsDocLoader,
 
   already_AddRefed<nsIInputStream> GetPostDataFromCurrentEntry() const;
   mozilla::Maybe<uint32_t> GetCacheKeyFromCurrentEntry() const;
+
+  // Returns and clears the params that the old document in this docshell
+  // captured for the new document.
+  mozilla::UniquePtr<mozilla::dom::ViewTransitionParams>
+  TakePendingInboundViewTransitionParams();
 
   // Loading and/or active entries are only set when session history
   // in the parent is on.
@@ -570,12 +560,12 @@ class nsDocShell final : public nsDocLoader,
       bool aIsInitialDocument,
       const mozilla::Maybe<nsILoadInfo::CrossOriginEmbedderPolicy>& aCOEP =
           mozilla::Nothing(),
-      bool aTryToSaveOldPresentation = true, bool aCheckPermitUnload = true,
+      bool aCheckPermitUnload = true,
       mozilla::dom::WindowGlobalChild* aActor = nullptr);
 
-  nsresult CreateDocumentViewer(const nsACString& aContentType,
-                                nsIRequest* aRequest,
-                                nsIStreamListener** aContentHandler);
+  MOZ_CAN_RUN_SCRIPT nsresult
+  CreateDocumentViewer(const nsACString& aContentType, nsIRequest* aRequest,
+                       nsIStreamListener** aContentHandler);
 
   nsresult NewDocumentViewerObj(const nsACString& aContentType,
                                 nsIRequest* aRequest, nsILoadGroup* aLoadGroup,
@@ -584,9 +574,30 @@ class nsDocShell final : public nsDocLoader,
 
   already_AddRefed<nsILoadURIDelegate> GetLoadURIDelegate();
 
-  nsresult SetupNewViewer(
-      nsIDocumentViewer* aNewViewer,
-      mozilla::dom::WindowGlobalChild* aWindowActor = nullptr);
+  MOZ_CAN_RUN_SCRIPT nsresult
+  SetupNewViewer(nsIDocumentViewer* aNewViewer,
+                 mozilla::dom::WindowGlobalChild* aWindowActor = nullptr);
+
+  // Finds the target browsing context for this load according to
+  // aLoadState->Target() and sets aLoadState->TargetBrowsingContext() to it.
+  nsresult ComputeNamedTargetBrowsingContext(nsDocShellLoadState* aLoadState);
+
+  /**
+   * Process a click on a link.
+   *
+   * Works the same as OnLinkClick() except it happens immediately rather than
+   * through an event.
+   *
+   * @param aContent the content object used for triggering the link.
+   * @param aDocShellLoadState the extended load info for this load.
+   * @param aNoOpenerImplied if the link implies "noopener"
+   * @param aTriggeringPrincipal, if not passed explicitly we fall back to
+   *        the document's principal.
+   */
+  nsresult OnLinkClickSync(nsIContent* aContent,
+                           nsDocShellLoadState* aLoadState,
+                           bool aNoOpenerImplied,
+                           nsIPrincipal* aTriggeringPrincipal);
 
   //
   // Session History
@@ -594,7 +605,7 @@ class nsDocShell final : public nsDocLoader,
 
   void UpdateActiveEntry(
       bool aReplace, const mozilla::Maybe<nsPoint>& aPreviousScrollPos,
-      nsIURI* aURI, nsIURI* aOriginalURI, nsIReferrerInfo* aReferrerInfo,
+      nsIURI* aURI, nsIReferrerInfo* aReferrerInfo,
       nsIPrincipal* aTriggeringPrincipal, nsIPolicyContainer* aPolicyContainer,
       const nsAString& aTitle, bool aScrollRestorationIsManual,
       nsIStructuredCloneContainer* aData, bool aURIWasModified);
@@ -689,16 +700,9 @@ class nsDocShell final : public nsDocLoader,
   // present, the owner should be gotten from it.
   // If OnNewURI calls AddToSessionHistory, it will pass its
   // aCloneSHChildren argument as aCloneChildren.
-  // aPolicyContainer is the policyContainer to be used for the load. That is
-  // *not* the policyContainer that will be applied to subresource loads within
-  // that document but the policyContainer for the document load itself. E.g. if
-  // that policyContainer's CSP includes upgrade-insecure-requests, then the new
-  // top-level load will be upgraded to HTTPS.
   bool OnNewURI(nsIURI* aURI, nsIChannel* aChannel,
                 nsIPrincipal* aTriggeringPrincipal,
-                nsIPrincipal* aPrincipalToInherit,
-                nsIPrincipal* aPartitionedPrincipalToInherit,
-                nsIPolicyContainer* aPolicyContainer, bool aAddToGlobalHistory,
+                nsIPrincipal* aPrincipalToInherit, bool aAddToGlobalHistory,
                 bool aCloneSHChildren);
 
  public:
@@ -714,8 +718,7 @@ class nsDocShell final : public nsDocLoader,
   // Helper method that is called when a new document (including any
   // sub-documents - ie. frames) has been completely loaded.
   MOZ_CAN_RUN_SCRIPT_BOUNDARY
-  nsresult EndPageLoad(nsIWebProgress* aProgress, nsIChannel* aChannel,
-                       nsresult aResult);
+  nsresult EndPageLoad(nsIChannel* aChannel, nsresult aResult);
 
   // Builds an error page URI (e.g. about:neterror?etc) for the given aURI
   // and displays it via the LoadErrorPage() overload below.
@@ -795,8 +798,8 @@ class nsDocShell final : public nsDocLoader,
    *        For HTTP channels, the response code (0 otherwise).
    */
   void AddURIVisit(nsIURI* aURI, nsIURI* aPreviousURI,
-                   uint32_t aChannelRedirectFlags,
-                   uint32_t aResponseStatus = 0);
+                   uint32_t aChannelRedirectFlags, uint32_t aResponseStatus = 0,
+                   bool aIsPost = false);
 
   /**
    * Internal helper funtion
@@ -804,7 +807,8 @@ class nsDocShell final : public nsDocLoader,
   static void InternalAddURIVisit(
       nsIURI* aURI, nsIURI* aPreviousURI, uint32_t aChannelRedirectFlags,
       uint32_t aResponseStatus, mozilla::dom::BrowsingContext* aBrowsingContext,
-      nsIWidget* aWidget, uint32_t aLoadType, bool aWasUpgraded);
+      nsIWidget* aWidget, uint32_t aLoadType, bool aWasUpgraded,
+      bool aIsPost = false);
 
   static already_AddRefed<nsIURIFixupInfo> KeywordToURI(
       const nsACString& aKeyword, bool aIsPrivateContext);
@@ -923,9 +927,39 @@ class nsDocShell final : public nsDocLoader,
 
   void ThawFreezeNonRecursive(bool aThaw);
   // TODO: Convert this to MOZ_CAN_RUN_SCRIPT (bug 1415230)
-  MOZ_CAN_RUN_SCRIPT_BOUNDARY void FirePageHideShowNonRecursive(bool aShow);
+  // aPageSwapTargetInfo and aNavigationType are used only for the top
+  // document's pageswap.
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void FirePageHideShowNonRecursive(
+      bool aShow,
+      const mozilla::dom::SessionHistoryInfo* aPageSwapTargetInfo = nullptr,
+      mozilla::dom::NavigationType aNavigationType =
+          mozilla::dom::NavigationType::Push);
 
-  nsresult Dispatch(already_AddRefed<nsIRunnable>&& aRunnable);
+  // Fires pageswap without a view transition. The parent calls this for a
+  // network load that cannot have a view transition. For one that can,
+  // BeginDeferredOutboundCrossDocumentViewTransition fires pageswap.
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void FirePageSwapWithoutTransition(
+      const mozilla::dom::SessionHistoryInfo* aPageSwapTargetInfo,
+      mozilla::dom::NavigationType aNavigationType);
+
+  // Fires pageswap without a view transition when the top-level document
+  // enters BFCache or unloads for a session history swap, unless pageswap
+  // already fired for this navigation.
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void MaybeFirePageSwapOnDeactivate(
+      const mozilla::dom::SessionHistoryInfo* aPageSwapTargetInfo,
+      mozilla::dom::NavigationType aNavigationType);
+
+  // Fires pageswap with an outbound view transition and captures the old state
+  // in the next rendering update. aProceed runs after the capture, or right
+  // away if there is nothing to capture. Its argument is true if the old state
+  // was captured.
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void
+  BeginDeferredOutboundCrossDocumentViewTransition(
+      const mozilla::dom::SessionHistoryInfo* aPageSwapTargetInfo,
+      mozilla::dom::NavigationType aNavigationType,
+      uint64_t aSnapshotTargetTabId, std::function<void(bool)>&& aProceed);
+
+  nsresult Dispatch(already_AddRefed<nsIRunnable> aRunnable);
 
   // Determine if this type of load should update history.
   static bool ShouldUpdateGlobalHistory(uint32_t aLoadType);
@@ -948,10 +982,10 @@ class nsDocShell final : public nsDocLoader,
   nsresult EnsureCommandHandler();
   nsresult RefreshURIFromQueue();
   void RefreshURIToQueue();
-  nsresult Embed(nsIDocumentViewer* aDocumentViewer,
-                 mozilla::dom::WindowGlobalChild* aWindowActor,
-                 bool aIsTransientAboutBlank, nsIRequest* aRequest,
-                 nsIURI* aPreviousURI);
+  MOZ_CAN_RUN_SCRIPT nsresult Embed(
+      nsIDocumentViewer* aDocumentViewer,
+      mozilla::dom::WindowGlobalChild* aWindowActor,
+      bool aIsTransientAboutBlank, nsIRequest* aRequest, nsIURI* aPreviousURI);
   nsPresContext* GetEldestPresContext();
   nsresult CheckLoadingPermissions();
 
@@ -963,15 +997,17 @@ class nsDocShell final : public nsDocLoader,
   // indicate that we should cancel the navigation.
   MOZ_CAN_RUN_SCRIPT
   nsIDocumentViewer::PermitUnloadResult MaybeFireTraversableTraverseHistory(
-      const mozilla::dom::SessionHistoryInfo& aInfo,
+      nsDocShellLoadState* aLoadState,
       mozilla::Maybe<mozilla::dom::UserNavigationInvolvement> aUserInvolvement);
 
+  MOZ_CAN_RUN_SCRIPT
   nsresult LoadHistoryEntry(
       const mozilla::dom::LoadingSessionHistoryInfo& aEntry, uint32_t aLoadType,
-      bool aUserActivation, bool aNotifiedBeforeUnloadListeners);
-  MOZ_CAN_RUN_SCRIPT_BOUNDARY
-  nsresult LoadHistoryEntry(nsDocShellLoadState* aLoadState, uint32_t aLoadType,
-                            bool aLoadingCurrentEntry);
+      bool aUserActivation, bool aNotifiedBeforeUnloadListeners,
+      bool aIsResumingInterceptedNavigation, bool aPageSwapFired);
+  MOZ_CAN_RUN_SCRIPT
+  nsresult LoadHistoryEntry(nsDocShellLoadState* aLoadState,
+                            uint32_t aLoadType);
   nsresult GetHttpChannel(nsIChannel* aChannel, nsIHttpChannel** aReturn);
   nsresult ConfirmRepost(bool* aRepost);
   nsresult GetPromptAndStringBundle(nsIPrompt** aPrompt,
@@ -998,6 +1034,7 @@ class nsDocShell final : public nsDocLoader,
 
   // If we are passed a named target during InternalLoad, this method handles
   // moving the load to the browsing context the target name resolves to.
+  MOZ_CAN_RUN_SCRIPT
   nsresult PerformRetargeting(nsDocShellLoadState* aLoadState);
 
   // Returns one of nsIContentPolicy::TYPE_DOCUMENT,
@@ -1027,8 +1064,7 @@ class nsDocShell final : public nsDocLoader,
   // continuing with new document navigation.
   MOZ_CAN_RUN_SCRIPT
   nsresult HandleSameDocumentNavigation(nsDocShellLoadState* aLoadState,
-                                        SameDocumentNavigationState& aState,
-                                        bool& aSameDocument);
+                                        SameDocumentNavigationState& aState);
 
   uint32_t GetSameDocumentNavigationFlags(nsIURI* aNewURI);
 
@@ -1050,6 +1086,7 @@ class nsDocShell final : public nsDocLoader,
   // NS_ERROR_DOM_BAD_CROSS_ORIGIN_URI if it does not.
   nsresult CheckDisallowedJavascriptLoad(nsDocShellLoadState* aLoadState);
 
+  MOZ_CAN_RUN_SCRIPT
   nsresult LoadURI(nsDocShellLoadState* aLoadState, bool aSetNavigating,
                    bool aContinueHandlingSubframeHistory);
 
@@ -1083,7 +1120,16 @@ class nsDocShell final : public nsDocLoader,
   void MaybeDisconnectChildListenersOnPageHide();
 
   /**
-   * Helper for addState and document.open that does just the
+   * Do either a history.pushState() or history.replaceState() operation,
+   * depending on the value of aReplace.
+   */
+  MOZ_CAN_RUN_SCRIPT
+  nsresult AddState(JS::Handle<JS::Value> aData, const nsAString& aTitle,
+                    const nsAString& aURL, mozilla::dom::CallerType aCallerType,
+                    bool aReplace, JSContext* aCx);
+
+  /**
+   * Helper for AddState and document.open that does just the
    * history-manipulation guts.
    *
    * Arguments the spec defines:
@@ -1151,10 +1197,19 @@ class nsDocShell final : public nsDocLoader,
                         UnsetOngoingNavigation aUnsetOngoingNavigation);
 
   MOZ_CAN_RUN_SCRIPT
-  void SetOngoingNavigation(
+  void ResetOngoingNavigation(
       const mozilla::Maybe<OngoingNavigation>& aOngoingNavigation);
 
+  void SetOngoingNavigation(
+      const mozilla::Maybe<OngoingNavigation>& aOngoingNavigation) {
+    mOngoingNavigation = aOngoingNavigation;
+  }
+
+  void ClearNavigationAPIOngoingNavigationForHistoryStep();
+
   void SetCurrentURIInternal(nsIURI* aURI);
+
+  void StopPendingJavascriptURLNavigations();
 
   already_AddRefed<nsIWebProgressListener> BCWebProgressListener();
 
@@ -1225,6 +1280,11 @@ class nsDocShell final : public nsDocLoader,
   // mNeedToReportActiveAfterLoadingBecomesActive.
   mozilla::UniquePtr<mozilla::dom::LoadingSessionHistoryInfo> mLoadingEntry;
 
+  // The params that the old document in this docshell captured for the new
+  // document to take at its reveal.
+  mozilla::UniquePtr<mozilla::dom::ViewTransitionParams>
+      mPendingInboundViewTransitionParams;
+
   // Editor data, if this document is designMode or contentEditable.
   mozilla::UniquePtr<nsDocShellEditorData> mEditorData;
 
@@ -1240,6 +1300,16 @@ class nsDocShell final : public nsDocLoader,
   // for which these objects are needed.
   nsCOMPtr<nsIURI> mFailedURI;
   nsCOMPtr<nsIChannel> mFailedChannel;
+
+  /**
+   * Scheduled form submission navigation.
+   * This is only a weak pointer, since we only want to hold onto it
+   * as long as the event is in the queue.
+   * https://html.spec.whatwg.org/#planned-navigation
+   * We only have one per navigable, not one per form as the spec wants,
+   * see https://github.com/whatwg/html/issues/12608
+   */
+  mozilla::WeakPtr<OnLinkClickEvent> mPlannedFormNavigation;
 
   mozilla::UniquePtr<mozilla::gfx::Matrix5x4> mColorMatrix;
 
@@ -1309,6 +1379,10 @@ class nsDocShell final : public nsDocLoader,
   // unset when we embed a new content viewer. While it's true no navigation
   // is allowed in this docshell.
   bool mFiredUnloadEvent : 1;
+
+  // Set when pageswap has fired for the current navigation, so that it fires
+  // only once.
+  bool mFiredCrossDocPageSwap : 1;
 
   // this flag is for bug #21358. a docshell may load many urls
   // which don't result in new documents being created (i.e. a new

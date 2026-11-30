@@ -2,25 +2,27 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "CacheLog.h"
 #include "CacheFileContextEvictor.h"
+
 #include "CacheFileIOManager.h"
 #include "CacheFileMetadata.h"
+#include "CacheFileUtils.h"
 #include "CacheIndex.h"
 #include "CacheIndexIterator.h"
-#include "CacheFileUtils.h"
+#include "CacheLog.h"
 #include "CacheObserver.h"
+#include "LoadContextInfo.h"
+#include "mozilla/Base64.h"
 #include "mozilla/Components.h"
+#include "mozilla/IntegerPrintfMacros.h"
+#include "nsCharSeparatedTokenizer.h"
+#include "nsContentUtils.h"
+#include "nsIDirectoryEnumerator.h"
 #include "nsIEffectiveTLDService.h"
 #include "nsIFile.h"
-#include "LoadContextInfo.h"
-#include "nsThreadUtils.h"
-#include "nsString.h"
-#include "nsIDirectoryEnumerator.h"
-#include "mozilla/Base64.h"
-#include "mozilla/IntegerPrintfMacros.h"
-#include "nsContentUtils.h"
 #include "nsNetUtil.h"
+#include "nsString.h"
+#include "nsThreadUtils.h"
 
 namespace mozilla::net {
 
@@ -442,8 +444,8 @@ nsresult CacheFileContextEvictor::LoadEvictInfoFromDisk() {
       continue;
     }
 
-    auto entry = MakeUnique<CacheFileContextEvictorEntry>();
-    entry->mInfo = info;
+    auto entry = std::make_unique<CacheFileContextEvictorEntry>();
+    entry->mInfo = std::move(info);
     entry->mPinned = pinned;
     CopyUTF8toUTF16(origin, entry->mOrigin);
     CopyUTF8toUTF16(baseDomain, entry->mBaseDomain);

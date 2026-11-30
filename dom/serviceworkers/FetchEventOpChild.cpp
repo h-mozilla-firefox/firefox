@@ -19,6 +19,7 @@
 #include "mozilla/dom/RemoteWorkerControllerChild.h"
 #include "mozilla/dom/ServiceWorkerRegistrationInfo.h"
 #include "mozilla/ipc/BackgroundChild.h"
+#include "mozilla/net/HttpBaseChannel.h"
 #include "mozilla/net/NeckoChannelParams.h"
 #include "nsContentPolicyUtils.h"
 #include "nsContentUtils.h"
@@ -36,6 +37,7 @@
 #include "nsIURI.h"
 #include "nsNetUtil.h"
 #include "nsProxyRelease.h"
+#include "nsQueryObject.h"
 #include "nsTArray.h"
 #include "nsThreadUtils.h"
 
@@ -302,8 +304,12 @@ mozilla::ipc::IPCResult FetchEventOpChild::RecvRespondWith(
     ParentToParentFetchEventRespondWithResult&& aResult) {
   AssertIsOnMainThread();
 
+  if (NS_WARN_IF(mInterceptedChannelHandled)) {
+    return IPC_OK();
+  }
+
   RefPtr<RemoteWorkerControllerChild> mgr =
-      static_cast<RemoteWorkerControllerChild*>(Manager());
+      mozilla::ipc::ActorCast<RemoteWorkerControllerChild>(Manager());
 
   mInterceptedChannel->SetRemoteWorkerLaunchStart(
       mgr->GetRemoteWorkerLaunchStart());
@@ -324,7 +330,25 @@ mozilla::ipc::IPCResult FetchEventOpChild::RecvRespondWith(
       SynthesizeResponse(
           std::move(aResult.get_ParentToParentSynthesizeResponseArgs()));
       break;
-    case ParentToParentFetchEventRespondWithResult::TResetInterceptionArgs:
+    case ParentToParentFetchEventRespondWithResult::TResetInterceptionArgs: {
+      auto& stream = aResult.get_ResetInterceptionArgs().uploadStream();
+      nsCOMPtr<nsIChannel> channel;
+      MOZ_ALWAYS_SUCCEEDS(
+          mInterceptedChannel->GetChannel(getter_AddRefs(channel)));
+      RefPtr<net::HttpBaseChannel> upload = do_QueryObject(channel);
+      bool isStreaming = upload && upload->UploadStreamIsStreaming();
+      if (stream || isStreaming) {
+        // A streaming upload was handed to the worker, so the channel can only
+        // be reset if the worker returns the stream unread. Anything else would
+        // put a request with an empty body on the wire.
+        nsresult rv = stream && isStreaming
+                          ? upload->InternalSetUploadStream(stream->mStream)
+                          : NS_ERROR_UNEXPECTED;
+        if (NS_FAILED(rv)) {
+          CancelInterception(rv);
+          break;
+        }
+      }
       mInterceptedChannel->SetFetchHandlerStart(
           aResult.get_ResetInterceptionArgs().timeStamps().fetchHandlerStart());
       mInterceptedChannel->SetFetchHandlerFinish(
@@ -333,6 +357,7 @@ mozilla::ipc::IPCResult FetchEventOpChild::RecvRespondWith(
               .fetchHandlerFinish());
       ResetInterception(false);
       break;
+    }
     case ParentToParentFetchEventRespondWithResult::TCancelInterceptionArgs:
       mInterceptedChannel->SetFetchHandlerStart(
           aResult.get_CancelInterceptionArgs()
@@ -422,6 +447,24 @@ nsresult FetchEventOpChild::StartSynthesizedResponse(
     return NS_ERROR_FAILURE;
   }
 
+  // This implements https://fetch.spec.whatwg.org/#main-fetch step 20 for the
+  // response from ServiceWorker.
+  const IPCInternalRequest& request = mArgs.common().internalRequest();
+  if ((response->GetUnfilteredStatus() == 206 ||
+       response->GetUnfilteredStatus() == 416) &&
+      response->GetTainting() == LoadTainting::Opaque) {
+    bool isRangedRequest = false;
+    for (const auto& headerEntry : request.headers()) {
+      if (headerEntry.name().EqualsIgnoreCase("Range")) {
+        isRangedRequest = true;
+        break;
+      }
+    }
+    if (!isRangedRequest) {
+      return NS_ERROR_FAILURE;
+    }
+  }
+
   nsCOMPtr<nsIChannel> underlyingChannel;
   nsresult rv =
       mInterceptedChannel->GetChannel(getter_AddRefs(underlyingChannel));
@@ -478,7 +521,6 @@ nsresult FetchEventOpChild::StartSynthesizedResponse(
   // Propagate the URL to the content if the request mode is not "navigate".
   // Note that, we only reflect the final URL if the response.redirected is
   // false. We propagate all the URLs if the response.redirected is true.
-  const IPCInternalRequest& request = mArgs.common().internalRequest();
   nsCOMPtr<nsIURI> responseURL;
   if (request.requestMode() != RequestMode::Navigate &&
       response->GetUnfilteredURL()) {

@@ -9,6 +9,7 @@ with Files("ThemeVariableMap.sys.mjs"):
     BUG_COMPONENT = ("WebExtensions", "Themes")
 
 MOZ_SRC_FILES += [
+    "ThemesList.sys.mjs",
     "ToolbarIconColor.sys.mjs",
 ]
 
@@ -22,6 +23,8 @@ BROWSER_CHROME_MANIFESTS += [
     "test/browser/browser.toml",
 ]
 
+XPCSHELL_TESTS_MANIFESTS += ["test/unit/xpcshell.toml"]
+
 toolkit = CONFIG["MOZ_WIDGET_TOOLKIT"]
 
 if toolkit == "cocoa":
@@ -31,7 +34,7 @@ elif toolkit == "gtk":
 else:
     DIRS += ["windows"]
 
-DIRS += ["addons", "shared/app-marketplace-icons"]
+DIRS += ["addons"]
 
 with Files("osx/**"):
     SCHEDULES.exclusive = ["macosx"]

@@ -27,9 +27,11 @@
 
 namespace mozilla {
 enum class MediaFeatureChangeReason : uint8_t;
+enum class StyleAnimationComposition : uint8_t;
 enum class StylePageSizeOrientation : uint8_t;
 enum class StyleRuleChangeKind : uint32_t;
 enum class StyleRelativeSelectorNthEdgeInvalidateFor : uint8_t;
+enum class StyleContainerAttributeDependencyKind;
 union StylePositionTryFallbacksItem;
 struct StyleRuleChange;
 struct StyleCascadeLevel;
@@ -427,7 +429,7 @@ class ServoStyleSet {
     // mutex is locked.  If we need to use them in other situations during
     // a traversal, we should assert that we've taken appropriate
     // synchronization measures.
-    AssertIsMainThreadOrServoFontMetricsLocked();
+    AssertIsMainThreadOrServoFFILocked();
 
     mPostTraversalTasks.AppendElement(std::move(aTask));
   }
@@ -449,6 +451,17 @@ class ServoStyleSet {
    */
   bool MightHaveAttributeDependency(const dom::Element&,
                                     nsAtom* aAttribute) const;
+
+  /**
+   * Returns the ContainerAttributeDependencyKind for invalidating descendants.
+   * None if the attribute does not depend on attr() being used inside of a
+   * style container query. UnnamedContainer if the rule we're matching is not
+   * inside a named container query and would only affect direct children.
+   * NamedContainer if the rule we are matching for is a named container and
+   * therefore could affect elements further down the tree.
+   */
+  StyleContainerAttributeDependencyKind MightHaveAttributeDependencyInContainer(
+      const dom::Element&, nsAtom* aAttribute) const;
 
   /**
    * Returns true if a modification to an attribute with the specified local
@@ -712,6 +725,9 @@ class ServoStyleSet {
   EnumeratedArray<NonInheritingAnonBox, RefPtr<ComputedStyle>,
                   size_t(NonInheritingAnonBox::_Count)>
       mNonInheritingComputedStyles;
+
+  // The default cache for @page.
+  RefPtr<ComputedStyle> mDefaultPageStyleCache;
 
  public:
   void PutCachedAnonymousContentStyles(

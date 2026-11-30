@@ -5,18 +5,17 @@
 #ifndef HttpTransactionShell_h_
 #define HttpTransactionShell_h_
 
-#include <functional>
-
 #include "TimingStruct.h"
+#include "mozilla/RefPtr.h"
 #include "mozilla/UniquePtr.h"
+#include "nsHttpRequestHead.h"
 #include "nsIClassOfService.h"
 #include "nsIEarlyHintObserver.h"
 #include "nsILoadInfo.h"
 #include "nsISupports.h"
+#include "nsITRRSkipReason.h"
 #include "nsITransportSecurityInfo.h"
 #include "nsInputStreamPump.h"
-#include "nsHttpRequestHead.h"
-#include "nsITRRSkipReason.h"
 
 class nsIEventTraget;
 class nsIInputStream;
@@ -28,12 +27,11 @@ class nsITransportEventSink;
 namespace mozilla::net {
 
 enum HttpTrafficCategory : uint8_t;
-class HttpTransactionParent;
 class nsHttpConnectionInfo;
 class nsHttpHeaderArray;
 class nsHttpRequestHead;
 class nsHttpTransaction;
-class TransactionObserverResult;
+class ProxyConnectResponseHead;
 union NetAddr;
 
 enum class LNAPermission {
@@ -59,9 +57,6 @@ class HttpTransactionShell : public nsISupports {
  public:
   NS_INLINE_DECL_STATIC_IID(HTTPTRANSACTIONSHELL_IID)
 
-  using TransactionObserverFunc =
-      std::function<void(TransactionObserverResult&&)>;
-
   //
   // called to initialize the transaction
   //
@@ -73,8 +68,6 @@ class HttpTransactionShell : public nsISupports {
   //        the request header struct
   // @param reqBody
   //        the request body (POST or PUT data stream)
-  // @param reqBodyIncludesHeaders
-  //        fun stuff to support NPAPI plugins.
   // @param target
   //        the dispatch target were notifications should be sent.
   // @param callbacks
@@ -85,13 +78,11 @@ class HttpTransactionShell : public nsISupports {
   [[nodiscard]] nsresult virtual Init(
       uint32_t caps, nsHttpConnectionInfo* connInfo,
       nsHttpRequestHead* reqHeaders, nsIInputStream* reqBody,
-      uint64_t reqContentLength, bool reqBodyIncludesHeaders,
-      nsIEventTarget* consumerTarget, nsIInterfaceRequestor* callbacks,
-      nsITransportEventSink* eventsink, uint64_t browserId,
-      HttpTrafficCategory trafficCategory, nsIRequestContext* requestContext,
-      ClassOfService classOfService, uint32_t initialRwin,
-      bool responseTimeoutEnabled, uint64_t channelId,
-      TransactionObserverFunc&& transactionObserver,
+      uint64_t reqContentLength, nsIEventTarget* consumerTarget,
+      nsIInterfaceRequestor* callbacks, nsITransportEventSink* eventsink,
+      uint64_t browserId, HttpTrafficCategory trafficCategory,
+      nsIRequestContext* requestContext, ClassOfService classOfService,
+      uint32_t initialRwin, bool responseTimeoutEnabled, uint64_t channelId,
       nsILoadInfo::IPAddressSpace aParentIPAddressSpace,
       const LNAPerms& aLnaPermissionStatus) = 0;
 
@@ -163,11 +154,9 @@ class HttpTransactionShell : public nsISupports {
 
   virtual bool ProxyConnectFailed() = 0;
   virtual int32_t GetProxyConnectResponseCode() = 0;
-
-  virtual bool DataSentToChildProcess() = 0;
+  virtual RefPtr<ProxyConnectResponseHead> GetProxyConnectResponseHead() = 0;
 
   virtual nsHttpTransaction* AsHttpTransaction() = 0;
-  virtual HttpTransactionParent* AsHttpTransactionParent() = 0;
 
   virtual bool TakeRestartedState() = 0;
   virtual uint32_t HTTPSSVCReceivedStage() = 0;
@@ -180,9 +169,10 @@ class HttpTransactionShell : public nsISupports {
 
   virtual void SetIsForWebTransport(bool aIsForWebTransport) = 0;
 
-  virtual TimeStamp GetOnStartRequestStartTime() const { return TimeStamp(); }
-  virtual TimeStamp GetDataAvailableStartTime() const { return TimeStamp(); }
-  virtual TimeStamp GetOnStopRequestStartTime() const { return TimeStamp(); }
+  // Marks the transaction as uploading a non-replayable streaming body
+  // (e.g. a JS ReadableStream). Such a body has no length known up front,
+  // and retry or restart logic must not attempt to re-send it.
+  virtual void SetRequestBodyIsStreaming(bool aIsStreaming) = 0;
 
   virtual void SetIsTRRTransaction() {}
 };
@@ -191,13 +181,11 @@ class HttpTransactionShell : public nsISupports {
   virtual nsresult Init(                                                       \
       uint32_t caps, nsHttpConnectionInfo* connInfo,                           \
       nsHttpRequestHead* reqHeaders, nsIInputStream* reqBody,                  \
-      uint64_t reqContentLength, bool reqBodyIncludesHeaders,                  \
-      nsIEventTarget* consumerTarget, nsIInterfaceRequestor* callbacks,        \
-      nsITransportEventSink* eventsink, uint64_t browserId,                    \
-      HttpTrafficCategory trafficCategory, nsIRequestContext* requestContext,  \
-      ClassOfService classOfService, uint32_t initialRwin,                     \
-      bool responseTimeoutEnabled, uint64_t channelId,                         \
-      TransactionObserverFunc&& transactionObserver,                           \
+      uint64_t reqContentLength, nsIEventTarget* consumerTarget,               \
+      nsIInterfaceRequestor* callbacks, nsITransportEventSink* eventsink,      \
+      uint64_t browserId, HttpTrafficCategory trafficCategory,                 \
+      nsIRequestContext* requestContext, ClassOfService classOfService,        \
+      uint32_t initialRwin, bool responseTimeoutEnabled, uint64_t channelId,   \
       nsILoadInfo::IPAddressSpace aParentIPAddressSpace,                       \
       const LNAPerms& aLnaPermissionStatus) override;                          \
   virtual nsresult AsyncRead(nsIStreamListener* listener, nsIRequest** pump)   \
@@ -238,9 +226,9 @@ class HttpTransactionShell : public nsISupports {
   virtual void SetH2WSConnRefTaken() override;                                 \
   virtual bool ProxyConnectFailed() override;                                  \
   virtual int32_t GetProxyConnectResponseCode() override;                      \
-  virtual bool DataSentToChildProcess() override;                              \
+  virtual RefPtr<ProxyConnectResponseHead> GetProxyConnectResponseHead()       \
+      override;                                                                \
   virtual nsHttpTransaction* AsHttpTransaction() override;                     \
-  virtual HttpTransactionParent* AsHttpTransactionParent() override;           \
   virtual bool TakeRestartedState() override;                                  \
   virtual uint32_t HTTPSSVCReceivedStage() override;                           \
   virtual bool Http2Disabled() const override;                                 \

@@ -62,6 +62,7 @@ namespace jit {
   _(Lsh)                          \
   _(Rsh)                          \
   _(Ursh)                         \
+  _(Rotate)                       \
   _(SignExtendInt32)              \
   _(Add)                          \
   _(Sub)                          \
@@ -130,20 +131,22 @@ namespace jit {
   _(ToDouble)                     \
   _(ToFloat32)                    \
   _(ToFloat16)                    \
+  _(UnsignedToDouble)             \
   _(TruncateToInt32)              \
+  _(CanonicalizeNaN)              \
   _(NewObject)                    \
   _(NewPlainObject)               \
   _(NewArrayObject)               \
   _(NewTypedArray)                \
   _(NewArray)                     \
   _(NewIterator)                  \
+  _(NewBoundFunction)             \
   _(NewDateObject)                \
   _(NewCallObject)                \
   _(Lambda)                       \
   _(FunctionWithProto)            \
   _(Callee)                       \
   _(FunctionEnvironment)          \
-  _(ObjectKeys)                   \
   _(ObjectKeysFromIterator)       \
   _(ObjectState)                  \
   _(ArrayState)                   \
@@ -192,9 +195,9 @@ class MOZ_NON_PARAM RInstruction {
 
   // Decode an RInstruction on top of the reserved storage space, based on the
   // tag written by the writeRecoverData function of the corresponding MIR
-  // instruction.
-  static void readRecoverData(CompactBufferReader& reader,
-                              RInstructionStorage* raw);
+  // instruction. Returns the decoded instruction's number of operands.
+  static uint32_t readRecoverData(CompactBufferReader& reader,
+                                  RInstructionStorage* raw);
 };
 
 #define RINSTRUCTION_HEADER_(op)                                        \
@@ -299,6 +302,17 @@ class RRsh final : public RInstruction {
 class RUrsh final : public RInstruction {
  public:
   RINSTRUCTION_HEADER_NUM_OP_(Ursh, 2)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
+class RRotate final : public RInstruction {
+ private:
+  bool isLeftRotate_;
+
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(Rotate, 2)
 
   [[nodiscard]] bool recover(JSContext* cx,
                              SnapshotIterator& iter) const override;
@@ -887,9 +901,25 @@ class RToFloat16 final : public RInstruction {
                              SnapshotIterator& iter) const override;
 };
 
+class RUnsignedToDouble final : public RInstruction {
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(UnsignedToDouble, 1)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
 class RTruncateToInt32 final : public RInstruction {
  public:
   RINSTRUCTION_HEADER_NUM_OP_(TruncateToInt32, 1)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
+class RCanonicalizeNaN final : public RInstruction {
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(CanonicalizeNaN, 1)
 
   [[nodiscard]] bool recover(JSContext* cx,
                              SnapshotIterator& iter) const override;
@@ -957,6 +987,14 @@ class RNewIterator final : public RInstruction {
                              SnapshotIterator& iter) const override;
 };
 
+class RNewBoundFunction final : public RInstruction {
+ public:
+  RINSTRUCTION_HEADER_NUM_OP_(NewBoundFunction, 1)
+
+  [[nodiscard]] bool recover(JSContext* cx,
+                             SnapshotIterator& iter) const override;
+};
+
 class RNewDateObject final : public RInstruction {
  public:
   RINSTRUCTION_HEADER_NUM_OP_(NewDateObject, 1)
@@ -1000,14 +1038,6 @@ class RFunctionEnvironment final : public RInstruction {
 class RNewCallObject final : public RInstruction {
  public:
   RINSTRUCTION_HEADER_NUM_OP_(NewCallObject, 1)
-
-  [[nodiscard]] bool recover(JSContext* cx,
-                             SnapshotIterator& iter) const override;
-};
-
-class RObjectKeys final : public RInstruction {
- public:
-  RINSTRUCTION_HEADER_NUM_OP_(ObjectKeys, 1)
 
   [[nodiscard]] bool recover(JSContext* cx,
                              SnapshotIterator& iter) const override;

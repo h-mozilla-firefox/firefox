@@ -39,10 +39,12 @@ async function testSimpleReload() {
 
   const har = await reloadAndCopyAllAsHar({ tab, monitor, toolbox });
 
+  const appName = Services.appinfo.name;
+
   // Check out HAR log
   isnot(har.log, null, "The HAR log must exist");
-  is(har.log.creator.name, "Firefox", "The creator field must be set");
-  is(har.log.browser.name, "Firefox", "The browser field must be set");
+  is(har.log.creator.name, appName, "The creator field must be set");
+  is(har.log.browser.name, appName, "The browser field must be set");
   is(har.log.pages.length, 1, "There must be one page");
   is(har.log.entries.length, 1, "There must be one request");
 
@@ -66,7 +68,7 @@ async function testSimpleReload() {
 async function testResponseBodyLimits() {
   {
     info("Test response body limit (non zero).");
-    await pushPref("devtools.netmonitor.responseBodyLimit", 10);
+    await pushPref("devtools.netmonitor.bodyLimit", 10);
     const { tab, monitor, toolbox } = await initNetMonitor(HTTPS_SIMPLE_URL, {
       requestCount: 1,
     });
@@ -82,7 +84,7 @@ async function testResponseBodyLimits() {
   }
 
   {
-    await pushPref("devtools.netmonitor.responseBodyLimit", 0);
+    await pushPref("devtools.netmonitor.bodyLimit", 0);
     info("Test response body limit (zero).");
 
     const { tab, monitor, toolbox } = await initNetMonitor(HTTPS_SIMPLE_URL, {

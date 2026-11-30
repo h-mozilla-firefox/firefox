@@ -4,22 +4,27 @@
 
 #include "BaseVFS.h"
 #include "ErrorList.h"
+#include "ScopedNSSTypes.h"
+#include "nsNetUtil.h"
 #include "nsError.h"
+#include "nsLocalFile.h"
 #include "nsThreadUtils.h"
 #include "nsIFile.h"
 #include "nsIFileURL.h"
+#include "nsIThreadShutdown.h"
 #include "nsIXPConnect.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/glean/StorageMetrics.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/Mutex.h"
 #include "mozilla/CondVar.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/ErrorNames.h"
 #include "mozilla/dom/quota/QuotaObject.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/storage/SQLiteEncryption.h"
 #include "mozilla/SpinEventLoopUntil.h"
+#include "mozilla/StaticPrefs_security.h"
 #include "mozilla/StaticPrefs_storage.h"
 
 #include "mozIStorageCompletionCallback.h"
@@ -37,6 +42,7 @@
 #include "ObfuscatingVFS.h"
 #include "QuotaVFS.h"
 #include "StorageBaseStatementInternal.h"
+#include "mozilla/storage/StoragePathUtil.h"
 #include "mozilla/intl/AppCollator.h"
 #include "FileSystemModule.h"
 #include "mozStorageHelper.h"
@@ -55,6 +61,9 @@
 
 // Maximum size of the pages cache per connection.
 #define MAX_CACHE_SIZE_KIBIBYTES 2048  // 2 MiB
+
+// Default busy timeout for asynchronous connections.
+#define DEFAULT_ASYNC_BUSY_TIMEOUT_MS 100
 
 mozilla::LazyLogModule gStorageLog("mozStorage");
 
@@ -164,8 +173,8 @@ int sqlite3_T_blob(sqlite3_context* aCtx, const void* aData, int aSize) {
   return SQLITE_OK;
 }
 
-int sqlite3_T_array(sqlite3_context* aCtx, const void* aData, int aSize,
-                    int aType) {
+int sqlite3_T_array(sqlite3_context* /*aCtx*/, const void* /*aData*/,
+                    int /*aSize*/, int /*aType*/) {
   // Not supported for now.
   return SQLITE_MISUSE;
 }
@@ -248,6 +257,53 @@ void basicFunctionHelper(sqlite3_context* aCtx, int aArgc,
     ::sqlite3_result_error(aCtx, "User function returned invalid data type",
                            -1);
   }
+}
+
+using mozilla::storage::PreparePathForURI;
+
+nsresult ExtractURIPathAndQuery(const char* aURI, nsCString& aPath,
+                                nsCString& aQuery) {
+  if (strncmp(aURI, "file:", 5) != 0) {
+    aPath.Assign(aURI);
+    aQuery.Truncate();
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIURI> uri;
+  nsresult rv = NS_NewURI(getter_AddRefs(uri), nsDependentCString(aURI));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsCOMPtr<nsIFileURL> fileURL = do_QueryInterface(uri, &rv);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsCOMPtr<nsIFile> file;
+  rv = fileURL->GetFile(getter_AddRefs(file));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsAutoString path;
+  rv = file->GetPath(path);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  aPath = NS_ConvertUTF16toUTF8(path);
+
+  rv = uri->GetQuery(aQuery);
+  NS_ENSURE_SUCCESS(rv, rv);
+  return NS_OK;
+}
+
+void BuildFileURIWithKey(const nsACString& aEscapedPath,
+                         const nsACString& aQuery, const nsACString& aDBKey,
+                         nsACString& aURI) {
+  aURI.AssignLiteral("file:");
+  aURI.Append(aEscapedPath);
+  if (aQuery.IsEmpty()) {
+    aURI.AppendLiteral("?key=");
+  } else {
+    aURI.AppendLiteral("?");
+    aURI.Append(aQuery);
+    aURI.AppendLiteral("&key=");
+  }
+  aURI.Append(aDBKey);
 }
 
 RefPtr<QuotaObject> GetQuotaObject(sqlite3_file* aFile, bool obfuscatingVFS) {
@@ -654,7 +710,7 @@ class AsyncBackupDatabaseFile final : public Runnable, public nsITimerCallback {
   }
 
   NS_IMETHOD
-  Notify(nsITimer* aTimer) override { return DoStep(); }
+  Notify(nsITimer* /*aTimer*/) override { return DoStep(); }
 
  private:
   nsresult DoStep() {
@@ -804,6 +860,8 @@ Connection::Connection(Service* aService, int aFlags,
       mOpenNotExclusive(aOpenNotExclusive),
       mAsyncExecutionThreadShuttingDown(false),
       mConnectionClosed(false),
+      mDatabaseEncrypted(false),
+      mPageSize(Service::kDefaultPageSize),
       mGrowthChunkSize(0) {
   MOZ_ASSERT(!mIgnoreLockingMode || mFlags & SQLITE_OPEN_READONLY,
              "Can't ignore locking for a non-readonly connection!");
@@ -910,8 +968,11 @@ nsIEventTarget* Connection::getAsyncExecutionTarget() {
   NS_ENSURE_TRUE(IsOnCurrentSerialEventTarget(eventTargetOpenedOn), nullptr);
 
   // Don't return the asynchronous event target if we are shutting down.
-  if (mAsyncExecutionThreadShuttingDown) {
-    return nullptr;
+  {
+    MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+    if (mAsyncExecutionThreadShuttingDown) {
+      return nullptr;
+    }
   }
 
   // Create the async event target if there's none yet.
@@ -1037,6 +1098,10 @@ nsresult Connection::initialize(const nsACString& aStorageKey,
   int srv = ::sqlite3_open_v2(path.get(), &mDBConn, mFlags,
                               basevfs::GetVFSName(true));
   if (srv != SQLITE_OK) {
+    {
+      MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+      mConnectionClosed = true;
+    }
     ::sqlite3_close(mDBConn);
     mDBConn = nullptr;
     nsresult rv = convertResultCode(srv);
@@ -1067,6 +1132,11 @@ nsresult Connection::initialize(nsIFile* aDatabaseFile) {
                "Initialize called on already opened database!");
   AUTO_PROFILER_LABEL("Connection::initialize", OTHER);
 
+  auto failGuard = MakeScopeExit([&]() {
+    MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+    mConnectionClosed = true;
+  });
+
   // Do not set mFileURL here since this is database does not have an associated
   // URL.
   mDatabaseFile = aDatabaseFile;
@@ -1074,6 +1144,66 @@ nsresult Connection::initialize(nsIFile* aDatabaseFile) {
   nsAutoString path;
   nsresult rv = aDatabaseFile->GetPath(path);
   NS_ENSURE_SUCCESS(rv, rv);
+
+  // Open through obfsvfs with a per-file key when encryption is on and the DB
+  // lives inside the profile. Outside-profile DBs (e.g. xpcshell tmp files)
+  // are explicitly opened as plaintext on the base VFS below.
+  if (StaticPrefs::security_storage_encryption_sqlite_enabled()) {
+    nsAutoCString dbPath = NS_ConvertUTF16toUTF8(path);
+    EncryptionStatus encStatus;
+    rv = GetDatabaseEncryptionStatus(dbPath, encStatus);
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    bool exists = false;
+    aDatabaseFile->Exists(&exists);
+    const bool readOnly = mFlags & SQLITE_OPEN_READONLY;
+
+    // A read-only open of a database that does not exist has nothing to
+    // decrypt and cannot mint a key; fall through to the base open, which
+    // fails with the natural file error rather than a key-lookup failure.
+    if (encStatus == EncryptionStatus::Encrypted && !(readOnly && !exists)) {
+      if (!EnsureNSSInitializedChromeOrContent()) {
+        return NS_ERROR_FAILURE;
+      }
+
+      OpenIntent intent =
+          exists ? OpenIntent::LoadExisting : OpenIntent::CreateIfNew;
+
+      nsCString dbKey;
+      rv = GetEncryptionKey(dbPath, intent, dbKey);
+      NS_ENSURE_SUCCESS(rv, rv);
+
+      SetDatabaseEncrypted(true);
+
+      PreparePathForURI(dbPath);
+      nsAutoCString dbSpec = "file:"_ns + dbPath + "?key="_ns + dbKey;
+
+      int srv =
+          ::sqlite3_open_v2(dbSpec.get(), &mDBConn, mFlags | SQLITE_OPEN_URI,
+                            obfsvfs::GetVFSName());
+      if (srv != SQLITE_OK) {
+        ::sqlite3_close(mDBConn);
+        mDBConn = nullptr;
+        rv = convertResultCode(srv);
+        RecordOpenStatus(rv);
+        return rv;
+      }
+
+      rv = initializeInternal();
+      RecordOpenStatus(rv);
+      NS_ENSURE_SUCCESS(rv, rv);
+      failGuard.release();
+      return NS_OK;
+    }
+    // Plaintext (out-of-profile), or a read-only open of a missing database:
+    // fall through to the base-VFS open below. The encrypted branch above is
+    // the only way an in-profile encrypted database opens; an existing one must
+    // never reach the plaintext base VFS.
+    MOZ_ASSERT(
+        encStatus != EncryptionStatus::Encrypted || (readOnly && !exists),
+        "an existing encrypted database must not fall through to a "
+        "plaintext VFS");
+  }
 
   bool exclusive =
       StaticPrefs::storage_sqlite_exclusiveLock_enabled() && !mOpenNotExclusive;
@@ -1121,6 +1251,7 @@ nsresult Connection::initialize(nsIFile* aDatabaseFile) {
   RecordOpenStatus(rv);
   NS_ENSURE_SUCCESS(rv, rv);
 
+  failGuard.release();
   return NS_OK;
 }
 
@@ -1129,6 +1260,11 @@ nsresult Connection::initialize(nsIFileURL* aFileURL) {
   NS_ASSERTION(!connectionReady(),
                "Initialize called on already opened database!");
   AUTO_PROFILER_LABEL("Connection::initialize", OTHER);
+
+  auto failGuard = MakeScopeExit([&]() {
+    MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+    mConnectionClosed = true;
+  });
 
   nsCOMPtr<nsIFile> databaseFile;
   nsresult rv = aFileURL->GetFile(getter_AddRefs(databaseFile));
@@ -1149,21 +1285,80 @@ nsresult Connection::initialize(nsIFileURL* aFileURL) {
 
   bool hasKey = false;
   bool hasDirectoryLockId = false;
+  // Set when the encryption policy says this database must be encrypted; used
+  // below to fail closed rather than ever open an expected-encrypted database
+  // through a plaintext VFS.
+  bool mustEncrypt = false;
 
-  MOZ_ALWAYS_TRUE(
-      URLParams::Parse(query, true,
-                       [&hasKey, &hasDirectoryLockId](
-                           const nsACString& aName, const nsACString& aValue) {
-                         if (aName.EqualsLiteral("key")) {
-                           hasKey = true;
-                           return true;
-                         }
-                         if (aName.EqualsLiteral("directoryLockId")) {
-                           hasDirectoryLockId = true;
-                           return true;
-                         }
-                         return true;
-                       }));
+  MOZ_ALWAYS_TRUE(URLParams::Parse(
+      query, true,
+      [&hasKey, &hasDirectoryLockId](const nsACString& aName,
+                                     const nsACString& /*aValue*/) {
+        if (aName.EqualsLiteral("key")) {
+          hasKey = true;
+          return true;
+        }
+        if (aName.EqualsLiteral("directoryLockId")) {
+          hasDirectoryLockId = true;
+          return true;
+        }
+        return true;
+      }));
+
+  if (StaticPrefs::security_storage_encryption_sqlite_enabled()) {
+    // A key already in the URL means the caller is opening an encrypted DB
+    // with its own key, so trust it. Otherwise look up the per-file key for
+    // in-profile databases; databases outside the profile have no stable key
+    // and stay unencrypted on the base VFS.
+    if (!hasKey) {
+      nsAutoString dbPathUtf16;
+      rv = mDatabaseFile->GetPath(dbPathUtf16);
+      NS_ENSURE_SUCCESS(rv, rv);
+      nsAutoCString dbPath = NS_ConvertUTF16toUTF8(dbPathUtf16);
+
+      EncryptionStatus encStatus;
+      rv = GetDatabaseEncryptionStatus(dbPath, encStatus);
+      NS_ENSURE_SUCCESS(rv, rv);
+
+      bool exists = false;
+      mDatabaseFile->Exists(&exists);
+      const bool readOnly = mFlags & SQLITE_OPEN_READONLY;
+
+      // A read-only open of a database that does not exist has nothing to
+      // decrypt and cannot mint a key; leave it unencrypted so the base open
+      // fails with the natural file error rather than a key-lookup failure.
+      mustEncrypt =
+          encStatus == EncryptionStatus::Encrypted && !(readOnly && !exists);
+      if (mustEncrypt) {
+        if (!EnsureNSSInitializedChromeOrContent()) {
+          return NS_ERROR_FAILURE;
+        }
+
+        OpenIntent intent =
+            exists ? OpenIntent::LoadExisting : OpenIntent::CreateIfNew;
+
+        nsCString dbKey;
+        rv = GetEncryptionKey(dbPath, intent, dbKey);
+        NS_ENSURE_SUCCESS(rv, rv);
+        spec += (query.IsEmpty() ? "?key="_ns : "&key="_ns) + dbKey;
+        hasKey = true;
+      }
+    }
+  }
+  // hasKey decides whether we open through obfsvfs (see the VFS selection
+  // below), whether the key came from the caller's URL or from the encryption
+  // policy; keep mDatabaseEncrypted and the page size in step.
+  SetDatabaseEncrypted(hasKey);
+
+  // Conservative fail-closed: a database the encryption policy says must be
+  // encrypted opens through obfsvfs with its key, or not at all -- it must
+  // never fall through to a plaintext VFS. GetEncryptionKey failures already
+  // return above, so this also guards against a future regression adding a
+  // silent-plaintext path.
+  if (mustEncrypt && !hasKey) {
+    RecordOpenStatus(NS_ERROR_FAILURE);
+    return NS_ERROR_FAILURE;
+  }
 
   bool exclusive =
       StaticPrefs::storage_sqlite_exclusiveLock_enabled() && !mOpenNotExclusive;
@@ -1185,6 +1380,7 @@ nsresult Connection::initialize(nsIFileURL* aFileURL) {
   RecordOpenStatus(rv);
   NS_ENSURE_SUCCESS(rv, rv);
 
+  failGuard.release();
   return NS_OK;
 }
 
@@ -1192,7 +1388,10 @@ nsresult Connection::initializeInternal() {
   MOZ_ASSERT(mDBConn);
   auto guard = MakeScopeExit([&]() { initializeFailed(); });
 
-  mConnectionClosed = false;
+  {
+    MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+    mConnectionClosed = false;
+  }
 
 #ifdef MOZ_SQLITE_FTS3_TOKENIZER
   DebugOnly<int> srv2 =
@@ -1215,7 +1414,12 @@ nsresult Connection::initializeInternal() {
         ("Opening connection to '%s' (%p)", mTelemetryFilename.get(), this));
   }
 
-  int64_t pageSize = Service::kDefaultPageSize;
+  // Encrypted DBs go through obfsvfs which writes whole pages of exactly
+  // obfsvfs::kObfsPageSize. If we issued PRAGMA page_size = 32768 here, the
+  // obfsvfs xWrite would see iAmt != kObfsPageSize and silently pass writes
+  // through to the base VFS plaintext, even though a DEK had been minted in
+  // lockstore. Match GetDefaultPageSize.
+  int64_t pageSize = mPageSize;
 
   // Set page_size to the preferred default value.  This is effective only if
   // the database has just been created, otherwise, if the database does not
@@ -1239,6 +1443,22 @@ nsresult Connection::initializeInternal() {
     return convertResultCode(srv);
   }
 
+  // obfsvfs only encrypts the main database, rollback journal and WAL. SQLite
+  // otherwise spills statement subjournals, sorter runs and temp tables to
+  // plaintext files on builds without an in-memory SQLITE_TEMP_STORE default,
+  // so keep all temporary storage in memory for encrypted databases. The
+  // condition mirrors the SQLITE_TEMP_STORE block in
+  // third_party/sqlite3/src/moz.build.
+#if !defined(ANDROID) && !defined(HAVE_64BIT_BUILD)
+  if (mDatabaseEncrypted) {
+    srv = executeSql(mDBConn,
+                     MOZ_STORAGE_UNIQUIFY_QUERY_STR "PRAGMA temp_store = 2;");
+    if (srv != SQLITE_OK) {
+      return convertResultCode(srv);
+    }
+  }
+#endif
+
   // Register our built-in SQL functions.
   srv = registerFunctions(mDBConn);
   if (srv != SQLITE_OK) {
@@ -1260,6 +1480,14 @@ nsresult Connection::initializeInternal() {
   // Normal is the suggested value for WAL journals.
   (void)ExecuteSimpleSQL("PRAGMA synchronous = NORMAL;"_ns);
 #endif
+
+  // Asynchronous connections never execute statements on the main thread, so
+  // they can wait for locks held by other connections, rather than failing
+  // with SQLITE_BUSY. Consumers can still change this through
+  // PRAGMA busy_timeout.
+  if (mSupportedOperations == ASYNCHRONOUS) {
+    (void)::sqlite3_busy_timeout(mDBConn, DEFAULT_ASYNC_BUSY_TIMEOUT_MS);
+  }
 
   // Initialization succeeded, we can stop guarding for failures.
   guard.release();
@@ -1430,10 +1658,18 @@ nsresult Connection::ensureOperationSupported(
 }
 
 bool Connection::isConnectionReadyOnThisThread() {
-  MOZ_ASSERT_IF(connectionReady(), !mConnectionClosed);
+  // The async thread may get here while holding sharedDBMutex, so it must not
+  // take sharedAsyncExecutionMutex, as Statement::internalFinalize takes the
+  // two in the opposite order.
   if (mAsyncExecutionThread && mAsyncExecutionThread->IsOnCurrentThread()) {
     return true;
   }
+#ifdef DEBUG
+  {
+    MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+    MOZ_ASSERT_IF(connectionReady(), !mConnectionClosed);
+  }
+#endif
   return connectionReady();
 }
 
@@ -1447,20 +1683,49 @@ bool Connection::isClosed() {
   return mConnectionClosed;
 }
 
-bool Connection::isClosed(MutexAutoLock& lock) { return mConnectionClosed; }
+bool Connection::isClosed(MutexAutoLock& /*lock*/) {
+  sharedAsyncExecutionMutex.AssertCurrentThreadOwns();
+  return mConnectionClosed;
+}
 
 bool Connection::isAsyncExecutionThreadAvailable() {
   MOZ_ASSERT(IsOnCurrentSerialEventTarget(eventTargetOpenedOn));
-  return mAsyncExecutionThread && !mAsyncExecutionThreadShuttingDown;
+  if (!mAsyncExecutionThread) {
+    return false;
+  }
+  MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+  return !mAsyncExecutionThreadShuttingDown;
 }
 
 void Connection::shutdownAsyncThread() {
   MOZ_ASSERT(IsOnCurrentSerialEventTarget(eventTargetOpenedOn));
   MOZ_ASSERT(mAsyncExecutionThread);
-  MOZ_ASSERT(mAsyncExecutionThreadShuttingDown);
+#ifdef DEBUG
+  {
+    MutexAutoLock lockedScope(sharedAsyncExecutionMutex);
+    MOZ_ASSERT(mAsyncExecutionThreadShuttingDown);
+  }
+#endif
 
-  MOZ_ALWAYS_SUCCEEDS(mAsyncExecutionThread->Shutdown());
-  mAsyncExecutionThread = nullptr;
+  // Join the thread asynchronously: a blocking join would spin this thread's
+  // event loop, and connections are often closed while the browser is busy
+  // shutting down. nsThreadManager will reap any outstanding join at
+  // XPCOMShutdownThreads anyway.
+  nsCOMPtr<nsIThreadShutdown> shutdown;
+  if (NS_SUCCEEDED(
+          mAsyncExecutionThread->BeginShutdown(getter_AddRefs(shutdown)))) {
+    // We keep a strong reference to the connection, it keeps it alive until the
+    // thread is reaped, so mAsyncExecutionThread is cleared before
+    // ~Connection asserts on it and before the failsafe close in Release().
+    RefPtr event = NS_NewRunnableFunction(
+        "storage::Connection::asyncThreadShutdownComplete",
+        [self = RefPtr{this}] { self->mAsyncExecutionThread = nullptr; });
+    shutdown->OnCompletion(event);
+  } else {
+    // This ran late in XPCOM shutdown, after nsThreadManager already started
+    // shutting down and joining all the threads, including this one.
+    mAsyncExecutionThread = nullptr;
+  }
 }
 
 nsresult Connection::internalClose(sqlite3* aNativeConnection) {
@@ -1551,7 +1816,9 @@ int Connection::stepStatement(sqlite3* aNativeConnection,
                                    ::sqlite3_sql(aStatement));
 
   bool checkedMainThread = false;
+#ifdef NIGHTLY_BUILD
   TimeStamp startTime = TimeStamp::Now();
+#endif  // NIGHTLY_BUILD
 
   // The connection may have been closed if the executing statement has been
   // created and cached after a call to asyncClose() but before the actual
@@ -1580,17 +1847,17 @@ int Connection::stepStatement(sqlite3* aNativeConnection,
     ::sqlite3_reset(aStatement);
   }
 
+#ifdef NIGHTLY_BUILD
   // Report very slow SQL statements to Telemetry
   TimeDuration duration = TimeStamp::Now() - startTime;
   const uint32_t threshold = NS_IsMainThread()
-                                 ? Telemetry::kSlowSQLThresholdForMainThread
-                                 : Telemetry::kSlowSQLThresholdForHelperThreads;
+                                 ? Service::kSlowSQLThresholdForMainThread
+                                 : Service::kSlowSQLThresholdForHelperThreads;
   if (duration.ToMilliseconds() >= threshold) {
-    nsDependentCString statementString(::sqlite3_sql(aStatement));
-    Telemetry::RecordSlowSQLStatement(
-        statementString, mTelemetryFilename,
-        static_cast<uint32_t>(duration.ToMilliseconds()));
+    mStorageService->RecordSlowStatement(aStatement, duration,
+                                         mTelemetryFilename);
   }
+#endif  // NIGHTLY_BUILD
 
   (void)::sqlite3_extended_result_codes(aNativeConnection, 0);
   // Drop off the extended result bits of the result code.
@@ -1655,22 +1922,9 @@ int Connection::executeSql(sqlite3* aNativeConnection, const char* aSqlString) {
 
   AUTO_PROFILER_LABEL_DYNAMIC_CSTR("Connection::executeSql", OTHER, aSqlString);
 
-  TimeStamp startTime = TimeStamp::Now();
   int srv =
       ::sqlite3_exec(aNativeConnection, aSqlString, nullptr, nullptr, nullptr);
   RecordQueryStatus(srv);
-
-  // Report very slow SQL statements to Telemetry
-  TimeDuration duration = TimeStamp::Now() - startTime;
-  const uint32_t threshold = NS_IsMainThread()
-                                 ? Telemetry::kSlowSQLThresholdForMainThread
-                                 : Telemetry::kSlowSQLThresholdForHelperThreads;
-  if (duration.ToMilliseconds() >= threshold) {
-    nsDependentCString statementString(aSqlString);
-    Telemetry::RecordSlowSQLStatement(
-        statementString, mTelemetryFilename,
-        static_cast<uint32_t>(duration.ToMilliseconds()));
-  }
 
   return srv;
 }
@@ -1961,6 +2215,31 @@ nsresult Connection::initializeClone(Connection* aClone, bool aReadOnly) {
           rv = aClone->CreateStatement("ATTACH DATABASE :path AS "_ns + name,
                                        getter_AddRefs(attachStmt));
           NS_ENSURE_SUCCESS(rv, rv);
+
+          if (mDatabaseEncrypted) {
+            // Extract into a distinct dbPath: BuildFileURIWithKey must not
+            // alias its input and output. It assigns "file:" to the output
+            // first and then appends the input path, so passing the same
+            // string for both clobbers the path and yields "file:file:?key="
+            // -- a malformed URI that fails the ATTACH and the whole clone.
+            nsCString dbKey, query, dbPath;
+            rv = ExtractURIPathAndQuery(path.get(), dbPath, query);
+            NS_ENSURE_SUCCESS(rv, rv);
+
+            EncryptionStatus encStatus;
+            rv = GetDatabaseEncryptionStatus(dbPath, encStatus);
+            NS_ENSURE_SUCCESS(rv, rv);
+
+            // An out-of-profile attached DB stays unencrypted (path left as
+            // is). In-profile attached DBs always pre-exist, so load the DEK.
+            if (encStatus == EncryptionStatus::Encrypted) {
+              rv = GetEncryptionKey(dbPath, OpenIntent::LoadExisting, dbKey);
+              NS_ENSURE_SUCCESS(rv, rv);
+
+              PreparePathForURI(dbPath);
+              BuildFileURIWithKey(dbPath, query, dbKey, path);
+            }
+          }
           rv = attachStmt->BindUTF8StringByName("path"_ns, path);
           NS_ENSURE_SUCCESS(rv, rv);
           rv = attachStmt->Execute();
@@ -1974,9 +2253,12 @@ nsresult Connection::initializeClone(Connection* aClone, bool aReadOnly) {
   // LIMITATION WARNING!  Many of these pragmas are actually scoped to the
   // schema ("main" and any other attached databases), and this implmentation
   // fails to propagate them.  This is being addressed on trunk.
-  static const char* pragmas[] = {
-      "cache_size",  "temp_store",         "foreign_keys", "journal_size_limit",
-      "synchronous", "wal_autocheckpoint", "busy_timeout"};
+  // Don't add busy_timeout: asynchronous clones get the default busy timeout
+  // from initializeInternal(), consumers needing a different value must set
+  // it explicitly after cloning.
+  static const char* pragmas[] = {"cache_size",   "temp_store",
+                                  "foreign_keys", "journal_size_limit",
+                                  "synchronous",  "wal_autocheckpoint"};
   for (auto& pragma : pragmas) {
     // Read-only connections just need cache_size and temp_store pragmas.
     if (aReadOnly && ::strcmp(pragma, "cache_size") != 0 &&
@@ -2160,9 +2442,20 @@ Connection::AsyncVacuum(mozIStorageCompletionCallback* aCallback,
   return NS_OK;
 }
 
+void Connection::SetDatabaseEncrypted(bool aEncrypted) {
+  mDatabaseEncrypted = aEncrypted;
+  // Encrypted DBs go through obfsvfs, which writes whole pages of exactly
+  // kObfsPageSize. Keep the default page size in sync here so
+  // initializeInternal() and GetDefaultPageSize() can't disagree.
+  mPageSize = aEncrypted ? obfsvfs::kObfsPageSize : Service::kDefaultPageSize;
+}
+
 NS_IMETHODIMP
 Connection::GetDefaultPageSize(int32_t* _defaultPageSize) {
-  *_defaultPageSize = Service::kDefaultPageSize;
+  // Mirrors the PRAGMA page_size set in initializeInternal(); both read
+  // mPageSize, which SetDatabaseEncrypted() keeps in step with
+  // mDatabaseEncrypted (a mismatch makes obfsvfs drop writes silently).
+  *_defaultPageSize = mPageSize;
   return NS_OK;
 }
 
@@ -2572,6 +2865,57 @@ Connection::CreateTable(const char* aTableName, const char* aTableSchema) {
 }
 
 NS_IMETHODIMP
+Connection::AttachDatabase(const char* aPath, const char* aName,
+                           mozIStorageStatementCallback* aCallback,
+                           mozIStoragePendingStatement** _handle) {
+  nsresult rv;
+  nsCString uri;
+
+  bool encryptionEnabled =
+      StaticPrefs::security_storage_encryption_sqlite_enabled();
+  if (encryptionEnabled) {
+    nsCString dbKey, path, query;
+
+    rv = ExtractURIPathAndQuery(aPath, path, query);
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    EncryptionStatus encStatus;
+    rv = GetDatabaseEncryptionStatus(path, encStatus);
+    NS_ENSURE_SUCCESS(rv, rv);
+
+    if (encStatus == EncryptionStatus::Encrypted) {
+      // Attach targets always pre-exist, so load the DEK (never create one).
+      rv = GetEncryptionKey(path, OpenIntent::LoadExisting, dbKey);
+      NS_ENSURE_SUCCESS(rv, rv);
+
+      PreparePathForURI(path);
+      BuildFileURIWithKey(path, query, dbKey, uri);
+    } else {
+      // Outside-profile DB; attach it unencrypted.
+      uri = aPath;
+    }
+  } else {
+    uri = aPath;
+  }
+
+  nsCOMPtr<mozIStorageAsyncStatement> stmt;
+  rv = CreateAsyncStatement("ATTACH DATABASE :path AS "_ns + nsCString(aName),
+                            getter_AddRefs(stmt));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  rv = stmt->BindUTF8StringByName("path"_ns, uri);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  nsCOMPtr<mozIStoragePendingStatement> pendingStatement;
+  rv = stmt->ExecuteAsync(aCallback, getter_AddRefs(pendingStatement));
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  pendingStatement.forget(_handle);
+
+  return NS_OK;
+}
+
+NS_IMETHODIMP
 Connection::CreateFunction(const nsACString& aFunctionName,
                            int32_t aNumArguments,
                            mozIStorageFunction* aFunction) {
@@ -2798,7 +3142,7 @@ Connection::LoadExtension(const nsACString& aExtensionName,
 
   RefPtr<Runnable> loadTask = NS_NewRunnableFunction(
       "mozStorageConnection::LoadExtension",
-      [this, self = RefPtr(this), entryPoint,
+      [this, self = RefPtr(this), entryPoint = std::move(entryPoint),
        callback = RefPtr(aCallback)]() mutable {
         MOZ_ASSERT(
             !NS_IsMainThread() ||
@@ -2839,8 +3183,9 @@ Connection::LoadExtension(const nsACString& aExtensionName,
     if (!helperThread) {
       return NS_ERROR_NOT_INITIALIZED;
     }
-    MOZ_ALWAYS_SUCCEEDS(
-        helperThread->Dispatch(loadTask.forget(), NS_DISPATCH_NORMAL));
+    nsresult rv =
+        helperThread->Dispatch(loadTask.forget(), NS_DISPATCH_FALLIBLE);
+    NS_ENSURE_SUCCESS(rv, rv);
   } else {
     // In any other case we just load the extension on the current thread.
     MOZ_ALWAYS_SUCCEEDS(loadTask->Run());
@@ -2937,17 +3282,17 @@ Connection::GetQuotaObjects(QuotaObject** aDatabaseQuotaObject,
 SQLiteMutex& Connection::GetSharedDBMutex() { return sharedDBMutex; }
 
 uint32_t Connection::GetTransactionNestingLevel(
-    const mozilla::storage::SQLiteMutexAutoLock& aProofOfLock) {
+    const mozilla::storage::SQLiteMutexAutoLock& /*aProofOfLock*/) {
   return mTransactionNestingLevel;
 }
 
 uint32_t Connection::IncreaseTransactionNestingLevel(
-    const mozilla::storage::SQLiteMutexAutoLock& aProofOfLock) {
+    const mozilla::storage::SQLiteMutexAutoLock& /*aProofOfLock*/) {
   return ++mTransactionNestingLevel;
 }
 
 uint32_t Connection::DecreaseTransactionNestingLevel(
-    const mozilla::storage::SQLiteMutexAutoLock& aProofOfLock) {
+    const mozilla::storage::SQLiteMutexAutoLock& /*aProofOfLock*/) {
   return --mTransactionNestingLevel;
 }
 

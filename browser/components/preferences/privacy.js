@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/** @import MozCheckbox from "chrome://global/content/elements/moz-checkbox.mjs";*/
-/** @import MozMessageBar from "chrome://global/content/elements/moz-message-bar.mjs";*/
+/** @import { MozCheckbox } from "chrome://global/content/elements/moz-checkbox.mjs";*/
+/** @import { MozMessageBar } from "chrome://global/content/elements/moz-message-bar.mjs";*/
 /** @import {SettingValue, SettingDeps, SettingEmitChange} from "chrome://global/content/preferences/Setting.mjs";*/
 
 /* import-globals-from extensionControlled.js */
@@ -44,7 +44,7 @@ const CONTENT_BLOCKING_PREFS = [
 ];
 
 const PREF_PASSWORD_GENERATION_AVAILABLE = "signon.generation.available";
-const { BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN } = Ci.nsICookieService;
+const { BEHAVIOR_PARTITION_FOREIGN } = Ci.nsICookieService;
 
 const PASSWORD_MANAGER_PREF_ID = "services.passwordSavingEnabled";
 
@@ -71,7 +71,7 @@ ChromeUtils.defineESModuleGetters(this, {
   AppUpdater: "resource://gre/modules/AppUpdater.sys.mjs",
   DoHConfigController: "moz-src:///toolkit/components/doh/DoHConfig.sys.mjs",
   PreferencesBackupResource:
-    "resource:///modules/backup/PreferencesBackupResource.sys.mjs",
+    "moz-src:///browser/components/backup/resources/PreferencesBackupResource.sys.mjs",
   Sanitizer: "resource:///modules/Sanitizer.sys.mjs",
   SelectableProfileService:
     "resource:///modules/profiles/SelectableProfileService.sys.mjs",
@@ -132,7 +132,7 @@ function initTCPStandardSection() {
   let updateTCPSectionVisibilityState = () => {
     document.getElementById("etpStandardTCPBox").hidden =
       cookieBehaviorPref.value !=
-      Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN;
+      Ci.nsICookieService.BEHAVIOR_PARTITION_FOREIGN;
   };
 
   cookieBehaviorPref.on("change", updateTCPSectionVisibilityState);
@@ -862,7 +862,7 @@ var gPrivacyPane = {
       "contentBlockingFingerprintersOption"
     );
     let trackingAndIsolateOption = document.querySelector(
-      "#blockCookiesMenu menuitem[value='trackers-plus-isolate']"
+      "#blockCookiesMenu menuitem[value='isolate']"
     );
     cryptoMinersOption.hidden = !Services.prefs.getBoolPref(
       "browser.contentblocking.cryptomining.preferences.ui.enabled"
@@ -871,11 +871,7 @@ var gPrivacyPane = {
       "browser.contentblocking.fingerprinting.preferences.ui.enabled"
     );
     let updateTrackingAndIsolateOption = () => {
-      trackingAndIsolateOption.hidden =
-        !Services.prefs.getBoolPref(
-          "browser.contentblocking.reject-and-isolate-cookies.preferences.ui.enabled",
-          false
-        ) || gIsFirstPartyIsolated;
+      trackingAndIsolateOption.hidden = gIsFirstPartyIsolated;
     };
     Preferences.get("privacy.firstparty.isolate").on(
       "change",
@@ -959,7 +955,7 @@ var gPrivacyPane = {
           case Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER:
             rulesArray.push("cookieBehavior4");
             break;
-          case BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN:
+          case BEHAVIOR_PARTITION_FOREIGN:
             rulesArray.push(
               gIsFirstPartyIsolated ? "cookieBehavior4" : "cookieBehavior5"
             );
@@ -984,7 +980,7 @@ var gPrivacyPane = {
           case Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER:
             rulesArray.push("cookieBehaviorPBM4");
             break;
-          case BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN:
+          case BEHAVIOR_PARTITION_FOREIGN:
             rulesArray.push(
               gIsFirstPartyIsolated
                 ? "cookieBehaviorPBM4"
@@ -1271,8 +1267,8 @@ var gPrivacyPane = {
       case Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER:
         blockCookiesMenu.value = "trackers";
         break;
-      case BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN:
-        blockCookiesMenu.value = "trackers-plus-isolate";
+      case BEHAVIOR_PARTITION_FOREIGN:
+        blockCookiesMenu.value = "isolate";
         break;
     }
   },
@@ -1460,7 +1456,7 @@ var gPrivacyPane = {
    *     2   means disable all cookies
    *     3   means reject third party cookies unless at least one is already set for the eTLD
    *     4   means reject all trackers
-   *     5   means reject all trackers and partition third-party cookies
+   *     5   means partition third-party cookies
    *         see netwerk/cookie/src/CookieService.cpp for details
    */
 
@@ -1501,8 +1497,8 @@ var gPrivacyPane = {
         return "unvisited";
       case Ci.nsICookieService.BEHAVIOR_REJECT_TRACKER:
         return "trackers";
-      case BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN:
-        return "trackers-plus-isolate";
+      case BEHAVIOR_PARTITION_FOREIGN:
+        return "isolate";
       default:
         return undefined;
     }
@@ -1519,9 +1515,8 @@ var gPrivacyPane = {
         return Ci.nsICookieService.BEHAVIOR_REJECT;
       case "all-third-parties":
         return Ci.nsICookieService.BEHAVIOR_REJECT_FOREIGN;
-      case "trackers-plus-isolate":
-        return Ci.nsICookieService
-          .BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN;
+      case "isolate":
+        return Ci.nsICookieService.BEHAVIOR_PARTITION_FOREIGN;
       default:
         return undefined;
     }

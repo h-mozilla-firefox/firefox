@@ -5,12 +5,10 @@
 import static org.mozilla.conventions.BuildConfigKt.updateExtensionVersion
 
 plugins {
+    id 'com.android.library'
     alias(libs.plugins.dependency.analysis)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
-
-apply plugin: 'com.android.library'
 
 android {
     sourceSets {
@@ -37,23 +35,23 @@ tasks.matching { it.name.startsWith("explodeAssetSource") }.configureEach { t ->
 }
 
 dependencies {
+    api project(':components:service-merino-manifest')
     api project(':components:support-images')
 
     implementation project(':components:browser-state')
     implementation project(':components:concept-base')
     implementation project(':components:concept-engine')
     implementation project(':components:concept-fetch')
-    implementation project(':components:service-merino-manifest')
     implementation project(':components:support-ktx')
+    implementation project(':components:support-utils')
 
     implementation libs.androidsvg
     implementation libs.androidx.annotation
     implementation platform(libs.androidx.compose.bom)
     implementation libs.androidx.compose.material3
     implementation libs.androidx.compose.ui
-    implementation libs.androidx.core.ktx
+    implementation libs.androidx.core
     implementation libs.androidx.palette
-    implementation libs.disklrucache
     implementation libs.kotlinx.coroutines
 
     testImplementation project(':components:lib-fetch-httpurlconnection')

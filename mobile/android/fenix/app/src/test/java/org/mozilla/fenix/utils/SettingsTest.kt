@@ -5,9 +5,14 @@
 package org.mozilla.fenix.utils
 
 import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import androidx.core.content.edit
 import io.mockk.every
 import io.mockk.spyk
+import io.mockk.verify
+import java.io.File
+import java.util.Calendar
+import kotlin.test.assertNull
 import mozilla.components.concept.engine.Engine.HttpsOnlyMode.DISABLED
 import mozilla.components.concept.engine.Engine.HttpsOnlyMode.ENABLED
 import mozilla.components.concept.engine.Engine.HttpsOnlyMode.ENABLED_PRIVATE_ONLY
@@ -24,18 +29,19 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mozilla.fenix.R
 import org.mozilla.fenix.browser.browsingmode.BrowsingMode
 import org.mozilla.fenix.components.toolbar.ToolbarPosition
+import org.mozilla.fenix.nimbus.AutomotiveSensitiveData
 import org.mozilla.fenix.nimbus.DefaultBrowserPrompt
 import org.mozilla.fenix.nimbus.FakeNimbusEventStore
 import org.mozilla.fenix.nimbus.FxNimbus
-import org.mozilla.fenix.nimbus.HomescreenEdgeToEdgeBackground
 import org.mozilla.fenix.settings.PhoneFeature
 import org.mozilla.fenix.settings.ShortcutType
 import org.mozilla.fenix.settings.deletebrowsingdata.DeleteBrowsingDataOnQuitType
 import org.mozilla.fenix.wallpapers.Wallpaper
 import org.robolectric.RobolectricTestRunner
-import java.util.Calendar
+import org.robolectric.Shadows.shadowOf
 
 private const val TOU_VERSION = 5
 
@@ -44,19 +50,20 @@ class SettingsTest {
 
     lateinit var settings: Settings
 
-    private val defaultPermissions = SitePermissionsRules(
-        camera = ASK_TO_ALLOW,
-        location = ASK_TO_ALLOW,
-        microphone = ASK_TO_ALLOW,
-        notification = ASK_TO_ALLOW,
-        autoplayAudible = AutoplayAction.BLOCKED,
-        autoplayInaudible = AutoplayAction.ALLOWED,
-        persistentStorage = ASK_TO_ALLOW,
-        mediaKeySystemAccess = ASK_TO_ALLOW,
-        crossOriginStorageAccess = ASK_TO_ALLOW,
-        localDeviceAccess = ASK_TO_ALLOW,
-        localNetworkAccess = ASK_TO_ALLOW,
-    )
+    private val defaultPermissions =
+        SitePermissionsRules(
+            camera = ASK_TO_ALLOW,
+            location = ASK_TO_ALLOW,
+            microphone = ASK_TO_ALLOW,
+            notification = ASK_TO_ALLOW,
+            autoplayAudible = AutoplayAction.BLOCKED,
+            autoplayInaudible = AutoplayAction.ALLOWED,
+            persistentStorage = ASK_TO_ALLOW,
+            mediaKeySystemAccess = ASK_TO_ALLOW,
+            crossOriginStorageAccess = ASK_TO_ALLOW,
+            localDeviceAccess = ASK_TO_ALLOW,
+            localNetworkAccess = ASK_TO_ALLOW,
+        )
 
     @Before
     fun setUp() {
@@ -148,25 +155,11 @@ class SettingsTest {
     }
 
     @Test
-    fun defaultWallpaperIsEdgeToEdgeWhenEdgeToEdgeFeatureEnabled() {
-        FxNimbus.features.homescreenEdgeToEdgeBackground.withCachedValue(
-            HomescreenEdgeToEdgeBackground(enabled = true),
-        )
+    fun defaultWallpaperIsEdgeToEdge() {
         val settings = Settings(testContext)
 
         // Then
         assertEquals(Wallpaper.EdgeToEdge.name, settings.currentWallpaperName)
-    }
-
-    @Test
-    fun defaultWallpaperIsDefaultWhenEdgeToEdgeDisabled() {
-        FxNimbus.features.homescreenEdgeToEdgeBackground.withCachedValue(
-            HomescreenEdgeToEdgeBackground(enabled = false),
-        )
-        val settings = Settings(testContext)
-
-        // Then
-        assertEquals(Wallpaper.Default.name, settings.currentWallpaperName)
     }
 
     @Test
@@ -331,6 +324,33 @@ class SettingsTest {
     }
 
     @Test
+    fun `GIVEN Android Automotive WHEN reading the autofill settings THEN they are all disabled by default`() {
+        shadowOf(testContext.packageManager).setSystemFeature(PackageManager.FEATURE_AUTOMOTIVE, true)
+        val automotiveSettings = Settings(testContext)
+
+        assertFalse(automotiveSettings.isAutofillSupported)
+        assertFalse(automotiveSettings.shouldPromptToSaveLogins)
+        assertFalse(automotiveSettings.shouldAutofillLogins)
+        assertFalse(automotiveSettings.shouldAutofillCreditCardDetails)
+        assertFalse(automotiveSettings.shouldAutofillAddressDetails)
+    }
+
+    @Test
+    fun `GIVEN Android Automotive and the sensitive data feature is enabled WHEN reading the autofill settings THEN they are all enabled by default`() {
+        shadowOf(testContext.packageManager).setSystemFeature(PackageManager.FEATURE_AUTOMOTIVE, true)
+        FxNimbus.features.automotiveSensitiveData.withCachedValue(AutomotiveSensitiveData(enabled = true))
+        val automotiveSettings = Settings(testContext)
+
+        assertTrue(automotiveSettings.isAutofillSupported)
+        assertTrue(automotiveSettings.shouldPromptToSaveLogins)
+        assertTrue(automotiveSettings.shouldAutofillLogins)
+        assertTrue(automotiveSettings.shouldAutofillCreditCardDetails)
+        assertTrue(automotiveSettings.shouldAutofillAddressDetails)
+
+        FxNimbus.features.automotiveSensitiveData.withCachedValue(null)
+    }
+
+    @Test
     fun fontSizeFactor() {
         // When just created
         // Then
@@ -369,6 +389,19 @@ class SettingsTest {
         // When just created
         // Then
         assertFalse(settings.shouldUseDarkTheme)
+    }
+
+    @Test
+    fun shouldUseOledTheme() {
+        // When just created
+        // Then
+        assertFalse(settings.shouldUseOledTheme)
+
+        // When
+        settings.shouldUseOledTheme = true
+
+        // Then
+        assertTrue(settings.shouldUseOledTheme)
     }
 
     @Test
@@ -442,31 +475,6 @@ class SettingsTest {
         // When just created
         // Then
         assertTrue(settings.shouldShowSearchSuggestions)
-    }
-
-    @Test
-    fun showPwaFragment() {
-        // When just created
-        // Then
-        assertFalse(settings.shouldShowPwaCfr)
-
-        // When visited once
-        settings.incrementVisitedInstallableCount()
-
-        // Then
-        assertFalse(settings.shouldShowPwaCfr)
-
-        // When visited twice
-        settings.incrementVisitedInstallableCount()
-
-        // Then
-        assertFalse(settings.shouldShowPwaCfr)
-
-        // When visited thrice
-        settings.incrementVisitedInstallableCount()
-
-        // Then
-        assertTrue(settings.shouldShowPwaCfr)
     }
 
     @Test
@@ -827,27 +835,14 @@ class SettingsTest {
     }
 
     @Test
-    fun `GIVEN feature is disabled, hasUserBeenOnboarded is true and isLauncherIntent is true THEN shouldShowOnboarding returns false`() {
+    fun `GIVEN feature is disabled, hasUserBeenOnboarded is true THEN shouldShowOnboarding returns false`() {
         val settings = spyk(settings)
 
-        val actual = settings.shouldShowOnboarding(
-            featureEnabled = false,
-            hasUserBeenOnboarded = true,
-            isLauncherIntent = true,
-        )
-
-        assertFalse(actual)
-    }
-
-    @Test
-    fun `GIVEN feature is enabled, hasUserBeenOnboarded is false and isLauncherIntent is false THEN shouldShowOnboarding returns false`() {
-        val settings = spyk(settings)
-
-        val actual = settings.shouldShowOnboarding(
-            featureEnabled = true,
-            hasUserBeenOnboarded = false,
-            isLauncherIntent = false,
-        )
+        val actual =
+            settings.shouldShowOnboarding(
+                featureEnabled = false,
+                hasUserBeenOnboarded = true,
+            )
 
         assertFalse(actual)
     }
@@ -856,24 +851,24 @@ class SettingsTest {
     fun `GIVEN feature is enabled, hasUserBeenOnboarded is true THEN shouldShowOnboarding returns false`() {
         val settings = spyk(settings)
 
-        val actual = settings.shouldShowOnboarding(
-            featureEnabled = true,
-            hasUserBeenOnboarded = true,
-            isLauncherIntent = true,
-        )
+        val actual =
+            settings.shouldShowOnboarding(
+                featureEnabled = true,
+                hasUserBeenOnboarded = true,
+            )
 
         assertFalse(actual)
     }
 
     @Test
-    fun `GIVEN feature is enabled, hasUserBeenOnboarded is false and isLauncherIntent is true THEN shouldShowOnboarding returns true`() {
+    fun `GIVEN feature is enabled, hasUserBeenOnboarded is false THEN shouldShowOnboarding returns true`() {
         val settings = spyk(settings)
 
-        val actual = settings.shouldShowOnboarding(
-            featureEnabled = true,
-            hasUserBeenOnboarded = false,
-            isLauncherIntent = true,
-        )
+        val actual =
+            settings.shouldShowOnboarding(
+                featureEnabled = true,
+                hasUserBeenOnboarded = false,
+            )
 
         assertTrue(actual)
     }
@@ -883,13 +878,52 @@ class SettingsTest {
         val settings = spyk(settings)
         every { settings.enablePersistentOnboarding } returns true
 
-        val actual = settings.shouldShowOnboarding(
-            featureEnabled = false,
-            hasUserBeenOnboarded = true,
-            isLauncherIntent = false,
-        )
+        val actual =
+            settings.shouldShowOnboarding(
+                featureEnabled = false,
+                hasUserBeenOnboarded = true,
+            )
 
         assertTrue(actual)
+    }
+
+    @Test
+    fun `GIVEN a benchmark build WHEN onboarding is not forced THEN shouldShowOnboarding returns false`() {
+        val settings = Settings(appContext = testContext, isBenchmarkBuild = true)
+
+        assertFalse(
+            settings.shouldShowOnboarding(
+                featureEnabled = true,
+                hasUserBeenOnboarded = false,
+                forceOnboardingForBenchmark = false,
+            )
+        )
+    }
+
+    @Test
+    fun `GIVEN a benchmark build WHEN onboarding is forced THEN shouldShowOnboarding returns true`() {
+        val settings = Settings(appContext = testContext, isBenchmarkBuild = true)
+
+        assertTrue(
+            settings.shouldShowOnboarding(
+                featureEnabled = true,
+                hasUserBeenOnboarded = false,
+                forceOnboardingForBenchmark = true,
+            )
+        )
+    }
+
+    @Test
+    fun `GIVEN a benchmark build WHEN onboarding is forced and user is already onboarded THEN shouldShowOnboarding returns false`() {
+        val settings = Settings(appContext = testContext, isBenchmarkBuild = true)
+
+        assertFalse(
+            settings.shouldShowOnboarding(
+                featureEnabled = true,
+                hasUserBeenOnboarded = true,
+                forceOnboardingForBenchmark = true,
+            )
+        )
     }
 
     @Test
@@ -1026,11 +1060,91 @@ class SettingsTest {
     }
 
     @Test
+    fun `GIVEN the legacy pocket database has not been deleted WHEN deleteLegacyPocketDatabaseIfNeeded is called THEN the database is deleted`() {
+        val context = spyk(testContext)
+        val settings = Settings(context)
+
+        settings.deletePocketDatabaseIfNeeded()
+
+        verify { context.deleteDatabase("pocket_recommendations") }
+    }
+
+    @Test
+    fun `GIVEN the legacy pocket database was already deleted WHEN deleteLegacyPocketDatabaseIfNeeded is called again THEN the database is not deleted a second time`() {
+        val context = spyk(testContext)
+        val settings = Settings(context)
+
+        settings.deletePocketDatabaseIfNeeded()
+        settings.deletePocketDatabaseIfNeeded()
+
+        verify(exactly = 1) { context.deleteDatabase("pocket_recommendations") }
+    }
+
+    @Test
+    fun `GIVEN an existing report site domains datastore WHEN deleteReportSiteDomainsDataStoreIfNeeded is called THEN the datastore is deleted`() {
+        val settings = Settings(testContext)
+        val dataStoreFile = File(testContext.filesDir, "datastore/report_site_domains_preferences.preferences_pb")
+        dataStoreFile.parentFile?.mkdirs()
+        dataStoreFile.createNewFile()
+        assertTrue(dataStoreFile.exists())
+
+        settings.deleteReportSiteDomainsDataStoreIfNeeded()
+
+        assertFalse(dataStoreFile.exists())
+    }
+
+    @Test
+    fun `GIVEN the report site domains datastore was already deleted WHEN deleteReportSiteDomainsDataStoreIfNeeded is called again THEN the datastore is not deleted a second time`() {
+        val settings = Settings(testContext)
+        val dataStoreFile = File(testContext.filesDir, "datastore/report_site_domains_preferences.preferences_pb")
+        dataStoreFile.parentFile?.mkdirs()
+        dataStoreFile.createNewFile()
+
+        settings.deleteReportSiteDomainsDataStoreIfNeeded()
+        assertFalse(dataStoreFile.exists())
+
+        dataStoreFile.createNewFile()
+        settings.deleteReportSiteDomainsDataStoreIfNeeded()
+        assertTrue(dataStoreFile.exists())
+    }
+
+    @Test
+    fun `GIVEN the tab strip is enabled at the top WHEN checking if it should be shown at the top THEN return true`() {
+        settings.isTabStripEnabled = true
+        settings.shouldUseBottomTabStrip = false
+
+        assertTrue(settings.shouldShowTabStripAtTop)
+        assertFalse(settings.shouldShowTabStripAtBottom)
+    }
+
+    @Test
+    fun `GIVEN the tab strip is enabled at the bottom WHEN checking if it should be shown at the bottom THEN return true`() {
+        settings.isTabStripEnabled = true
+        settings.shouldUseBottomTabStrip = true
+
+        assertFalse(settings.shouldShowTabStripAtTop)
+        assertTrue(settings.shouldShowTabStripAtBottom)
+    }
+
+    @Test
+    fun `GIVEN the tab strip is disabled WHEN checking where it should be shown THEN return false`() {
+        settings.isTabStripEnabled = false
+
+        settings.shouldUseBottomTabStrip = false
+        assertFalse(settings.shouldShowTabStripAtTop)
+        assertFalse(settings.shouldShowTabStripAtBottom)
+
+        settings.shouldUseBottomTabStrip = true
+        assertFalse(settings.shouldShowTabStripAtTop)
+        assertFalse(settings.shouldShowTabStripAtBottom)
+    }
+
+    @Test
     fun `GIVEN top composable toolbar is enabled WHEN querying the toolbar height THEN get the height of the composable toolbar`() {
         val settings = spyk(settings)
         every { settings.toolbarPosition } returns ToolbarPosition.TOP
 
-        assertEquals(64, settings.browserToolbarHeight)
+        assertEquals(64, settings.getBrowserToolbarHeight(testContext))
     }
 
     @Test
@@ -1039,10 +1153,11 @@ class SettingsTest {
         every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
         every { settings.shouldUseExpandedToolbar } returns false
 
-        assertEquals(64, settings.browserToolbarHeight)
+        assertEquals(64, settings.getBrowserToolbarHeight(testContext))
     }
 
-    @Test fun `GIVEN bottom composable toolbar is enabled and navigation bar is enabled WHEN querying the toolbar height THEN get the height of the composable toolbar`() {
+    @Test
+    fun `GIVEN bottom composable toolbar is enabled and navigation bar is enabled WHEN querying the toolbar height THEN get the height of the composable toolbar`() {
         testContext.resources.configuration.apply {
             screenHeightDp = 481
             screenWidthDp = 599
@@ -1051,7 +1166,7 @@ class SettingsTest {
         every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
         every { settings.shouldUseExpandedToolbar } returns true
 
-        assertEquals(56, settings.browserToolbarHeight)
+        assertEquals(56, settings.getBrowserToolbarHeight(testContext))
     }
 
     @Test
@@ -1065,7 +1180,7 @@ class SettingsTest {
         every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
         every { settings.shouldUseExpandedToolbar } returns true
 
-        assertEquals(64, settings.browserToolbarHeight)
+        assertEquals(64, settings.getBrowserToolbarHeight(testContext))
     }
 
     @Test
@@ -1079,7 +1194,7 @@ class SettingsTest {
         every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
         every { settings.shouldUseExpandedToolbar } returns true
 
-        assertEquals(64, settings.browserToolbarHeight)
+        assertEquals(64, settings.getBrowserToolbarHeight(testContext))
     }
 
     @Test
@@ -1087,15 +1202,18 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 0
         settings.lastSetAsDefaultPromptShownTimeInMillis = System.currentTimeMillis()
         settings.coldStartsBetweenSetAsDefaultPrompts = 5
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
         assertFalse(settings.shouldShowSetAsDefaultPrompt())
     }
 
     @Test
     fun `GIVEN the prompt has been shown maximum times WHEN checking prompt eligibility THEN shouldShowSetAsDefaultPrompt is false`() {
-        settings.numberOfSetAsDefaultPromptShownTimes = 3 // Maximum number of times the prompt can be shown based on the design criteria
+        settings.numberOfSetAsDefaultPromptShownTimes =
+            3 // Maximum number of times the prompt can be shown based on the design criteria
         settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
         settings.coldStartsBetweenSetAsDefaultPrompts = 5
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
         assertFalse(settings.shouldShowSetAsDefaultPrompt())
     }
@@ -1105,6 +1223,7 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 1
         settings.lastSetAsDefaultPromptShownTimeInMillis = System.currentTimeMillis() - 1000
         settings.coldStartsBetweenSetAsDefaultPrompts = 5
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
         assertFalse(settings.shouldShowSetAsDefaultPrompt())
     }
@@ -1114,6 +1233,7 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 1
         settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
         settings.coldStartsBetweenSetAsDefaultPrompts = 1
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
         assertFalse(settings.shouldShowSetAsDefaultPrompt())
     }
@@ -1123,6 +1243,7 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 1
         settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
         settings.coldStartsBetweenSetAsDefaultPrompts = 5 // More than required cold starts
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
         assertTrue(settings.shouldShowSetAsDefaultPrompt())
     }
@@ -1132,14 +1253,9 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 1
         settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
         settings.coldStartsBetweenSetAsDefaultPrompts = 5 // More than required cold starts
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
-        assertFalse(
-            settings.shouldShowSetAsDefaultPrompt(
-                DefaultBrowserPrompt(
-                    enabled = false,
-                ),
-            ),
-        )
+        assertFalse(settings.shouldShowSetAsDefaultPrompt(DefaultBrowserPrompt(enabled = false)))
     }
 
     @Test
@@ -1147,14 +1263,9 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 1
         settings.lastSetAsDefaultPromptShownTimeInMillis = System.currentTimeMillis()
         settings.coldStartsBetweenSetAsDefaultPrompts = 5
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
-        assertTrue(
-            settings.shouldShowSetAsDefaultPrompt(
-                DefaultBrowserPrompt(
-                    daysBetweenPrompts = null,
-                ),
-            ),
-        )
+        assertTrue(settings.shouldShowSetAsDefaultPrompt(DefaultBrowserPrompt(daysBetweenPrompts = null)))
     }
 
     @Test
@@ -1162,14 +1273,9 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 10
         settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
         settings.coldStartsBetweenSetAsDefaultPrompts = 5
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
-        assertTrue(
-            settings.shouldShowSetAsDefaultPrompt(
-                DefaultBrowserPrompt(
-                    maxPromptsShown = null,
-                ),
-            ),
-        )
+        assertTrue(settings.shouldShowSetAsDefaultPrompt(DefaultBrowserPrompt(maxPromptsShown = null)))
     }
 
     @Test
@@ -1177,14 +1283,45 @@ class SettingsTest {
         settings.numberOfSetAsDefaultPromptShownTimes = 1
         settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
         settings.coldStartsBetweenSetAsDefaultPrompts = 0
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
 
-        assertTrue(
-            settings.shouldShowSetAsDefaultPrompt(
-                DefaultBrowserPrompt(
-                    coldStartsBetweenPrompts = null,
-                ),
-            ),
-        )
+        assertTrue(settings.shouldShowSetAsDefaultPrompt(DefaultBrowserPrompt(coldStartsBetweenPrompts = null)))
+    }
+
+    @Test
+    fun `GIVEN other conditions are valid WHEN continuous onboarding is in progress THEN shouldShowSetAsDefaultPrompt is false`() {
+        settings.numberOfSetAsDefaultPromptShownTimes = 1
+        settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
+        settings.coldStartsBetweenSetAsDefaultPrompts = 5
+        settings.continuousOnboardingFeatureEnabled = true
+        settings.seventhDayOnboardingCompletedTimestamp = -1L
+
+        assertFalse(settings.shouldShowSetAsDefaultPrompt())
+    }
+
+    @Test
+    fun `GIVEN other conditions are valid WHEN continuous onboarding is disabled THEN shouldShowSetAsDefaultPrompt is true`() {
+        settings.numberOfSetAsDefaultPromptShownTimes = 1
+        settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
+        settings.coldStartsBetweenSetAsDefaultPrompts = 5
+        settings.continuousOnboardingFeatureEnabled = false
+        settings.seventhDayOnboardingCompletedTimestamp = -1L
+
+        assertTrue(settings.shouldShowSetAsDefaultPrompt())
+    }
+
+    @Test
+    fun `GIVEN day 7 onboarding is not completed THEN continuousOnboardingCompleted is false`() {
+        settings.seventhDayOnboardingCompletedTimestamp = -1L
+
+        assertFalse(settings.continuousOnboardingCompleted)
+    }
+
+    @Test
+    fun `GIVEN day 7 onboarding is completed THEN continuousOnboardingCompleted is true`() {
+        settings.seventhDayOnboardingCompletedTimestamp = 1L
+
+        assertTrue(settings.continuousOnboardingCompleted)
     }
 
     @Test
@@ -1241,13 +1378,15 @@ class SettingsTest {
     @Test
     fun `WHEN user has accepted the ToU THEN termsOfUseAcceptedTimeInMillis returns the app installed time`() {
         val installTime = 12345L
-        val settings = Settings(
-            appContext = testContext,
-            packageName = "test",
-            packageManagerCompatHelper = FakePackageManagerCompatHelper(
-                packageInfo = PackageInfo().apply { firstInstallTime = installTime },
-            ),
-        )
+        val settings =
+            Settings(
+                appContext = testContext,
+                packageName = "test",
+                packageManagerCompatHelper =
+                    FakePackageManagerCompatHelper(
+                        packageInfo = PackageInfo().apply { firstInstallTime = installTime }
+                    ),
+            )
         settings.hasAcceptedTermsOfService = true
 
         val result = settings.termsOfUseAcceptedTimeInMillis
@@ -1258,18 +1397,56 @@ class SettingsTest {
     @Test
     fun `WHEN user has not accepted the ToU THEN termsOfUseAcceptedTimeInMillis returns 0L`() {
         val installTime = 12345L
-        val settings = Settings(
-            appContext = testContext,
-            packageName = "test",
-            packageManagerCompatHelper = FakePackageManagerCompatHelper(
-                packageInfo = PackageInfo().apply { firstInstallTime = installTime },
-            ),
-        )
+        val settings =
+            Settings(
+                appContext = testContext,
+                packageName = "test",
+                packageManagerCompatHelper =
+                    FakePackageManagerCompatHelper(
+                        packageInfo = PackageInfo().apply { firstInstallTime = installTime }
+                    ),
+            )
         settings.hasAcceptedTermsOfService = false
 
         val result = settings.termsOfUseAcceptedTimeInMillis
 
         assertEquals(0L, result)
+    }
+
+    @Test
+    fun `WHEN this is a benchmark build and screen capture and screenshots are not allowed in private mode THEN shouldSecureModeBeOverridden is true`() {
+        val settings = Settings(appContext = testContext, isBenchmarkBuild = true)
+        settings.allowScreenshotsInPrivateMode = false
+        settings.allowScreenCaptureInSecureScreens = false
+
+        assertTrue(settings.shouldSecureModeBeOverridden)
+    }
+
+    @Test
+    fun `WHEN this is not a benchmark build and screen capture and screenshots are not allowed in private mode THEN shouldSecureModeBeOverridden is false`() {
+        val settings = Settings(appContext = testContext, isBenchmarkBuild = false)
+        settings.allowScreenshotsInPrivateMode = false
+        settings.allowScreenCaptureInSecureScreens = false
+
+        assertFalse(settings.shouldSecureModeBeOverridden)
+    }
+
+    @Test
+    fun `WHEN this is not a benchmark build and screenshots in private mode are allowed and screen capture in private mode is not allowed THEN shouldSecureModeBeOverridden is true`() {
+        val settings = Settings(appContext = testContext, isBenchmarkBuild = false)
+        settings.allowScreenshotsInPrivateMode = true
+        settings.allowScreenCaptureInSecureScreens = false
+
+        assertTrue(settings.shouldSecureModeBeOverridden)
+    }
+
+    @Test
+    fun `WHEN this is not a benchmark build and screenshots in private mode is not allowed and screen capture in private mode is allowed THEN shouldSecureModeBeOverridden is true`() {
+        val settings = Settings(appContext = testContext, isBenchmarkBuild = false)
+        settings.allowScreenCaptureInSecureScreens = true
+        settings.allowScreenshotsInPrivateMode = false
+
+        assertTrue(settings.shouldSecureModeBeOverridden)
     }
 
     @Test
@@ -1301,7 +1478,8 @@ class SettingsTest {
     @Test
     fun `WHEN old cleanup file preference is DELETE_FROM_DEVICE THEN delete behavior should be ASK_WHEN_DELETING`() {
         // Bug 2002334 introduced a new key for the download deletion behavior.
-        // We want to make sure that the settings is ASK_WHEN_DELETING after the migration from version using the old preference.
+        // We want to make sure that the settings is ASK_WHEN_DELETING after the migration from version using the old
+        // preference.
         settings.preferences.edit {
             putBoolean("pref_key_downloads_clean_up_files_automatically", true)
         }
@@ -1337,6 +1515,24 @@ class SettingsTest {
     }
 
     @Test
+    fun `WHEN tab strip is disabled THEN activeSimpleToolbarShortcutKey reads the simple toolbar key`() {
+        settings.isTabStripEnabled = false
+        settings.toolbarSimpleShortcutKey = ShortcutType.NEW_TAB.value
+        settings.toolbarTabStripShortcutKey = ShortcutType.BOOKMARK.value
+
+        assertEquals(ShortcutType.NEW_TAB.value, settings.activeSimpleToolbarShortcutKey)
+    }
+
+    @Test
+    fun `WHEN tab strip is enabled THEN activeSimpleToolbarShortcutKey reads the tab strip key`() {
+        settings.isTabStripEnabled = true
+        settings.toolbarSimpleShortcutKey = ShortcutType.NEW_TAB.value
+        settings.toolbarTabStripShortcutKey = ShortcutType.BOOKMARK.value
+
+        assertEquals(ShortcutType.BOOKMARK.value, settings.activeSimpleToolbarShortcutKey)
+    }
+
+    @Test
     fun `WHEN download deletion behavior preference is read THEN it should read from the new preference`() {
         // Bug 2041355 rotated the preference key for the deletion behavior.
         // We want to make sure we are getting the value from the right preference.
@@ -1347,5 +1543,86 @@ class SettingsTest {
 
         val result = settings.deleteDownloadBehavior
         assertEquals(Settings.DeleteDownloadBehavior.REMOVE_FROM_HISTORY, result)
+    }
+
+    @Test
+    fun `WHEN recordLastBrowseActivity is called THEN it stores the injected current time`() {
+        val fixedTime = 1234L
+        val settings = Settings(testContext, currentTimeMillis = { fixedTime })
+
+        settings.recordLastBrowseActivity()
+
+        assertEquals(fixedTime, settings.lastBrowseActivity)
+    }
+
+    @Test
+    fun `GIVEN a fresh profile WHEN reading the Power Saving Mode preferences THEN both are false`() {
+        assertFalse(settings.powerSavingModeAutoEnabled)
+        assertFalse(settings.powerSavingModeManuallyEnabled)
+    }
+
+    @Test
+    fun `GIVEN Power Saving Mode is enabled manually WHEN it is set to follow the OS THEN it is no longer enabled manually`() {
+        settings.powerSavingModeManuallyEnabled = true
+
+        settings.powerSavingModeAutoEnabled = true
+
+        assertTrue(settings.powerSavingModeAutoEnabled)
+        assertFalse(settings.powerSavingModeManuallyEnabled)
+    }
+
+    @Test
+    fun `GIVEN Power Saving Mode follows the OS WHEN it is enabled manually THEN it no longer follows the OS`() {
+        settings.powerSavingModeAutoEnabled = true
+
+        settings.powerSavingModeManuallyEnabled = true
+
+        assertTrue(settings.powerSavingModeManuallyEnabled)
+        assertFalse(settings.powerSavingModeAutoEnabled)
+    }
+
+    @Test
+    fun `WHEN reading menu customization preferences THEN default values are false`() {
+        assertFalse(settings.isMenuCustomizationScreenEnabled)
+    }
+
+    @Test
+    fun `GIVEN menu customization preferences WHEN modified THEN reflect stored values`() {
+        settings.isMenuCustomizationScreenEnabled = true
+
+        assertTrue(settings.isMenuCustomizationScreenEnabled)
+
+        settings.isMenuCustomizationScreenEnabled = false
+
+        assertFalse(settings.isMenuCustomizationScreenEnabled)
+    }
+
+    @Test
+    fun `GIVEN no value has been set WHEN reading openLinksInYoutube THEN it defaults to never`() {
+        assertEquals(
+            testContext.getString(R.string.pref_key_open_links_in_youtube_never),
+            settings.openLinksInYoutube,
+        )
+    }
+
+    @Test
+    fun `GIVEN openLinksInYoutube is written WHEN reading it back THEN the stored value is returned`() {
+        val never = testContext.getString(R.string.pref_key_open_links_in_youtube_never)
+
+        settings.openLinksInYoutube = never
+
+        assertEquals(never, settings.openLinksInYoutube)
+    }
+
+    @Test
+    fun `GIVEN no data limit notice has been shown WHEN reading the reset time THEN it is null`() {
+        assertNull(settings.ipProtectionLastDataLimitNoticeCycleResetTime)
+    }
+
+    @Test
+    fun `GIVEN a data limit notice has been shown WHEN setting the reset time THEN it is persisted and returned`() {
+        settings.ipProtectionLastDataLimitNoticeCycleResetTime = "2026-11-01T00:00:00Z"
+
+        assertEquals("2026-11-01T00:00:00Z", settings.ipProtectionLastDataLimitNoticeCycleResetTime)
     }
 }

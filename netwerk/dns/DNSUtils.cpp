@@ -4,14 +4,14 @@
 
 #include "DNSUtils.h"
 
+#include "TRRLoadInfo.h"
+#include "TRRServiceChannel.h"
+#include "mozilla/SyncRunnable.h"
 #include "nsContentUtils.h"
 #include "nsHttpHandler.h"
 #include "nsIHttpChannel.h"
 #include "nsIHttpChannelInternal.h"
 #include "nsIIOService.h"
-#include "mozilla/SyncRunnable.h"
-#include "TRRServiceChannel.h"
-#include "TRRLoadInfo.h"
 
 namespace mozilla {
 namespace net {
@@ -34,7 +34,7 @@ static void InitHttpHandler() {
 nsresult DNSUtils::CreateChannelHelper(nsIURI* aUri, nsIChannel** aResult) {
   *aResult = nullptr;
 
-  if (NS_IsMainThread() && !XRE_IsSocketProcess()) {
+  if (NS_IsMainThread()) {
     nsresult rv;
     nsCOMPtr<nsIIOService> ios(do_GetIOService(&rv));
     NS_ENSURE_SUCCESS(rv, rv);

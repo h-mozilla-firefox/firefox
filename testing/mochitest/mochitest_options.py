@@ -43,7 +43,7 @@ ALL_FLAVORS = {
     "chrome": {
         "suite": "chrome",
         "aliases": ("chrome", "mochitest-chrome"),
-        "enabled_apps": ("firefox"),
+        "enabled_apps": ("firefox",),
         "extra_args": {
             "flavor": "chrome",
         },
@@ -237,24 +237,6 @@ class MochitestArguments(ArgumentContainer):
                 "dest": "maxTimeouts",
                 "default": None,
                 "help": "The maximum number of timeouts permitted before halting testing.",
-            },
-        ],
-        [
-            ["--total-chunks"],
-            {
-                "type": int,
-                "dest": "totalChunks",
-                "help": "Total number of chunks to split tests into.",
-                "default": None,
-            },
-        ],
-        [
-            ["--this-chunk"],
-            {
-                "type": int,
-                "dest": "thisChunk",
-                "help": "If running tests by chunks, the chunk number to run.",
-                "default": None,
             },
         ],
         [
@@ -982,6 +964,9 @@ class MochitestArguments(ArgumentContainer):
         # set to the SSL proxy setting. See:
         # see https://bugzilla.mozilla.org/show_bug.cgi?id=916517
         # args.webSocketPort = DEFAULT_PORTS['ws']
+        #
+        # isolated_process is used in manifest but this is Android only
+        "isolated_process": False,
     }
 
     def validate(self, parser, options, context):
@@ -1031,9 +1016,6 @@ class MochitestArguments(ArgumentContainer):
                 os.path.join(build_obj.bindir, *p) for p in gmp_modules
             )
 
-        if options.totalChunks is not None and options.thisChunk is None:
-            parser.error("thisChunk must be specified when totalChunks is specified")
-
         if options.extra_mozinfo_json:
             if not os.path.isfile(options.extra_mozinfo_json):
                 parser.error(
@@ -1042,10 +1024,6 @@ class MochitestArguments(ArgumentContainer):
                 )
 
             options.extra_mozinfo_json = json.load(open(options.extra_mozinfo_json))
-
-        if options.totalChunks:
-            if not 1 <= options.thisChunk <= options.totalChunks:
-                parser.error("thisChunk must be between 1 and totalChunks")
 
         if options.xrePath is None:
             # default xrePath to the app path if not provided
@@ -1337,8 +1315,17 @@ class AndroidArguments(ArgumentContainer):
             {
                 "action": "store",
                 "default": None,
-                "help": "When using --enable-java-coverage, save the code coverage report "
+                "help": "When using --enable-coverage, save the code coverage report "
                 "files to this directory.",
+            },
+        ],
+        [
+            ["--enable-isolated-process"],
+            {
+                "action": "store_true",
+                "dest": "isolated_process",
+                "default": False,
+                "help": "Run the tests with content service isolated process enabled.",
             },
         ],
     ]

@@ -1,4 +1,6 @@
 [DEFAULT]
+# Bug 2077709
+prefs = ["dom.navigation.navigationRateLimit.count=0"]
 support-files = [
   "bug_502091_iframe.html",
   "file_bug102699.sjs",
@@ -104,7 +106,6 @@ support-files = [
   "html5lib_tree_construction/scripted/ark.dat",
   "blue.png",
 ]
-prefs = ["dom.lift_select_parser_restrictions.enabled=true"]
 
 ["test_base_csp_img.html"]
 support-files = [

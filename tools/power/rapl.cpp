@@ -47,7 +47,8 @@
 #include <vector>
 
 #if defined(MOZ_CLANG_PLUGIN) && defined(__GLIBCXX__) && \
-    (__GLIBCXX__ <= 20230707)
+    (__cpp_lib_constexpr_string < 201907L ||             \
+     __cpp_lib_constexpr_vector < 201907L)
 #  define MOZ_GLIBCXX_CONSTINIT __attribute__((annotate("moz_global_var")))
 #else
 #  define MOZ_GLIBCXX_CONSTINIT
@@ -293,7 +294,7 @@ class RAPL {
     // Work out which RAPL MSRs this CPU model supports.
     int cpuModel;
     size_t size = sizeof(cpuModel);
-    if (sysctlbyname("machdep.cpu.model", &cpuModel, &size, NULL, 0) != 0) {
+    if (sysctlbyname("machdep.cpu.model", &cpuModel, &size, nullptr, 0) != 0) {
       Abort("sysctlbyname(\"machdep.cpu.model\") failed");
     }
 
@@ -362,7 +363,7 @@ class RAPL {
     // |mPkes|.
     int logicalcpu_max;
     size = sizeof(logicalcpu_max);
-    if (sysctlbyname("hw.logicalcpu_max", &logicalcpu_max, &size, NULL, 0) !=
+    if (sysctlbyname("hw.logicalcpu_max", &logicalcpu_max, &size, nullptr, 0) !=
         0) {
       Abort("sysctlbyname(\"hw.logicalcpu_max\") failed");
     }
@@ -630,7 +631,8 @@ static void NormalizeAndPrintAsWatts(char* aBuf, double& aValue_J) {
   }
 }
 
-static void SigAlrmHandler(int aSigNum, siginfo_t* aInfo, void* aContext) {
+static void SigAlrmHandler(int /*aSigNum*/, siginfo_t* /*aInfo*/,
+                           void* /*aContext*/) {
   static int sampleNumber = 1;
 
   double pkg_J, cores_J, gpu_J, ram_J;
@@ -730,7 +732,8 @@ static void Finish() {
   exit(0);
 }
 
-static void SigIntHandler(int aSigNum, siginfo_t* aInfo, void* aContext) {
+static void SigIntHandler(int /*aSigNum*/, siginfo_t* /*aInfo*/,
+                          void* /*aContext*/) {
   Finish();
 }
 

@@ -29,10 +29,7 @@ using namespace js::jit;
 
 using JS::GenericNaN;
 using mozilla::FloorLog2;
-using mozilla::Maybe;
 using mozilla::NegativeInfinity;
-using mozilla::Nothing;
-using mozilla::Some;
 
 // shared
 CodeGeneratorARM64::CodeGeneratorARM64(MIRGenerator* gen, LIRGraph* graph,
@@ -47,7 +44,7 @@ bool CodeGeneratorARM64::generateOutOfLineCode() {
     return false;
   }
 
-  if (deoptLabel_.used()) {
+  if (needsDeoptLabel()) {
     // All non-table-based bailouts will go here.
     masm.bind(&deoptLabel_);
 
@@ -70,24 +67,6 @@ void CodeGeneratorARM64::emitBranch(Assembler::Condition cond,
     jumpToBlock(mirFalse, Assembler::InvertCondition(cond));
     jumpToBlock(mirTrue);
   }
-}
-
-void CodeGeneratorARM64::emitBailoutOOL(LSnapshot* snapshot) {
-  masm.push(Imm32(snapshot->snapshotOffset()));
-  masm.B(&deoptLabel_);
-}
-
-void CodeGeneratorARM64::bailoutIf(Assembler::Condition condition,
-                                   LSnapshot* snapshot) {
-  encode(snapshot);
-
-  InlineScriptTree* tree = snapshot->mir()->block()->trackedTree();
-  auto* ool = new (alloc()) LambdaOutOfLineCode(
-      [=, this](OutOfLineCode& ool) { emitBailoutOOL(snapshot); });
-  addOutOfLineCode(ool,
-                   new (alloc()) BytecodeSite(tree, tree->script()->code()));
-
-  masm.B(ool->entry(), condition);
 }
 
 void CodeGeneratorARM64::bailoutIfTest(Assembler::Condition condition,
@@ -116,27 +95,6 @@ void CodeGeneratorARM64::bailoutIfTest(Assembler::Condition condition,
     default:
       MOZ_CRASH("unsupported condition");
   }
-}
-
-void CodeGeneratorARM64::bailoutFrom(Label* label, LSnapshot* snapshot) {
-  MOZ_ASSERT_IF(!masm.oom(), label->used());
-  MOZ_ASSERT_IF(!masm.oom(), !label->bound());
-
-  encode(snapshot);
-
-  InlineScriptTree* tree = snapshot->mir()->block()->trackedTree();
-  auto* ool = new (alloc()) LambdaOutOfLineCode(
-      [=, this](OutOfLineCode& ool) { emitBailoutOOL(snapshot); });
-  addOutOfLineCode(ool,
-                   new (alloc()) BytecodeSite(tree, tree->script()->code()));
-
-  masm.retarget(label, ool->entry());
-}
-
-void CodeGeneratorARM64::bailout(LSnapshot* snapshot) {
-  Label label;
-  masm.b(&label);
-  bailoutFrom(&label, snapshot);
 }
 
 void CodeGenerator::visitMinMaxD(LMinMaxD* ins) {
@@ -796,7 +754,9 @@ static void Divide64WithConstant(MacroAssembler& masm, LDivOrMod* ins) {
   // (M * n) >> (64 + shift) is the truncated division answer if n is
   // non-negative, as proved in the comments of computeDivisionConstants. We
   // must add 1 later if n is negative to get the right answer in all cases.
-  masm.Asr(output64, output64, rmc.shiftAmount);
+  if (rmc.shiftAmount > 0) {
+    masm.Asr(output64, output64, rmc.shiftAmount);
+  }
 
   // We'll subtract -1 instead of adding 1, because (n < 0 ? -1 : 0) can be
   // computed with just a sign-extending shift of 63 bits.
@@ -859,7 +819,9 @@ static void UnsignedDivide64WithConstant(MacroAssembler& masm,
     masm.Add(output64, output64, Operand(const64, vixl::LSR, 1));
     masm.Lsr(output64, output64, rmc.shiftAmount - 1);
   } else {
-    masm.Lsr(output64, output64, rmc.shiftAmount);
+    if (rmc.shiftAmount > 0) {
+      masm.Lsr(output64, output64, rmc.shiftAmount);
+    }
   }
 }
 
@@ -1189,6 +1151,57 @@ void CodeGenerator::visitBitOpI(LBitOpI* ins) {
   const ARMRegister dest = toWRegister(ins->output());
 
   switch (ins->bitop()) {
+    case JSOp::BitOr:
+      masm.Orr(dest, lhs, rhs);
+      break;
+    case JSOp::BitXor:
+      masm.Eor(dest, lhs, rhs);
+      break;
+    case JSOp::BitAnd:
+      masm.And(dest, lhs, rhs);
+      break;
+    default:
+      MOZ_CRASH("unexpected binary opcode");
+  }
+}
+
+void CodeGenerator::visitShiftedOpI(LShiftedOpI* ins) {
+  const ARMRegister lhs = toWRegister(ins->lhs());
+  const ARMRegister dest = toWRegister(ins->output());
+
+  vixl::Shift shift;
+  switch (ins->shiftOp()) {
+    case JSOp::Lsh:
+      shift = vixl::LSL;
+      break;
+    case JSOp::Rsh:
+      shift = vixl::ASR;
+      break;
+    case JSOp::Ursh:
+      shift = vixl::LSR;
+      break;
+    default:
+      MOZ_CRASH("Unexpected shift op");
+  }
+  const Operand rhs(toWRegister(ins->rhs()), shift, ins->shift());
+
+  switch (ins->bitop()) {
+    case JSOp::Add:
+      if (ins->snapshot()) {
+        masm.Adds(dest, lhs, rhs);
+        bailoutIf(Assembler::Overflow, ins->snapshot());
+      } else {
+        masm.Add(dest, lhs, rhs);
+      }
+      break;
+    case JSOp::Sub:
+      if (ins->snapshot()) {
+        masm.Subs(dest, lhs, rhs);
+        bailoutIf(Assembler::Overflow, ins->snapshot());
+      } else {
+        masm.Sub(dest, lhs, rhs);
+      }
+      break;
     case JSOp::BitOr:
       masm.Orr(dest, lhs, rhs);
       break;
@@ -1690,16 +1703,6 @@ void CodeGenerator::visitCompareFAndBranch(LCompareFAndBranch* comp) {
   emitBranch(cond, comp->ifTrue(), comp->ifFalse());
 }
 
-void CodeGenerator::visitWasmUint32ToDouble(LWasmUint32ToDouble* lir) {
-  masm.convertUInt32ToDouble(ToRegister(lir->input()),
-                             ToFloatRegister(lir->output()));
-}
-
-void CodeGenerator::visitWasmUint32ToFloat32(LWasmUint32ToFloat32* lir) {
-  masm.convertUInt32ToFloat32(ToRegister(lir->input()),
-                              ToFloatRegister(lir->output()));
-}
-
 //        NZCV
 // NAN -> 0011
 // ==  -> 0110
@@ -1761,115 +1764,6 @@ Register getBase(U* mir) {
       return HeapReg;
   }
   return InvalidReg;
-}
-
-void CodeGenerator::visitAsmJSLoadHeap(LAsmJSLoadHeap* ins) {
-  const MAsmJSLoadHeap* mir = ins->mir();
-  MOZ_ASSERT(!mir->hasMemoryBase());
-
-  const LAllocation* ptr = ins->ptr();
-  const LAllocation* boundsCheckLimit = ins->boundsCheckLimit();
-
-  Register ptrReg = ToRegister(ptr);
-  Scalar::Type accessType = mir->accessType();
-  bool isFloat = accessType == Scalar::Float32 || accessType == Scalar::Float64;
-  Label done;
-
-  if (mir->needsBoundsCheck()) {
-    Label boundsCheckPassed;
-    Register boundsCheckLimitReg = ToRegister(boundsCheckLimit);
-    masm.wasmBoundsCheck32(Assembler::Below, ptrReg, boundsCheckLimitReg,
-                           &boundsCheckPassed);
-    // Return a default value in case of a bounds-check failure.
-    if (isFloat) {
-      if (accessType == Scalar::Float32) {
-        masm.loadConstantFloat32(GenericNaN(), ToFloatRegister(ins->output()));
-      } else {
-        masm.loadConstantDouble(GenericNaN(), ToFloatRegister(ins->output()));
-      }
-    } else {
-      masm.Mov(ARMRegister(ToRegister(ins->output()), 64), 0);
-    }
-    masm.jump(&done);
-    masm.bind(&boundsCheckPassed);
-  }
-
-  MemOperand addr(ARMRegister(HeapReg, 64), ARMRegister(ptrReg, 64));
-  switch (accessType) {
-    case Scalar::Int8:
-      masm.Ldrb(toWRegister(ins->output()), addr);
-      masm.Sxtb(toWRegister(ins->output()), toWRegister(ins->output()));
-      break;
-    case Scalar::Uint8:
-      masm.Ldrb(toWRegister(ins->output()), addr);
-      break;
-    case Scalar::Int16:
-      masm.Ldrh(toWRegister(ins->output()), addr);
-      masm.Sxth(toWRegister(ins->output()), toWRegister(ins->output()));
-      break;
-    case Scalar::Uint16:
-      masm.Ldrh(toWRegister(ins->output()), addr);
-      break;
-    case Scalar::Int32:
-    case Scalar::Uint32:
-      masm.Ldr(toWRegister(ins->output()), addr);
-      break;
-    case Scalar::Float64:
-      masm.Ldr(ARMFPRegister(ToFloatRegister(ins->output()), 64), addr);
-      break;
-    case Scalar::Float32:
-      masm.Ldr(ARMFPRegister(ToFloatRegister(ins->output()), 32), addr);
-      break;
-    default:
-      MOZ_CRASH("unexpected array type");
-  }
-  if (done.used()) {
-    masm.bind(&done);
-  }
-}
-
-void CodeGenerator::visitAsmJSStoreHeap(LAsmJSStoreHeap* ins) {
-  const MAsmJSStoreHeap* mir = ins->mir();
-  MOZ_ASSERT(!mir->hasMemoryBase());
-
-  const LAllocation* ptr = ins->ptr();
-  const LAllocation* boundsCheckLimit = ins->boundsCheckLimit();
-
-  Register ptrReg = ToRegister(ptr);
-
-  Label done;
-  if (mir->needsBoundsCheck()) {
-    Register boundsCheckLimitReg = ToRegister(boundsCheckLimit);
-    masm.wasmBoundsCheck32(Assembler::AboveOrEqual, ptrReg, boundsCheckLimitReg,
-                           &done);
-  }
-
-  MemOperand addr(ARMRegister(HeapReg, 64), ARMRegister(ptrReg, 64));
-  switch (mir->accessType()) {
-    case Scalar::Int8:
-    case Scalar::Uint8:
-      masm.Strb(toWRegister(ins->value()), addr);
-      break;
-    case Scalar::Int16:
-    case Scalar::Uint16:
-      masm.Strh(toWRegister(ins->value()), addr);
-      break;
-    case Scalar::Int32:
-    case Scalar::Uint32:
-      masm.Str(toWRegister(ins->value()), addr);
-      break;
-    case Scalar::Float64:
-      masm.Str(ARMFPRegister(ToFloatRegister(ins->value()), 64), addr);
-      break;
-    case Scalar::Float32:
-      masm.Str(ARMFPRegister(ToFloatRegister(ins->value()), 32), addr);
-      break;
-    default:
-      MOZ_CRASH("unexpected array type");
-  }
-  if (done.used()) {
-    masm.bind(&done);
-  }
 }
 
 void CodeGenerator::visitWasmCompareExchangeHeap(
@@ -1969,7 +1863,7 @@ void CodeGenerator::visitWasmStackArg(LWasmStackArg* ins) {
       case MIRType::Float32:
         masm.storeFloat32(ToFloatRegister(ins->arg()), dst);
         return;
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
       case MIRType::Simd128:
         masm.storeUnalignedSimd128(ToFloatRegister(ins->arg()), dst);
         return;
@@ -2128,8 +2022,7 @@ void CodeGenerator::visitNegF(LNegF* ins) {
 void CodeGenerator::visitCompareExchangeTypedArrayElement(
     LCompareExchangeTypedArrayElement* lir) {
   Register elements = ToRegister(lir->elements());
-  AnyRegister output = ToAnyRegister(lir->output());
-  Register temp = ToTempRegisterOrInvalid(lir->temp0());
+  Register output = ToRegister(lir->output());
 
   Register oldval = ToRegister(lir->oldval());
   Register newval = ToRegister(lir->newval());
@@ -2139,16 +2032,15 @@ void CodeGenerator::visitCompareExchangeTypedArrayElement(
   auto dest = ToAddressOrBaseIndex(elements, lir->index(), arrayType);
 
   dest.match([&](const auto& dest) {
-    masm.compareExchangeJS(arrayType, Synchronization::Full(), dest, oldval,
-                           newval, temp, output);
+    masm.compareExchange(arrayType, Synchronization::Full(), dest, oldval,
+                         newval, output);
   });
 }
 
 void CodeGenerator::visitAtomicExchangeTypedArrayElement(
     LAtomicExchangeTypedArrayElement* lir) {
   Register elements = ToRegister(lir->elements());
-  AnyRegister output = ToAnyRegister(lir->output());
-  Register temp = ToTempRegisterOrInvalid(lir->temp0());
+  Register output = ToRegister(lir->output());
 
   Register value = ToRegister(lir->value());
 
@@ -2157,8 +2049,8 @@ void CodeGenerator::visitAtomicExchangeTypedArrayElement(
   auto dest = ToAddressOrBaseIndex(elements, lir->index(), arrayType);
 
   dest.match([&](const auto& dest) {
-    masm.atomicExchangeJS(arrayType, Synchronization::Full(), dest, value, temp,
-                          output);
+    masm.atomicExchange(arrayType, Synchronization::Full(), dest, value,
+                        output);
   });
 }
 
@@ -2456,55 +2348,55 @@ void CodeGenerator::visitMulIntPtr(LMulIntPtr* ins) {
 // constant and base+offset overflows; sidestep this by performing the addition
 // anyway, overflowing to 64-bit.
 
-static Maybe<uint64_t> IsAbsoluteAddress(const LAllocation* ptr,
-                                         const wasm::MemoryAccessDesc& access) {
+static mozilla::Maybe<uint64_t> ToAbsoluteAddress(
+    const LAllocation* ptr, const wasm::MemoryAccessDesc& access) {
   if (ptr->isConstantValue()) {
     const MConstant* c = ptr->toConstant();
     uint64_t base_address = c->type() == MIRType::Int32
                                 ? uint64_t(uint32_t(c->toInt32()))
                                 : uint64_t(c->toInt64());
     uint64_t offset = access.offset32();
-    return Some(base_address + offset);
+    return mozilla::Some(base_address + offset);
   }
-  return Nothing();
+  return mozilla::Nothing();
 }
 
 void CodeGenerator::visitWasmLoad(LWasmLoad* lir) {
   const MWasmLoad* mir = lir->mir();
+  const auto& access = mir->access();
 
-  if (Maybe<uint64_t> absAddr = IsAbsoluteAddress(lir->ptr(), mir->access())) {
-    masm.wasmLoadAbsolute(mir->access(), ToRegister(lir->memoryBase()),
-                          absAddr.value(), ToAnyRegister(lir->output()),
+  Register memoryBase = ToRegister(lir->memoryBase());
+  AnyRegister output = ToAnyRegister(lir->output());
+
+  if (auto address = ToAbsoluteAddress(lir->ptr(), access)) {
+    masm.wasmLoadAbsolute(access, memoryBase, address.value(), output,
                           Register64::Invalid());
-    return;
+  } else {
+    // ptr is a GPR and is either a 32-bit value zero-extended to 64-bit, or a
+    // true 64-bit value.
+    masm.wasmLoad(mir->access(), memoryBase, ToRegister(lir->ptr()), output);
   }
-
-  // ptr is a GPR and is either a 32-bit value zero-extended to 64-bit, or a
-  // true 64-bit value.
-  masm.wasmLoad(mir->access(), ToRegister(lir->memoryBase()),
-                ToRegister(lir->ptr()), ToAnyRegister(lir->output()));
 }
 
 void CodeGenerator::visitWasmStore(LWasmStore* lir) {
   const MWasmStore* mir = lir->mir();
+  const auto& access = mir->access();
+
+  Register memoryBase = ToRegister(lir->memoryBase());
 
   AnyRegister value;
-  if (lir->value()->isConstant()) {
-    // Lowering only produces i32.const 0 here (Int64 uses useRegisterAtStart).
-    MOZ_ASSERT(ToInt32(lir->value()) == 0 && mir->access().byteSize() <= 4);
-    value = AnyRegister(Register::FromCode(Registers::xzr));
+  if (lir->value()->isBogus()) {
+    value = AnyRegister(ZeroRegister);
   } else {
     value = ToAnyRegister(lir->value());
   }
 
-  if (Maybe<uint64_t> absAddr = IsAbsoluteAddress(lir->ptr(), mir->access())) {
-    masm.wasmStoreAbsolute(mir->access(), value, Register64::Invalid(),
-                           ToRegister(lir->memoryBase()), absAddr.value());
-    return;
+  if (auto address = ToAbsoluteAddress(lir->ptr(), access)) {
+    masm.wasmStoreAbsolute(access, value, Register64::Invalid(), memoryBase,
+                           address.value());
+  } else {
+    masm.wasmStore(access, value, memoryBase, ToRegister(lir->ptr()));
   }
-
-  masm.wasmStore(mir->access(), value, ToRegister(lir->memoryBase()),
-                 ToRegister(lir->ptr()));
 }
 
 void CodeGenerator::visitWasmSelect(LWasmSelect* lir) {
@@ -2547,7 +2439,7 @@ void CodeGenerator::visitWasmSelect(LWasmSelect* lir) {
           masm.Fcsel(ARMFPRegister(outReg, 64), ARMFPRegister(trueReg, 64),
                      ARMFPRegister(falseReg, 64), Assembler::NonZero);
           break;
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
         case MIRType::Simd128: {
           MOZ_ASSERT(outReg == trueReg);
           Label done;
@@ -2635,29 +2527,38 @@ void CodeGenerator::visitWasmCompareAndSelect(LWasmCompareAndSelect* ins) {
 
 void CodeGenerator::visitWasmLoadI64(LWasmLoadI64* lir) {
   const MWasmLoad* mir = lir->mir();
+  const auto& access = mir->access();
 
-  if (Maybe<uint64_t> absAddr = IsAbsoluteAddress(lir->ptr(), mir->access())) {
-    masm.wasmLoadAbsolute(mir->access(), ToRegister(lir->memoryBase()),
-                          absAddr.value(), AnyRegister(), ToOutRegister64(lir));
-    return;
+  Register memoryBase = ToRegister(lir->memoryBase());
+  Register64 output = ToOutRegister64(lir);
+
+  if (auto address = ToAbsoluteAddress(lir->ptr(), access)) {
+    masm.wasmLoadAbsolute(access, memoryBase, address.value(), AnyRegister(),
+                          output);
+  } else {
+    masm.wasmLoadI64(access, memoryBase, ToRegister(lir->ptr()), output);
   }
-
-  masm.wasmLoadI64(mir->access(), ToRegister(lir->memoryBase()),
-                   ToRegister(lir->ptr()), ToOutRegister64(lir));
 }
 
 void CodeGenerator::visitWasmStoreI64(LWasmStoreI64* lir) {
   const MWasmStore* mir = lir->mir();
+  const auto& access = mir->access();
 
-  if (Maybe<uint64_t> absAddr = IsAbsoluteAddress(lir->ptr(), mir->access())) {
-    masm.wasmStoreAbsolute(mir->access(), AnyRegister(),
-                           ToRegister64(lir->value()),
-                           ToRegister(lir->memoryBase()), absAddr.value());
-    return;
+  Register memoryBase = ToRegister(lir->memoryBase());
+
+  Register64 value = Register64::Invalid();
+  if (lir->value().value().isBogus()) {
+    value = Register64(ZeroRegister);
+  } else {
+    value = ToRegister64(lir->value());
   }
 
-  masm.wasmStoreI64(mir->access(), ToRegister64(lir->value()),
-                    ToRegister(lir->memoryBase()), ToRegister(lir->ptr()));
+  if (auto address = ToAbsoluteAddress(lir->ptr(), access)) {
+    masm.wasmStoreAbsolute(access, AnyRegister(), value, memoryBase,
+                           address.value());
+  } else {
+    masm.wasmStoreI64(access, value, memoryBase, ToRegister(lir->ptr()));
+  }
 }
 
 void CodeGenerator::visitWasmAddOffset(LWasmAddOffset* lir) {
@@ -2858,20 +2759,20 @@ void CodeGeneratorARM64::visitOutOfLineWasmTruncateCheck(
   if (fromType == MIRType::Float32) {
     if (toType == MIRType::Int32) {
       masm.oolWasmTruncateCheckF32ToI32(input, output, flags, trapSiteDesc,
-                                        oolRejoin);
+                                        oolRejoin, nullptr, nullptr);
     } else if (toType == MIRType::Int64) {
       masm.oolWasmTruncateCheckF32ToI64(input, output64, flags, trapSiteDesc,
-                                        oolRejoin);
+                                        oolRejoin, nullptr, nullptr);
     } else {
       MOZ_CRASH("unexpected type");
     }
   } else if (fromType == MIRType::Double) {
     if (toType == MIRType::Int32) {
       masm.oolWasmTruncateCheckF64ToI32(input, output, flags, trapSiteDesc,
-                                        oolRejoin);
+                                        oolRejoin, nullptr, nullptr);
     } else if (toType == MIRType::Int64) {
       masm.oolWasmTruncateCheckF64ToI64(input, output64, flags, trapSiteDesc,
-                                        oolRejoin);
+                                        oolRejoin, nullptr, nullptr);
     } else {
       MOZ_CRASH("unexpected type");
     }
@@ -2884,10 +2785,9 @@ void CodeGenerator::visitAtomicTypedArrayElementBinop(
     LAtomicTypedArrayElementBinop* lir) {
   MOZ_ASSERT(!lir->mir()->isForEffect());
 
-  AnyRegister output = ToAnyRegister(lir->output());
+  Register output = ToRegister(lir->output());
   Register elements = ToRegister(lir->elements());
   Register flagTemp = ToRegister(lir->temp0());
-  Register outTemp = ToTempRegisterOrInvalid(lir->temp1());
   Register value = ToRegister(lir->value());
 
   Scalar::Type arrayType = lir->mir()->arrayType();
@@ -2895,9 +2795,8 @@ void CodeGenerator::visitAtomicTypedArrayElementBinop(
   auto mem = ToAddressOrBaseIndex(elements, lir->index(), arrayType);
 
   mem.match([&](const auto& mem) {
-    masm.atomicFetchOpJS(arrayType, Synchronization::Full(),
-                         lir->mir()->operation(), value, mem, flagTemp, outTemp,
-                         output);
+    masm.atomicFetchOp(arrayType, Synchronization::Full(),
+                       lir->mir()->operation(), value, mem, flagTemp, output);
   });
 }
 
@@ -2914,8 +2813,8 @@ void CodeGenerator::visitAtomicTypedArrayElementBinopForEffect(
   auto mem = ToAddressOrBaseIndex(elements, lir->index(), arrayType);
 
   mem.match([&](const auto& mem) {
-    masm.atomicEffectOpJS(arrayType, Synchronization::Full(),
-                          lir->mir()->operation(), value, mem, flagTemp);
+    masm.atomicEffectOp(arrayType, Synchronization::Full(),
+                        lir->mir()->operation(), value, mem, flagTemp);
   });
 }
 
@@ -3006,7 +2905,7 @@ void CodeGenerator::visitUModI64(LUModI64* lir) {
 }
 
 void CodeGenerator::visitSimd128(LSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   const LDefinition* out = ins->output();
   masm.loadConstantSimd128(ins->simd128(), ToFloatRegister(out));
 #else
@@ -3015,7 +2914,7 @@ void CodeGenerator::visitSimd128(LSimd128* ins) {
 }
 
 void CodeGenerator::visitWasmTernarySimd128(LWasmTernarySimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   switch (ins->simdOp()) {
     case wasm::SimdOp::V128Bitselect: {
       FloatRegister lhs = ToFloatRegister(ins->v0());
@@ -3064,7 +2963,7 @@ void CodeGenerator::visitWasmTernarySimd128(LWasmTernarySimd128* ins) {
 }
 
 void CodeGenerator::visitWasmBinarySimd128(LWasmBinarySimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister lhs = ToFloatRegister(ins->lhs());
   FloatRegister rhs = ToFloatRegister(ins->rhs());
   FloatRegister dest = ToFloatRegister(ins->output());
@@ -3382,6 +3281,18 @@ void CodeGenerator::visitWasmBinarySimd128(LWasmBinarySimd128* ins) {
     case wasm::SimdOp::F64x2Ge:
       masm.compareFloat64x2(Assembler::GreaterThanOrEqual, lhs, rhs, dest);
       break;
+    case wasm::SimdOp::MozI8x16TestBits:
+      masm.testBitsInt8x16(lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::MozI16x8TestBits:
+      masm.testBitsInt16x8(lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::MozI32x4TestBits:
+      masm.testBitsInt32x4(lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::MozI64x2TestBits:
+      masm.testBitsInt64x2(lhs, rhs, dest);
+      break;
     case wasm::SimdOp::F32x4PMax:
       masm.pseudoMaxFloat32x4(lhs, rhs, dest);
       break;
@@ -3464,12 +3375,167 @@ void CodeGenerator::visitWasmBinarySimd128(LWasmBinarySimd128* ins) {
 
 void CodeGenerator::visitWasmBinarySimd128WithConstant(
     LWasmBinarySimd128WithConstant* ins) {
+#ifdef ENABLE_JIT_SIMD
+  FloatRegister lhs = ToFloatRegister(ins->lhs());
+  const SimdConstant& rhs = ins->rhs();
+  FloatRegister dest = ToFloatRegister(ins->output());
+
+  switch (ins->mir()->simdOp()) {
+    case wasm::SimdOp::I8x16Eq:
+      masm.compareInt8x16(Assembler::Equal, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16Ne:
+      masm.compareInt8x16(Assembler::NotEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16LtS:
+      masm.compareInt8x16(Assembler::LessThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16GtS:
+      masm.compareInt8x16(Assembler::GreaterThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16LeS:
+      masm.compareInt8x16(Assembler::LessThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16GeS:
+      masm.compareInt8x16(Assembler::GreaterThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16LtU:
+      masm.compareInt8x16(Assembler::Below, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16GtU:
+      masm.compareInt8x16(Assembler::Above, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16LeU:
+      masm.compareInt8x16(Assembler::BelowOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I8x16GeU:
+      masm.compareInt8x16(Assembler::AboveOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8Eq:
+      masm.compareInt16x8(Assembler::Equal, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8Ne:
+      masm.compareInt16x8(Assembler::NotEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8LtS:
+      masm.compareInt16x8(Assembler::LessThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8GtS:
+      masm.compareInt16x8(Assembler::GreaterThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8LeS:
+      masm.compareInt16x8(Assembler::LessThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8GeS:
+      masm.compareInt16x8(Assembler::GreaterThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8LtU:
+      masm.compareInt16x8(Assembler::Below, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8GtU:
+      masm.compareInt16x8(Assembler::Above, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8LeU:
+      masm.compareInt16x8(Assembler::BelowOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I16x8GeU:
+      masm.compareInt16x8(Assembler::AboveOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4Eq:
+      masm.compareInt32x4(Assembler::Equal, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4Ne:
+      masm.compareInt32x4(Assembler::NotEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4LtS:
+      masm.compareInt32x4(Assembler::LessThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4GtS:
+      masm.compareInt32x4(Assembler::GreaterThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4LeS:
+      masm.compareInt32x4(Assembler::LessThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4GeS:
+      masm.compareInt32x4(Assembler::GreaterThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4LtU:
+      masm.compareInt32x4(Assembler::Below, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4GtU:
+      masm.compareInt32x4(Assembler::Above, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4LeU:
+      masm.compareInt32x4(Assembler::BelowOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I32x4GeU:
+      masm.compareInt32x4(Assembler::AboveOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I64x2Eq:
+      masm.compareInt64x2(Assembler::Equal, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I64x2LtS:
+      masm.compareInt64x2(Assembler::LessThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I64x2GtS:
+      masm.compareInt64x2(Assembler::GreaterThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I64x2LeS:
+      masm.compareInt64x2(Assembler::LessThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I64x2GeS:
+      masm.compareInt64x2(Assembler::GreaterThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::I64x2Ne:
+      masm.compareInt64x2(Assembler::NotEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F32x4Eq:
+      masm.compareFloat32x4(Assembler::Equal, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F32x4Ne:
+      masm.compareFloat32x4(Assembler::NotEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F32x4Lt:
+      masm.compareFloat32x4(Assembler::LessThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F32x4Gt:
+      masm.compareFloat32x4(Assembler::GreaterThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F32x4Le:
+      masm.compareFloat32x4(Assembler::LessThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F32x4Ge:
+      masm.compareFloat32x4(Assembler::GreaterThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F64x2Eq:
+      masm.compareFloat64x2(Assembler::Equal, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F64x2Ne:
+      masm.compareFloat64x2(Assembler::NotEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F64x2Lt:
+      masm.compareFloat64x2(Assembler::LessThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F64x2Gt:
+      masm.compareFloat64x2(Assembler::GreaterThan, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F64x2Le:
+      masm.compareFloat64x2(Assembler::LessThanOrEqual, lhs, rhs, dest);
+      break;
+    case wasm::SimdOp::F64x2Ge:
+      masm.compareFloat64x2(Assembler::GreaterThanOrEqual, lhs, rhs, dest);
+      break;
+    default:
+      MOZ_CRASH("Binary SimdOp with constant not implemented");
+  }
+#else
   MOZ_CRASH("No SIMD");
+#endif
 }
 
 void CodeGenerator::visitWasmVariableShiftSimd128(
     LWasmVariableShiftSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister lhs = ToFloatRegister(ins->lhs());
   Register rhs = ToRegister(ins->rhs());
   FloatRegister dest = ToFloatRegister(ins->output());
@@ -3521,7 +3587,7 @@ void CodeGenerator::visitWasmVariableShiftSimd128(
 
 void CodeGenerator::visitWasmConstantShiftSimd128(
     LWasmConstantShiftSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister src = ToFloatRegister(ins->src());
   FloatRegister dest = ToFloatRegister(ins->output());
   int32_t shift = ins->shift();
@@ -3584,7 +3650,7 @@ void CodeGenerator::visitWasmSignReplicationSimd128(
 }
 
 void CodeGenerator::visitWasmShuffleSimd128(LWasmShuffleSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister lhs = ToFloatRegister(ins->lhs());
   FloatRegister rhs = ToFloatRegister(ins->rhs());
   FloatRegister dest = ToFloatRegister(ins->output());
@@ -3653,7 +3719,7 @@ void CodeGenerator::visitWasmShuffleSimd128(LWasmShuffleSimd128* ins) {
 }
 
 void CodeGenerator::visitWasmPermuteSimd128(LWasmPermuteSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister src = ToFloatRegister(ins->src());
   FloatRegister dest = ToFloatRegister(ins->output());
   SimdConstant control = ins->control();
@@ -3762,27 +3828,23 @@ void CodeGenerator::visitWasmPermuteSimd128(LWasmPermuteSimd128* ins) {
 }
 
 void CodeGenerator::visitWasmReplaceLaneSimd128(LWasmReplaceLaneSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MOZ_ASSERT(ToFloatRegister(ins->lhs()) == ToFloatRegister(ins->output()));
   FloatRegister lhsDest = ToFloatRegister(ins->lhs());
   const LAllocation* rhs = ins->rhs();
   uint32_t laneIndex = ins->mir()->laneIndex();
 
-  if (MOZ_UNLIKELY(rhs->isConstant())) {
+  if (rhs->isBogus()) {
     // Lowering only produces i32.const 0 here (I64x2 uses useRegister).
-    MOZ_ASSERT(ToInt32(rhs) == 0);
     switch (ins->mir()->simdOp()) {
       case wasm::SimdOp::I8x16ReplaceLane:
-        masm.replaceLaneInt8x16(laneIndex, Register::FromCode(Registers::xzr),
-                                lhsDest);
+        masm.replaceLaneInt8x16(laneIndex, ZeroRegister, lhsDest);
         break;
       case wasm::SimdOp::I16x8ReplaceLane:
-        masm.replaceLaneInt16x8(laneIndex, Register::FromCode(Registers::xzr),
-                                lhsDest);
+        masm.replaceLaneInt16x8(laneIndex, ZeroRegister, lhsDest);
         break;
       case wasm::SimdOp::I32x4ReplaceLane:
-        masm.replaceLaneInt32x4(laneIndex, Register::FromCode(Registers::xzr),
-                                lhsDest);
+        masm.replaceLaneInt32x4(laneIndex, ZeroRegister, lhsDest);
         break;
       default:
         MOZ_CRASH();
@@ -3814,9 +3876,38 @@ void CodeGenerator::visitWasmReplaceLaneSimd128(LWasmReplaceLaneSimd128* ins) {
 #endif
 }
 
+void CodeGenerator::visitWasmMoveLaneSimd128(LWasmMoveLaneSimd128* ins) {
+#ifdef ENABLE_JIT_SIMD
+  MOZ_ASSERT(ToFloatRegister(ins->lhs()) == ToFloatRegister(ins->output()));
+  ARMFPRegister dest(ToFloatRegister(ins->lhs()), 128);
+  ARMFPRegister src(ToFloatRegister(ins->rhs()), 128);
+  uint32_t laneIndex = ins->mir()->laneIndex();
+  uint32_t srcLaneIndex = ins->mir()->srcLaneIndex();
+
+  switch (ins->mir()->simdOp()) {
+    case wasm::SimdOp::I8x16ReplaceLane:
+      masm.Mov(dest.V16B(), laneIndex, src.V16B(), srcLaneIndex);
+      break;
+    case wasm::SimdOp::I16x8ReplaceLane:
+      masm.Mov(dest.V8H(), laneIndex, src.V8H(), srcLaneIndex);
+      break;
+    case wasm::SimdOp::I32x4ReplaceLane:
+      masm.Mov(dest.V4S(), laneIndex, src.V4S(), srcLaneIndex);
+      break;
+    case wasm::SimdOp::I64x2ReplaceLane:
+      masm.Mov(dest.V2D(), laneIndex, src.V2D(), srcLaneIndex);
+      break;
+    default:
+      MOZ_CRASH("MoveLane SimdOp not implemented");
+  }
+#else
+  MOZ_CRASH("No SIMD");
+#endif
+}
+
 void CodeGenerator::visitWasmReplaceInt64LaneSimd128(
     LWasmReplaceInt64LaneSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   MOZ_RELEASE_ASSERT(ins->mir()->simdOp() == wasm::SimdOp::I64x2ReplaceLane);
   MOZ_ASSERT(ToFloatRegister(ins->lhs()) == ToFloatRegister(ins->output()));
   masm.replaceLaneInt64x2(ins->mir()->laneIndex(), ToRegister64(ins->rhs()),
@@ -3827,7 +3918,7 @@ void CodeGenerator::visitWasmReplaceInt64LaneSimd128(
 }
 
 void CodeGenerator::visitWasmScalarToSimd128(LWasmScalarToSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister dest = ToFloatRegister(ins->output());
 
   switch (ins->mir()->simdOp()) {
@@ -3855,7 +3946,7 @@ void CodeGenerator::visitWasmScalarToSimd128(LWasmScalarToSimd128* ins) {
 }
 
 void CodeGenerator::visitWasmInt64ToSimd128(LWasmInt64ToSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   Register64 src = ToRegister64(ins->src());
   FloatRegister dest = ToFloatRegister(ins->output());
 
@@ -3896,7 +3987,7 @@ void CodeGenerator::visitWasmInt64ToSimd128(LWasmInt64ToSimd128* ins) {
 }
 
 void CodeGenerator::visitWasmUnarySimd128(LWasmUnarySimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister src = ToFloatRegister(ins->src());
   FloatRegister dest = ToFloatRegister(ins->output());
 
@@ -4073,7 +4164,7 @@ void CodeGenerator::visitWasmUnarySimd128(LWasmUnarySimd128* ins) {
 }
 
 void CodeGenerator::visitWasmReduceSimd128(LWasmReduceSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister src = ToFloatRegister(ins->src());
   const LDefinition* dest = ins->output();
   uint32_t imm = ins->mir()->imm();
@@ -4138,7 +4229,7 @@ void CodeGenerator::visitWasmReduceSimd128(LWasmReduceSimd128* ins) {
 
 void CodeGenerator::visitWasmReduceAndBranchSimd128(
     LWasmReduceAndBranchSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister src = ToFloatRegister(ins->src());
 
   ScratchSimd128Scope scratch(masm);
@@ -4147,9 +4238,9 @@ void CodeGenerator::visitWasmReduceAndBranchSimd128(
 
   switch (ins->simdOp()) {
     case wasm::SimdOp::V128AnyTrue:
-      masm.Addp(Simd1D(scratch), Simd2D(src));
-      masm.Umov(ARMRegister(test, 64), Simd1D(scratch), 0);
-      masm.branch64(Assembler::Equal, Register64(test), Imm64(0),
+      masm.Umaxv(SimdReg(scratch).S(), Simd4S(src));
+      masm.Umov(ARMRegister(test, 32), SimdReg(scratch).S(), 0);
+      masm.branch32(Assembler::Equal, test, Imm32(0),
                     getJumpLabelForBranch(ins->ifFalse()));
       jumpToBlock(ins->ifTrue());
       break;
@@ -4191,7 +4282,7 @@ void CodeGenerator::visitWasmReduceAndBranchSimd128(
 
 void CodeGenerator::visitWasmReduceSimd128ToInt64(
     LWasmReduceSimd128ToInt64* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   FloatRegister src = ToFloatRegister(ins->src());
   Register64 dest = ToOutRegister64(ins);
   uint32_t imm = ins->mir()->imm();
@@ -4216,7 +4307,7 @@ static inline wasm::MemoryAccessDesc DeriveMemoryAccessDesc(
 }
 
 void CodeGenerator::visitWasmLoadLaneSimd128(LWasmLoadLaneSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   // Forward loading to wasmLoad, and use replaceLane after that.
   const MWasmLoadLaneSimd128* mir = ins->mir();
   Register memoryBase = ToRegister(ins->memoryBase());
@@ -4259,7 +4350,7 @@ void CodeGenerator::visitWasmLoadLaneSimd128(LWasmLoadLaneSimd128* ins) {
 }
 
 void CodeGenerator::visitWasmStoreLaneSimd128(LWasmStoreLaneSimd128* ins) {
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
   // Forward storing to wasmStore for the result of extractLane.
   const MWasmStoreLaneSimd128* mir = ins->mir();
   Register memoryBase = ToRegister(ins->memoryBase());

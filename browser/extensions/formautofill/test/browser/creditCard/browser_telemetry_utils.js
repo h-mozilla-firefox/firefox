@@ -1,7 +1,3 @@
-const { FormAutofill } = ChromeUtils.importESModule(
-  "resource://autofill/FormAutofill.sys.mjs"
-);
-
 const CC_NUM_USES_HISTOGRAM = "CREDITCARD_NUM_USES";
 
 function ccFormArgsv2(method, extra) {
@@ -17,6 +13,7 @@ function buildccFormv2Extra(extra, defaultValue) {
     "cc_exp",
     "cc_exp_month",
     "cc_exp_year",
+    "cc_csc",
   ]) {
     defaults[field] = defaultValue;
   }
@@ -98,11 +95,6 @@ async function openTabAndUseCreditCard(
     await osKeyStoreLoginShown;
   }
   await waitForAutofill(browser, "#cc-number", creditCard["cc-number"]);
-
-  /* eslint-disable mozilla/no-arbitrary-setTimeout */
-  await new Promise(resolve => {
-    setTimeout(resolve, FormAutofill.fillOnDynamicFormChangeTimeout);
-  });
 
   await focusUpdateSubmitForm(
     browser,

@@ -85,7 +85,6 @@ class nsILoadGroup;
 class nsIRunnable;
 class nsISerialEventTarget;
 class nsITimer;
-class nsRange;
 
 namespace mozilla::dom {
 
@@ -172,8 +171,7 @@ class HTMLMediaElement : public nsGenericHTMLElement,
 
   CORSMode GetCORSMode() { return mCORSMode; }
 
-  explicit HTMLMediaElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+  explicit HTMLMediaElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo);
   void Init();
 
   virtual HTMLVideoElement* AsHTMLVideoElement() { return nullptr; };
@@ -228,7 +226,7 @@ class HTMLMediaElement : public nsGenericHTMLElement,
                       nsAttrValue& aResult) override;
 
   nsresult BindToTree(BindContext&, nsINode& aParent) override;
-  void UnbindFromTree(UnbindContext&) override;
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void UnbindFromTree(UnbindContext&) override;
   void DoneCreatingElement() override;
 
   bool IsHTMLFocusable(IsFocusableFlags, bool* aIsFocusable,
@@ -367,6 +365,8 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // Stops listening for async GV autoplay permissions if observer exists.
   void StopObservingGVAutoplayIfNeeded();
 
+  bool ShouldDelayPlayUntilGVAutoplayRequestResolved() const;
+
   // Check if the media element had crossorigin set when loading started
   bool ShouldCheckAllowOrigin();
 
@@ -407,12 +407,13 @@ class HTMLMediaElement : public nsGenericHTMLElement,
 
   void GetEMEInfo(dom::EMEDebugInfo& aInfo);
 
-  // Update the visual size of the media. Called from the decoder on the
-  // main thread when/if the size changes.
-  virtual void UpdateMediaSize(const nsIntSize& aSize);
+  // Update the visual size and rotation of the media. Called from the
+  // decoder on the main thread when/if either changes.
+  virtual void UpdateMediaSize(const nsIntSize& aSize, VideoRotation aRotation);
 
   void Invalidate(ImageSizeChanged aImageSizeChanged,
                   const Maybe<nsIntSize>& aNewIntrinsicSize,
+                  const Maybe<VideoRotation>& aNewRotation,
                   ForceInvalidate aForceInvalidate) override;
 
   // Returns the CanPlayStatus indicating if we can handle the
@@ -588,6 +589,20 @@ class HTMLMediaElement : public nsGenericHTMLElement,
 
   virtual bool IsVideo() const { return false; }
 
+  bool IsLazyLoading() const { return mLazyLoading; }
+
+  enum class StartLoad : bool { No, Yes };
+
+  // Starts observing the element for lazy media loading.
+  void SetLazyLoading();
+
+  // Stops lazy media loading and optionally starts the deferred load.
+  void StopLazyLoading(StartLoad);
+
+  void SetLoading(const nsAString& aLoading, ErrorResult& aError) {
+    SetHTMLAttr(nsGkAtoms::loading, aLoading, aError);
+  }
+
   bool HasVideo() const { return mMediaInfo.HasVideo(); }
 
   bool IsEncrypted() const override { return mIsEncrypted; }
@@ -655,8 +670,24 @@ class HTMLMediaElement : public nsGenericHTMLElement,
 
   void SetVolume(double aVolume, ErrorResult& aRv);
 
-  bool Muted() const { return mMuted & MUTED_BY_CONTENT; }
-  void SetMuted(bool aMuted);
+  enum MutedReasons {
+    MUTED_BY_CONTENT = 0x01,
+    MUTED_BY_INVALID_PLAYBACK_RATE = 0x02,
+    MUTED_BY_AUDIO_CHANNEL = 0x04,
+    MUTED_BY_AUDIO_TRACK = 0x08,
+    MUTED_BY_MEDIA_CONTROL = 0x10
+  };
+
+  bool Muted() const {
+    // https://html.spec.whatwg.org/multipage/media.html#concept-media-muted
+    return !!(mMuted & (MUTED_BY_CONTENT | MUTED_BY_INVALID_PLAYBACK_RATE));
+  }
+  void SetMuted(bool aMuted, MutedReasons aReason = MUTED_BY_CONTENT);
+
+  // Chrome-only accessor exposing which reasons currently contribute to the
+  // muted state, so tests can verify muting that does not affect the
+  // web-visible muted attribute (e.g. mute via media control).
+  uint32_t GetMutedReasons() const { return mMuted; }
 
   bool DefaultMuted() const { return GetBoolAttr(nsGkAtoms::muted); }
 
@@ -1316,6 +1347,11 @@ class HTMLMediaElement : public nsGenericHTMLElement,
    */
   void SetVolumeInternal();
 
+  // Record the glean probe once per resource when a playback that would
+  // otherwise be audible is muted only by the muted content attribute added at
+  // runtime.
+  void MaybeRecordRuntimeMutedContentAttrImpact();
+
   /**
    * Suspend or resume element playback and resource download.  When we suspend
    * playback, event delivery would also be suspended (and events queued) until
@@ -1370,7 +1406,6 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // content, or NS_ERROR_FAILURE if the document has no window.
   bool CanBeCaptured(StreamCaptureType aCaptureType, ErrorResult& aRv);
 
-  using nsGenericHTMLElement::DispatchEvent;
   // For nsAsyncEventRunner.
   // The event is blocked while the document is in B/F cache.
   MOZ_CAN_RUN_SCRIPT nsresult FireEvent(const nsAString& aName);
@@ -1415,11 +1450,10 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // suspend-video-decoder is disabled.
   void MarkAsTainted();
 
-  virtual void AfterSetAttr(int32_t aNameSpaceID, nsAtom* aName,
-                            const nsAttrValue* aValue,
-                            const nsAttrValue* aOldValue,
-                            nsIPrincipal* aMaybeScriptedPrincipal,
-                            bool aNotify) override;
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void AfterSetAttr(
+      int32_t aNameSpaceID, nsAtom* aName, const nsAttrValue* aValue,
+      const nsAttrValue* aOldValue, nsIPrincipal* aMaybeScriptedPrincipal,
+      bool aNotify) override;
   virtual void OnAttrSetButNotChanged(int32_t aNamespaceID, nsAtom* aName,
                                       const nsAttrValueOrString& aValue,
                                       bool aNotify) override;
@@ -1599,14 +1633,22 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // True if the audio track is not silent.
   bool mIsAudioTrackAudible = false;
 
-  enum MutedReasons {
-    MUTED_BY_CONTENT = 0x01,
-    MUTED_BY_INVALID_PLAYBACK_RATE = 0x02,
-    MUTED_BY_AUDIO_CHANNEL = 0x04,
-    MUTED_BY_AUDIO_TRACK = 0x08
-  };
-
   uint32_t mMuted = 0;
+
+  // The tristate "muted state". While Default, the muted content attribute is a
+  // fallback that determines whether the element is muted; once the muted
+  // setter latches the state to True or False, the content attribute no longer
+  // applies.
+  // https://html.spec.whatwg.org/multipage/media.html#concept-media-muted-state
+  enum class MutedState : uint8_t { Default, True, False };
+  MutedState mMutedState = MutedState::Default;
+
+  // Whether the muted content attribute added at runtime (while the muted state
+  // is "default") is what would mute this element, and whether the resulting
+  // impact has already been recorded for the current resource. Used only for
+  // the glean probe.
+  bool mMutedByRuntimeContentAttr = false;
+  bool mRecordedRuntimeContentAttrImpact = false;
 
   UniquePtr<const MetadataTags> mTags;
 
@@ -1616,6 +1658,12 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // This is always the original URL we're trying to load --- before
   // redirects etc.
   nsCOMPtr<nsIURI> mLoadingSrc;
+
+  // The URI of the resource actually loaded. Starts equal to mLoadingSrc and
+  // is updated to the post-redirect URI on each redirect. Used to decide
+  // cross-origin load-error redaction; null means we have no captured URI, and
+  // is treated as cross-origin.
+  nsCOMPtr<nsIURI> mLoadingSrcFinalURI;
 
   // The triggering principal for the current source.
   nsCOMPtr<nsIPrincipal> mLoadingSrcTriggeringPrincipal;
@@ -1690,8 +1738,8 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   bool mAttachingMediaKey = false;
   MozPromiseRequestHolder<SetCDMPromise> mSetCDMRequest;
 
-  // Stores the time at the start of the current 'played' range.
-  double mCurrentPlayRangeStart = 1.0;
+  // Stores the time at the start of the current 'played' range, if any.
+  Maybe<double> mCurrentPlayRangeStart;
 
   // True if loadeddata has been fired.
   bool mLoadedDataFired = false;
@@ -1733,6 +1781,13 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // True if this element is suspended because the document is inactive or the
   // inactive docshell is not allowing media to play.
   bool mSuspendedByInactiveDocOrDocshell = false;
+
+#if defined(MOZ_WIDGET_ANDROID)
+  // Android-only state for the temporary background media playback probe (bug
+  // 2066141): true once we have recorded telemetry for the current background
+  // episode. Reset when the document becomes visible again.
+  bool mRecordedBackgroundAudioPlayback = false;
+#endif
 
   // True if we're running the "load()" method.
   bool mIsRunningLoadMethod = false;
@@ -1859,6 +1914,15 @@ class HTMLMediaElement : public nsGenericHTMLElement,
 
   Visibility mVisibilityState = Visibility::Untracked;
 
+  // Internal state for the media lazy-loading steps:
+  // https://html.spec.whatwg.org/multipage/media.html#lazy-loading-attributes
+  // True while the element is registered for lazy loading and its load is
+  // deferred.
+  bool mLazyLoading = false;
+  // True once lazy loading has been performed; prevents re-activation after
+  // seek or explicit load().
+  bool mLazyLoadingCompleted = false;
+
  public:
   // This function will be called whenever a text track that is in a media
   // element's list of text tracks has its text track mode change value
@@ -1931,7 +1995,7 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // Runners whose Run() method is called remove themselves from this list.
   // We keep track of these because the load algorithm resolves/rejects all
   // already-dispatched pending play promises.
-  nsTArray<nsResolveOrRejectPendingPlayPromisesRunner*>
+  nsTArray<RefPtr<nsResolveOrRejectPendingPlayPromisesRunner>>
       mPendingPlayPromisesRunners;
 
   // A pending seek promise which is created at Seek() method call and is
@@ -1973,9 +2037,10 @@ class HTMLMediaElement : public nsGenericHTMLElement,
   // error.
   bool IsPlayable() const;
 
-  // Return true if the media qualifies for being controlled by media control
-  // keys.
-  bool ShouldStartMediaControlKeyListener() const;
+  // Return true if the media source qualifies for full media-key control,
+  // meaning the OS media-control interface (media keys, lock-screen widget,
+  // etc.) will be activated for this element.
+  bool IsControllableMediaSource() const;
 
   // Start the listener if media fits the requirement of being able to be
   // controlled be media control keys.
@@ -2022,9 +2087,6 @@ class HTMLMediaElement : public nsGenericHTMLElement,
 
   MediaEventProducer<float> mEffectiveVolumeChangeEvent;
 };
-
-// Check if the context is chrome or has the debugger or tabs permission
-bool HasDebuggerOrTabsPrivilege(JSContext* aCx, JSObject* aObj);
 
 }  // namespace mozilla::dom
 

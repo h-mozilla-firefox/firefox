@@ -34,10 +34,10 @@ ProfiledThreadData::~ProfiledThreadData() {
   MOZ_COUNT_DTOR(ProfiledThreadData);
 }
 
-static void StreamTables(UniqueStacks&& aUniqueStacks, JSContext* aCx,
+static void StreamTables(UniqueStacks&& aUniqueStacks, JSContext* /*aCx*/,
                          SpliceableJSONWriter& aWriter,
                          SpliceableChunkedJSONWriter* aShapesWriter,
-                         const mozilla::TimeStamp& aProcessStartTime,
+                         const mozilla::TimeStamp& /*aProcessStartTime*/,
                          mozilla::ProgressLogger aProgressLogger) {
   aWriter.StartObjectProperty("stackTable");
   {
@@ -174,7 +174,7 @@ void ProfiledThreadData::StreamJSON(
     ThreadStreamingContext&& aThreadStreamingContext,
     SpliceableJSONWriter& aWriter, const nsACString& aProcessName,
     const nsACString& aETLDplus1, const mozilla::TimeStamp& aProcessStartTime,
-    ProfilerCodeAddressService* aService,
+    ProfilerCodeAddressService* /*aService*/,
     mozilla::ProgressLogger aProgressLogger) {
   aWriter.Start();
   {
@@ -350,19 +350,19 @@ void StreamSamplesAndMarkers(const char* aName,
   (void)DoStreamSamplesAndMarkers(
       aName, aWriter, aProcessName, aETLDplus1, aProcessStartTime,
       aRegisterTime, aUnregisterTime, std::move(aProgressLogger),
-      [&](mozilla::ProgressLogger aSubProgressLogger) {
+      [&](mozilla::ProgressLogger /*aSubProgressLogger*/) {
         aWriter.TakeAndSplice(
             aThreadData.mSamplesDataWriter.TakeChunkedWriteFunc());
         return aThreadData.mProfiledThreadData.Info().ThreadId();
       },
-      [&](mozilla::ProgressLogger aSubProgressLogger) {
+      [&](mozilla::ProgressLogger /*aSubProgressLogger*/) {
         aWriter.TakeAndSplice(
             aThreadData.mMarkersDataWriter.TakeChunkedWriteFunc());
       });
 }
 
 void ProfiledThreadData::NotifyAboutToLoseJSContext(
-    JSContext* aContext, const mozilla::TimeStamp& aProcessStartTime,
+    JSContext* aContext, const mozilla::TimeStamp& /*aProcessStartTime*/,
     ProfileBuffer& aBuffer) {
   if (!mBufferPositionWhenReceivedJSContext) {
     return;
@@ -379,7 +379,7 @@ void ProfiledThreadData::NotifyAboutToLoseJSContext(
   mozilla::UniquePtr<JITFrameInfo> jitFrameInfo =
       mJITFrameInfoForPreviousJSContexts
           ? std::move(mJITFrameInfoForPreviousJSContexts)
-          : mozilla::MakeUnique<JITFrameInfo>();
+          : std::make_unique<JITFrameInfo>();
 
   aBuffer.AddJITInfoForRange(*mBufferPositionWhenReceivedJSContext,
                              mThreadInfo.ThreadId(), aContext, *jitFrameInfo,
@@ -431,7 +431,7 @@ ProcessStreamingContext::ProcessStreamingContext(
   if (mFailureLatch.Failed()) {
     return;
   }
-  if (!mTIDList.initCapacity(aThreadCount)) {
+  if (!mThreadIds.initCapacity(aThreadCount)) {
     mFailureLatch.SetFailure(
         "OOM in ProcessStreamingContext allocating TID list");
     return;
@@ -439,7 +439,7 @@ ProcessStreamingContext::ProcessStreamingContext(
   if (!mThreadStreamingContextList.initCapacity(aThreadCount)) {
     mFailureLatch.SetFailure(
         "OOM in ProcessStreamingContext allocating context list");
-    mTIDList.clear();
+    mThreadIds.clear();
     return;
   }
 }
@@ -448,8 +448,8 @@ ProcessStreamingContext::~ProcessStreamingContext() {
   if (mFailureLatch.Failed()) {
     return;
   }
-  MOZ_ASSERT(mTIDList.length() == mThreadStreamingContextList.length());
-  MOZ_ASSERT(mTIDList.length() == mTIDList.capacity(),
+  MOZ_ASSERT(mThreadIds.length() == mThreadStreamingContextList.length());
+  MOZ_ASSERT(mThreadIds.length() == mThreadIds.capacity(),
              "Didn't pre-allocate exactly right");
 }
 
@@ -461,10 +461,12 @@ void ProcessStreamingContext::AddThreadStreamingContext(
   if (mFailureLatch.Failed()) {
     return;
   }
-  MOZ_ASSERT(mTIDList.length() == mThreadStreamingContextList.length());
-  MOZ_ASSERT(mTIDList.length() < mTIDList.capacity(),
+  MOZ_ASSERT(mThreadIds.length() == mThreadStreamingContextList.length());
+  MOZ_ASSERT(mThreadIds.length() < mThreadIds.capacity(),
              "Didn't pre-allocate enough");
-  mTIDList.infallibleAppend(aProfiledThreadData.Info().ThreadId());
+  mThreadIds.infallibleAppend(
+      ThreadStreamingId{aProfiledThreadData.Info().ThreadId(),
+                        aProfiledThreadData.BufferPositionWhenUnregistered()});
   mThreadStreamingContextList.infallibleEmplaceBack(
       aProfiledThreadData, aBuffer, aCx, mFailureLatch, aService,
       aProgressLogger.CreateSubLoggerFromTo(

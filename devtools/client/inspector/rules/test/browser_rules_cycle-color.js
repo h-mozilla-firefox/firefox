@@ -179,7 +179,7 @@ async function checkColorCyclingWithColorPicker(inspector, view) {
   const cPicker = view.tooltips.getTooltip("colorPicker");
   const { spectrum } = cPicker;
   const onHidden = cPicker.tooltip.once("hidden");
-  const onModifications = view.once("ruleview-changed");
+  const onModifications = view.once("property-value-updated");
   EventUtils.sendKey("ESCAPE", spectrum.element.ownerDocument.defaultView);
   await onHidden;
   await onModifications;
@@ -209,7 +209,6 @@ async function checkSwatchShiftClick(view, valueSpan, expectedValue, comment) {
   EventUtils.synthesizeMouseAtCenter(
     swatchNode,
     {
-      type: "mousedown",
       shiftKey: true,
     },
     view.styleWindow
@@ -237,7 +236,6 @@ function checkNoTextSelection(view) {
   EventUtils.synthesizeMouseAtCenter(
     swatchNode,
     {
-      type: "mousedown",
       clickCount: 2,
       shiftKey: true,
     },

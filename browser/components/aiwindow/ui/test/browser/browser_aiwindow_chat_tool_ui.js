@@ -152,7 +152,7 @@ add_task(async function test_website_confirmation_renders() {
       );
 
       // Verify it's in the correct location
-      const parent = confirmation.parentElement;
+      const parent = confirmation.parentElement.parentElement;
       Assert.ok(
         parent?.classList.contains("chat-bubble-assistant"),
         "ai-website-confirmation should be inside assistant message bubble"
@@ -166,7 +166,7 @@ add_task(async function test_website_confirmation_renders() {
 });
 
 /**
- * Test that ai-action-result renders for closed tabs
+ * Test that ai-action-confirmation renders for closed tabs
  */
 add_task(async function test_action_result_renders_for_closed_tabs() {
   const restoreSignIn = skipSignIn();
@@ -189,6 +189,7 @@ add_task(async function test_action_result_renders_for_closed_tabs() {
         uiType: "ai-action-result",
         properties: {
           confirmedData: {
+            actionType: "close_tabs",
             selectedTabs: [
               {
                 linkedPanel: "panel-1",
@@ -214,19 +215,23 @@ add_task(async function test_action_result_renders_for_closed_tabs() {
       const chatContent = content.document.querySelector("ai-chat-content");
 
       await ContentTaskUtils.waitForCondition(
-        () => chatContent.shadowRoot.querySelector("ai-action-result"),
-        "Wait for ai-action-result to render"
+        () => chatContent.shadowRoot.querySelector("ai-action-confirmation"),
+        "Wait for ai-action-confirmation to render"
       );
 
-      const actionResult =
-        chatContent.shadowRoot.querySelector("ai-action-result");
-      Assert.ok(actionResult, "ai-action-result component should be rendered");
+      const actionResult = chatContent.shadowRoot.querySelector(
+        "ai-action-confirmation"
+      );
+      Assert.ok(
+        actionResult,
+        "ai-action-confirmation component should be rendered"
+      );
 
       // Verify location
-      const parent = actionResult.parentElement;
+      const parent = actionResult.parentElement.parentElement;
       Assert.ok(
         parent?.classList.contains("chat-bubble-assistant"),
-        "ai-action-result should be inside assistant message bubble"
+        "ai-action-confirmation should be inside assistant message bubble"
       );
     });
   } finally {
@@ -237,7 +242,7 @@ add_task(async function test_action_result_renders_for_closed_tabs() {
 });
 
 /**
- * Test that ai-action-result renders for restored tabs
+ * Test that ai-action-confirmation renders for restored tabs
  */
 add_task(async function test_action_result_renders_for_restored_tabs() {
   const restoreSignIn = skipSignIn();
@@ -260,6 +265,7 @@ add_task(async function test_action_result_renders_for_restored_tabs() {
         uiType: "ai-action-result",
         properties: {
           confirmedData: {
+            actionType: "close_tabs",
             wasRestored: true,
             restoredCount: 2,
             originalClosedTabs: [
@@ -284,22 +290,304 @@ add_task(async function test_action_result_renders_for_restored_tabs() {
       const chatContent = content.document.querySelector("ai-chat-content");
 
       await ContentTaskUtils.waitForCondition(
-        () => chatContent.shadowRoot.querySelector("ai-action-result"),
-        "Wait for ai-action-result for restored tabs"
+        () => chatContent.shadowRoot.querySelector("ai-action-confirmation"),
+        "Wait for ai-action-confirmation for restored tabs"
       );
 
-      const actionResult =
-        chatContent.shadowRoot.querySelector("ai-action-result");
+      const actionResult = chatContent.shadowRoot.querySelector(
+        "ai-action-confirmation"
+      );
       Assert.ok(
         actionResult,
-        "ai-action-result should be rendered for restored tabs"
+        "ai-action-confirmation should be rendered for restored tabs"
       );
 
       // Verify it's in the assistant bubble
-      const parent = actionResult.parentElement;
+      const parent = actionResult.parentElement.parentElement;
       Assert.ok(
         parent?.classList.contains("chat-bubble-assistant"),
-        "ai-action-result should be inside assistant message bubble"
+        "ai-action-confirmation should be inside assistant message bubble"
+      );
+    });
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await restore();
+  }
+});
+
+/**
+ * Test that tab group confirmation renders correctly
+ */
+add_task(async function test_tab_group_confirmation_renders() {
+  const restoreSignIn = skipSignIn();
+  const { restore } = await stubEngineNetworkBoundaries({
+    serverOptions: { streamChunks: ["Please confirm which tabs to group."] },
+  });
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    // Set up conversation with tab group confirmation UI
+    await setupConversationWithToolUI(aichatBrowser, {
+      userMessage: "Group these tabs",
+      assistantMessage: "Please confirm which tabs to group.",
+      messageId: "msg-group",
+      toolUIData: {
+        toolCallId: "tool-group",
+        uiType: "tab-group-confirmation",
+        properties: {
+          tabs: [
+            {
+              linkedPanel: "panel-1",
+              url: "https://example.com",
+              title: "Example Site",
+              iconSrc: "chrome://branding/content/icon16.png",
+              checked: true,
+            },
+            {
+              linkedPanel: "panel-2",
+              url: "https://mozilla.org",
+              title: "Mozilla",
+              iconSrc: "chrome://branding/content/icon16.png",
+              checked: true,
+            },
+          ],
+          tabGroupLabel: "Research",
+        },
+      },
+    });
+
+    // Verify the confirmation UI renders
+    await SpecialPowers.spawn(aichatBrowser, [], async () => {
+      const chatContent = content.document.querySelector("ai-chat-content");
+
+      await ContentTaskUtils.waitForCondition(
+        () => chatContent.shadowRoot.querySelector("ai-website-confirmation"),
+        "Wait for ai-website-confirmation to render for tab group"
+      );
+
+      const confirmation = chatContent.shadowRoot.querySelector(
+        "ai-website-confirmation"
+      );
+      Assert.ok(
+        confirmation,
+        "ai-website-confirmation should render for tab groups"
+      );
+
+      // The component is rendered by ai-chat-content based on the toolUIData
+      // We verify it exists and is in the right place
+      const parent = confirmation.parentElement.parentElement;
+      Assert.ok(
+        parent?.classList.contains("chat-bubble-assistant"),
+        "Confirmation should be inside assistant message bubble"
+      );
+
+      const footer = chatContent.shadowRoot.querySelector(
+        "assistant-message-footer"
+      );
+      await footer.updateComplete;
+      Assert.ok(
+        footer.shadowRoot.querySelector("moz-button.retry-button"),
+        "Retry button should still show for a non-resume-activity tab group confirmation"
+      );
+    });
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await restore();
+  }
+});
+
+/**
+ * Test that the footer retry button is hidden for a resume-activity
+ * conversation's generated response, since retrying it would lose its
+ * bespoke system prompt/context.
+ */
+add_task(async function test_retry_hidden_for_resume_activity_response() {
+  const restoreSignIn = skipSignIn();
+  const { restore } = await stubEngineNetworkBoundaries({
+    serverOptions: { streamChunks: ["Here's where you left off."] },
+  });
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    await setupConversationWithToolUI(aichatBrowser, {
+      userMessage: "Pick up your research",
+      assistantMessage: "Here's where you left off.",
+      messageId: "msg-resume",
+      toolUIData: {
+        toolCallId: "resume-activity-memory-1",
+        uiType: "tab-group-confirmation",
+        isResumeActivity: true,
+        properties: {
+          actionType: "open_tabs",
+          tabGroupLabel: "Your research",
+          tabs: [
+            {
+              url: "https://example.com",
+              title: "Example Site",
+              iconSrc: "page-icon:https://example.com",
+              checked: false,
+            },
+          ],
+        },
+      },
+    });
+
+    await SpecialPowers.spawn(aichatBrowser, [], async () => {
+      const chatContent = content.document.querySelector("ai-chat-content");
+
+      const footer = await ContentTaskUtils.waitForCondition(
+        () => chatContent.shadowRoot.querySelector("assistant-message-footer"),
+        "Wait for assistant-message-footer to render"
+      );
+      await footer.updateComplete;
+
+      Assert.ok(
+        !footer.shadowRoot.querySelector("moz-button.retry-button"),
+        "Retry button should be hidden for a resume-activity response"
+      );
+    });
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await restore();
+  }
+});
+
+/**
+ * Test that ai-action-confirmation renders for grouped tabs
+ */
+add_task(async function test_action_result_renders_for_grouped_tabs() {
+  const restoreSignIn = skipSignIn();
+  const { restore } = await stubEngineNetworkBoundaries({
+    serverOptions: { streamChunks: ["I've grouped those tabs for you."] },
+  });
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    // Set up conversation with action result for grouped tabs
+    await setupConversationWithToolUI(aichatBrowser, {
+      userMessage: "Group the research tabs",
+      assistantMessage: "I've grouped those tabs for you.",
+      messageId: "msg-grouped",
+      toolUIData: {
+        toolCallId: "tool-grouped",
+        uiType: "ai-action-result",
+        properties: {
+          confirmedData: {
+            actionType: "group_tabs",
+            selectedTabs: [
+              {
+                url: "https://example.com",
+                title: "Example Site",
+              },
+              {
+                url: "https://mozilla.org",
+                title: "Mozilla",
+              },
+            ],
+            group: {
+              id: "group-123",
+              label: "Research",
+              color: "blue",
+              tabCount: 2,
+            },
+            operationId: "group-123",
+          },
+        },
+      },
+    });
+
+    // Verify the action result renders for grouped tabs
+    await SpecialPowers.spawn(aichatBrowser, [], async () => {
+      const chatContent = content.document.querySelector("ai-chat-content");
+
+      await ContentTaskUtils.waitForCondition(
+        () => chatContent.shadowRoot.querySelector("ai-action-confirmation"),
+        "Wait for ai-action-confirmation to render for grouped tabs"
+      );
+
+      const actionResult = chatContent.shadowRoot.querySelector(
+        "ai-action-confirmation"
+      );
+      Assert.ok(
+        actionResult,
+        "ai-action-confirmation should render for grouped tabs"
+      );
+    });
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await restore();
+  }
+});
+
+/**
+ * Test that ai-action-confirmation renders for ungrouped tabs
+ */
+add_task(async function test_action_result_renders_for_ungrouped_tabs() {
+  const restoreSignIn = skipSignIn();
+  const { restore } = await stubEngineNetworkBoundaries({
+    serverOptions: { streamChunks: ["I've ungrouped those tabs."] },
+  });
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    // Set up conversation with ungrouped tabs result
+    await setupConversationWithToolUI(aichatBrowser, {
+      userMessage: "Undo tab group",
+      assistantMessage: "I've ungrouped those tabs.",
+      messageId: "msg-ungrouped",
+      toolUIData: {
+        toolCallId: "tool-ungrouped",
+        uiType: "ai-action-result",
+        properties: {
+          confirmedData: {
+            actionType: "group_tabs",
+            wasRestored: true,
+            originalGroupedTabs: [
+              {
+                url: "https://example.com",
+                title: "Example Site",
+              },
+              {
+                url: "https://mozilla.org",
+                title: "Mozilla",
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    // Verify the ungrouped action result renders
+    await SpecialPowers.spawn(aichatBrowser, [], async () => {
+      const chatContent = content.document.querySelector("ai-chat-content");
+
+      await ContentTaskUtils.waitForCondition(
+        () => chatContent.shadowRoot.querySelector("ai-action-confirmation"),
+        "Wait for ai-action-confirmation for ungrouped tabs"
+      );
+
+      const actionResult = chatContent.shadowRoot.querySelector(
+        "ai-action-confirmation"
+      );
+      Assert.ok(
+        actionResult,
+        "ai-action-confirmation should render for ungrouped tabs"
       );
     });
   } finally {
@@ -448,6 +736,215 @@ add_task(async function test_confirmation_events_bubble_correctly() {
         documentHandler
       );
     });
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await restore();
+  }
+});
+
+/**
+ * Test that tab group confirmation events include tabGroupLabel
+ */
+add_task(async function test_tab_group_confirmation_event_detail() {
+  const restoreSignIn = skipSignIn();
+  const { restore } = await stubEngineNetworkBoundaries({
+    serverOptions: { streamChunks: ["Please confirm tabs to group."] },
+  });
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    // Set up conversation with tab group confirmation
+    await setupConversationWithToolUI(aichatBrowser, {
+      userMessage: "Group tabs",
+      assistantMessage: "Please confirm tabs to group.",
+      messageId: "msg-group-event",
+      toolUIData: {
+        toolCallId: "tool-group-event",
+        uiType: "tab-group-confirmation",
+        properties: {
+          tabs: [
+            {
+              linkedPanel: "panel-1",
+              url: "https://example.com",
+              title: "Example",
+              checked: true,
+            },
+          ],
+          tabGroupLabel: "Work",
+        },
+      },
+    });
+
+    // Test that submit event includes tabGroupLabel
+    await SpecialPowers.spawn(aichatBrowser, [], async () => {
+      const chatContent = content.document.querySelector("ai-chat-content");
+
+      await ContentTaskUtils.waitForCondition(
+        () => chatContent.shadowRoot.querySelector("ai-website-confirmation"),
+        "Wait for confirmation component"
+      );
+
+      const confirmation = chatContent.shadowRoot.querySelector(
+        "ai-website-confirmation"
+      );
+
+      let receivedDetail = null;
+
+      // Listen for the submit event
+      const handler = event => {
+        receivedDetail = event.detail;
+      };
+      chatContent.addEventListener("ai-website-confirmation:submit", handler, {
+        once: true,
+      });
+
+      // Create and dispatch submit event with tabGroupLabel
+      const submitEvent = new content.CustomEvent(
+        "ai-website-confirmation:submit",
+        {
+          bubbles: true,
+          composed: true,
+          detail: {
+            selectedTabs: [
+              {
+                linkedPanel: "panel-1",
+                url: "https://example.com",
+                title: "Example",
+              },
+            ],
+            tabGroupLabel: "Work",
+          },
+        }
+      );
+
+      confirmation.dispatchEvent(submitEvent);
+
+      // Wait for event to process
+      await new Promise(resolve => content.setTimeout(resolve, 0));
+
+      // Verify event detail includes tabGroupLabel
+      Assert.ok(receivedDetail, "Should receive event detail");
+
+      Assert.equal(
+        receivedDetail.tabGroupLabel,
+        "Work",
+        "Event detail should include tabGroupLabel"
+      );
+
+      Assert.equal(
+        receivedDetail.selectedTabs.length,
+        1,
+        "Should have selected tabs"
+      );
+
+      // Cleanup
+      chatContent.removeEventListener(
+        "ai-website-confirmation:submit",
+        handler
+      );
+    });
+  } finally {
+    await BrowserTestUtils.closeWindow(win);
+    restoreSignIn();
+    await restore();
+  }
+});
+
+/**
+ * Test that "Select all" / "Deselect all" on either confirmation card is
+ * forwarded as a tool UI update, so the parent can record it
+ */
+add_task(async function test_confirmation_toggle_all_dispatches_update() {
+  const restoreSignIn = skipSignIn();
+  const { restore } = await stubEngineNetworkBoundaries({
+    serverOptions: { streamChunks: ["Please confirm the tabs."] },
+  });
+  const win = await openAIWindow();
+
+  try {
+    const browser = win.gBrowser.selectedBrowser;
+    const aichatBrowser = await getAichatBrowser(browser);
+
+    for (const [uiType, properties] of [
+      ["website-confirmation", {}],
+      ["tab-group-confirmation", { actionType: "open_tabs" }],
+    ]) {
+      const toolCallId = `tool-toggle-${uiType}`;
+      await setupConversationWithToolUI(aichatBrowser, {
+        userMessage: "Act on tabs",
+        assistantMessage: "Please confirm the tabs.",
+        messageId: `msg-toggle-${uiType}`,
+        toolUIData: {
+          toolCallId,
+          uiType,
+          properties: {
+            ...properties,
+            tabs: [
+              {
+                linkedPanel: "panel-1",
+                url: "https://example.com",
+                title: "Example",
+                checked: false,
+              },
+            ],
+          },
+        },
+      });
+
+      await SpecialPowers.spawn(
+        aichatBrowser,
+        [uiType, toolCallId],
+        async (type, expectedToolCallId) => {
+          const chatContent = content.document.querySelector("ai-chat-content");
+          const confirmation = await ContentTaskUtils.waitForCondition(
+            () =>
+              chatContent.shadowRoot.querySelector("ai-website-confirmation"),
+            "Wait for confirmation component"
+          );
+          await confirmation.updateComplete;
+
+          const updates = [];
+          const listener = event => updates.push(event.detail);
+          chatContent.addEventListener("AIChatContent:ToolUIUpdate", listener);
+
+          const toggleButton =
+            confirmation.shadowRoot.querySelectorAll("moz-button")[1];
+          toggleButton.click();
+          await confirmation.updateComplete;
+          toggleButton.click();
+
+          chatContent.removeEventListener(
+            "AIChatContent:ToolUIUpdate",
+            listener
+          );
+
+          Assert.deepEqual(
+            updates.map(update => ({
+              toolCallId: update.toolCallId,
+              updateType: update.updateType,
+              allSelected: update.updateData.allSelected,
+            })),
+            [
+              {
+                toolCallId: expectedToolCallId,
+                updateType: "toggle-all-tab-selection",
+                allSelected: true,
+              },
+              {
+                toolCallId: expectedToolCallId,
+                updateType: "toggle-all-tab-selection",
+                allSelected: false,
+              },
+            ],
+            `${type}: select all then deselect all are forwarded`
+          );
+        }
+      );
+    }
   } finally {
     await BrowserTestUtils.closeWindow(win);
     restoreSignIn();

@@ -16,6 +16,7 @@
 #include "mozilla/SourceLocation.h"
 #include "mozilla/TextUtils.h"
 #include "mozilla/dom/AutoEntryScript.h"
+#include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/DOMSecurityMonitor.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/JSExecutionUtils.h"  // mozilla::dom::Compile, mozilla::dom::EvaluationExceptionToNSResult
@@ -58,7 +59,9 @@
 #include "nsThreadUtils.h"
 
 using mozilla::IsAscii;
+using mozilla::Maybe;
 using mozilla::dom::AutoEntryScript;
+using mozilla::dom::PermissionsPolicyInfo;
 
 static NS_DEFINE_CID(kJSURICID, NS_JSURI_CID);
 
@@ -333,6 +336,30 @@ nsresult JSURLInputStream::EvaluateScript(
         return NS_ERROR_DOM_RETVAL_UNDEFINED;
       }
     }
+
+    // https://html.spec.whatwg.org/#evaluate-a-javascript:-url
+    // Step 12. Let policyContainer be targetNavigable's active document's
+    //          policy container.
+    //
+    // A document created from the string this script evaluates to inherits the
+    // target document's policy container, not the initiating document's one
+    // that docshell stored on the loadinfo for the check above. Store an actual
+    // copy so that modifications done by the new document (such as its meta
+    // CSP) don't propagate back into the target document.
+    RefPtr policyContainerToInherit = mozilla::MakeRefPtr<PolicyContainer>();
+    policyContainerToInherit->InitFromOther(
+        PolicyContainer::Cast(targetDoc->GetPolicyContainer()));
+    loadInfo->SetPolicyContainerToInherit(policyContainerToInherit);
+
+    // If the original channel's nsILoadInfo has a PermissionsPolicyInfo,
+    // copy it to the new channel.
+    if (nsCOMPtr<nsIChannel> originalChannel = targetDoc->GetChannel()) {
+      nsCOMPtr<nsILoadInfo> originalLoadInfo = originalChannel->LoadInfo();
+      if (Maybe<PermissionsPolicyInfo> containerPolicy =
+              originalLoadInfo->GetContainerPermissionsPolicyInfo()) {
+        loadInfo->SetContainerPermissionsPolicyInfo(*containerPolicy);
+      }
+    }
   }
 
   // Push our popup control state
@@ -348,6 +375,11 @@ nsresult JSURLInputStream::EvaluateScript(
   // http://www.whatwg.org/specs/web-apps/current-work/#javascript-protocol
   mozilla::nsAutoMicroTask mt;
   AutoEntryScript aes(innerGlobal, "javascript: URI", true);
+  // Bug 2072122: Trusted Types readiness experiment only, to be removed.
+  if (mozilla::dom::Document* doc = innerWin->GetExtantDoc()) {
+    doc->SetTrustedTypesReadinessSignal(
+        mozilla::dom::TrustedTypesReadinessSignal::RanScript);
+  }
   JSContext* cx = aes.cx();
   JS::Rooted<JSObject*> globalJSObject(cx, innerGlobal->GetGlobalJSObject());
   NS_ENSURE_TRUE(globalJSObject, NS_ERROR_UNEXPECTED);
@@ -536,6 +568,9 @@ nsresult nsJSChannel::Init(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
   RefPtr<nsJSURI> jsURI;
   nsresult rv = aURI->QueryInterface(kJSURICID, getter_AddRefs(jsURI));
   NS_ENSURE_SUCCESS(rv, rv);
+
+  // Defensively mark the current process as untrusted.
+  mozilla::dom::ContentChild::MaybeBecomeUntrusted();
 
   // Create the nsIStreamIO layer used by the nsIStreamIOChannel.
   mJSURIStream = new JSURLInputStream();
@@ -1052,6 +1087,18 @@ nsJSChannel::SetLoadInfo(nsILoadInfo* aLoadInfo) {
 }
 
 NS_IMETHODIMP
+nsJSChannel::GetParentProcessChannelHandle(
+    mozilla::dom::ParentProcessChannelHandle** aValue) {
+  return mStreamChannel->GetParentProcessChannelHandle(aValue);
+}
+
+NS_IMETHODIMP
+nsJSChannel::SetParentProcessChannelHandle(
+    mozilla::dom::ParentProcessChannelHandle* aValue) {
+  return mStreamChannel->SetParentProcessChannelHandle(aValue);
+}
+
+NS_IMETHODIMP
 nsJSChannel::GetNotificationCallbacks(nsIInterfaceRequestor** aCallbacks) {
   return mStreamChannel->GetNotificationCallbacks(aCallbacks);
 }
@@ -1416,7 +1463,9 @@ bool nsJSURI::Deserialize(const mozilla::ipc::URIParams& aParams) {
   }
 
   const JSURIParams& jsParams = aParams.get_JSURIParams();
-  mozilla::net::nsSimpleURI::Deserialize(jsParams.simpleParams());
+  if (!mozilla::net::nsSimpleURI::Deserialize(jsParams.simpleParams())) {
+    return false;
+  }
 
   if (jsParams.baseURI().isSome()) {
     mBaseURI = DeserializeURI(jsParams.baseURI().ref());

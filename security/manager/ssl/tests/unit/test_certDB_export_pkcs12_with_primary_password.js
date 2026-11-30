@@ -46,16 +46,7 @@ const gPromptFactory = {
   getPrompt: () => gPrompt,
 };
 
-function findCertByCommonName(commonName) {
-  for (let cert of gCertDB.getCerts()) {
-    if (cert.commonName == commonName) {
-      return cert;
-    }
-  }
-  return null;
-}
-
-function run_test() {
+add_task(async function run_test() {
   let promptFactoryCID = MockRegistrar.register(
     "@mozilla.org/prompter;1",
     gPromptFactory
@@ -69,21 +60,21 @@ function run_test() {
   let token = Cc["@mozilla.org/security/internalkeytoken;1"].createInstance(
     Ci.nsIPKCS11Token
   );
-  token.initPassword("password");
-  token.logoutSimple();
+  await token.changePassword("", "password");
+  await token.logout();
 
   // Import the certificate and key so we have something to export.
-  let cert = findCertByCommonName(CERT_COMMON_NAME);
+  let cert = await findCertByCommonName(CERT_COMMON_NAME);
   equal(cert, null, "cert should not be found before import");
   let certFile = do_get_file(PKCS12_FILE);
   ok(certFile, `${PKCS12_FILE} should exist`);
   let errorCode = gCertDB.importPKCS12File(certFile, TEST_CERT_PASSWORD);
   equal(errorCode, Ci.nsIX509CertDB.Success, "cert should import");
-  cert = findCertByCommonName(CERT_COMMON_NAME);
+  cert = await findCertByCommonName(CERT_COMMON_NAME);
   notEqual(cert, null, "cert should be found now");
 
   // Log out so we're prompted for the password.
-  token.logoutSimple();
+  await token.logout();
 
   // Export the certificate and key (and don't cancel the password request
   // dialog).
@@ -96,7 +87,7 @@ function run_test() {
   output.remove(false /* not a directory; recursive doesn't apply */);
 
   // Log out again so we're prompted for the password.
-  token.logoutSimple();
+  await token.logout();
 
   // Attempt to export the certificate and key, but this time cancel the
   // password request dialog. The export operation should also be canceled.
@@ -112,4 +103,4 @@ function run_test() {
   );
 
   ok(!output2.exists(), "output2 shouldn't exist after failing to export");
-}
+});

@@ -11,7 +11,6 @@
 #include "mozilla/MozPromise.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/WeakPtr.h"
-#include "mozilla/webgpu/PWebGPUTypes.h"
 #include "mozilla/webgpu/WebGPUTypes.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "nsTHashSet.h"
@@ -145,6 +144,9 @@ class Device final : public DOMEventTargetHelper,
   already_AddRefed<Buffer> CreateBuffer(const dom::GPUBufferDescriptor& aDesc,
                                         ErrorResult& aRv);
 
+  static dom::GPUTextureDescriptor SwapChainTextureDescriptor(
+      const dom::GPUCanvasConfiguration& aConfig,
+      const gfx::IntSize& aCanvasSize);
   already_AddRefed<Texture> CreateTextureForSwapChain(
       const dom::GPUCanvasConfiguration* const aConfig,
       const gfx::IntSize& aCanvasSize,

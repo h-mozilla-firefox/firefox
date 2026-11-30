@@ -5,21 +5,22 @@
 #ifdef MOZ_WAYLAND
 
 #  include "WaylandVsyncSource.h"
-#  include "nsThreadUtils.h"
-#  include "nsISupportsImpl.h"
-#  include "MainThreadUtils.h"
-#  include "nsGtkUtils.h"
-#  include "mozilla/StaticPrefs_layout.h"
-#  include "mozilla/StaticPrefs_widget.h"
-#  include "mozilla/widget/WindowOcclusionState.h"
-#  include "nsWindow.h"
 
 #  include <gdk/gdkwayland.h>
 
+#  include "MainThreadUtils.h"
+#  include "mozilla/StaticPrefs_layout.h"
+#  include "mozilla/StaticPrefs_widget.h"
+#  include "mozilla/widget/WindowOcclusionState.h"
+#  include "nsGtkUtils.h"
+#  include "nsISupportsImpl.h"
+#  include "nsThreadUtils.h"
+#  include "nsWindow.h"
+
 #  ifdef MOZ_LOGGING
+#    include "Units.h"
 #    include "mozilla/Logging.h"
 #    include "nsTArray.h"
-#    include "Units.h"
 extern mozilla::LazyLogModule gWidgetVsync;
 #    undef LOG
 #    define LOG(str, ...)                             \
@@ -100,7 +101,7 @@ void WaylandVsyncSource::Init() {
         // we will not get any regular frame callback any more and we will
         // not get any notification of it.
         // So always set up hidden window callback to catch it up.
-        SetHiddenWindowVSync();
+        WatchHiddenWindowVSync();
       },
       /* aEmulateFrameCallback */ true);
 
@@ -128,10 +129,10 @@ WaylandVsyncSource::~WaylandVsyncSource() {
   gWaylandVsyncSources.RemoveElement(this);
 }
 
-void WaylandVsyncSource::SetHiddenWindowVSync() {
+void WaylandVsyncSource::WatchHiddenWindowVSync() {
   MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread());
   if (!mHiddenWindowTimerID) {
-    LOG("WaylandVsyncSource::SetHiddenWindowVSync()");
+    LOG("WaylandVsyncSource::WatchHiddenWindowVSync()");
     mHiddenWindowTimerID = g_timeout_add(
         mHiddenWindowTimeout,
         [](void* data) -> gint {

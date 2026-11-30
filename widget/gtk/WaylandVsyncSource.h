@@ -5,16 +5,16 @@
 #ifndef WaylandVsyncSource_h_
 #define WaylandVsyncSource_h_
 
-#include "base/thread.h"
-#include "mozilla/RefPtr.h"
-#include "mozilla/Maybe.h"
-#include "mozilla/Mutex.h"
-#include "mozilla/Monitor.h"
-#include "mozilla/layers/NativeLayerWayland.h"
 #include "MozContainer.h"
-#include "nsWaylandDisplay.h"
 #include "VsyncSource.h"
 #include "WaylandSurface.h"
+#include "base/thread.h"
+#include "mozilla/Maybe.h"
+#include "mozilla/Monitor.h"
+#include "mozilla/Mutex.h"
+#include "mozilla/RefPtr.h"
+#include "mozilla/layers/NativeLayerWayland.h"
+#include "nsWaylandDisplay.h"
 
 namespace mozilla {
 
@@ -70,6 +70,8 @@ class WaylandVsyncSource final : public gfx::VsyncSource {
   void EnableVSyncSource();
   void DisableVSyncSource();
 
+  void WatchHiddenWindowVSync();
+
   // We addref/unref this during init so we should not
   // call it from constructor.
   void Init();
@@ -80,8 +82,6 @@ class WaylandVsyncSource final : public gfx::VsyncSource {
   void CalculateVsyncRateLocked(const MutexAutoLock& aProofOfLock,
                                 TimeStamp aVsyncTimestamp);
   void* GetWindowForLogging() { return mWindow; };
-
-  void SetHiddenWindowVSync();
 
   void SetVSyncEventsStateLocked(const MutexAutoLock& aProofOfLock,
                                  bool aEnabled);

@@ -24,13 +24,13 @@
 #include "absl/memory/memory.h"
 #include "absl/strings/string_view.h"
 #include "api/environment/environment.h"
+#include "api/rtp_header_extension_id.h"
 #include "api/rtp_headers.h"
 #include "api/sequence_checker.h"
 #include "api/task_queue/pending_task_safety_flag.h"
 #include "api/task_queue/task_queue_base.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
-#include "api/video/video_bitrate_allocation.h"
 #include "modules/include/module_fec_types.h"
 #include "modules/rtp_rtcp/include/report_block_data.h"
 #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"  // RTCPPacketType
@@ -101,7 +101,6 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
 
   void SetRemoteSSRC(uint32_t ssrc) override;
 
-  void SetLocalSsrc(uint32_t local_ssrc) override;
 
   // Sender part.
   void RegisterSendPayloadFrequency(int payload_type,
@@ -111,7 +110,8 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
 
   void SetExtmapAllowMixed(bool extmap_allow_mixed) override;
 
-  void RegisterRtpHeaderExtension(absl::string_view uri, int id) override;
+  void RegisterRtpHeaderExtension(absl::string_view uri,
+                                  RtpHeaderExtensionId id) override;
   void DeregisterSendRtpHeaderExtension(absl::string_view uri) override;
 
   bool SupportsPadding() const override;
@@ -120,16 +120,11 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
   // Get start timestamp.
   uint32_t StartTimestamp() const override;
 
-  // Configure start timestamp, default is a random number.
-  void SetStartTimestamp(uint32_t timestamp) override;
-
   uint16_t SequenceNumber() const override;
 
   // Set SequenceNumber, default is a random number.
   void SetSequenceNumber(uint16_t seq) override;
 
-  void SetRtpState(const RtpState& rtp_state) override;
-  void SetRtxState(const RtpState& rtp_state) override;
   RtpState GetRtpState() const override;
   RtpState GetRtxState() const override;
 
@@ -142,16 +137,10 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
   // RtpRtcpInterface::Configuration::local_media_ssrc.
   uint32_t local_media_ssrc() const;
 
-  void SetMid(absl::string_view mid) override;
-
   RTCPSender::FeedbackState GetFeedbackState();
 
-  void SetRtxSendStatus(int mode) override;
   int RtxSendStatus() const override;
   std::optional<uint32_t> RtxSsrc() const override;
-
-  void SetRtxSendPayloadType(int payload_type,
-                             int associated_payload_type) override;
 
   std::optional<uint32_t> FlexfecSsrc() const override;
 
@@ -283,9 +272,6 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
       std::span<const ReportBlockData> report_blocks) override;
   void OnRequestSendReport() override;
 
-  void SetVideoBitrateAllocation(
-      const VideoBitrateAllocation& bitrate) override;
-
   RTPSender* RtpSender() override;
   const RTPSender* RtpSender() const override;
 
@@ -359,17 +345,18 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
   RTC_NO_UNIQUE_ADDRESS SequenceChecker rtcp_module_checker_;
   // TODO: issues.webrtc.org/48665180 - figure out why these are different.
 
+  RTC_NO_UNIQUE_ADDRESS ScopedTaskSafety task_safety_;
+
   // The function for getting the right SSRC for sending RTCP reports
   // Must outlive rtcp_sender_, so placed before it.
-  absl::AnyInvocable<uint32_t() const> recv_ssrc_callback_
-      RTC_GUARDED_BY(rtcp_module_checker_);
+  const absl::AnyInvocable<uint32_t() const> recv_ssrc_callback_;
 
   // These three classes contain their own thread checking.
   const std::unique_ptr<RtpSenderContext> rtp_sender_;
   RTCPSender rtcp_sender_;
   RTCPReceiver rtcp_receiver_;
 
-  uint16_t packet_overhead_ RTC_GUARDED_BY(rtcp_module_checker_);
+  const uint16_t packet_overhead_;
 
   // Send side
   int64_t nack_last_time_sent_full_ms_ RTC_GUARDED_BY(rtcp_module_checker_);
@@ -381,8 +368,6 @@ class ModuleRtpRtcpImpl2 final : public RtpRtcpInterface,
   // The processed RTT from RtcpRttStats.
   mutable Mutex mutex_rtt_;
   int64_t rtt_ms_ RTC_GUARDED_BY(mutex_rtt_);
-
-  RTC_NO_UNIQUE_ADDRESS ScopedTaskSafety task_safety_;
 };
 
 }  // namespace webrtc

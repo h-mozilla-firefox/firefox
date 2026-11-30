@@ -6,11 +6,11 @@
 #define nsMemoryReporterManager_h_
 
 #include "mozilla/Mutex.h"
-#include "nsTHashMap.h"
 #include "nsHashKeys.h"
 #include "nsIMemoryReporter.h"
 #include "nsISupports.h"
 #include "nsServiceManagerUtils.h"
+#include "nsTHashMap.h"
 
 #ifdef XP_WIN
 #  include <windows.h>
@@ -311,9 +311,6 @@ class nsMemoryReporterManager final : public nsIMemoryReporterManager,
 
   // This is reinitialized each time a call to GetReports is initiated.
   PendingReportersState* mPendingReportersState;  // MainThread only
-
-  // Used in GetHeapAllocatedAsync() to run jemalloc_stats async.
-  nsCOMPtr<nsIEventTarget> mThreadPool MOZ_GUARDED_BY(mMutex);
 
   PendingProcessesState* GetStateForGeneration(uint32_t aGeneration);
   [[nodiscard]] static bool StartChildReport(

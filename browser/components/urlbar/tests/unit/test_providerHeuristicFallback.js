@@ -8,7 +8,7 @@
 
 const QUICKACTIONS_PREF = "browser.urlbar.suggest.quickactions";
 const SUGGEST_ENABLED_PREF = "browser.search.suggest.enabled";
-const PRIVATE_SEARCH_PREF = "browser.search.separatePrivateDefault.ui.enabled";
+const PRIVATE_SEARCH_PREF = "browser.search.separatePrivateDefault.featureGate";
 
 // We make sure that restriction tokens and search terms are correctly
 // recognized when they are separated by each of these different types of spaces
@@ -19,7 +19,19 @@ const TEST_SPACES = [" ", "\u3000", " \u3000", "\u3000 "];
 testEngine_setup();
 
 add_setup(async function () {
+  // These tests expect the unified search button prefs to default to false.
+  let unifiedSearchButtonDefaults = Services.prefs.getDefaultBranch(
+    "browser.urlbar.unifiedSearchButton."
+  );
+  let originalDefaults = {};
+  for (let name of ["always", "historyInSearchMode"]) {
+    originalDefaults[name] = unifiedSearchButtonDefaults.getBoolPref(name);
+    unifiedSearchButtonDefaults.setBoolPref(name, false);
+  }
   registerCleanupFunction(async () => {
+    for (let [name, value] of Object.entries(originalDefaults)) {
+      unifiedSearchButtonDefaults.setBoolPref(name, value);
+    }
     Services.prefs.clearUserPref(QUICKACTIONS_PREF);
     Services.prefs.clearUserPref(SUGGEST_ENABLED_PREF);
     Services.prefs.clearUserPref(PRIVATE_SEARCH_PREF);
@@ -38,7 +50,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -56,7 +68,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -74,7 +86,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -92,7 +104,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -107,7 +119,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -122,7 +134,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -154,7 +166,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: query,
         title: query,
         heuristic: true,
@@ -169,7 +181,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -193,7 +205,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}`,
         title: `${query}`,
         iconUri: "page-icon:http://mozilla.org/",
@@ -242,7 +254,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -260,7 +272,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}`,
         title: `${query}`,
         iconUri: "page-icon:http://firefox/",
@@ -280,7 +292,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}`,
         title: `${query}`,
         iconUri: "page-icon:http://mozilla/",
@@ -297,7 +309,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -312,7 +324,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -333,7 +345,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -348,7 +360,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: query,
         title: query,
         heuristic: true,
@@ -390,11 +402,48 @@ add_task(async function () {
     ],
   });
 
-  info("Forced search through searchbar, keyword.enabled = false");
-  query = "bacon";
+  for (let sapName of ["searchbar", "newtab_searchbar"]) {
+    info(`Forced search through ${sapName}, keyword.enabled = false`);
+    query = "bacon";
+    context = createContext(query, { isPrivate: false, sapName });
+    await check_results({
+      context,
+      matches: [
+        makeSearchResult(context, {
+          engineName: SUGGESTIONS_ENGINE_NAME,
+          heuristic: true,
+          query: "bacon",
+        }),
+      ],
+    });
+  }
+
+  info(
+    "A URL is still a visit in the newtab search bar, keyword.enabled = false"
+  );
+  query = "https://mozilla.org";
   context = createContext(query, {
     isPrivate: false,
-    sapName: "searchbar",
+    sapName: "newtab_searchbar",
+  });
+  await check_results({
+    context,
+    matches: [
+      makeVisitResult(context, {
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
+        uri: `${query}/`,
+        title: `${query}/`,
+        heuristic: true,
+      }),
+    ],
+  });
+
+  // The address bar gets no result at all for this; a search bar searches it.
+  info("Invalid URL through the newtab search bar, keyword.enabled = false");
+  query = "bacon *";
+  context = createContext(query, {
+    isPrivate: false,
+    sapName: "newtab_searchbar",
   });
   await check_results({
     context,
@@ -402,7 +451,7 @@ add_task(async function () {
       makeSearchResult(context, {
         engineName: SUGGESTIONS_ENGINE_NAME,
         heuristic: true,
-        query: "bacon",
+        query,
       }),
     ],
   });
@@ -438,7 +487,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -453,7 +502,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -468,7 +517,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -514,7 +563,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: query,
         title: query,
         heuristic: true,
@@ -529,7 +578,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: query,
         title: query,
         heuristic: true,
@@ -584,7 +633,7 @@ add_task(async function () {
   info(
     "Leading search-mode restriction tokens are removed from the search result."
   );
-  for (let token of UrlbarTokenizer.SEARCH_MODE_RESTRICT) {
+  for (let token of UrlbarShared.SEARCH_MODE_RESTRICT) {
     for (let spaces of TEST_SPACES) {
       query = token + spaces + "query";
       info("Testing: " + JSON.stringify({ query, spaces: codePoints(spaces) }));
@@ -592,13 +641,13 @@ add_task(async function () {
       context = createContext(query, { isPrivate: false });
       info(`Searching for "${query}", expecting "${expectedQuery}"`);
       let payload = {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         heuristic: true,
         query: expectedQuery,
         alias: token,
       };
-      if (token == UrlbarTokenizer.RESTRICT.SEARCH) {
-        payload.source = UrlbarUtils.RESULT_SOURCE.SEARCH;
+      if (token == UrlbarShared.RESTRICT_TOKENS.SEARCH) {
+        payload.source = UrlbarShared.RESULT_SOURCE.SEARCH;
         payload.engineName = SUGGESTIONS_ENGINE_NAME;
       }
       await check_results({
@@ -612,7 +661,7 @@ add_task(async function () {
     "Leading search-mode restriction tokens are removed from the search result with keyword.enabled = false."
   );
   Services.prefs.setBoolPref("keyword.enabled", false);
-  for (let token of UrlbarTokenizer.SEARCH_MODE_RESTRICT) {
+  for (let token of UrlbarShared.SEARCH_MODE_RESTRICT) {
     for (let spaces of TEST_SPACES) {
       query = token + spaces + "query";
       info("Testing: " + JSON.stringify({ query, spaces: codePoints(spaces) }));
@@ -620,13 +669,13 @@ add_task(async function () {
       context = createContext(query, { isPrivate: false });
       info(`Searching for "${query}", expecting "${expectedQuery}"`);
       let payload = {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         heuristic: true,
         query: expectedQuery,
         alias: token,
       };
-      if (token == UrlbarTokenizer.RESTRICT.SEARCH) {
-        payload.source = UrlbarUtils.RESULT_SOURCE.SEARCH;
+      if (token == UrlbarShared.RESTRICT_TOKENS.SEARCH) {
+        payload.source = UrlbarShared.RESULT_SOURCE.SEARCH;
         payload.engineName = SUGGESTIONS_ENGINE_NAME;
       }
       await check_results({
@@ -640,8 +689,8 @@ add_task(async function () {
   info(
     "Leading non-search-mode restriction tokens are not removed from the search result."
   );
-  for (let token of Object.values(UrlbarTokenizer.RESTRICT)) {
-    if (UrlbarTokenizer.SEARCH_MODE_RESTRICT.has(token)) {
+  for (let token of Object.values(UrlbarShared.RESTRICT_TOKENS)) {
+    if (UrlbarShared.SEARCH_MODE_RESTRICT.has(token)) {
       continue;
     }
     for (let spaces of TEST_SPACES) {
@@ -677,7 +726,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -713,7 +762,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: "http://user:pass@not-host/",
         title: "user:pass@not-host/",
         heuristic: true,
@@ -728,7 +777,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: "http://user@192.168.0.1/",
         title: "user@192.168.0.1/",
         heuristic: true,
@@ -756,7 +805,7 @@ add_task(async function () {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+        source: UrlbarShared.RESULT_SOURCE.HISTORY,
         uri: `http://test.xn--e1afmkfd.com/`,
         title: "test.пример.com",
         heuristic: true,
@@ -787,7 +836,7 @@ add_task(async function dont_fixup_urls_with_at_symbol() {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://Lorem%20Ipsum%20@mozilla.org/`,
         title: `${query}/`,
         heuristic: true,
@@ -800,7 +849,7 @@ add_task(async function dont_fixup_urls_with_at_symbol() {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `https://Lorem%20Ipsum%20@mozilla.org/`,
         title: `${query}/`,
         heuristic: true,
@@ -814,7 +863,7 @@ add_task(async function dont_fixup_urls_with_at_symbol() {
     context,
     matches: [
       makeVisitResult(context, {
-        source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
         uri: `http://${query}/`,
         title: `${query}/`,
         heuristic: true,
@@ -830,6 +879,237 @@ add_task(async function dont_fixup_urls_with_at_symbol() {
   await check_results({
     context,
     matches: [],
+  });
+});
+
+add_task(async function url_in_search_mode() {
+  Services.prefs.clearUserPref("keyword.enabled");
+  let query = "mozilla.org";
+  let engineSearchMode = {
+    engineName: SUGGESTIONS_ENGINE_NAME,
+    isGeneralPurposeEngine: false,
+  };
+
+  info("A URL is searched for in an engine search mode");
+  let context = createContext(query, {
+    isPrivate: false,
+    searchMode: engineSearchMode,
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+  await check_results({
+    context,
+    matches: [
+      makeSearchResult(context, {
+        engineName: SUGGESTIONS_ENGINE_NAME,
+        heuristic: true,
+      }),
+    ],
+  });
+
+  let checkVisit = async sapName => {
+    context = createContext(query, {
+      isPrivate: false,
+      sapName,
+      searchMode: engineSearchMode,
+      sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+    });
+    await check_results({
+      context,
+      matches: [
+        makeVisitResult(context, {
+          source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
+          uri: `http://${query}/`,
+          title: `${query}/`,
+          heuristic: true,
+        }),
+        makeSearchResult(context, {
+          engineName: SUGGESTIONS_ENGINE_NAME,
+        }),
+      ],
+    });
+  };
+
+  info("A URL is visited in the newtab search bar's engine search mode");
+  await checkVisit("newtab_searchbar");
+
+  Services.prefs.setBoolPref("browser.urlbar.unifiedSearchButton.always", true);
+
+  info("A URL is visited in an engine search mode with navigation enabled");
+  await checkVisit("urlbar");
+
+  info("A URL is not visited in a local search mode");
+  context = createContext(query, {
+    isPrivate: false,
+    searchMode: { source: UrlbarShared.RESULT_SOURCE.BOOKMARKS },
+    sources: [UrlbarShared.RESULT_SOURCE.BOOKMARKS],
+  });
+  await check_results({ context, matches: [] });
+
+  info("A URL is searched for in the search bar's engine search mode");
+  context = createContext(query, {
+    isPrivate: false,
+    sapName: "searchbar",
+    searchMode: engineSearchMode,
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+  await check_results({
+    context,
+    matches: [
+      makeSearchResult(context, {
+        engineName: SUGGESTIONS_ENGINE_NAME,
+        heuristic: true,
+      }),
+    ],
+  });
+
+  Services.prefs.clearUserPref("browser.urlbar.unifiedSearchButton.always");
+});
+
+add_task(async function url_search_in_search_mode() {
+  Services.prefs.clearUserPref("keyword.enabled");
+  Services.prefs.setBoolPref("browser.urlbar.unifiedSearchButton.always", true);
+  let engineSearchMode = {
+    engineName: SUGGESTIONS_ENGINE_NAME,
+    isGeneralPurposeEngine: false,
+  };
+
+  let checkUrl = async (query, { uri, title, iconUri, sources }) => {
+    let context = createContext(query, {
+      isPrivate: false,
+      searchMode: engineSearchMode,
+      ...(sources && { sources }),
+    });
+    await check_results({
+      context,
+      matches: [
+        makeVisitResult(context, {
+          source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
+          uri,
+          title,
+          iconUri,
+          heuristic: true,
+        }),
+        makeSearchResult(context, {
+          engineName: SUGGESTIONS_ENGINE_NAME,
+          suggestedIndex: 1,
+        }),
+      ],
+    });
+  };
+
+  info("A search is offered for an origin");
+  await checkUrl("mozilla.org", {
+    uri: "http://mozilla.org/",
+    title: "mozilla.org/",
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+
+  info("A search is offered for a URL with a path");
+  await checkUrl("mozilla.org/foo", {
+    uri: "http://mozilla.org/foo",
+    title: "mozilla.org/foo",
+    iconUri: "page-icon:http://mozilla.org/",
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+
+  info("A search is offered for a URL with a scheme");
+  await checkUrl("https://mozilla.org/foo", {
+    uri: "https://mozilla.org/foo",
+    title: "https://mozilla.org/foo",
+    iconUri: "page-icon:https://mozilla.org/",
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+
+  info("A search is offered with historyInSearchMode enabled");
+  Services.prefs.setBoolPref(
+    "browser.urlbar.unifiedSearchButton.historyInSearchMode",
+    true
+  );
+  await checkUrl("mozilla.org/foo", {
+    uri: "http://mozilla.org/foo",
+    title: "mozilla.org/foo",
+    iconUri: "page-icon:http://mozilla.org/",
+  });
+  Services.prefs.clearUserPref(
+    "browser.urlbar.unifiedSearchButton.historyInSearchMode"
+  );
+
+  info("Only the heuristic search is shown for a non-URL");
+  let context = createContext("hello world", {
+    isPrivate: false,
+    searchMode: engineSearchMode,
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+  await check_results({
+    context,
+    matches: [
+      makeSearchResult(context, {
+        engineName: SUGGESTIONS_ENGINE_NAME,
+        heuristic: true,
+      }),
+    ],
+  });
+
+  info("A URL is searched for when unifiedSearchButton.always is disabled");
+  Services.prefs.clearUserPref("browser.urlbar.unifiedSearchButton.always");
+  context = createContext("mozilla.org/foo", {
+    isPrivate: false,
+    searchMode: engineSearchMode,
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+  await check_results({
+    context,
+    matches: [
+      makeSearchResult(context, {
+        engineName: SUGGESTIONS_ENGINE_NAME,
+        heuristic: true,
+      }),
+    ],
+  });
+});
+
+add_task(async function url_search_in_search_mode_dedupes_form_history() {
+  Services.prefs.setBoolPref("browser.urlbar.unifiedSearchButton.always", true);
+  Services.prefs.setBoolPref(SUGGEST_ENABLED_PREF, true);
+  let query = "mozilla.org/foo";
+  await UrlbarTestUtils.formHistory.add([
+    { value: query, source: SUGGESTIONS_ENGINE_NAME },
+    { value: `${query}bar`, source: SUGGESTIONS_ENGINE_NAME },
+  ]);
+  registerCleanupFunction(async () => {
+    Services.prefs.clearUserPref("browser.urlbar.unifiedSearchButton.always");
+    Services.prefs.setBoolPref(SUGGEST_ENABLED_PREF, false);
+    await UrlbarTestUtils.formHistory.clear();
+  });
+
+  let context = createContext(query, {
+    isPrivate: false,
+    prohibitRemoteResults: true,
+    searchMode: {
+      engineName: SUGGESTIONS_ENGINE_NAME,
+      isGeneralPurposeEngine: false,
+    },
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
+  });
+  await check_results({
+    context,
+    matches: [
+      makeVisitResult(context, {
+        source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
+        uri: `http://${query}`,
+        title: query,
+        iconUri: "page-icon:http://mozilla.org/",
+        heuristic: true,
+      }),
+      makeSearchResult(context, {
+        engineName: SUGGESTIONS_ENGINE_NAME,
+        suggestedIndex: 1,
+      }),
+      makeFormHistoryResult(context, {
+        suggestion: `${query}bar`,
+        engineName: SUGGESTIONS_ENGINE_NAME,
+      }),
+    ],
   });
 });
 

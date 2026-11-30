@@ -17,7 +17,6 @@
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/ErrorEvent.h"
 #include "mozilla/dom/Event.h"
-#include "mozilla/dom/FeaturePolicy.h"
 #include "mozilla/dom/NavigationActivation.h"
 #include "mozilla/dom/NavigationBinding.h"
 #include "mozilla/dom/NavigationCurrentEntryChangeEvent.h"
@@ -25,10 +24,13 @@
 #include "mozilla/dom/NavigationTransition.h"
 #include "mozilla/dom/NavigationUtils.h"
 #include "mozilla/dom/PContent.h"
+#include "mozilla/dom/PageSwapEvent.h"
+#include "mozilla/dom/PermissionsPolicy.h"
 #include "mozilla/dom/Promise-inl.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/SessionHistoryEntry.h"
+#include "mozilla/dom/ViewTransition.h"
 #include "mozilla/dom/WindowContext.h"
 #include "mozilla/dom/WindowGlobalChild.h"
 #include "nsContentUtils.h"
@@ -43,6 +45,7 @@
 #include "nsIStructuredCloneContainer.h"
 #include "nsIXULRuntime.h"
 #include "nsNetUtil.h"
+#include "nsPIDOMWindowInlines.h"
 #include "nsTHashtable.h"
 
 mozilla::LazyLogModule gNavigationAPILog("NavigationAPI");
@@ -318,7 +321,12 @@ NavigationActivation* Navigation::GetActivation() const { return mActivation; }
 template <typename I>
 bool SupportsInterface(nsISupports* aSupports) {
   nsCOMPtr<I> ptr = do_QueryInterface(aSupports);
-  return ptr;
+  return ptr != nullptr;
+}
+
+static bool IsNonBlankAboutPage(Document* aDocument) {
+  return aDocument->IsAboutPage() &&
+         !NS_IsAboutBlankAllowQueryAndFragment(aDocument->GetDocumentURI());
 }
 
 // https://html.spec.whatwg.org/#has-entries-and-events-disabled
@@ -327,15 +335,18 @@ bool Navigation::HasEntriesAndEventsDisabled() const {
   return !doc || !doc->IsCurrentActiveDocument() ||
          doc->IsEverInitialDocument() ||
          doc->GetPrincipal()->GetIsNullPrincipal() ||
-         // We explicitly disallow documents loaded through multipart and script
-         // channels from having events or entries. See bug 1996218 and bug
-         // 1996221
+         // We explicitly disallow documents loaded through multipart and
+         // script channels from having events or entries. See bug 1996218
+         // and bug 1996221
          SupportsInterface<nsIMultiPartChannel>(doc->GetChannel()) ||
          SupportsInterface<nsIScriptChannel>(doc->GetChannel()) ||
          // We also disallow documents embedded using <object>/<embed>. See bug
          // 1996215.
          !doc->GetBrowsingContext() ||
-         doc->GetBrowsingContext()->IsEmbedderTypeObjectOrEmbed();
+         doc->GetBrowsingContext()->IsEmbedderTypeObjectOrEmbed() ||
+         // Furthermore we disallow all about: documents that aren't non-initial
+         // about:blank. See bug 2043508.
+         IsNonBlankAboutPage(doc);
 }
 
 // https://html.spec.whatwg.org/#initialize-the-navigation-api-entries-for-a-new-document
@@ -439,10 +450,10 @@ void Navigation::UpdateEntriesForSameDocumentNavigation(
 
   {
     // Steps 9-12.
-    nsAutoMicroTask mt;
-    AutoEntryScript aes(GetRelevantGlobal(),
-                        "UpdateEntriesForSameDocumentNavigation");
 
+    // This prevents performing a microtask checkpoint, see
+    // https://html.spec.whatwg.org/#note-suppress-microtasks-during-navigation-events.
+    nsAutoMicroTask mt;
     NavigationCurrentEntryChangeEventInit init;
     init.mFrom = oldCurrentEntry;
     init.mNavigationType.SetValue(aNavigationType);
@@ -460,6 +471,37 @@ void Navigation::UpdateEntriesForSameDocumentNavigation(
                                    ongoingAPIMethodTracker);
     }
   }
+}
+
+void Navigation::TruncateForwardEntries(uint32_t aNewLength) {
+  if (HasEntriesAndEventsDisabled()) {
+    return;
+  }
+
+  if (aNewLength >= mEntries.Length()) {
+    return;
+  }
+
+  if (mCurrentEntryIndex && *mCurrentEntryIndex >= aNewLength) {
+    return;
+  }
+
+  nsTArray<RefPtr<NavigationHistoryEntry>> disposedEntries;
+  disposedEntries.AppendElements(Span(mEntries).From(aNewLength));
+  mEntries.TruncateLength(aNewLength);
+
+  for (auto& entry : disposedEntries) {
+    entry->ResetIndexForDisposal();
+  }
+
+  NS_DispatchToMainThread(NS_NewRunnableFunction(
+      "Navigation::TruncateForwardEntries",
+      [oldEntries =
+           std::move(disposedEntries)]() MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+        for (const RefPtr<NavigationHistoryEntry>& disposedNHE : oldEntries) {
+          MOZ_KnownLive(disposedNHE)->FireDisposeEvent();
+        }
+      }));
 }
 
 static bool Equals(nsIURI* aURI, nsIURI* aOtherURI) {
@@ -500,39 +542,36 @@ static void LogEvent(Event* aEvent, NavigateEvent* aOngoingEvent,
   LOG_FMTD("{}", fmt::join(log.begin(), log.end(), std::string_view{" "}));
 }
 
-// https://html.spec.whatwg.org/#resume-applying-the-traverse-history-step
-static void ResumeApplyTheHistoryStep(
-    SessionHistoryInfo* aTarget, BrowsingContext* aTraversable,
-    UserNavigationInvolvement aUserInvolvement) {
-  MOZ_DIAGNOSTIC_ASSERT(aTraversable->IsTop());
-  auto* childSHistory = aTraversable->GetChildSessionHistory();
-  // Since we've already called #checking-if-unloading-is-canceled, we here pass
-  // checkForCancelation set to false.
-  childSHistory->AsyncGo(aTarget->NavigationKey(), aTraversable,
-                         /* aRequireUserInteraction */ false,
-                         /* aUserActivation */ false,
-                         /* aCheckForCancelation */ false, [](auto) {});
-}
-
 struct NavigationWaitForAllScope final : public nsISupports,
                                          public SupportsWeakPtr {
   NavigationWaitForAllScope(Navigation* aNavigation,
                             NavigationAPIMethodTracker* aApiMethodTracker,
                             NavigateEvent* aEvent,
-                            NavigationDestination* aDestination)
+                            NavigationDestination* aDestination,
+                            nsDocShellLoadState* aLoadState)
       : mNavigation(aNavigation),
         mAPIMethodTracker(aApiMethodTracker),
         mEvent(aEvent),
-        mDestination(aDestination) {}
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+        mDestination(aDestination),
+        mLoadState(aLoadState) {}
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_CLASS(NavigationWaitForAllScope)
   RefPtr<Navigation> mNavigation;
   RefPtr<NavigationAPIMethodTracker> mAPIMethodTracker;
   RefPtr<NavigateEvent> mEvent;
   RefPtr<NavigationDestination> mDestination;
+  RefPtr<nsDocShellLoadState> mLoadState;
 
  private:
   ~NavigationWaitForAllScope() = default;
+
+  BrowsingContext* GetBrowsingContext() const {
+    nsGlobalWindowInner* window = mNavigation->GetOwnerWindow();
+    if (!window) {
+      return nullptr;
+    }
+    return window->GetBrowsingContext();
+  }
 
  public:
   // https://html.spec.whatwg.org/#process-navigate-event-handler-failure
@@ -572,6 +611,7 @@ struct NavigationWaitForAllScope final : public nsISupports,
       navigation->AbortNavigateEvent(jsapi.cx(), event, aRejectionReason);
     }
   }
+
   // https://html.spec.whatwg.org/#commit-a-navigate-event
   MOZ_CAN_RUN_SCRIPT void CommitNavigateEvent() {
     // 1. Let navigation be event's target.
@@ -585,10 +625,6 @@ struct NavigationWaitForAllScope final : public nsISupports,
     }
     // 2. Let navigable be event's relevant global object's navigable.
     RefPtr<nsDocShell> docShell = nsDocShell::Cast(document->GetDocShell());
-    Maybe<BrowsingContext&> navigable =
-        ToMaybeRef(mNavigation->GetOwnerWindow()).andThen([](auto& aWindow) {
-          return ToMaybeRef(aWindow.GetBrowsingContext());
-        });
     // 4. If event's abort controller's signal is aborted, then return.
     if (AbortSignal* signal = mEvent->Signal(); signal->Aborted()) {
       return;
@@ -600,10 +636,23 @@ struct NavigationWaitForAllScope final : public nsISupports,
         mEvent->InterceptionState() != NavigateEvent::InterceptionState::None ||
         mDestination->SameDocument();
 
+    // Set up to maybe resume applying the history step. This needs to run after
+    // the microtask checkpoint, and it's therefore important that this is done
+    // before step 7.
+    auto resumeApplyTheHistoryStep = MakeScopeExit(
+        [browsingContext = RefPtr{GetBrowsingContext()},
+         loadState = RefPtr{mLoadState}]() MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+          if (browsingContext && loadState) {
+            browsingContext->LoadURI(loadState, /* aSetNavigating */ false);
+          }
+        });
+
     // 7. Prepare to run script given navigation's relevant settings object.
-    // This runs step 12 when going out of scope.
+    // This runs step 12 when going out of scope. See
+    // https://html.spec.whatwg.org/#note-suppress-microtasks-during-navigation-events.
     nsAutoMicroTask mt;
 
+    bool traverseWasIntercepted = false;
     // 9. If event's interception state is not "none":
     if (mEvent->InterceptionState() != NavigateEvent::InterceptionState::None) {
       // The copy of the active session history info might be stale at this
@@ -651,37 +700,38 @@ struct NavigationWaitForAllScope final : public nsISupports,
                 mEvent->NavigationType());
           }
           break;
-        case NavigationType::Traverse:
-          if (auto* entry = mDestination->GetEntry()) {
-            // 1. Set navigation's suppress normal scroll restoration during
-            //    ongoing navigation to true.
-            mNavigation
-                ->mSuppressNormalScrollRestorationDuringOngoingNavigation =
-                true;
-            // 2. Let userInvolvement be "none".
-            // 3. If event's userInitiated is true, then set userInvolvement to
-            // "activation".
-            UserNavigationInvolvement userInvolvement =
-                mEvent->UserInitiated() ? UserNavigationInvolvement::Activation
-                                        : UserNavigationInvolvement::None;
-            // 4. Append the following session history traversal steps to
-            //    navigable's traversable navigable:
-            // 4.1 Resume applying the traverse history step given event's
-            //     destination's entry's session history entry's step,
-            //     navigable's traversable navigable, and userInvolvement.
-            ResumeApplyTheHistoryStep(entry->SessionHistoryInfo(),
-                                      navigable->Top(), userInvolvement);
-
-            // This is not in the spec, but both Chrome and Safari does this or
-            // something similar.
-            MOZ_ASSERT(entry->Index() >= 0);
-            mNavigation->SetCurrentEntryIndex(entry->SessionHistoryInfo());
+        case NavigationType::Traverse: {
+          // 1. Set navigation's suppress normal scroll restoration during
+          //    ongoing navigation to true.
+          mNavigation->mSuppressNormalScrollRestorationDuringOngoingNavigation =
+              true;
+          // 2. Let userInvolvement be "none".
+          // 3. If event's userInitiated is true, then set userInvolvement to
+          // "activation".
+          UserNavigationInvolvement userInvolvement =
+              mEvent->UserInitiated() ? UserNavigationInvolvement::Activation
+                                      : UserNavigationInvolvement::None;
+          if (mLoadState) {
+            mLoadState->SetUserNavigationInvolvement(userInvolvement);
+            mLoadState->SetIsResumingInterceptedNavigation(true);
           }
+          // 4. Append the following session history traversal steps to
+          //    navigable's traversable navigable:
+          // 4.1 Resume applying the traverse history step given event's
+          //     destination's entry's session history entry's step,
+          //     navigable's traversable navigable, and userInvolvement.
+          traverseWasIntercepted = true;
           break;
+        }
         default:
           break;
       }
     }
+
+    if (!traverseWasIntercepted) {
+      resumeApplyTheHistoryStep.release();
+    }
+
     // 8. If navigation's transition is not null, then resolve navigation's
     //    transition's committed promise with undefined.
     // Steps 8 and 9 are swapped to have a consistent promise behavior
@@ -702,14 +752,9 @@ struct NavigationWaitForAllScope final : public nsISupports,
                             mNavigation->mOngoingAPIMethodTracker);
       // Step 11
       mAPIMethodTracker->CleanUp();
-      mNavigation->mOngoingNavigateEvent = nullptr;
-    } else {
-      // It needs to be ensured that the ongoing navigate event is cleared in
-      // every code path (e.g. for download events), so that we don't keep
-      // intermediate state around.
-      // See also https://github.com/whatwg/html/issues/11802
-      mNavigation->mOngoingNavigateEvent = nullptr;
     }
+
+    return;
   }
 
   MOZ_CAN_RUN_SCRIPT void CommitNavigateEventSuccessSteps() {
@@ -734,15 +779,15 @@ struct NavigationWaitForAllScope final : public nsISupports,
     // 4. Set navigation's ongoing navigate event to null.
     mNavigation->mOngoingNavigateEvent = nullptr;
 
-    // 5. Finish event given true.
-    RefPtr event = mEvent;
-    event->Finish(true);
-
-    // 6. If apiMethodTracker is non-null, then resolve the finished promise for
+    // 5. If apiMethodTracker is non-null, then resolve the finished promise for
     // apiMethodTracker.
     if (mAPIMethodTracker) {
       mAPIMethodTracker->ResolveFinishedPromise();
     }
+
+    // 6. Finish event given true.
+    RefPtr event = mEvent;
+    event->Finish(true);
 
     // 7. Fire an event named navigatesuccess at navigation.
     RefPtr navigation = mNavigation;
@@ -800,8 +845,8 @@ void Navigation::RunNavigateEventHandlerSteps(
 
   // 10.4 Wait for all of promisesList, with the following success steps:
   RefPtr destination = event->Destination();
-  RefPtr scope =
-      MakeRefPtr<NavigationWaitForAllScope>(this, tracker, event, destination);
+  RefPtr scope = MakeRefPtr<NavigationWaitForAllScope>(this, tracker, event,
+                                                       destination, nullptr);
 
   // If the committed promise in the api method tracker hasn't resolved yet,
   // we can't run neither of the success nor failure steps. To handle that
@@ -1083,7 +1128,8 @@ void Navigation::Navigate(JSContext* aCx, const nsAString& aUrl,
 
   RefPtr bc = document->GetBrowsingContext();
   MOZ_DIAGNOSTIC_ASSERT(bc);
-  bc->Navigate(urlRecord, document, *document->NodePrincipal(),
+  nsCOMPtr principal = document->NodePrincipal();
+  bc->Navigate(urlRecord, document, *principal,
                /* per spec, error handling defaults to false */ IgnoreErrors(),
                aOptions.mHistory, /* aNeedsCompletelyLoadedDocument */ false,
                serializedState, apiMethodTracker);
@@ -1319,7 +1365,7 @@ void Navigation::TraverseTo(JSContext* aCx, const nsAString& aKey,
   //    early error result for an "InvalidStateError" DOMException.
   nsID key{};
   const bool foundKey =
-      key.Parse(NS_ConvertUTF16toUTF8(aKey).get()) &&
+      key.Parse(NS_ConvertUTF16toUTF8(aKey)) &&
       std::find_if(mEntries.begin(), mEntries.end(), [&](const auto& aEntry) {
         return aEntry->Key() == key;
       }) != mEntries.end();
@@ -1412,10 +1458,12 @@ void LogEntry(NavigationHistoryEntry* aEntry, uint64_t aIndex, uint64_t aTotal,
 }  // namespace
 
 // https://html.spec.whatwg.org/#fire-a-traverse-navigate-event
-bool Navigation::FireTraverseNavigateEvent(
-    JSContext* aCx, const SessionHistoryInfo& aDestinationSessionHistoryInfo,
+Navigation::FinalStatus Navigation::FireTraverseNavigateEvent(
+    JSContext* aCx, nsDocShellLoadState* aLoadState,
     Maybe<UserNavigationInvolvement> aUserInvolvement) {
   // aDestinationSessionHistoryInfo corresponds to
+  const SessionHistoryInfo& destinationSessionHistoryInfo =
+      aLoadState->GetLoadingSessionHistoryInfo()->mInfo;
   // https://html.spec.whatwg.org/#fire-navigate-traverse-destinationshe
 
   // To not unnecessarily create an event that's never used, step 1 and step 2
@@ -1427,7 +1475,7 @@ bool Navigation::FireTraverseNavigateEvent(
 
   // Step 5
   RefPtr<NavigationHistoryEntry> destinationNHE =
-      FindNavigationHistoryEntry(aDestinationSessionHistoryInfo);
+      FindNavigationHistoryEntry(destinationSessionHistoryInfo);
 
   // Step 6.2 and step 7.2
   RefPtr<nsIStructuredCloneContainer> state =
@@ -1440,8 +1488,8 @@ bool Navigation::FireTraverseNavigateEvent(
           .andThen([](auto& aDocShell) {
             return ToMaybeRef(aDocShell.GetActiveSessionHistoryInfo());
           })
-          .map([&aDestinationSessionHistoryInfo](auto& aSessionHistoryInfo) {
-            return aDestinationSessionHistoryInfo.SharesDocumentWith(
+          .map([&destinationSessionHistoryInfo](auto& aSessionHistoryInfo) {
+            return destinationSessionHistoryInfo.SharesDocumentWith(
                 aSessionHistoryInfo);
           })
           .valueOr(false);
@@ -1449,7 +1497,7 @@ bool Navigation::FireTraverseNavigateEvent(
   // Step 3, step 4, step 6.1, and step 7.1.
   RefPtr<NavigationDestination> destination =
       MakeAndAddRef<NavigationDestination>(
-          GetRelevantGlobal(), aDestinationSessionHistoryInfo.GetURI(),
+          GetRelevantGlobal(), destinationSessionHistoryInfo.GetURI(),
           destinationNHE, state, isSameDocument);
 
   // Step 9
@@ -1459,7 +1507,8 @@ bool Navigation::FireTraverseNavigateEvent(
       /* aSourceElement */ nullptr,
       /* aFormDataEntryList*/ nullptr,
       /* aClassicHistoryAPIState */ nullptr,
-      /* aDownloadRequestFilename */ VoidString());
+      /* aDownloadRequestFilename */ VoidString(),
+      /* aOngoingAPIMethodTracker */ nullptr, aLoadState);
 }
 
 // https://html.spec.whatwg.org/#fire-a-push/replace/reload-navigate-event
@@ -1504,11 +1553,11 @@ bool Navigation::FirePushReplaceReloadNavigateEvent(
 
   // Step 8
   return InnerFireNavigateEvent(
-      aCx, aNavigationType, destination,
-      aUserInvolvement.valueOr(UserNavigationInvolvement::None), aSourceElement,
-      aFormDataEntryList, aClassicHistoryAPIState,
-      /* aDownloadRequestFilename */ VoidString(),
-      aApiMethodTrackerForNavigateOrReload);
+             aCx, aNavigationType, destination,
+             aUserInvolvement.valueOr(UserNavigationInvolvement::None),
+             aSourceElement, aFormDataEntryList, aClassicHistoryAPIState,
+             /* aDownloadRequestFilename */ VoidString(),
+             aApiMethodTrackerForNavigateOrReload) == FinalStatus::Continue;
 }
 
 // https://html.spec.whatwg.org/#fire-a-download-request-navigate-event
@@ -1531,10 +1580,11 @@ bool Navigation::FireDownloadRequestNavigateEvent(
                                            /* aIsSameDocument */ false);
 
   // Step 8
-  return InnerFireNavigateEvent(
-      aCx, NavigationType::Push, destination, aUserInvolvement, aSourceElement,
-      /* aFormDataEntryList */ nullptr,
-      /* aClassicHistoryAPIState */ nullptr, aFilename);
+  return InnerFireNavigateEvent(aCx, NavigationType::Push, destination,
+                                aUserInvolvement, aSourceElement,
+                                /* aFormDataEntryList */ nullptr,
+                                /* aClassicHistoryAPIState */ nullptr,
+                                aFilename) == FinalStatus::Continue;
 }
 
 static bool HasHistoryActionActivation(
@@ -1639,14 +1689,15 @@ nsresult Navigation::FireErrorEvent(const nsAString& aName,
 }
 
 // https://html.spec.whatwg.org/#inner-navigate-event-firing-algorithm
-bool Navigation::InnerFireNavigateEvent(
+Navigation::FinalStatus Navigation::InnerFireNavigateEvent(
     JSContext* aCx, NavigationType aNavigationType,
     NavigationDestination* aDestination,
     UserNavigationInvolvement aUserInvolvement, Element* aSourceElement,
     FormData* aFormDataEntryList,
     nsIStructuredCloneContainer* aClassicHistoryAPIState,
     const nsAString& aDownloadRequestFilename,
-    NavigationAPIMethodTracker* aNavigationAPIMethodTracker) {
+    NavigationAPIMethodTracker* aNavigationAPIMethodTracker,
+    nsDocShellLoadState* aLoadState) {
   nsCOMPtr<nsIGlobalObject> globalObject = GetRelevantGlobal();
   RefPtr apiMethodTracker = aNavigationAPIMethodTracker;
 
@@ -1658,7 +1709,7 @@ bool Navigation::InnerFireNavigateEvent(
     MOZ_DIAGNOSTIC_ASSERT(!aNavigationAPIMethodTracker);
 
     // Step 1.5
-    return true;
+    return FinalStatus::Continue;
   }
 
   RootedDictionary<NavigateEventInit> init(RootingCx());
@@ -1738,7 +1789,10 @@ bool Navigation::InnerFireNavigateEvent(
       HasUAVisualTransition(ToMaybeRef(GetAssociatedDocument()));
 
   // Step 16
-  init.mSourceElement = aSourceElement;
+  if (aSourceElement &&
+      aSourceElement->NodePrincipal()->Equals(document->NodePrincipal())) {
+    init.mSourceElement = aSourceElement;
+  }
 
   // Step 17
   RefPtr<AbortController> abortController = new AbortController(globalObject);
@@ -1798,7 +1852,7 @@ bool Navigation::InnerFireNavigateEvent(
     }
 
     // Step 28.3
-    return false;
+    return FinalStatus::Prevent;
   }
 
   // Step 29
@@ -1812,8 +1866,9 @@ bool Navigation::InnerFireNavigateEvent(
     // Step 29.3
     RefPtr<Promise> committedPromise = Promise::CreateInfallible(globalObject);
     RefPtr<Promise> finishedPromise = Promise::CreateInfallible(globalObject);
+    const RefPtr<NavigationDestination> destination = event->Destination();
     mTransition = MakeAndAddRef<NavigationTransition>(
-        globalObject, aNavigationType, fromNHE, committedPromise,
+        globalObject, aNavigationType, fromNHE, destination, committedPromise,
         finishedPromise);
 
     // Step 29.4
@@ -1822,8 +1877,8 @@ bool Navigation::InnerFireNavigateEvent(
     MOZ_ALWAYS_TRUE(finishedPromise->SetAnyPromiseIsHandled());
   }
 
-  RefPtr scope = MakeRefPtr<NavigationWaitForAllScope>(this, apiMethodTracker,
-                                                       event, aDestination);
+  RefPtr scope = MakeRefPtr<NavigationWaitForAllScope>(
+      this, apiMethodTracker, event, aDestination, aLoadState);
   // Step 30
   if (event->NavigationPrecommitHandlerList().IsEmpty()) {
     LOG_FMTD("No precommit handlers, committing directly");
@@ -1868,7 +1923,9 @@ bool Navigation::InnerFireNavigateEvent(
         scope);
   }
   // Step 32 and 33
-  return event->InterceptionState() == NavigateEvent::InterceptionState::None;
+  return event->InterceptionState() == NavigateEvent::InterceptionState::None
+             ? FinalStatus::Continue
+             : FinalStatus::Intercept;
 }
 
 NavigationHistoryEntry* Navigation::FindNavigationHistoryEntry(
@@ -1949,6 +2006,23 @@ void Navigation::InnerInformAboutAbortingNavigation(JSContext* aCx) {
   }
 }
 
+// https://html.spec.whatwg.org/#apply-the-history-step step 8.3
+void Navigation::ClearOngoingNavigationForHistoryStep() {
+  if (mOngoingNavigateEvent && mOngoingNavigateEvent->InterceptionState() !=
+                                   NavigateEvent::InterceptionState::None) {
+    return;
+  }
+
+  // 8.3.2 Set navigation's ongoing navigate event to null.
+  mOngoingNavigateEvent = nullptr;
+
+  // 8.3.3 Set navigation's ongoing API method tracker to null.
+  if (mOngoingAPIMethodTracker) {
+    mOngoingAPIMethodTracker = nullptr;
+    UpdateNeedsTraverse();
+  }
+}
+
 // https://html.spec.whatwg.org/#abort-the-ongoing-navigation
 void Navigation::AbortOngoingNavigation(JSContext* aCx,
                                         JS::Handle<JS::Value> aError) {
@@ -1994,21 +2068,21 @@ void Navigation::AbortNavigateEvent(JSContext* aCx, const NavigateEvent* aEvent,
   // 1. Let navigation be event's relevant global object's navigation API.
   // Omitted since this is called from a Navigation object.
 
-  // 4. Set navigation's ongoing navigate event to null.
+  // 2. Set navigation's ongoing navigate event to null.
   mOngoingNavigateEvent = nullptr;
 
-  // 2. Signal abort on event's abort controller given reason.
-  aEvent->AbortController()->Abort(aCx, aReason);
-
-  // 3. Let errorInfo be the result of extracting error information from reason.
-  RootedDictionary<ErrorEventInit> init(aCx);
-  ExtractErrorInformation(aCx, aReason, init, aEvent);
-
-  // 5. If navigation's ongoing API method tracker is non-null, then reject the
-  //    finished promise for apiMethodTracker with error.
+  // 3. If navigation's ongoing API method tracker is non-null, then reject the
+  //    finished promise for apiMethodTracker with reason.
   if (mOngoingAPIMethodTracker) {
     mOngoingAPIMethodTracker->RejectFinishedPromise(aReason);
   }
+
+  // 4. Signal abort on event's abort controller given reason.
+  aEvent->AbortController()->Abort(aCx, aReason);
+
+  // 5. Let errorInfo be the result of extracting error information from reason.
+  RootedDictionary<ErrorEventInit> init(aCx);
+  ExtractErrorInformation(aCx, aReason, init, aEvent);
 
   // 6. Fire an event named navigateerror at navigation using ErrorEvent, with
   //    additional attributes initialized according to errorInfo.
@@ -2019,9 +2093,9 @@ void Navigation::AbortNavigateEvent(JSContext* aCx, const NavigateEvent* aEvent,
     return;
   }
 
-  // 8. Reject navigation's transition's committed promise with error.
+  // 8. Reject navigation's transition's committed promise with reason.
   mTransition->Committed()->MaybeReject(aReason);
-  // 9. Reject navigation's transition's finished promise with error.
+  // 9. Reject navigation's transition's finished promise with reason.
   mTransition->Finished()->MaybeReject(aReason);
 
   // 10. Set navigation's transition to null.
@@ -2171,6 +2245,67 @@ Navigation::AddUpcomingTraverseAPIMethodTracker(const nsID& aKey,
   return methodTracker;
 }
 
+// https://html.spec.whatwg.org/#fire-the-pageswap-event
+void Navigation::FirePageSwapEvent(const SessionHistoryInfo* aTargetSHInfo,
+                                   NavigationType aType,
+                                   bool aCanHaveActivation,
+                                   ViewTransition* aViewTransition) {
+  // PageSwapEvent is only exposed when cross-document view transitions are
+  // enabled, so there is nothing observable to dispatch otherwise.
+  if (!StaticPrefs::dom_viewTransitions_cross_document_enabled()) {
+    return;
+  }
+
+  nsCOMPtr<nsIGlobalObject> global = GetRelevantGlobal();
+  nsPIDOMWindowInner* inner = global ? global->GetAsInnerWindow() : nullptr;
+  if (!inner) {
+    return;
+  }
+
+  // Steps 3-4. The callers check the step 4 conditions and pass the result as
+  // aCanHaveActivation.
+  RefPtr<NavigationActivation> activation;
+  if (aCanHaveActivation) {
+    // Step 4.1: Determine destinationEntry based on the navigation type.
+    RefPtr<NavigationHistoryEntry> oldEntry = GetCurrentEntry();
+    RefPtr<NavigationHistoryEntry> newEntry;
+    switch (aType) {
+      case NavigationType::Reload:
+        newEntry = oldEntry;
+        break;
+      case NavigationType::Traverse:
+        newEntry = aTargetSHInfo ? FindNavigationHistoryEntry(*aTargetSHInfo)
+                                 : nullptr;
+        break;
+      case NavigationType::Push:
+      case NavigationType::Replace:
+        if (aTargetSHInfo) {
+          newEntry =
+              MakeRefPtr<NavigationHistoryEntry>(global, aTargetSHInfo, -1);
+        }
+        break;
+    }
+    // Step 4.2: Create the activation. The entry of an activation can not be
+    // null. A traversal target is not in the entry list if script changed the
+    // session history before the traversal completed, so then fire pageswap
+    // without an activation.
+    if (newEntry) {
+      activation =
+          MakeRefPtr<NavigationActivation>(global, newEntry, oldEntry, aType);
+    }
+  }
+
+  // Step 5: Fire the event.
+  RefPtr<nsGlobalWindowInner> window = nsGlobalWindowInner::Cast(inner);
+  PageSwapEventInit init;
+  init.mActivation = activation;
+  init.mViewTransition = aViewTransition;
+  RefPtr<PageSwapEvent> event =
+      PageSwapEvent::Constructor(window, u"pageswap"_ns, init);
+  event->SetTrusted(true);
+  window->DispatchEvent(*event);
+}
+
 // https://html.spec.whatwg.org/#update-document-for-history-step-application
 void Navigation::CreateNavigationActivationFrom(
     const Maybe<PreviousSessionHistoryInfo>& aPreviousEntryForActivation,
@@ -2232,18 +2367,17 @@ void Navigation::CreateNavigationActivationFrom(
   } else {
     mActivation->SetNewEntry(currentEntry);
     mActivation->SetNavigationType(navigationType);
-    if (oldEntry) {
-      mActivation->SetOldEntry(oldEntry);
-    }
+    mActivation->SetOldEntry(oldEntry);
   }
 }
 
 // https://html.spec.whatwg.org/#dom-navigationprecommitcontroller-redirect
 void Navigation::SetSerializedStateIntoOngoingAPIMethodTracker(
     nsIStructuredCloneContainer* aSerializedState) {
-  MOZ_DIAGNOSTIC_ASSERT(mOngoingAPIMethodTracker);
   // This is step 10.3 of NavigationPrecommitController.redirect()
-  mOngoingAPIMethodTracker->SetSerializedState(aSerializedState);
+  if (mOngoingAPIMethodTracker) {
+    mOngoingAPIMethodTracker->SetSerializedState(aSerializedState);
+  }
 }
 
 }  // namespace mozilla::dom

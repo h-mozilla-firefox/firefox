@@ -11,9 +11,8 @@
 #include "icu4x/SentenceSegmenter.hpp"
 #include "icu4x/WordSegmenter.hpp"
 #include "mozilla/ClearOnShutdown.h"
-#include "mozilla/intl/UnicodeProperties.h"
 #include "nsUnicodeProperties.h"
-#include "nsCharTraits.h"
+#include "mozilla/Utf16.h"
 #include "nsThreadUtils.h"
 
 #include <mutex>
@@ -228,8 +227,8 @@ Maybe<uint32_t> GraphemeClusterBreakReverseIteratorUtf16::Next() {
   do {
     ch = mText[--mPos];
 
-    if (mPos > 0 && NS_IS_SURROGATE_PAIR(mText[mPos - 1], ch)) {
-      ch = SURROGATE_TO_UCS4(mText[--mPos], ch);
+    if (mPos > 0 && IsSurrogatePair(mText[mPos - 1], ch)) {
+      ch = SurrogateToUCS4(mText[--mPos], ch);
     }
 
     if (!IsClusterExtender(ch)) {
@@ -302,20 +301,20 @@ Maybe<uint32_t> SentenceBreakIteratorUtf16::Next() {
 
 Result<UniquePtr<Segmenter>, ICUError> Segmenter::TryCreate(
     Span<const char> aLocale, const SegmenterOptions& aOptions) {
-  return MakeUnique<Segmenter>(aLocale, aOptions);
+  return std::make_unique<Segmenter>(aLocale, aOptions);
 }
 
 UniquePtr<SegmentIteratorUtf16> Segmenter::Segment(
     Span<const char16_t> aText) const {
   switch (mOptions.mGranularity) {
     case SegmenterGranularity::Grapheme:
-      return MakeUnique<GraphemeClusterBreakIteratorUtf16>(aText);
+      return std::make_unique<GraphemeClusterBreakIteratorUtf16>(aText);
     case SegmenterGranularity::Sentence:
-      return MakeUnique<SentenceBreakIteratorUtf16>(aText);
+      return std::make_unique<SentenceBreakIteratorUtf16>(aText);
     case SegmenterGranularity::Word:
-      return MakeUnique<WordBreakIteratorUtf16>(aText);
+      return std::make_unique<WordBreakIteratorUtf16>(aText);
     case SegmenterGranularity::Line:
-      return MakeUnique<LineBreakIteratorUtf16>(aText);
+      return std::make_unique<LineBreakIteratorUtf16>(aText);
   }
   MOZ_ASSERT_UNREACHABLE("All granularities must be handled!");
   return nullptr;

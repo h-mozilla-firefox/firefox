@@ -6,16 +6,19 @@
 #define nsIDeviceContextSpec_h_
 
 #include "gfxPoint.h"
-#include "nsISupports.h"
+#include "mozilla/MoveOnlyFunction.h"
 #include "mozilla/StaticPrefs_print.h"
 #include "mozilla/gfx/Point.h"
 #include "mozilla/gfx/PrintPromise.h"
-#include "mozilla/MoveOnlyFunction.h"
+#include "nsISupports.h"
 
 class nsIWidget;
 class nsIPrintSettings;
 
 namespace mozilla {
+namespace dom {
+class WindowContext;
+}  // namespace dom
 namespace gfx {
 class DrawEventRecorder;
 class PrintTarget;
@@ -42,6 +45,8 @@ class nsIDeviceContextSpec : public nsISupports {
   NS_IMETHOD Init(nsIPrintSettings* aPrintSettings, bool aIsPrintPreview) = 0;
 
   virtual already_AddRefed<PrintTarget> MakePrintTarget() = 0;
+
+  nsIPrintSettings* PrintSettings() const { return mPrintSettings; }
 
   /**
    * If required override to return a recorder to record the print.
@@ -73,7 +78,7 @@ class nsIDeviceContextSpec : public nsISupports {
 
   NS_IMETHOD BeginDocument(const nsAString& aTitle,
                            const nsAString& aPrintToFileName,
-                           uint64_t aBrowsingContextId, int32_t aStartPage,
+                           mozilla::dom::WindowContext*, int32_t aStartPage,
                            int32_t aEndPage) = 0;
 
   virtual RefPtr<mozilla::gfx::PrintEndDocumentPromise> EndDocument() = 0;
@@ -82,8 +87,8 @@ class nsIDeviceContextSpec : public nsISupports {
    * aSizeInPoints gets handed off to a PrintTarget, and most PrintTarget
    * subclasses will ignore `aSizeInPoints`.
    */
-  NS_IMETHOD BeginPage(const IntSize& aSizeInPoints) = 0;
-  NS_IMETHOD EndPage() = 0;
+  virtual nsresult BeginPage(const IntSize& aSizeInPoints) { return NS_OK; }
+  virtual nsresult EndPage() { return NS_OK; }
 
  protected:
   using AsyncEndDocumentFunction = mozilla::MoveOnlyFunction<nsresult()>;
@@ -94,13 +99,6 @@ class nsIDeviceContextSpec : public nsISupports {
   EndDocumentPromiseFromResult(nsresult aResult, mozilla::StaticString aSite);
 
   nsCOMPtr<nsIPrintSettings> mPrintSettings;
-
-#ifdef MOZ_ENABLE_SKIA_PDF
-  // This variable is independent of nsIPrintSettings::kOutputFormatPDF (i.e.
-  // save-to-PDF). If set to true, then even when we print to a printer we
-  // output and send it PDF.
-  bool mPrintViaSkPDF = false;
-#endif
 };
 
 #endif

@@ -14,6 +14,8 @@ ConfigProvider classes are associated with ConfigSettings and define what
 settings are available.
 """
 
+from __future__ import annotations
+
 import collections
 import collections.abc
 import sys
@@ -247,7 +249,7 @@ class ConfigSettings(collections.abc.Mapping):
             if "choices" in meta:
                 choices = meta["choices"]
                 if callable(choices):
-                    choices = choices()
+                    choices = tuple(choices())
                     meta["choices"] = choices
                 if value not in choices:
                     raise ValueError(

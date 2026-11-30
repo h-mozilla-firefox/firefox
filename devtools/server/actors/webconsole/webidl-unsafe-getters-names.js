@@ -8,7 +8,8 @@
 
 module.exports = [
   "InstallTrigger",
-  "fullScreen",
+  "containerName",
+  "containerQuery",
   "mozInputSource",
   "mozOrientation",
   "mozPressure",

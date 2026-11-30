@@ -727,6 +727,11 @@ vpx_codec_err_t vp9_set_roi_map(VP9_COMP *cpi, unsigned char *map,
     return VPX_CODEC_OK;
   }
 
+  // Each byte of the map is used as a segment id and must be in range.
+  for (unsigned int i = 0; i < rows * cols; ++i) {
+    if (map[i] >= MAX_SEGMENTS) return VPX_CODEC_INVALID_PARAM;
+  }
+
   if (roi->roi_map) {
     vpx_free(roi->roi_map);
     roi->roi_map = NULL;
@@ -1038,7 +1043,7 @@ static void dealloc_compressor_data(VP9_COMP *cpi) {
   vpx_free_frame_buffer(&cpi->scaled_source);
   vpx_free_frame_buffer(&cpi->scaled_last_source);
   vpx_free_frame_buffer(&cpi->tf_buffer);
-#ifdef ENABLE_KF_DENOISE
+#if defined(ENABLE_KF_DENOISE) || CONFIG_VP9_TEMPORAL_DENOISING
   vpx_free_frame_buffer(&cpi->raw_unscaled_source);
   vpx_free_frame_buffer(&cpi->raw_scaled_source);
 #endif
@@ -1052,13 +1057,6 @@ static void dealloc_compressor_data(VP9_COMP *cpi) {
   cpi->tplist[0][0] = NULL;
 
   vp9_free_pc_tree(&cpi->td);
-
-  for (i = 0; i < cpi->svc.number_spatial_layers; ++i) {
-    LAYER_CONTEXT *const lc = &cpi->svc.layer_context[i];
-    vpx_free(lc->rc_twopass_stats_in.buf);
-    lc->rc_twopass_stats_in.buf = NULL;
-    lc->rc_twopass_stats_in.sz = 0;
-  }
 
   for (i = 0; i < MAX_LAG_BUFFERS; ++i) {
     vpx_free_frame_buffer(&cpi->svc.scaled_frames[i]);
@@ -1393,9 +1391,16 @@ static void alloc_compressor_data(VP9_COMP *cpi) {
   vpx_free(cpi->tile_tok[0][0]);
 
   {
-    unsigned int tokens = get_token_alloc(cm->mb_rows, cm->mb_cols);
+    int64_t tokens = get_token_alloc(cm->mb_rows, cm->mb_cols);
+#if INT64_MAX > SIZE_MAX
+    if ((uint64_t)tokens > SIZE_MAX) {
+      vpx_internal_error(
+          &cm->error, VPX_CODEC_MEM_ERROR,
+          "Size of cpi->tile_tok[0][0] can't be represented in size_t");
+    }
+#endif
     CHECK_MEM_ERROR(&cm->error, cpi->tile_tok[0][0],
-                    vpx_calloc(tokens, sizeof(*cpi->tile_tok[0][0])));
+                    vpx_calloc((size_t)tokens, sizeof(*cpi->tile_tok[0][0])));
   }
 
   sb_rows = mi_cols_aligned_to_sb(cm->mi_rows) >> MI_BLOCK_SIZE_LOG2;
@@ -1405,6 +1410,15 @@ static void alloc_compressor_data(VP9_COMP *cpi) {
       vpx_calloc(sb_rows * 4 * (1 << 6), sizeof(*cpi->tplist[0][0])));
 
   vp9_setup_pc_tree(&cpi->common, &cpi->td);
+
+  if (cpi->kmeans_data_arr_alloc) {
+#if CONFIG_MULTITHREAD
+    pthread_mutex_destroy(&cpi->kmeans_mutex);
+#endif
+    vpx_free(cpi->kmeans_data_arr);
+    cpi->kmeans_data_arr = NULL;
+    cpi->kmeans_data_arr_alloc = 0;
+  }
 }
 
 void vp9_new_framerate(VP9_COMP *cpi, double framerate) {
@@ -1510,10 +1524,8 @@ static void init_config(struct VP9_COMP *cpi, const VP9EncoderConfig *oxcf) {
   // Temporal scalability.
   cpi->svc.number_temporal_layers = oxcf->ts_number_layers;
 
-  if ((cpi->svc.number_temporal_layers > 1) ||
-      ((cpi->svc.number_temporal_layers > 1 ||
-        cpi->svc.number_spatial_layers > 1) &&
-       cpi->oxcf.pass != 1)) {
+  if (cpi->svc.number_temporal_layers > 1 ||
+      cpi->svc.number_spatial_layers > 1) {
     vp9_init_layer_context(cpi);
   }
 
@@ -2153,23 +2165,18 @@ void vp9_change_config(struct VP9_COMP *cpi, const VP9EncoderConfig *oxcf) {
     cpi->external_resize = 1;
   }
 
-  int new_mi_size = 0;
-  vp9_set_mb_mi(cm, cm->width, cm->height);
-  new_mi_size = cm->mi_stride * calc_mi_size(cm->mi_rows);
-  if (cm->mi_alloc_size < new_mi_size) {
+  if (cpi->initial_width && cpi->initial_height &&
+      (cm->width > cpi->initial_width || cm->height > cpi->initial_height)) {
     vp9_free_context_buffers(cm);
     vp9_free_pc_tree(&cpi->td);
     vpx_free(cpi->mbmi_ext_base);
+    vpx_free(cpi->content_state_sb_fd);
+    cpi->content_state_sb_fd = NULL;
     alloc_compressor_data(cpi);
     realloc_segmentation_maps(cpi);
-    cpi->initial_width = cpi->initial_height = 0;
+    cpi->initial_width = cm->width;
+    cpi->initial_height = cm->height;
     cpi->external_resize = 0;
-  } else if (cm->mi_alloc_size == new_mi_size &&
-             (cpi->oxcf.width > last_w || cpi->oxcf.height > last_h)) {
-    if (vp9_alloc_loop_filter(cm)) {
-      vpx_internal_error(&cm->error, VPX_CODEC_MEM_ERROR,
-                         "Failed to allocate loop filter data");
-    }
   }
 
   if (cm->current_video_frame == 0 || last_w != cpi->oxcf.width ||
@@ -2178,55 +2185,55 @@ void vp9_change_config(struct VP9_COMP *cpi, const VP9EncoderConfig *oxcf) {
 
   if (last_w != cpi->oxcf.width || last_h != cpi->oxcf.height) {
     int svc_alloc_mi_area = cm->mi_rows * cm->mi_cols;
-    if (cpi->svc.number_spatial_layers > 1 && cpi->initial_width > 0 &&
-        cpi->initial_height > 0) {
+    if (cpi->svc.number_spatial_layers > 1 && cpi->initial_width &&
+        cpi->initial_height) {
       int init_mi_rows, init_mi_cols, init_mi_stride;
       vp9_set_mi_size(&init_mi_rows, &init_mi_cols, &init_mi_stride,
-                       cpi->initial_width, cpi->initial_height);
-      svc_alloc_mi_area = VPXMAX(svc_alloc_mi_area, init_mi_rows * init_mi_cols);
+                      cpi->initial_width, cpi->initial_height);
+      svc_alloc_mi_area =
+          VPXMAX(svc_alloc_mi_area, init_mi_rows * init_mi_cols);
     }
-
     vpx_free(cpi->consec_zero_mv);
     CHECK_MEM_ERROR(
         &cm->error, cpi->consec_zero_mv,
         vpx_calloc(svc_alloc_mi_area, sizeof(*cpi->consec_zero_mv)));
 
     vpx_free(cpi->skin_map);
-    CHECK_MEM_ERROR(
-        &cm->error, cpi->skin_map,
-        vpx_calloc(svc_alloc_mi_area, sizeof(*cpi->skin_map)));
+    CHECK_MEM_ERROR(&cm->error, cpi->skin_map,
+                    vpx_calloc(svc_alloc_mi_area, sizeof(*cpi->skin_map)));
+
+#if CONFIG_VP9_TEMPORAL_DENOISING
+    // Reset the denoiser on the resize change.
+    if (cpi->oxcf.noise_sensitivity > 0 ||
+        cpi->denoiser.frame_buffer_initialized) {
+      vp9_denoiser_free(&cpi->denoiser);
+      setup_denoiser_buffer(cpi);
+    }
+#endif
 
     if (cpi->svc.number_spatial_layers > 1) {
-#if CONFIG_VP9_TEMPORAL_DENOISING
-      // Reset the denoiser for svc on the resize change.
-      if (cpi->oxcf.noise_sensitivity > 0) {
-        vp9_denoiser_free(&cpi->denoiser);
-        setup_denoiser_buffer(cpi);
+      for (int sl = 0; sl < cpi->svc.number_spatial_layers; ++sl) {
+        const int layer =
+            LAYER_IDS_TO_IDX(sl, 0, cpi->svc.number_temporal_layers);
+        LAYER_CONTEXT *const lc = &cpi->svc.layer_context[layer];
+        lc->sb_index = 0;
+        lc->actual_num_seg1_blocks = 0;
+        lc->actual_num_seg2_blocks = 0;
+        lc->counter_encode_maxq_scene_change = 0;
+        vpx_free(lc->map);
+        CHECK_MEM_ERROR(&cm->error, lc->map,
+                        vpx_calloc(svc_alloc_mi_area, sizeof(*lc->map)));
+        vpx_free(lc->last_coded_q_map);
+        CHECK_MEM_ERROR(
+            &cm->error, lc->last_coded_q_map,
+            vpx_malloc(svc_alloc_mi_area * sizeof(*lc->last_coded_q_map)));
+        memset(lc->last_coded_q_map, MAXQ, svc_alloc_mi_area);
+        vpx_free(lc->consec_zero_mv);
+        CHECK_MEM_ERROR(
+            &cm->error, lc->consec_zero_mv,
+            vpx_calloc(svc_alloc_mi_area, sizeof(*lc->consec_zero_mv)));
       }
-#endif
       if (cpi->oxcf.aq_mode == CYCLIC_REFRESH_AQ) {
-        for (int sl = 0; sl < cpi->svc.number_spatial_layers; ++sl) {
-          const int layer =
-              LAYER_IDS_TO_IDX(sl, 0, cpi->svc.number_temporal_layers);
-          LAYER_CONTEXT *const lc = &cpi->svc.layer_context[layer];
-          lc->sb_index = 0;
-          lc->actual_num_seg1_blocks = 0;
-          lc->actual_num_seg2_blocks = 0;
-          lc->counter_encode_maxq_scene_change = 0;
-          vpx_free(lc->map);
-          CHECK_MEM_ERROR(
-              &cm->error, lc->map,
-              vpx_calloc(svc_alloc_mi_area, sizeof(*lc->map)));
-          vpx_free(lc->last_coded_q_map);
-          CHECK_MEM_ERROR(&cm->error, lc->last_coded_q_map,
-                          vpx_malloc(svc_alloc_mi_area *
-                                     sizeof(*lc->last_coded_q_map)));
-          memset(lc->last_coded_q_map, MAXQ, svc_alloc_mi_area);
-          vpx_free(lc->consec_zero_mv);
-          CHECK_MEM_ERROR(&cm->error, lc->consec_zero_mv,
-                          vpx_calloc(svc_alloc_mi_area,
-                                     sizeof(*lc->consec_zero_mv)));
-        }
         cpi->refresh_golden_frame = 1;
         cpi->refresh_alt_ref_frame = 1;
       }
@@ -2237,6 +2244,10 @@ void vp9_change_config(struct VP9_COMP *cpi, const VP9EncoderConfig *oxcf) {
     if (cpi->oxcf.aq_mode == CYCLIC_REFRESH_AQ &&
         cpi->svc.number_spatial_layers == 1)
       vp9_cyclic_refresh_reset_resize(cpi);
+    vpx_free(cpi->count_arf_frame_usage);
+    cpi->count_arf_frame_usage = NULL;
+    vpx_free(cpi->count_lastgolden_frame_usage);
+    cpi->count_lastgolden_frame_usage = NULL;
     rc->rc_1_frame = 0;
     rc->rc_2_frame = 0;
   }
@@ -2576,84 +2587,30 @@ VP9_COMP *vp9_create_compressor(const VP9EncoderConfig *oxcf,
   } else if (oxcf->pass == 2) {
     const size_t packet_sz = sizeof(FIRSTPASS_STATS);
     const int packets = (int)(oxcf->two_pass_stats_in.sz / packet_sz);
+    int num_frames;
 
-    if (cpi->svc.number_spatial_layers > 1 ||
-        cpi->svc.number_temporal_layers > 1) {
-      FIRSTPASS_STATS *const stats = oxcf->two_pass_stats_in.buf;
-      FIRSTPASS_STATS *stats_copy[VPX_SS_MAX_LAYERS] = { 0 };
-      int n;
+    cpi->twopass.stats_in_start = oxcf->two_pass_stats_in.buf;
+    cpi->twopass.stats_in = cpi->twopass.stats_in_start;
+    cpi->twopass.stats_in_end = &cpi->twopass.stats_in[packets - 1];
+    // Note the last packet is cumulative first pass stats.
+    // So the number of frames is packet number minus one
+    num_frames = packets - 1;
+    fps_init_first_pass_info(&cpi->twopass.first_pass_info,
+                             oxcf->two_pass_stats_in.buf, num_frames);
 
-      for (n = 0; n < oxcf->ss_number_layers; ++n) {
-        FIRSTPASS_STATS *const last_packet_for_layer =
-            &stats[packets - oxcf->ss_number_layers + n];
-        const int layer_id = (int)last_packet_for_layer->spatial_layer_id;
-        const int packets_in_layer = (int)last_packet_for_layer->count + 1;
-        if (layer_id >= 0 && layer_id < oxcf->ss_number_layers) {
-          int num_frames;
-          LAYER_CONTEXT *const lc = &cpi->svc.layer_context[layer_id];
-
-          vpx_free(lc->rc_twopass_stats_in.buf);
-
-          lc->rc_twopass_stats_in.sz = packets_in_layer * packet_sz;
-          CHECK_MEM_ERROR(&cm->error, lc->rc_twopass_stats_in.buf,
-                          vpx_malloc(lc->rc_twopass_stats_in.sz));
-          lc->twopass.stats_in_start = lc->rc_twopass_stats_in.buf;
-          lc->twopass.stats_in = lc->twopass.stats_in_start;
-          lc->twopass.stats_in_end =
-              lc->twopass.stats_in_start + packets_in_layer - 1;
-          // Note the last packet is cumulative first pass stats.
-          // So the number of frames is packet number minus one
-          num_frames = packets_in_layer - 1;
-          fps_init_first_pass_info(&lc->twopass.first_pass_info,
-                                   lc->rc_twopass_stats_in.buf, num_frames);
-          stats_copy[layer_id] = lc->rc_twopass_stats_in.buf;
-        }
-      }
-
-      for (n = 0; n < packets; ++n) {
-        const int layer_id = (int)stats[n].spatial_layer_id;
-        if (layer_id >= 0 && layer_id < oxcf->ss_number_layers &&
-            stats_copy[layer_id] != NULL) {
-          *stats_copy[layer_id] = stats[n];
-          ++stats_copy[layer_id];
-        }
-      }
-
-      vp9_init_second_pass_spatial_svc(cpi);
-    } else {
-      int num_frames;
-
-      cpi->twopass.stats_in_start = oxcf->two_pass_stats_in.buf;
-      cpi->twopass.stats_in = cpi->twopass.stats_in_start;
-      cpi->twopass.stats_in_end = &cpi->twopass.stats_in[packets - 1];
-      // Note the last packet is cumulative first pass stats.
-      // So the number of frames is packet number minus one
-      num_frames = packets - 1;
-      fps_init_first_pass_info(&cpi->twopass.first_pass_info,
-                               oxcf->two_pass_stats_in.buf, num_frames);
-
-      vp9_init_second_pass(cpi);
-    }
+    vp9_init_second_pass(cpi);
   }
 #endif  // !CONFIG_REALTIME_ONLY
 
   cpi->mb_wiener_var_cols = 0;
   cpi->mb_wiener_var_rows = 0;
   cpi->mb_wiener_variance = NULL;
+  cpi->mi_ssim_rdmult_scaling_factors = NULL;
+  cpi->mi_ssim_rdmult_scaling_factors_rows = 0;
+  cpi->mi_ssim_rdmult_scaling_factors_cols = 0;
 
   vp9_set_speed_features_framesize_independent(cpi, oxcf->speed);
   vp9_set_speed_features_framesize_dependent(cpi, oxcf->speed);
-
-  {
-    const int bsize = BLOCK_16X16;
-    const int w = num_8x8_blocks_wide_lookup[bsize];
-    const int h = num_8x8_blocks_high_lookup[bsize];
-    const int num_cols = (cm->mi_cols + w - 1) / w;
-    const int num_rows = (cm->mi_rows + h - 1) / h;
-    CHECK_MEM_ERROR(&cm->error, cpi->mi_ssim_rdmult_scaling_factors,
-                    vpx_calloc(num_rows * num_cols,
-                               sizeof(*cpi->mi_ssim_rdmult_scaling_factors)));
-  }
 
   cpi->kmeans_data_arr_alloc = 0;
 #if CONFIG_NON_GREEDY_MV
@@ -3964,11 +3921,32 @@ static void save_encode_params(VP9_COMP *cpi) {
 }
 
 static INLINE void set_raw_source_frame(VP9_COMP *cpi) {
+#if defined(ENABLE_KF_DENOISE) || CONFIG_VP9_TEMPORAL_DENOISING
+  VP9_COMMON *const cm = &cpi->common;
+  int use_raw_source = 0;
 #ifdef ENABLE_KF_DENOISE
-  if (is_spatial_denoise_enabled(cpi)) {
-    cpi->raw_source_frame = vp9_scale_if_required(
-        cm, &cpi->raw_unscaled_source, &cpi->raw_scaled_source,
-        (oxcf->pass == 0), EIGHTTAP, 0);
+  use_raw_source |= is_spatial_denoise_enabled(cpi);
+#endif
+#if CONFIG_VP9_TEMPORAL_DENOISING
+  use_raw_source |= (cpi->oxcf.noise_sensitivity > 0);
+#endif
+  if (use_raw_source) {
+    if (cpi->Source == cpi->un_scaled_source) {
+      cpi->raw_source_frame = &cpi->raw_unscaled_source;
+    } else {
+      if (vpx_realloc_frame_buffer(
+              &cpi->raw_scaled_source, cpi->Source->y_crop_width,
+              cpi->Source->y_crop_height, cpi->Source->subsampling_x,
+              cpi->Source->subsampling_y,
+#if CONFIG_VP9_HIGHBITDEPTH
+              cm->use_highbitdepth,
+#endif
+              VP9_ENC_BORDER_IN_PIXELS, cm->byte_alignment, NULL, NULL, NULL))
+        vpx_internal_error(&cm->error, VPX_CODEC_MEM_ERROR,
+                           "Failed to allocate scaled raw source frame buffer");
+      vp9_copy_and_extend_frame(cpi->Source, &cpi->raw_scaled_source);
+      cpi->raw_source_frame = &cpi->raw_scaled_source;
+    }
   } else {
     cpi->raw_source_frame = cpi->Source;
   }
@@ -4074,17 +4052,7 @@ static int encode_without_recode_loop(VP9_COMP *cpi, size_t *size,
   // Unfiltered raw source used in metrics calculation if the source
   // has been filtered.
   if (is_psnr_calc_enabled(cpi)) {
-#ifdef ENABLE_KF_DENOISE
-    if (is_spatial_denoise_enabled(cpi)) {
-      cpi->raw_source_frame = vp9_scale_if_required(
-          cm, &cpi->raw_unscaled_source, &cpi->raw_scaled_source,
-          (cpi->oxcf.pass == 0), EIGHTTAP, phase_scaler);
-    } else {
-      cpi->raw_source_frame = cpi->Source;
-    }
-#else
-    cpi->raw_source_frame = cpi->Source;
-#endif
+    set_raw_source_frame(cpi);
   }
 
   if ((cpi->use_svc &&
@@ -4173,14 +4141,16 @@ static int encode_without_recode_loop(VP9_COMP *cpi, size_t *size,
     if (vp9_rc_drop_frame(cpi)) return 0;
   }
 
-  // For 1 pass SVC, only ZEROMV is allowed for spatial reference frame
-  // when svc->force_zero_mode_spatial_ref = 1. Under those conditions we can
-  // avoid this frame-level upsampling (for non intra_only frames).
+  // For 1 pass SVC wth use_nonrd_pick_mode, only ZEROMV is allowed for
+  // spatial reference frame when svc->force_zero_mode_spatial_ref = 1.
+  // Under those conditions we can avoid this frame-level upsampling
+  // (for non intra_only frames).
   // For SVC single_layer mode, dynamic resize is allowed and we need to
   // scale references for this case.
   if (frame_is_intra_only(cm) == 0 &&
       ((svc->single_layer_svc && cpi->oxcf.resize_mode == RESIZE_DYNAMIC) ||
-       !(is_one_pass_svc(cpi) && svc->force_zero_mode_spatial_ref))) {
+       !(is_one_pass_svc(cpi) && svc->force_zero_mode_spatial_ref &&
+         cpi->sf.use_nonrd_pick_mode))) {
     vp9_scale_references(cpi);
   }
 
@@ -4449,17 +4419,7 @@ static void encode_with_recode_loop(VP9_COMP *cpi, size_t *size, uint8_t *dest,
     // Unfiltered raw source used in metrics calculation if the source
     // has been filtered.
     if (is_psnr_calc_enabled(cpi)) {
-#ifdef ENABLE_KF_DENOISE
-      if (is_spatial_denoise_enabled(cpi)) {
-        cpi->raw_source_frame = vp9_scale_if_required(
-            cm, &cpi->raw_unscaled_source, &cpi->raw_scaled_source,
-            (oxcf->pass == 0), EIGHTTAP, 0);
-      } else {
-        cpi->raw_source_frame = cpi->Source;
-      }
-#else
-      cpi->raw_source_frame = cpi->Source;
-#endif
+      set_raw_source_frame(cpi);
     }
 
     if (cpi->unscaled_last_source != NULL)
@@ -5055,6 +5015,24 @@ static void set_frame_index(VP9_COMP *cpi, VP9_COMMON *cm) {
   }
 }
 
+static void init_mb_ssim_rdmult_scaling_buffer(VP9_COMP *cpi) {
+  VP9_COMMON *cm = &cpi->common;
+
+  if (cpi->mi_ssim_rdmult_scaling_factors &&
+      cpi->mi_ssim_rdmult_scaling_factors_rows >= cm->mb_rows &&
+      cpi->mi_ssim_rdmult_scaling_factors_cols >= cm->mb_cols)
+    return;
+
+  vpx_free(cpi->mi_ssim_rdmult_scaling_factors);
+  cpi->mi_ssim_rdmult_scaling_factors = NULL;
+
+  CHECK_MEM_ERROR(&cm->error, cpi->mi_ssim_rdmult_scaling_factors,
+                  vpx_calloc(cm->mb_rows * cm->mb_cols,
+                             sizeof(*cpi->mi_ssim_rdmult_scaling_factors)));
+  cpi->mi_ssim_rdmult_scaling_factors_rows = cm->mb_rows;
+  cpi->mi_ssim_rdmult_scaling_factors_cols = cm->mb_cols;
+}
+
 static void set_mb_ssim_rdmult_scaling(VP9_COMP *cpi) {
   VP9_COMMON *cm = &cpi->common;
   ThreadData *td = &cpi->td;
@@ -5126,8 +5104,8 @@ static void set_mb_ssim_rdmult_scaling(VP9_COMP *cpi) {
 
 // Process the wiener variance in 16x16 block basis.
 static int qsort_comp(const void *elem1, const void *elem2) {
-  int a = *((const int *)elem1);
-  int b = *((const int *)elem2);
+  int a = *((const tran_low_t *)elem1);
+  int b = *((const tran_low_t *)elem2);
   if (a > b) return 1;
   if (a < b) return -1;
   return 0;
@@ -5235,7 +5213,7 @@ static void set_mb_wiener_variance(VP9_COMP *cpi) {
       coeff[0] = 0;
       for (idx = 1; idx < coeff_count; ++idx) coeff[idx] = abs(coeff[idx]);
 
-      qsort(coeff, coeff_count - 1, sizeof(*coeff), qsort_comp);
+      qsort(coeff, coeff_count, sizeof(*coeff), qsort_comp);
 
       // Noise level estimation
       median_val = coeff[coeff_count / 2];
@@ -5354,7 +5332,10 @@ static void encode_frame_to_data_rate(
     }
   }
 
-  if (oxcf->tuning == VP8_TUNE_SSIM) set_mb_ssim_rdmult_scaling(cpi);
+  if (oxcf->tuning == VP8_TUNE_SSIM) {
+    init_mb_ssim_rdmult_scaling_buffer(cpi);
+    set_mb_ssim_rdmult_scaling(cpi);
+  }
 
   if (oxcf->aq_mode == PERCEPTUAL_AQ) {
     init_mb_wiener_var_buffer(cpi);
@@ -6291,10 +6272,33 @@ int vp9_get_compressed_data(VP9_COMP *cpi, unsigned int *frame_flags,
     cpi->un_scaled_source = cpi->Source =
         force_src_buffer ? force_src_buffer : &source->img;
 
-#ifdef ENABLE_KF_DENOISE
+#if defined(ENABLE_KF_DENOISE) || CONFIG_VP9_TEMPORAL_DENOISING
     // Copy of raw source for metrics calculation.
-    if (is_psnr_calc_enabled(cpi))
-      vp9_copy_and_extend_frame(cpi->Source, &cpi->raw_unscaled_source);
+    if (is_psnr_calc_enabled(cpi) &&
+        (!cpi->use_svc ||
+         cpi->svc.spatial_layer_id == cpi->svc.first_spatial_layer_to_encode)) {
+      int copy_raw_source = 0;
+#ifdef ENABLE_KF_DENOISE
+      copy_raw_source |= is_spatial_denoise_enabled(cpi);
+#endif
+#if CONFIG_VP9_TEMPORAL_DENOISING
+      copy_raw_source |= (cpi->oxcf.noise_sensitivity > 0);
+#endif
+      if (copy_raw_source) {
+        if (vpx_realloc_frame_buffer(
+                &cpi->raw_unscaled_source, cpi->Source->y_crop_width,
+                cpi->Source->y_crop_height, cpi->Source->subsampling_x,
+                cpi->Source->subsampling_y,
+#if CONFIG_VP9_HIGHBITDEPTH
+                cm->use_highbitdepth,
+#endif
+                VP9_ENC_BORDER_IN_PIXELS, cm->byte_alignment, NULL, NULL, NULL))
+          vpx_internal_error(
+              &cm->error, VPX_CODEC_MEM_ERROR,
+              "Failed to allocate unscaled raw source frame buffer");
+        vp9_copy_and_extend_frame(cpi->Source, &cpi->raw_unscaled_source);
+      }
+    }
 #endif
 
     cpi->unscaled_last_source = last_source != NULL ? &last_source->img : NULL;
@@ -6318,10 +6322,18 @@ int vp9_get_compressed_data(VP9_COMP *cpi, unsigned int *frame_flags,
   // adjust frame rates based on timestamps given
   if (cm->show_frame) {
     if (cpi->use_svc && cpi->svc.use_set_ref_frame_config &&
-        cpi->svc.duration[cpi->svc.spatial_layer_id] > 0)
-      vp9_svc_adjust_frame_rate(cpi);
-    else
+        cpi->svc.duration[cpi->svc.spatial_layer_id] > 0) {
+      if (cpi->svc.timebase_fac > 0 &&
+          cpi->svc.duration[cpi->svc.spatial_layer_id] >
+              INT64_MAX / cpi->svc.timebase_fac) {
+        vpx_internal_error(&cpi->common.error, VPX_CODEC_INVALID_PARAM,
+                           "svc duration would overflow timebase conversion");
+      } else {
+        vp9_svc_adjust_frame_rate(cpi);
+      }
+    } else {
       adjust_frame_rate(cpi, source);
+    }
   }
 
   if (is_one_pass_svc(cpi)) {
@@ -6391,8 +6403,11 @@ int vp9_get_compressed_data(VP9_COMP *cpi, unsigned int *frame_flags,
   }
 
   if (cpi->kmeans_data_arr_alloc == 0) {
-    const int mi_cols = mi_cols_aligned_to_sb(cm->mi_cols);
-    const int mi_rows = mi_cols_aligned_to_sb(cm->mi_rows);
+    int init_mi_rows, init_mi_cols, init_mi_stride;
+    vp9_set_mi_size(&init_mi_rows, &init_mi_cols, &init_mi_stride,
+                    cpi->initial_width, cpi->initial_height);
+    const int mi_cols = mi_cols_aligned_to_sb(init_mi_cols);
+    const int mi_rows = mi_cols_aligned_to_sb(init_mi_rows);
 #if CONFIG_MULTITHREAD
     pthread_mutex_init(&cpi->kmeans_mutex, NULL);
 #endif

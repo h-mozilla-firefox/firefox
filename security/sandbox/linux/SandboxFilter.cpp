@@ -21,6 +21,9 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+#  include <sys/timerfd.h>
+#endif
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -31,7 +34,6 @@
 #include <algorithm>
 #include <utility>
 
-#include "mozilla/ProfilerPlatformMacros.h"
 #include "Sandbox.h"  // for ContentProcessSandboxParams
 #include "SandboxBrokerClient.h"
 #include "SandboxFilterUtil.h"
@@ -41,6 +43,7 @@
 #include "SandboxOpenedFiles.h"
 #include "mozilla/PodOperations.h"
 #include "mozilla/ProcInfo_linux.h"
+#include "mozilla/ProfilerPlatformMacros.h"
 #include "mozilla/UniquePtr.h"
 #include "prenv.h"
 #include "sandbox/linux/bpf_dsl/bpf_dsl.h"
@@ -69,6 +72,10 @@ using namespace sandbox::bpf_dsl;
 // Added in Linux 4.5; see bug 1303813.
 #ifndef MADV_FREE
 #  define MADV_FREE 8
+#endif
+
+#ifndef MADV_COLLAPSE
+#  define MADV_COLLAPSE 25
 #endif
 
 #ifndef PR_SET_PTRACER
@@ -103,6 +110,10 @@ static_assert(F_LINUX_SPECIFIC_BASE == 1024);
 #ifndef F_ADD_SEALS
 #  define F_ADD_SEALS (F_LINUX_SPECIFIC_BASE + 9)
 #  define F_GET_SEALS (F_LINUX_SPECIFIC_BASE + 10)
+#  define F_SEAL_SEAL 0x0001
+#  define F_SEAL_SHRINK 0x0002
+#  define F_SEAL_GROW 0x0004
+#  define F_SEAL_WRITE 0x0008
 #else
 static_assert(F_ADD_SEALS == (F_LINUX_SPECIFIC_BASE + 9));
 static_assert(F_GET_SEALS == (F_LINUX_SPECIFIC_BASE + 10));
@@ -322,7 +333,11 @@ class SandboxPolicyCommon : public SandboxPolicyBase {
   static intptr_t UnlinkTrap(ArgsRef aArgs, void* aux) {
     auto broker = static_cast<SandboxBrokerClient*>(aux);
     auto path = reinterpret_cast<const char*>(aArgs.args[0]);
-    if (path && path[0] == '\0') {
+    if (!path) {
+      // A null path is a bad pointer as far as the kernel is concerned.
+      return -EFAULT;
+    }
+    if (path[0] == '\0') {
       // If the path is empty, then just fail the call here
       return -ENOENT;
     }
@@ -498,7 +513,11 @@ class SandboxPolicyCommon : public SandboxPolicyBase {
     auto fd = static_cast<int>(aArgs.args[0]);
     auto path = reinterpret_cast<const char*>(aArgs.args[1]);
     auto flags = static_cast<int>(aArgs.args[2]);
-    if (path && path[0] == '\0') {
+    if (!path) {
+      // A null path is a bad pointer as far as the kernel is concerned.
+      return -EFAULT;
+    }
+    if (path[0] == '\0') {
       // If the path is empty, then just fail the call here
       return -ENOENT;
     }
@@ -808,8 +827,7 @@ class SandboxPolicyCommon : public SandboxPolicyBase {
 
     // These don't appear to be used in our code at the moment, but
     // they seem low-risk enough to allow to avoid the possibility of
-    // breakage.  (Necko might use MSG_PEEK, but the socket process
-    // overrides this method.)
+    // breakage.  (Necko might use MSG_PEEK.)
     static constexpr int kHarmless = MSG_PEEK | MSG_WAITALL | MSG_TRUNC;
 
     static constexpr int kAllowed = kNeeded | kHarmless;
@@ -1070,14 +1088,23 @@ class SandboxPolicyCommon : public SandboxPolicyBase {
       CASES_FOR_fcntl: {
         Arg<int> cmd(1);
         Arg<int> flags(2);
+
         // Typical use of F_SETFL is to modify the flags returned by
         // F_GETFL and write them back, including some flags that
         // F_SETFL ignores.  This is a default-deny policy in case any
         // new SETFL-able flags are added.  (In particular we want to
         // forbid O_ASYNC; see bug 1328896, but also see bug 1408438.)
-        static const int ignored_flags =
+        static constexpr int kIgnoredFlags =
             O_ACCMODE | O_LARGEFILE_REAL | O_CLOEXEC | FMODE_NONOTIFY;
-        static const int allowed_flags = ignored_flags | O_APPEND | O_NONBLOCK;
+        static constexpr int kAllowedFlags =
+            kIgnoredFlags | O_APPEND | O_NONBLOCK;
+
+        // Limiting file seals may be an excess of caution; more can be added if
+        // needed. (E.g., F_SEAL_WRITE would be useful so that child-to-parent
+        // IPC can prevent races, but we don't have a cross-platform solution
+        // for that use case.)
+        static constexpr int kAllowedSeals = F_SEAL_SHRINK | F_SEAL_GROW;
+
         return Switch(cmd)
             // Close-on-exec is meaningless when execve isn't allowed, but
             // NSPR reads the bit and asserts that it has the expected value.
@@ -1087,7 +1114,7 @@ class SandboxPolicyCommon : public SandboxPolicyBase {
                 If((flags & ~FD_CLOEXEC) == 0, Allow()).Else(InvalidSyscall()))
             // F_GETFL is also used by fdopen
             .Case(F_GETFL, Allow())
-            .Case(F_SETFL, If((flags & ~allowed_flags) == 0, Allow())
+            .Case(F_SETFL, If((flags & ~kAllowedFlags) == 0, Allow())
                                .Else(InvalidSyscall()))
 #if defined(MOZ_PROFILE_GENERATE)
             .Case(F_SETLKW, Allow())
@@ -1097,6 +1124,10 @@ class SandboxPolicyCommon : public SandboxPolicyBase {
             // Used by Mesa, generally useful, and harmless: tests if
             // two file descriptors refer to the same file description.
             .Case(F_DUPFD_QUERY, Allow())
+            // Allow sealing size for shared memory; see above.
+            .Case(F_GET_SEALS, Allow())
+            .Case(F_ADD_SEALS, If((flags & ~kAllowedSeals) == 0, Allow())
+                                   .Else(InvalidSyscall()))
             .Default(SandboxPolicyBase::EvaluateSyscall(sysno));
       }
 
@@ -1787,12 +1818,14 @@ class ContentSandboxPolicy : public SandboxPolicyCommon {
 
 UniquePtr<sandbox::bpf_dsl::Policy> GetContentSandboxPolicy(
     SandboxBrokerClient* aMaybeBroker, ContentProcessSandboxParams&& aParams) {
-  return MakeUnique<ContentSandboxPolicy>(aMaybeBroker, std::move(aParams));
+  return std::make_unique<ContentSandboxPolicy>(aMaybeBroker,
+                                                std::move(aParams));
 }
 
-// Unlike for content, the GeckoMediaPlugin seccomp-bpf policy needs
-// to be an effective sandbox by itself, because we allow GMP on Linux
-// systems where that's the only sandboxing mechanism we can use.
+// The GeckoMediaPlugin seccomp-bpf policy is more delicate than the others,
+// because this process loads a closed-source binary and we've told users
+// that we prohibit it from fingerprinting them; see:
+// https://hacks.mozilla.org/2014/05/reconciling-mozillas-mission-and-w3c-eme/
 //
 // Be especially careful about what this policy allows.
 class GMPSandboxPolicy : public SandboxPolicyCommon {
@@ -1859,20 +1892,6 @@ class GMPSandboxPolicy : public SandboxPolicyCommon {
     return 0;
   }
 
-  static intptr_t FcntlTrap(const arch_seccomp_data& aArgs, void* aux) {
-    const auto cmd = static_cast<int>(aArgs.args[1]);
-    switch (cmd) {
-        // This process can't exec, so the actual close-on-exec flag
-        // doesn't matter; have it always read as true and ignore writes.
-      case F_GETFD:
-        return O_CLOEXEC;
-      case F_SETFD:
-        return 0;
-      default:
-        return -ENOSYS;
-    }
-  }
-
   const SandboxOpenedFiles* mFiles;
 
  public:
@@ -1904,6 +1923,9 @@ class GMPSandboxPolicy : public SandboxPolicyCommon {
       case __NR_sched_get_priority_min:
       case __NR_sched_get_priority_max:
         return Allow();
+      // The OpenH264 plugin needs sched_getaffinity() in multithreaded mode;
+      // bug 2071378.
+      case __NR_sched_getaffinity:
       case __NR_sched_getparam:
       case __NR_sched_getscheduler:
       case __NR_sched_setscheduler: {
@@ -1918,8 +1940,6 @@ class GMPSandboxPolicy : public SandboxPolicyCommon {
       // Bug 1372428
       case __NR_uname:
         return Trap(UnameTrap, nullptr);
-      CASES_FOR_fcntl:
-        return Trap(FcntlTrap, nullptr);
 
       // Allow the same advice values as the default policy, but return
       // Error(ENOSYS) for other values. Because the Widevine CDM may probe
@@ -1966,10 +1986,71 @@ UniquePtr<sandbox::bpf_dsl::Policy> GetMediaSandboxPolicy(
 // a plugin file).  However, it does directly create shared memory
 // segments, so it may need file brokering.
 class RDDSandboxPolicy final : public SandboxPolicyCommon {
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+  static bool IsCudaUvmFdBindAddr(const sockaddr* aAddr, socklen_t aLen) {
+    static constexpr char kPrefix[] = "cuda-uvmfd-";
+    static constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+    if (!aAddr || aAddr->sa_family != AF_UNIX) {
+      return false;
+    }
+    const size_t minLen = offsetof(sockaddr_un, sun_path) + 1 + kPrefixLen;
+    if (static_cast<size_t>(aLen) < minLen) {
+      return false;
+    }
+    const auto* un = reinterpret_cast<const sockaddr_un*>(aAddr);
+    return un->sun_path[0] == '\0' &&
+           memcmp(un->sun_path + 1, kPrefix, kPrefixLen) == 0;
+  }
+
+  static intptr_t CudaUvmFdTrap(ArgsRef aArgs, void* aux) {
+    switch (aArgs.nr) {
+      case __NR_bind: {
+        if (!IsCudaUvmFdBindAddr(
+                reinterpret_cast<const sockaddr*>(aArgs.args[1]),
+                static_cast<socklen_t>(aArgs.args[2]))) {
+          return -EPERM;
+        }
+        const int fd = static_cast<int>(aArgs.args[0]);
+        // FakeSocketTrap leaves a hung-up socketpair half; poll never
+        // sleeps. A live peer would leak an fd per bind and still wake
+        // on POLLOUT. Use an unarmed timerfd (never readable/writable)
+        // and do not publish the cuda-uvmfd name.
+        const int oldFlags = fcntl(fd, F_GETFL);
+        if (oldFlags == -1) {
+          return -errno;
+        }
+        const int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+        if (tfd < 0) {
+          return -errno;
+        }
+        if (fcntl(tfd, F_SETFL, oldFlags & O_NONBLOCK) != 0 ||
+            dup2(tfd, fd) < 0) {
+          const int err = errno;
+          close(tfd);
+          return -err;
+        }
+        close(tfd);
+        return 0;
+      }
+      case __NR_listen:
+        return 0;
+      case __NR_accept4:
+        return -EAGAIN;
+      default:
+        return -ENOSYS;
+    }
+  }
+#endif
+
  public:
   explicit RDDSandboxPolicy(SandboxBrokerClient* aBroker) {
     mBroker = aBroker;
     mMayCreateShmem = true;
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+    if (aBroker) {
+      mBrokeredConnect = true;
+    }
+#endif
   }
 
 #ifndef ANDROID
@@ -2014,6 +2095,22 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
       case SYS_SHUTDOWN:
         return Some(Allow());
 
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+      // GPU drivers may call bind() while probing display sockets; those
+      // still get EPERM (bug 2021722). ICDs may also load CUDA, which we
+      // do not need for Vulkan video. Replace cuda-uvmfd bind with an
+      // unarmed timerfd so init does not SIGSYS, without a real socket.
+      // listen/accept4 stay stubbed.
+      case SYS_BIND:
+      case SYS_LISTEN:
+      case SYS_ACCEPT4:
+        return Some(Trap(CudaUvmFdTrap, nullptr));
+      // Some Vulkan ICDs may also load CUDA, which calls setsockopt.
+      case SYS_GETSOCKOPT:
+      case SYS_SETSOCKOPT:
+        return Some(Allow());
+#endif
+
       case SYS_SOCKET:
         // Hardware-accelerated decode uses EGL to manage hardware surfaces.
         // When initialised it tries to connect to the Wayland server over a
@@ -2023,6 +2120,15 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
         //
         // We also see attempts to connect to an X server on desktop
         // Linux sometimes (bug 1882598).
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+        // Vulkan video decode requires EGL to successfully connect to the
+        // display server for EGL_MESA_image_dma_buf_export (bug 2021722).
+        // With a broker, route through FakeSocketTrap so connect() is
+        // restricted to the MAY_CONNECT paths in the broker policy.
+        if (mBrokeredConnect) {
+          return SandboxPolicyCommon::EvaluateSocketCall(aCall, aHasArgs);
+        }
+#endif
         return Some(Error(EACCES));
 
       default:
@@ -2034,6 +2140,14 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
     switch (sysno) {
       case __NR_getrusage:
         return Allow();
+
+      // Required by libnuma for FFmpeg
+      case __NR_get_mempolicy:
+        return Allow();
+
+      // Required by libnuma for FFmpeg
+      case __NR_set_mempolicy:
+        return Error(ENOSYS);
 
       case __NR_ioctl: {
         Arg<unsigned long> request(1);
@@ -2047,6 +2161,18 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
         // Type 'V' for V4L2, used for hw accelerated decode
         static constexpr unsigned long kVideoType =
             static_cast<unsigned long>('V') << _IOC_TYPESHIFT;
+#endif
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+        static constexpr unsigned long kNvidiaRmType =
+            static_cast<unsigned long>('m') << _IOC_TYPESHIFT;
+        // UDMABUF_CREATE(_LIST) on /dev/udmabuf for NVIDIA Wayland DMA-BUF
+        // export.
+        static constexpr unsigned long kUdmabufType =
+            static_cast<unsigned long>('u') << _IOC_TYPESHIFT;
+        // NVIDIA UVM ioctl cmds: INIT/DEINIT plus unencoded 0..2047.
+        static constexpr unsigned long kNvidiaUvmInitialize = 0x30000001ul;
+        static constexpr unsigned long kNvidiaUvmDeinitialize = 0x30000002ul;
+        static constexpr unsigned long kNvidiaUvmUnencodedMask = ~0x7FFul;
 #endif
         // nvidia non-tegra uses some ioctls from this range (but not actual
         // fbdev ioctls; nvidia uses values >= 200 for the NR field
@@ -2066,6 +2192,14 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
         // Allow DRI and DMA-Buf for VA-API. Also allow V4L2 if enabled
         return If(shifted_type == kDrmType, Allow())
             .ElseIf(shifted_type == kDmaBufType, Allow())
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+            .ElseIf(shifted_type == kNvidiaRmType, Allow())
+            .ElseIf(shifted_type == kUdmabufType, Allow())
+            .ElseIf(AnyOf(request == kNvidiaUvmInitialize,
+                          request == kNvidiaUvmDeinitialize,
+                          (request & kNvidiaUvmUnencodedMask) == 0),
+                    Allow())
+#endif
 #ifdef MOZ_ENABLE_V4L2
             .ElseIf(shifted_type == kVideoType, Allow())
 #endif
@@ -2075,7 +2209,11 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
             .ElseIf(shifted_type == kNvidiaNvhostType, Allow())
 #endif  // defined(__aarch64__)
         // Hack for nvidia non-tegra devices, which isn't supported yet:
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
+            .ElseIf(shifted_type == kFbDevType, Allow())
+#else
             .ElseIf(shifted_type == kFbDevType, Error(ENOTTY))
+#endif
             .Else(SandboxPolicyCommon::EvaluateSyscall(sysno));
       }
 
@@ -2091,6 +2229,7 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
         // Mesa attempts to use them to optimize performance; often
         // this involves passing other threads' tids, which we can't
         // safely allow, but maybe a future Mesa version could fix that.
+        // Also sched_setaffinity is required by libnuma for FFmpeg.
       case __NR_sched_getaffinity:
       case __NR_sched_setaffinity:
       case __NR_sched_getparam:
@@ -2130,157 +2269,7 @@ class RDDSandboxPolicy final : public SandboxPolicyCommon {
       case __NR_fork:
         return Error(ENOSYS);
 #endif
-
-        // Pass through the common policy.
-      default:
-        return SandboxPolicyCommon::EvaluateSyscall(sysno);
-    }
-  }
-};
-
-UniquePtr<sandbox::bpf_dsl::Policy> GetDecoderSandboxPolicy(
-    SandboxBrokerClient* aMaybeBroker) {
-  return UniquePtr<sandbox::bpf_dsl::Policy>(
-      new RDDSandboxPolicy(aMaybeBroker));
-}
-
-// Basically a clone of RDDSandboxPolicy until we know exactly what
-// the SocketProcess sandbox looks like.
-class SocketProcessSandboxPolicy final : public SandboxPolicyCommon {
- private:
-  SocketProcessSandboxParams mParams;
-
-  bool BelowLevel(int aLevel) const { return mParams.mLevel < aLevel; }
-
- public:
-  explicit SocketProcessSandboxPolicy(SandboxBrokerClient* aBroker,
-                                      SocketProcessSandboxParams&& aParams)
-      : mParams(std::move(aParams)) {
-    mBroker = aBroker;
-    mMayCreateShmem = true;
-  }
-
-  static intptr_t FcntlTrap(const arch_seccomp_data& aArgs, void* aux) {
-    const auto cmd = static_cast<int>(aArgs.args[1]);
-    switch (cmd) {
-        // This process can't exec, so the actual close-on-exec flag
-        // doesn't matter; have it always read as true and ignore writes.
-      case F_GETFD:
-        return O_CLOEXEC;
-      case F_SETFD:
-        return 0;
-      default:
-        return -ENOSYS;
-    }
-  }
-
-  BoolExpr MsgFlagsAllowed(const Arg<int>& aFlags) const override {
-    // Necko might use advanced networking features, and the sandbox
-    // is relatively permissive compared to content, so this is a
-    // default-allow policy.
-    //
-    // However, `MSG_OOB` has historically been buggy, and the way it
-    // maps to TCP is notoriously broken (see RFC 6093), so it should
-    // be safe to block.
-    return (aFlags & MSG_OOB) == 0;
-  }
-
-  Maybe<ResultExpr> EvaluateSocketCall(int aCall,
-                                       bool aHasArgs) const override {
-    switch (aCall) {
-      case SYS_SOCKET:
-      case SYS_CONNECT:
-      case SYS_BIND:
-        return Some(Allow());
-
-      // sendmsg and recvmmsg needed for HTTP3/QUIC UDP IO. Note sendmsg is
-      // allowed in SandboxPolicyCommon.
-      case SYS_RECVMMSG:
-      // Required for the DNS Resolver thread.
-      case SYS_SENDMMSG:
-        if (aHasArgs) {
-          Arg<int> flags(3);
-          return Some(
-              If(MsgFlagsAllowed(flags), Allow()).Else(InvalidSyscall()));
-        }
-        return Some(UnpackSocketcallOrAllow());
-
-      case SYS_GETSOCKOPT:
-      case SYS_SETSOCKOPT:
-      case SYS_GETSOCKNAME:
-      case SYS_GETPEERNAME:
-      case SYS_SHUTDOWN:
-      case SYS_ACCEPT:
-      case SYS_ACCEPT4:
-        return Some(Allow());
-
-      default:
-        return SandboxPolicyCommon::EvaluateSocketCall(aCall, aHasArgs);
-    }
-  }
-
-  ResultExpr PrctlPolicy() const override {
-    Arg<int> op(0);
-    Arg<int> arg2(1);
-    return Switch(op)
-        .Case(PR_SET_VMA,  // Tagging of anonymous memory mappings
-              If(arg2 == PR_SET_VMA_ANON_NAME, Allow()).Else(InvalidSyscall()))
-        .Cases({PR_SET_NAME,      // Thread creation
-                PR_SET_DUMPABLE,  // Crash reporting
-                PR_SET_PTRACER},  // Debug-mode crash handling
-               Allow())
-#if defined(MOZ_PROFILE_GENERATE)
-        .Case(PR_GET_PDEATHSIG, Allow())
-#endif  // defined(MOZ_PROFILE_GENERATE)
-        .Default(InvalidSyscall());
-  }
-
-  ResultExpr EvaluateSyscall(int sysno) const override {
-    switch (sysno) {
-      case __NR_getrusage:
-        return Allow();
-
-      case __NR_ioctl: {
-        Arg<unsigned long> request(1);
-        auto shifted_type = request & kIoctlTypeMask;
-
-        // Rust's stdlib seems to use FIOCLEX instead of equivalent fcntls.
-        return Switch(request)
-            .Case(FIOCLEX, Allow())
-            // Rust's stdlib also uses FIONBIO instead of equivalent fcntls.
-            .Case(FIONBIO, Allow())
-            // This is used by PR_Available in nsSocketInputStream::Available.
-            .Case(FIONREAD, Allow())
-            // WebRTC needs interface information (bug 1975576)
-            .Cases({SIOCGIFNAME, SIOCGIFFLAGS, SIOCETHTOOL, SIOCGIWRATE},
-                   Allow())
-            .Default(
-                // Allow anything that isn't a tty ioctl (if level < 2)
-                If(BelowLevel(2) ? shifted_type != kTtyIoctls
-                                 : BoolConst(false),
-                   Allow())
-                    .Else(SandboxPolicyCommon::EvaluateSyscall(sysno)));
-      }
-
-      CASES_FOR_fcntl: {
-        Arg<int> cmd(1);
-        return Switch(cmd)
-            .Case(F_DUPFD_CLOEXEC, Allow())
-            // Nvidia GL and fontconfig (newer versions) use fcntl file locking.
-            .Case(F_SETLK, Allow())
-#ifdef F_SETLK64
-            .Case(F_SETLK64, Allow())
-#endif
-            // Pulseaudio uses F_SETLKW, as does fontconfig.
-            .Case(F_SETLKW, Allow())
-#ifdef F_SETLKW64
-            .Case(F_SETLKW64, Allow())
-#endif
-            .Default(SandboxPolicyCommon::EvaluateSyscall(sysno));
-      }
-
-#ifdef DESKTOP
-      // This section is borrowed from ContentSandboxPolicy
+#ifdef MOZ_ENABLE_VULKAN_VIDEO
       CASES_FOR_getrlimit:
       CASES_FOR_getresuid:
       CASES_FOR_getresgid:
@@ -2297,18 +2286,46 @@ class SocketProcessSandboxPolicy final : public SandboxPolicyCommon {
         return If(AllOf(pid == 0, new_limit == 0), Allow())
             .Else(InvalidSyscall());
       }
-#endif  // DESKTOP
 
+      case __NR_madvise: {
+        Arg<int> advice(2);
+        return If(advice == MADV_COLLAPSE, Allow())
+            .Else(SandboxPolicyCommon::EvaluateSyscall(sysno));
+      }
+
+      // CUDA timerfd during vkCreateDevice; default action kills RDD.
+      case __NR_timerfd_create:
+      case __NR_timerfd_settime:
+      case __NR_timerfd_gettime:
+        return Allow();
+      CASES_FOR_fcntl: {
+        Arg<int> cmd(1);
+        // udmabuf requires the backing memfd to be sealed, and the driver may
+        // check the seals it applied.
+        return Switch(cmd)
+            .Case(F_ADD_SEALS, Allow())
+            .Case(F_GET_SEALS, Allow())
+            .Default(SandboxPolicyCommon::EvaluateSyscall(sysno));
+      }
+      // EGL snapshot GL context needs socket creation and display server
+      // connection for EGL_MESA_image_dma_buf_export (bug 2021722).
+      // With a broker, these are brokered: socket() via FakeSocketTrap
+      // (AF_UNIX only), connect() via ConnectTrap (MAY_CONNECT paths only).
+      case __NR_socket:
+      case __NR_connect:
+        return SandboxPolicyCommon::EvaluateSyscall(sysno);
+#endif
+        // Pass through the common policy for other syscalls
       default:
         return SandboxPolicyCommon::EvaluateSyscall(sysno);
     }
   }
 };
 
-UniquePtr<sandbox::bpf_dsl::Policy> GetSocketProcessSandboxPolicy(
-    SandboxBrokerClient* aMaybeBroker, SocketProcessSandboxParams&& aParams) {
+UniquePtr<sandbox::bpf_dsl::Policy> GetDecoderSandboxPolicy(
+    SandboxBrokerClient* aMaybeBroker) {
   return UniquePtr<sandbox::bpf_dsl::Policy>(
-      new SocketProcessSandboxPolicy(aMaybeBroker, std::move(aParams)));
+      new RDDSandboxPolicy(aMaybeBroker));
 }
 
 class UtilitySandboxPolicy : public SandboxPolicyCommon {

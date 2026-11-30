@@ -2,15 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "nsCRT.h"
+#include "nsBMPEncoder.h"
+
+#include "BMPHeaders.h"
+#include "mozilla/CheckedInt.h"
 #include "mozilla/EndianUtils.h"
 #include "mozilla/UniquePtrExtensions.h"
-#include "nsBMPEncoder.h"
-#include "nsString.h"
+#include "nsCRT.h"
 #include "nsStreamUtils.h"
+#include "nsString.h"
 #include "nsTArray.h"
-#include "mozilla/CheckedInt.h"
-#include "BMPHeaders.h"
 
 using namespace mozilla;
 using namespace mozilla::image;
@@ -59,7 +60,7 @@ nsBMPEncoder::InitFromData(const uint8_t* aData,
                            uint32_t aWidth, uint32_t aHeight, uint32_t aStride,
                            uint32_t aInputFormat,
                            const nsAString& aOutputOptions,
-                           const nsACString& aRandomizationKey) {
+                           const nsACString& /*aRandomizationKey*/) {
   // validate input format
   if (aInputFormat != INPUT_FORMAT_RGB && aInputFormat != INPUT_FORMAT_RGBA &&
       aInputFormat != INPUT_FORMAT_HOSTARGB) {
@@ -175,11 +176,10 @@ nsBMPEncoder::GetImageBuffer(char** aOutputBuffer) {
 }
 
 NS_IMETHODIMP
-nsBMPEncoder::AddImageFrame(const uint8_t* aData,
-                            uint32_t aLength,  // (unused, req'd by JS)
-                            uint32_t aWidth, uint32_t aHeight, uint32_t aStride,
-                            uint32_t aInputFormat,
-                            const nsAString& aFrameOptions) {
+nsBMPEncoder::AddImageFrame(const uint8_t* aData, uint32_t /*aLength*/,
+                            uint32_t /*aWidth*/, uint32_t /*aHeight*/,
+                            uint32_t aStride, uint32_t aInputFormat,
+                            const nsAString& /*aFrameOptions*/) {
   // must be initialized
   if (!mImageBufferStart || !mImageBufferCurr) {
     return NS_ERROR_NOT_INITIALIZED;
@@ -415,7 +415,7 @@ nsBMPEncoder::AsyncWait(nsIInputStreamCallback* aCallback, uint32_t aFlags,
 }
 
 NS_IMETHODIMP
-nsBMPEncoder::CloseWithStatus(nsresult aStatus) { return Close(); }
+nsBMPEncoder::CloseWithStatus(nsresult /*aStatus*/) { return Close(); }
 
 // nsBMPEncoder::ConvertHostARGBRow
 //

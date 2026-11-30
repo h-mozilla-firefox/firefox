@@ -22,7 +22,7 @@ using namespace js;
 using namespace js::jit;
 using namespace js::wasm;
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 #  define WASM_SIMD_OP(code) return code
 #else
 #  define WASM_SIMD_OP(code) break
@@ -365,6 +365,10 @@ OpKind wasm::Classify(OpBytes op) {
     case Op::SimdPrefix: {
       switch (SimdOp(op.b1)) {
         case SimdOp::MozPMADDUBSW:
+        case SimdOp::MozI8x16TestBits:
+        case SimdOp::MozI16x8TestBits:
+        case SimdOp::MozI32x4TestBits:
+        case SimdOp::MozI64x2TestBits:
         case SimdOp::Limit:
           // Reject Limit and reserved codes for SimdPrefix encoding
           break;
@@ -772,51 +776,13 @@ OpKind wasm::Classify(OpBytes op) {
         case MozOp::Limit:
           // Reject Limit for the MozPrefix encoding
           break;
-        case MozOp::TeeGlobal:
-          return OpKind::TeeGlobal;
-        case MozOp::I32BitNot:
-        case MozOp::I32Abs:
-        case MozOp::I32Neg:
-          return OpKind::Unary;
-        case MozOp::I32Min:
-        case MozOp::I32Max:
-        case MozOp::F64Mod:
-        case MozOp::F64Pow:
-        case MozOp::F64Atan2:
-          return OpKind::Binary;
-        case MozOp::F64SinNative:
-        case MozOp::F64SinFdlibm:
-        case MozOp::F64CosNative:
-        case MozOp::F64CosFdlibm:
-        case MozOp::F64TanNative:
-        case MozOp::F64TanFdlibm:
-        case MozOp::F64Asin:
-        case MozOp::F64Acos:
-        case MozOp::F64Atan:
-        case MozOp::F64Exp:
-        case MozOp::F64Log:
-          return OpKind::Unary;
-        case MozOp::I32TeeStore8:
-        case MozOp::I32TeeStore16:
-        case MozOp::I64TeeStore8:
-        case MozOp::I64TeeStore16:
-        case MozOp::I64TeeStore32:
-        case MozOp::I32TeeStore:
-        case MozOp::I64TeeStore:
-        case MozOp::F32TeeStore:
-        case MozOp::F64TeeStore:
-        case MozOp::F32TeeStoreF64:
-        case MozOp::F64TeeStoreF32:
-          return OpKind::TeeStore;
-        case MozOp::OldCallDirect:
-          return OpKind::OldCallDirect;
-        case MozOp::OldCallIndirect:
-          return OpKind::OldCallIndirect;
         case MozOp::CallBuiltinModuleFunc:
           return OpKind::CallBuiltinModuleFunc;
 #  ifdef ENABLE_WASM_JSPI
         case MozOp::GuardSuspending:
           return OpKind::GuardSuspending;
+        case MozOp::ExternToCont:
+          return OpKind::ExternToCont;
 #  endif
       }
       break;

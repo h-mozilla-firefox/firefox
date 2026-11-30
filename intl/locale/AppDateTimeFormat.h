@@ -13,6 +13,10 @@
 #include "prtime.h"
 #include "mozilla/intl/DateTimeFormat.h"
 
+namespace mozilla::dom {
+class Document;
+}
+
 namespace mozilla::intl {
 
 /**
@@ -49,15 +53,24 @@ class AppDateTimeFormat {
                          nsAString& aStringOut);
 
   /**
+   * Format a DateTime for a document, respecting the privacy.spoof_english
+   * preference.
+   */
+  static nsresult FormatForDocument(const DateTimeFormat::ComponentsBag& aStyle,
+                                    const PRExplodedTime* aExplodedTime,
+                                    const dom::Document* aForDocument,
+                                    nsAString& aStringOut);
+
+  /**
    * If the app locale changes, the cached locale needs to be reset.
    */
   static void ClearLocaleCache();
 
   static void Shutdown();
 
- private:
   AppDateTimeFormat() = delete;
 
+ private:
   static nsresult Initialize();
   static void DeleteCache();
   static const size_t kMaxCachedFormats = 15;

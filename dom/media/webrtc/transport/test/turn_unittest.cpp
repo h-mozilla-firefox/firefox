@@ -37,8 +37,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-#include <stdlib.h>
-
+#include <charconv>
 #include <iostream>
 
 #include "runnable_utils.h"
@@ -46,8 +45,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define GTEST_HAS_RTTI 0
 #include "gtest/gtest.h"
 #include "gtest_utils.h"
-
-#define USE_TURN
 
 // nICEr includes
 // clang-format off
@@ -105,8 +102,8 @@ class TurnClient : public MtransportTest {
       net_socket_ = real_socket_;
     }
 
-    r = nr_str_port_to_transport_addr(turn_server_.c_str(), 3478, protocol_,
-                                      &addr);
+    r = nr_str_port_to_transport_addr(turn_server_.c_str(), nullptr, 3478,
+                                      protocol_, &addr);
     ASSERT_EQ(0, r);
 
     std::vector<unsigned char> password_vec(turn_password_.begin(),
@@ -200,7 +197,16 @@ class TurnClient : public MtransportTest {
     std::string host = target.substr(4, offset - 4);
     std::string port = target.substr(offset + 1);
 
-    r = nr_str_port_to_transport_addr(host.c_str(), atoi(port.c_str()),
+    // Parse port string using from_chars
+    uint16_t port_val = 0;
+    auto res =
+        std::from_chars(port.data(), port.data() + port.size(), port_val, 10);
+
+    // Ensure conversion succeeded and reached the end of the string
+    ASSERT_EQ(res.ec, std::errc{});
+    ASSERT_EQ(res.ptr, port.data() + port.size());
+
+    r = nr_str_port_to_transport_addr(host.c_str(), nullptr, port_val,
                                       IPPROTO_UDP, &addr);
     ASSERT_EQ(0, r);
 
@@ -280,7 +286,16 @@ class TurnClient : public MtransportTest {
     std::string host = target.substr(4, offset - 4);
     std::string port = target.substr(offset + 1);
 
-    r = nr_str_port_to_transport_addr(host.c_str(), atoi(port.c_str()),
+    // Parse port string using from_chars
+    uint16_t port_val = 0;
+    auto res =
+        std::from_chars(port.data(), port.data() + port.size(), port_val, 10);
+
+    // Ensure conversion succeeded and reached the end of the string
+    ASSERT_EQ(res.ec, std::errc{});
+    ASSERT_EQ(res.ptr, port.data() + port.size());
+
+    r = nr_str_port_to_transport_addr(host.c_str(), nullptr, port_val,
                                       IPPROTO_UDP, &addr);
     ASSERT_EQ(0, r);
 

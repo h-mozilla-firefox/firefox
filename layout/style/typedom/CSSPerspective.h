@@ -6,8 +6,11 @@
 #define LAYOUT_STYLE_TYPEDOM_CSSPERSPECTIVE_H_
 
 #include "js/TypeDecls.h"
+#include "mozilla/dom/CSSPerspectiveBinding.h"
 #include "mozilla/dom/CSSPerspectiveBindingFwd.h"
 #include "mozilla/dom/CSSTransformComponent.h"
+#include "mozilla/dom/DOMMatrixBindingFwd.h"
+#include "nsCycleCollectionParticipant.h"
 
 template <class T>
 struct already_AddRefed;
@@ -18,6 +21,7 @@ class nsISupports;
 namespace mozilla {
 
 class ErrorResult;
+struct StylePerspectiveComponent;
 
 namespace dom {
 
@@ -25,13 +29,23 @@ class GlobalObject;
 
 class CSSPerspective final : public CSSTransformComponent {
  public:
-  explicit CSSPerspective(nsCOMPtr<nsISupports> aParent);
+  CSSPerspective(nsCOMPtr<nsISupports> aParent, bool aIs2D,
+                 OwningCSSPerspectiveValue aLength);
+
+  static RefPtr<CSSPerspective> Create(
+      nsCOMPtr<nsISupports> aParent,
+      const StylePerspectiveComponent& aPerspectiveComponent);
+
+  NS_DECL_ISUPPORTS_INHERITED
+  NS_DECL_CYCLE_COLLECTION_CLASS_INHERITED(CSSPerspective,
+                                           CSSTransformComponent)
 
   JSObject* WrapObject(JSContext* aCx,
                        JS::Handle<JSObject*> aGivenProto) override;
 
   // start of CSSPerspective Web IDL declarations
 
+  // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssperspective-cssperspective
   static already_AddRefed<CSSPerspective> Constructor(
       const GlobalObject& aGlobal, const CSSPerspectiveValue& aLength,
       ErrorResult& aRv);
@@ -42,11 +56,19 @@ class CSSPerspective final : public CSSTransformComponent {
 
   // end of CSSPerspective Web IDL declarations
 
+  already_AddRefed<DOMMatrix> ToMatrix(ErrorResult& aRv);
+
   void ToCssTextWithProperty(const CSSPropertyId& aPropertyId,
                              nsACString& aDest) const;
 
  protected:
+  static OwningCSSPerspectiveValue ConstructLength(
+      nsCOMPtr<nsISupports> aGlobal, const CSSPerspectiveValue& aLength,
+      ErrorResult& aRv);
+
   virtual ~CSSPerspective() = default;
+
+  OwningCSSPerspectiveValue mLength;
 };
 
 }  // namespace dom

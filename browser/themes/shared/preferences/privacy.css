@@ -42,7 +42,7 @@
 }
 
 .loopback-network-icon {
-  list-style-image: url(chrome://browser/skin/notification-icons/local-host.svg);
+  list-style-image: url(chrome://global/skin/icons/local-host.svg);
 }
 
 .local-network-icon {
@@ -82,7 +82,7 @@
 }
 
 [data-subcategory="trackingprotection"] {
-  margin-top: 10px;
+  margin-block-start: 10px;
 }
 
 #trackingProtectionShield {
@@ -109,7 +109,7 @@
 #fpiIncompatibilityWarning,
 #rfpIncompatibilityWarning,
 #contentBlockingCategories {
-  margin-top: 16px;
+  margin-block-start: 16px;
 }
 
 .privacy-detailedoption {
@@ -151,7 +151,7 @@
   display: none;
 }
 
-.content-blocking-warning.reload-tabs:not([hidden]) {
+.content-blocking-warning.reload-tabs {
   display: flex;
   flex-wrap: wrap;
 }
@@ -225,7 +225,7 @@
 }
 
 .extra-information-label {
-  margin-top: 18px;
+  margin-block-start: 18px;
 }
 
 /* Apply display: block to the containers of all the category information, as
@@ -243,7 +243,7 @@
 }
 
 .privacy-extra-information > .indent {
-  margin-bottom: 18px;
+  margin-block-end: 18px;
 }
 
 .privacy-extra-information > .custom-option {
@@ -257,13 +257,13 @@
 }
 
 .content-blocking-warning:not([hidden]) + .content-blocking-warning {
-  margin-top: 0;
+  margin-block-start: 0;
 }
 
 .content-blocking-extra-blocking-desc {
   margin-inline-start: 0.5em;
   position: relative;
-  top: 0.65em;
+  inset-block-start: 0.65em;
 }
 
 .content-blocking-label,
@@ -282,8 +282,8 @@
 }
 
 .content-blocking-exceptions {
-  border-top: 1px solid var(--border-color);
-  padding-top: 18px;
+  border-block-start: 1px solid var(--border-color);
+  padding-block-start: 18px;
 }
 
 #blockCookiesMenu {
@@ -320,7 +320,7 @@
 }
 
 #deleteOnCloseNote {
-  margin-top: 8px;
+  margin-block-start: 8px;
   margin-inline-end: 32px;
 }
 
@@ -330,6 +330,15 @@
   margin-block-start: 2em;
 }
 
-#statusPrimaryPassword {
-  --box-icon-fill: var(--icon-color-success);
+#statusPrimaryPassword .primary-pw-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-small);
+}
+
+#statusPrimaryPassword .primary-pw-status-icon {
+  width: var(--size-item-small);
+  height: var(--size-item-small);
+  -moz-context-properties: fill;
+  fill: var(--icon-color-success);
 }

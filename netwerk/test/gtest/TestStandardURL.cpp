@@ -1,20 +1,20 @@
-#include "gtest/gtest.h"
-#include "gtest/MozGTestBench.h"  // For MOZ_GTEST_BENCH
-
-#include "nsCOMPtr.h"
-#include "nsNetCID.h"
-#include "nsIURL.h"
-#include "nsIStandardURL.h"
-#include "nsString.h"
-#include "nsPrintfCString.h"
-#include "nsComponentManagerUtils.h"
-#include "nsIURIMutator.h"
-#include "mozilla/ipc/URIUtils.h"
-#include "nsSerializationHelper.h"
-#include "mozilla/Base64.h"
-#include "nsEscape.h"
-#include "nsURLHelper.h"
 #include "IPv4Parser.h"
+#include "gtest/MozGTestBench.h"  // For MOZ_GTEST_BENCH
+#include "gtest/gtest.h"
+#include "mozilla/Base64.h"
+#include "mozilla/Encoding.h"
+#include "mozilla/ipc/URIUtils.h"
+#include "nsCOMPtr.h"
+#include "nsComponentManagerUtils.h"
+#include "nsEscape.h"
+#include "nsIStandardURL.h"
+#include "nsIURIMutator.h"
+#include "nsIURL.h"
+#include "nsNetCID.h"
+#include "nsPrintfCString.h"
+#include "nsSerializationHelper.h"
+#include "nsString.h"
+#include "nsURLHelper.h"
 
 using namespace mozilla;
 
@@ -368,6 +368,57 @@ TEST(TestStandardURL, Deserialize_Bug1392739)
   ASSERT_EQ(mutator->Deserialize(params), NS_ERROR_FAILURE);
 }
 
+TEST(TestStandardURL, Deserialize_Bug2027976)
+{
+  mozilla::ipc::StandardURLParams params;
+
+  nsAutoCString evilSpec;
+  evilSpec.AssignLiteral("http://127.0.0.1:8888/");
+  for (int i = 0; i < 500; i++) {
+    evilSpec.Append('x');
+  }
+  evilSpec.Append('/');
+
+  uint32_t specLen = evilSpec.Length();
+  uint32_t pathPos = specLen - 1;
+
+  params.spec() = evilSpec;
+  params.urlType() = nsIStandardURL::URLTYPE_AUTHORITY;
+  params.port() = 8888;
+  params.defaultPort() = 80;
+  params.supportsFileURL() = false;
+  params.isSubstituting() = false;
+
+  params.scheme() = mozilla::ipc::StandardURLSegment(0, 4);
+  params.authority() = mozilla::ipc::StandardURLSegment(7, 14);
+  params.username() = mozilla::ipc::StandardURLSegment(0, -1);
+  params.password() = mozilla::ipc::StandardURLSegment(0, -1);
+  params.host() = mozilla::ipc::StandardURLSegment(7, 9);
+  params.path() = mozilla::ipc::StandardURLSegment(pathPos, 1);
+  params.filePath() = mozilla::ipc::StandardURLSegment(pathPos, 1);
+  params.directory() = mozilla::ipc::StandardURLSegment(21, 1);
+  params.baseName() = mozilla::ipc::StandardURLSegment(0, -1);
+  params.extension() = mozilla::ipc::StandardURLSegment(0, -1);
+  params.query() = mozilla::ipc::StandardURLSegment(0, -1);
+  params.ref() = mozilla::ipc::StandardURLSegment(0, -1);
+
+  mozilla::ipc::URIParams uriParams(params);
+
+  nsCOMPtr<nsIURIMutator> mutator =
+      do_CreateInstance(NS_STANDARDURLMUTATOR_CID);
+  nsresult rv = mutator->Deserialize(uriParams);
+  ASSERT_EQ(rv, NS_ERROR_FAILURE);
+  if (NS_FAILED(rv)) {
+    return;
+  }
+  // The following code should not normally be reachable.
+  nsCOMPtr<nsIURI> uri;
+  rv = mutator->Finalize(getter_AddRefs(uri));
+  ASSERT_EQ(rv, NS_OK);
+  nsAutoCString spec;
+  uri->Resolve("foo"_ns, spec);
+}
+
 TEST(TestStandardURL, CorruptSerialization)
 {
   auto spec = "http://user:pass@example.com/path/to/file.ext?query#hash"_ns;
@@ -599,4 +650,41 @@ TEST(TestStandardURL, bug1911529)
 
   ASSERT_EQ(uri->Equals(uri2, &equals), NS_OK);
   ASSERT_TRUE(equals);
+}
+
+// The setters take nsACString, so nothing guarantees the bytes are UTF-8.
+// SetQueryWithEncoding reaches nsSegmentEncoder with a non-null encoding,
+// where invalid sequences must be replaced rather than treated as impossible.
+TEST(TestStandardURL, NonUtf8QueryWithEncoding)
+{
+  nsCOMPtr<nsIURI> uri;
+  ASSERT_EQ(NS_MutateURI(NS_STANDARDURLMUTATOR_CONTRACTID)
+                .SetSpec("http://example.com/"_ns)
+                .Finalize(uri),
+            NS_OK);
+
+  // A lone continuation byte, a truncated sequence and a byte that can never
+  // appear in UTF-8 at all.
+  nsAutoCString badQuery(
+      "a\xA7"
+      "b\xF9"
+      "c\xFE");
+
+  const auto* encoding = mozilla::Encoding::ForLabelNoReplacement(
+      mozilla::MakeStringSpan("Shift_JIS"));
+  ASSERT_TRUE(encoding);
+
+  nsCOMPtr<nsIURI> out;
+  ASSERT_EQ(
+      NS_MutateURI(uri).SetQueryWithEncoding(badQuery, encoding).Finalize(out),
+      NS_OK);
+
+  nsAutoCString spec;
+  ASSERT_EQ(out->GetSpec(spec), NS_OK);
+
+  // Each invalid byte became U+FFFD, which Shift_JIS cannot represent, so it
+  // is emitted as a numeric character reference and then percent-escaped.
+  ASSERT_EQ(
+      spec,
+      "http://example.com/?a%26%2365533%3Bb%26%2365533%3Bc%26%2365533%3B"_ns);
 }

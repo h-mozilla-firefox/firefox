@@ -174,6 +174,9 @@ class CharacterRange {
   static void Intersect(const ZoneList<CharacterRange>* lhs,
                         const ZoneList<CharacterRange>* rhs,
                         ZoneList<CharacterRange>* dst, Zone* zone);
+  // Whether two character ranges in canonical form intersect.
+  static bool Intersects(const ZoneList<CharacterRange>* lhs,
+                         const ZoneList<CharacterRange>* rhs);
   // Subtract the contents of |to_remove| from the contents of |src|.
   static void Subtract(const ZoneList<CharacterRange>* src,
                        const ZoneList<CharacterRange>* to_remove,
@@ -298,8 +301,9 @@ class Assertion final : public Tree {
     START_OF_INPUT = 1,
     END_OF_LINE = 2,
     END_OF_INPUT = 3,
-    BOUNDARY = 4,
-    NON_BOUNDARY = 5,
+    END_OF_BUFFER = 4,
+    BOUNDARY = 5,
+    NON_BOUNDARY = 6,
     LAST_ASSERTION_TYPE = NON_BOUNDARY,
   };
   explicit Assertion(Type type) : assertion_type_(type) {}
@@ -648,8 +652,8 @@ class Capture final : public Tree {
 
   DECL_BOILERPLATE(Capture);
 
-  static Node* ToNode(Tree* body, int index, Compiler* compiler,
-                      Node* on_success);
+  static Node* ToNode(Tree* body, Compiler* compiler, Node* on_success,
+                      const Capture* capture);
   bool IsCertainlyAnchoredAtStart(int budget) override;
   bool IsCertainlyAnchoredAtEnd(int budget) override;
   Interval CaptureRegisters(StackLimiter limiter) override;
@@ -662,6 +666,8 @@ class Capture final : public Tree {
     max_match_ = body->max_match();
   }
   int index() const { return index_; }
+  bool is_backreferenced() const { return is_backreferenced_; }
+  void set_is_backreferenced() { is_backreferenced_ = true; }
   const ZoneVector<base::uc16>* name() const { return name_; }
   void set_name(const ZoneVector<base::uc16>* name) { name_ = name; }
   static int StartRegister(int index) { return index * 2; }
@@ -673,6 +679,8 @@ class Capture final : public Tree {
   int min_match_ = 0;
   int max_match_ = 0;
   const ZoneVector<base::uc16>* name_ = nullptr;
+  // Set during backreference lowering; queried after lowering is complete.
+  bool is_backreferenced_ = false;
 };
 
 class Group final : public Tree {

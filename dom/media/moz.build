@@ -129,6 +129,7 @@ XPIDL_SOURCES += [
     "nsIAudioDeviceInfo.idl",
     "nsIMediaDevice.idl",
     "nsIMediaManager.idl",
+    "nsIMediaPictureInPictureProvider.idl",
 ]
 
 XPIDL_MODULE = "dom_media"
@@ -171,6 +172,7 @@ EXPORTS += [
     "FrameStatistics.h",
     "HDRUtils.h",
     "ImageConversion.h",
+    "ImagePixelFormat.h",
     "Intervals.h",
     "MediaCache.h",
     "MediaContainerType.h",
@@ -201,6 +203,7 @@ EXPORTS += [
     "MediaTrackGraph.h",
     "MediaTrackList.h",
     "MediaTrackListener.h",
+    "MediaUtils.h",
     "MemoryBlockCache.h",
     "nsIDocumentActivity.h",
     "PrincipalChangeObserver.h",
@@ -240,6 +243,7 @@ if not CONFIG["MOZ_WEBRTC"]:
 
 EXPORTS.mozilla.dom += [
     "AudioDeviceInfo.h",
+    "AudioSession.h",
     "AudioStreamTrack.h",
     "AudioTrack.h",
     "AudioTrackList.h",
@@ -249,13 +253,13 @@ EXPORTS.mozilla.dom += [
     "MediaDevices.h",
     "MediaStreamError.h",
     "MediaStreamTrack.h",
+    "PictureInPictureService.h",
+    "PictureInPictureWindow.h",
     "UnboundedMPSCQueue.h",
     "VideoPlaybackQuality.h",
     "VideoStreamTrack.h",
     "VideoTrack.h",
     "VideoTrackList.h",
-    "webrtc/MediaTransportChild.h",
-    "webrtc/MediaTransportParent.h",
 ]
 
 UNIFIED_SOURCES += [
@@ -270,6 +274,7 @@ UNIFIED_SOURCES += [
     "AudioInputSource.cpp",
     "AudioRingBuffer.cpp",
     "AudioSegment.cpp",
+    "AudioSession.cpp",
     "AudioStream.cpp",
     "AudioStreamTrack.cpp",
     "AudioTrack.cpp",
@@ -321,7 +326,10 @@ UNIFIED_SOURCES += [
     "MediaTrackGraph.cpp",
     "MediaTrackList.cpp",
     "MediaTrackListener.cpp",
+    "MediaUtils.cpp",
     "MemoryBlockCache.cpp",
+    "PictureInPictureService.cpp",
+    "PictureInPictureWindow.cpp",
     "QueueObject.cpp",
     "ReaderProxy.cpp",
     "SeekJob.cpp",
@@ -345,8 +353,14 @@ else:
 if CONFIG["ENABLE_TESTS"] or CONFIG["FUZZING"]:
     UNIFIED_SOURCES += ["MockCubeb.cpp"]
 
-# MediaData.cpp : ambiguous compilation error caused by Mac OS X headers.
+    SOURCE_HEADERS += [
+        "MockCubeb.h",
+    ]
+
+# ImagePixelFormat.cpp, MediaData.cpp : ambiguous compilation error caused by
+# Mac OS X headers.
 SOURCES += [
+    "ImagePixelFormat.cpp",
     "MediaData.cpp",
 ]
 
@@ -355,11 +369,11 @@ if CONFIG["MOZ_WEBRTC"]:
         "components.conf",
     ]
 
-    EXTRA_JS_MODULES.media += [
+    MOZ_SRC_FILES += [
         "PeerConnection.sys.mjs",
     ]
 
-EXTRA_JS_MODULES.media += [
+MOZ_SRC_FILES += [
     "IdpSandbox.sys.mjs",
     "PeerConnectionIdp.sys.mjs",
 ]
@@ -367,6 +381,7 @@ EXTRA_JS_MODULES.media += [
 LOCAL_INCLUDES += [
     "!/media/libsoundtouch/src",
     "/caps",
+    "/config/external/rlbox_wasm2c_sandbox/",
     "/docshell/base",
     "/dom/base",
     "/dom/media/webrtc",
@@ -430,3 +445,24 @@ COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]
 FINAL_LIBRARY = "xul"
 
 SPHINX_TREES["/media"] = "docs"
+
+SOURCE_HEADERS += [
+    "AudioCaptureTrack.h",
+    "AudioGenerator.h",
+    "AudioInputSource.h",
+    "AudioVerifier.h",
+    "BaseMediaResource.h",
+    "ChannelMediaResource.h",
+    "CloneableWithRangeMediaResource.h",
+    "CubebInputStream.h",
+    "DeviceInputTrack.h",
+    "FileMediaResource.h",
+    "GraphDriver.h",
+    "GraphRunner.h",
+    "MediaBlockCacheBase.h",
+    "MediaChannelStatistics.h",
+    "MediaTrackGraphImpl.h",
+    "Pacer.h",
+    "VideoFrameConverter.h",
+    "VideoOutput.h",
+]

@@ -8,6 +8,8 @@ with Files("**"):
 if CONFIG["MOZ_ZIPWRITER"]:
     DIRS += ["zipwriter"]
 
+TEST_DIRS += ["test/gtest"]
+
 MOCHITEST_MANIFESTS += ["test/mochitest/mochitest.toml"]
 
 XPCSHELL_TESTS_MANIFESTS += ["test/unit/xpcshell.toml"]
@@ -44,3 +46,9 @@ include("/ipc/chromium/chromium-config.mozbuild")
 include("/tools/fuzzing/libfuzzer-config.mozbuild")
 
 FINAL_LIBRARY = "xul"
+
+SOURCE_HEADERS += [
+    "nsJAR.h",
+    "nsJARChannel.h",
+    "nsJARInputStream.h",
+]

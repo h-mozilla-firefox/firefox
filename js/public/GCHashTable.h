@@ -24,13 +24,6 @@ struct DefaultMapEntryGCPolicy {
     return GCPolicy<Key>::traceWeak(trc, key) &&
            GCPolicy<Value>::traceWeak(trc, value);
   }
-  static bool needsSweep(JSTracer* trc, const Key* key, const Value* value) {
-    // This is like a const version of the |traceWeak| method. It has the sense
-    // of the return value reversed and does not mutate keys/values. Used during
-    // incremental sweeping by the WeakCache specializations for maps and sets.
-    return GCPolicy<Key>::needsSweep(trc, key) ||
-           GCPolicy<Value>::needsSweep(trc, value);
-  }
 };
 
 // A GCHashMap is a GC-aware HashMap, meaning that it has additional trace
@@ -79,6 +72,9 @@ class GCHashMap : public js::HashMap<Key, Value, HashPolicy, AllocPolicy> {
     MOZ_ASSERT(this != &rhs, "self-move assignment is prohibited");
     Base::operator=(std::move(rhs));
   }
+  // GCHashMap is not copyable or assignable
+  GCHashMap(const GCHashMap& hm) = delete;
+  GCHashMap& operator=(const GCHashMap& hm) = delete;
 
   void trace(JSTracer* trc, js::gc::Cell* owner = nullptr) {
     js::TraceOwnedAllocs(trc, owner, *this, "hashmap storage");
@@ -104,25 +100,12 @@ class GCHashMap : public js::HashMap<Key, Value, HashPolicy, AllocPolicy> {
     }
   }
 
-  bool needsSweep(JSTracer* trc) const {
-    for (auto iter = this->iter(); !iter.done(); iter.next()) {
-      if (MapEntryGCPolicy::needsSweep(trc, &iter.get().key(),
-                                       &iter.get().value())) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   // Get size of allocations using the AllocPolicy.
   size_t sizeOfOwnedAllocs(mozilla::MallocSizeOf mallocSizeOf) {
     return SizeOfOwnedAllocs(*this, mallocSizeOf);
   }
 
  private:
-  // GCHashMap is not copyable or assignable
-  GCHashMap(const GCHashMap& hm) = delete;
-  GCHashMap& operator=(const GCHashMap& hm) = delete;
 } MOZ_INHERIT_TYPE_ANNOTATIONS_FROM_TEMPLATE_ARGS;
 
 }  // namespace JS
@@ -274,6 +257,9 @@ class GCHashSet : public js::HashSet<T, HashPolicy, AllocPolicy> {
     MOZ_ASSERT(this != &rhs, "self-move assignment is prohibited");
     Base::operator=(std::move(rhs));
   }
+  // GCHashSet is not copyable or assignable
+  GCHashSet(const GCHashSet& hs) = delete;
+  GCHashSet& operator=(const GCHashSet& hs) = delete;
 
   void trace(JSTracer* trc, js::gc::Cell* owner = nullptr) {
     js::TraceOwnedAllocs(trc, owner, *this, "hashset storage");
@@ -297,24 +283,12 @@ class GCHashSet : public js::HashSet<T, HashPolicy, AllocPolicy> {
     }
   }
 
-  bool needsSweep(JSTracer* trc) const {
-    for (auto iter = this->iter(); !iter.done(); iter.next()) {
-      if (GCPolicy<T>::needsSweep(trc, &iter.get())) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   // Get size of allocations using the AllocPolicy.
   size_t sizeOfOwnedAllocs(mozilla::MallocSizeOf mallocSizeOf) {
     return SizeOfOwnedAllocs(*this, mallocSizeOf);
   }
 
  private:
-  // GCHashSet is not copyable or assignable
-  GCHashSet(const GCHashSet& hs) = delete;
-  GCHashSet& operator=(const GCHashSet& hs) = delete;
 } MOZ_INHERIT_TYPE_ANNOTATIONS_FROM_TEMPLATE_ARGS;
 
 }  // namespace JS
@@ -460,8 +434,9 @@ class WeakCache<
   using Entry = typename Map::Entry;
 
   static bool entryNeedsSweep(JSTracer* barrierTracer, const Entry& entry) {
-    return MapEntryGCPolicy::needsSweep(barrierTracer, &entry.key(),
-                                        &entry.value());
+    return !MapEntryGCPolicy::traceWeak(barrierTracer,
+                                        const_cast<Key*>(&entry.key()),
+                                        const_cast<Value*>(&entry.value()));
   }
 
  public:
@@ -671,11 +646,8 @@ class WeakCache<GCHashSet<T, HashPolicy, AllocPolicy>> final
   }
 
  private:
-  static bool entryNeedsSweep(JSTracer* barrierTracer, const Entry& prior) {
-    Entry entry(prior);
-    bool needsSweep = !GCPolicy<T>::traceWeak(barrierTracer, &entry);
-    MOZ_ASSERT_IF(!needsSweep, prior == entry);  // We shouldn't update here.
-    return needsSweep;
+  static bool entryNeedsSweep(JSTracer* barrierTracer, const Entry& entry) {
+    return !GCPolicy<T>::traceWeak(barrierTracer, const_cast<Entry*>(&entry));
   }
 
  public:

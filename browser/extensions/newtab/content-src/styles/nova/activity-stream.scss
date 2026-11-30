@@ -46,7 +46,7 @@ body {
   background-image:
     var(--newtab-wallpaper, ''),
     linear-gradient(to right, var(--newtab-wallpaper-color, ''), var(--newtab-wallpaper-color, ''));
-  overflow-y: scroll;
+  overflow-y: auto;
 }
 
 h1,
@@ -177,12 +177,12 @@ input {
 @import '../../components/Widgets/WidgetCelebration';
 @import '../../components/Widgets/Lists/Lists';
 @import '../../components/Widgets/FocusTimer/FocusTimer';
-@import '../../components/Widgets/SportsWidget/SportsWidget';
 @import '../../components/Widgets/Weather/Weather';
 @import '../../components/Widgets/Clocks/Clocks';
 
 // Discovery Stream Components
 @import '../../components/DiscoveryStreamComponents/CardGrid/CardGrid';
+@import '../../components/DiscoveryStreamComponents/CardCarousel/CardCarousel';
 @import '../../components/DiscoveryStreamComponents/CardSections/CardSections';
 @import '../../components/DiscoveryStreamComponents/Highlights/Highlights';
 @import '../../components/DiscoveryStreamComponents/HorizontalRule/HorizontalRule';
@@ -201,15 +201,16 @@ input {
 @import '../../components/DiscoveryStreamComponents/FeatureHighlight/DownloadMobilePromoHighlight';
 @import '../../components/DiscoveryStreamComponents/FeatureHighlight/FollowSectionButtonHighlight';
 @import '../../components/DiscoveryStreamComponents/FeatureHighlight/WallpaperFeatureHighlight';
-@import '../../components/DiscoveryStreamComponents/FeatureHighlight/ShortcutFeatureHighlight';
 @import '../../components/DiscoveryStreamComponents/FeatureHighlight/WidgetsRowFeatureHighlight';
+@import '../../components/DiscoveryStreamComponents/FeatureHighlight/OMCHighlightBody';
+@import '../../components/DiscoveryStreamComponents/FeatureHighlight/OMCHighlightPopover';
 @import '../../components/DiscoveryStreamComponents/TopicSelection/TopicSelection';
 @import '../../components/DiscoveryStreamComponents/AdBanner/AdBanner';
 @import '../../components/DiscoveryStreamComponents/AdBannerContextMenu/AdBannerContextMenu';
 @import '../../components/DiscoveryStreamComponents/PromoCard/PromoCard';
-@import '../../components/DiscoveryStreamComponents/BriefingCard/BriefingCard';
 @import '../../components/DiscoveryStreamComponents/SectionContextMenu/SectionContextMenu';
 @import '../../components/DiscoveryStreamComponents/InterestPicker/InterestPicker';
+@import '../../components/DiscoveryStreamComponents/TopicNavigation/TopicNavigation';
 @import '../../components/DiscoveryStreamComponents/ReportContent/ReportContent';
 @import '../../components/DiscoveryStreamComponents/PersonalizedCard/PersonalizedCard';
 @import '../../components/MessageWrapper/MessageWrapper';

@@ -16,12 +16,15 @@ ChromeUtils.defineESModuleGetters(this, {
     "moz-src:///browser/components/aiwindow/ui/modules/AIWindow.sys.mjs",
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+  ContainerCreationPanel:
+    "chrome://browser/content/usercontext/ContainerCreationPanel.mjs",
   ContextualIdentityService:
-    "resource://gre/modules/ContextualIdentityService.sys.mjs",
+    "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
   ExtensionSettingsStore:
     "resource://gre/modules/ExtensionSettingsStore.sys.mjs",
   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  Referrals: "moz-src:///browser/components/referrals/Referrals.sys.mjs",
   ShellService: "moz-src:///browser/components/shell/ShellService.sys.mjs",
   URILoadingHelper: "resource:///modules/URILoadingHelper.sys.mjs",
 });
@@ -178,38 +181,77 @@ function checkForMiddleClick(node, event) {
 function createUserContextMenu(
   event,
   {
+    target = null,
     isContextMenu = false,
+    isPanelList = false,
     excludeUserContextId = 0,
     showDefaultTab = false,
-    useAccessKeys = true,
+    showAddContainer = true,
+    showManageContainers = true,
+    containerSource = "unknown",
   } = {}
 ) {
-  while (event.target.hasChildNodes()) {
-    event.target.firstChild.remove();
+  target = target || event.target;
+  while (target.hasChildNodes()) {
+    target.firstChild.remove();
   }
 
   MozXULElement.insertFTLIfNeeded("toolkit/global/contextual-identity.ftl");
   let docfrag = document.createDocumentFragment();
+  let createSeparator = isPanelList
+    ? () => document.createElement("hr")
+    : () => document.createXULElement("menuseparator");
+  let onActivate = (item, callback) =>
+    item.addEventListener(isPanelList ? "click" : "command", activateEvent => {
+      if (!isPanelList) {
+        activateEvent.stopPropagation();
+      }
+      callback();
+    });
 
-  // If we are excluding a userContextId, we want to add a 'no-container' item.
-  if (excludeUserContextId || showDefaultTab) {
-    let menuitem = document.createXULElement("menuitem");
-    if (useAccessKeys) {
-      document.l10n.setAttributes(menuitem, "user-context-none");
+  // panel-item takes its label from the message value, so the container labels
+  // have their own messages rather than the menuitem `.label` attribute ones.
+  let panelItemL10nIds = {
+    "user-context-new-tab2": "user-context-new-tab2-panel-item",
+    "user-context-add-container2": "user-context-add-container2-panel-item",
+    "user-context-manage-containers2":
+      "user-context-manage-containers2-panel-item",
+  };
+  let panelListReplacements = l10nId =>
+    (isPanelList && panelItemL10nIds[l10nId]) || l10nId;
+
+  let createMenuItem = ({ name = null, l10nId = null }) => {
+    let item = isPanelList
+      ? document.createElement("panel-item")
+      : document.createXULElement("menuitem");
+    let setLabel = label => {
+      if (isPanelList) {
+        item.textContent = label;
+      } else {
+        item.setAttribute("label", label);
+      }
+    };
+
+    if (name) {
+      setLabel(name);
     } else {
-      const label =
-        ContextualIdentityService.formatContextLabel("user-context-none");
-      menuitem.setAttribute("label", label);
+      document.l10n.setAttributes(item, panelListReplacements(l10nId));
     }
+
+    return item;
+  };
+
+  // Add an item for a tab without a container, labeled "New Tab".
+  if (excludeUserContextId || showDefaultTab) {
+    let menuitem = createMenuItem({ l10nId: "user-context-new-tab2" });
     menuitem.setAttribute("data-usercontextid", "0");
     if (!isContextMenu) {
       menuitem.setAttribute("command", "Browser:NewUserContextTab");
+      menuitem.setAttribute("data-container-entrypoint", containerSource);
     }
 
     docfrag.appendChild(menuitem);
-
-    let menuseparator = document.createXULElement("menuseparator");
-    docfrag.appendChild(menuseparator);
+    docfrag.appendChild(createSeparator());
   }
 
   ContextualIdentityService.getPublicIdentities().forEach(identity => {
@@ -217,48 +259,61 @@ function createUserContextMenu(
       return;
     }
 
-    let menuitem = document.createXULElement("menuitem");
+    let menuitem = createMenuItem({
+      name: ContextualIdentityService.getUserContextLabel(
+        identity.userContextId
+      ),
+    });
     menuitem.setAttribute("data-usercontextid", identity.userContextId);
-    if (identity.name) {
-      menuitem.setAttribute("label", identity.name);
-    } else if (useAccessKeys) {
-      document.l10n.setAttributes(menuitem, identity.l10nId);
-    } else {
-      const label = ContextualIdentityService.formatContextLabel(
-        identity.l10nId
-      );
-      menuitem.setAttribute("label", label);
-    }
-
-    menuitem.classList.add("menuitem-iconic");
-    menuitem.classList.add("identity-color-" + identity.color);
 
     if (!isContextMenu) {
       menuitem.setAttribute("command", "Browser:NewUserContextTab");
+      menuitem.setAttribute("data-container-entrypoint", containerSource);
     }
 
-    menuitem.classList.add("identity-icon-" + identity.icon);
+    if (isPanelList) {
+      let iconUrl = ContextualIdentityService.getContainerIconURL(
+        identity.icon
+      );
+      menuitem.style.setProperty("--panel-item-icon", `url("${iconUrl}")`);
+      menuitem.style.setProperty(
+        "--panel-item-fill",
+        ContextualIdentityService.getContainerColorCode(identity.color)
+      );
+    } else {
+      menuitem.classList.add("menuitem-iconic");
+      menuitem.classList.add("identity-color-" + identity.color);
+      menuitem.classList.add("identity-icon-" + identity.icon);
+    }
 
     docfrag.appendChild(menuitem);
   });
 
-  if (!isContextMenu) {
-    docfrag.appendChild(document.createXULElement("menuseparator"));
+  if (showAddContainer || showManageContainers) {
+    docfrag.appendChild(createSeparator());
+  }
 
-    let menuitem = document.createXULElement("menuitem");
-    if (useAccessKeys) {
-      document.l10n.setAttributes(menuitem, "user-context-manage-containers");
-    } else {
-      const label = ContextualIdentityService.formatContextLabel(
-        "user-context-manage-containers"
-      );
-      menuitem.setAttribute("label", label);
-    }
-    menuitem.setAttribute("command", "Browser:OpenAboutContainers");
+  if (showAddContainer) {
+    let menuitem = createMenuItem({ l10nId: "user-context-add-container2" });
+    onActivate(menuitem, () =>
+      ContainerCreationPanel.open(window, containerSource)
+    );
     docfrag.appendChild(menuitem);
   }
 
-  event.target.appendChild(docfrag);
+  if (showManageContainers) {
+    let menuitem = createMenuItem({
+      l10nId: "user-context-manage-containers2",
+    });
+    onActivate(menuitem, () =>
+      openPreferences("paneContainers", {
+        urlParams: { entrypoint: containerSource },
+      })
+    );
+    docfrag.appendChild(menuitem);
+  }
+
+  target.appendChild(docfrag);
   return true;
 }
 
@@ -374,6 +429,10 @@ function openAboutDialog() {
 
   var win = BrowserWindowTracker.getTopWindow() || window;
   win.openDialog("chrome://browser/content/aboutDialog.xhtml", "", features);
+}
+
+function openReferralsPage() {
+  Referrals.openReferralsTab(window, "help_menu");
 }
 
 async function openPreferences(paneID, extraArgs) {
@@ -498,6 +557,9 @@ function buildHelpMenu() {
 
   document.getElementById("troubleShooting").disabled =
     !Services.policies.isAllowed("aboutSupport");
+
+  document.getElementById("menu_referralsPage").hidden =
+    !Services.prefs.getBoolPref("browser.referrals.enabled");
 
   let supportMenu = Services.policies.getSupportMenu();
   if (supportMenu) {

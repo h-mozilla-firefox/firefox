@@ -5,8 +5,8 @@
 #ifndef mozilla_net_TRRQuery_h
 #define mozilla_net_TRRQuery_h
 
-#include "nsHostResolver.h"
 #include "DNSPacket.h"
+#include "nsHostResolver.h"
 
 namespace mozilla {
 namespace net {
@@ -15,11 +15,7 @@ class TRRQuery : public AHostResolver {
   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(TRRQuery, override)
 
  public:
-  TRRQuery(nsHostResolver* aHostResolver, nsHostRecord* aHostRecord)
-      : mHostResolver(aHostResolver),
-        mRecord(aHostRecord),
-        mTrrLock("TRRQuery.mTrrLock") {}
-
+  TRRQuery(nsHostResolver* aHostResolver, nsHostRecord* aHostRecord);
   nsresult DispatchLookup(TRR* pushedTRR = nullptr);
 
   void Cancel(nsresult aStatus);
@@ -70,7 +66,7 @@ class TRRQuery : public AHostResolver {
   nsresult DispatchByTypeLookup(TRR* pushedTRR = nullptr);
 
  private:
-  ~TRRQuery() = default;
+  ~TRRQuery();
 
   void MarkSendingTRR(TRR* trr, TrrType rectype) MOZ_REQUIRES(mTrrLock);
   void PrepareQuery(TrrType aRecType, nsTArray<RefPtr<TRR>>& aRequestsToSend);
@@ -90,16 +86,16 @@ class TRRQuery : public AHostResolver {
   // called when this counter equals to 0.
   Atomic<uint32_t> mTRRRequestCounter{0};
 
-  uint8_t mTRRSuccess = 0;  // number of successful TRR responses
+  uint8_t mTRRSuccess MOZ_GUARDED_BY(mTrrLock) = 0;
   bool mCalledCompleteLookup = false;
 
   mozilla::TimeDuration mTrrDuration;
   mozilla::TimeStamp mTrrStart;
 
-  RefPtr<mozilla::net::AddrInfo> mAddrInfoA;
-  RefPtr<mozilla::net::AddrInfo> mAddrInfoAAAA;
-  nsresult mAResult = NS_OK;
-  nsresult mAAAAResult = NS_OK;
+  RefPtr<mozilla::net::AddrInfo> mAddrInfoA MOZ_GUARDED_BY(mTrrLock);
+  RefPtr<mozilla::net::AddrInfo> mAddrInfoAAAA MOZ_GUARDED_BY(mTrrLock);
+  nsresult mAResult MOZ_GUARDED_BY(mTrrLock) = NS_OK;
+  nsresult mAAAAResult MOZ_GUARDED_BY(mTrrLock) = NS_OK;
 };
 
 }  // namespace net

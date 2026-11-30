@@ -58,7 +58,7 @@ add_task(async function test_isActive() {
     .stub(lazy.AIWindow, "isAIWindowActiveAndEnabled")
     .returns(false);
   const provider = new lazy.UrlbarProviderAiChat();
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   Assert.ok(
     !(await provider.isActive(createContext("hello"), controller)),
@@ -71,14 +71,15 @@ add_task(async function test_isActive() {
     "Provider is active"
   );
 
-  Assert.ok(
-    !(await provider.isActive(
+  Assert.equal(
+    await provider.isActive(
       createContext("hello world", {
         searchMode: { engineName: "testEngine" },
       }),
       controller
-    )),
-    "Provider is not active as we're in Search Mode"
+    ),
+    UrlbarPrefs.get("unifiedSearchButton.historyInSearchMode"),
+    "Provider is only active in engine Search Mode with historyInSearchMode"
   );
 
   Assert.ok(
@@ -100,7 +101,7 @@ add_task(async function test_startQuery() {
       expectedResults: [
         {
           heuristic: false,
-          type: UrlbarUtils.RESULT_TYPE.AI_CHAT,
+          type: UrlbarShared.RESULT_TYPE.AI_CHAT,
           suggestedIndex: 1,
           query: "tell me a joke",
           icon: lazy.UrlbarProviderAiChat.CHAT_ICON_URL,
@@ -127,7 +128,7 @@ add_task(async function test_startQuery() {
       expectedResults: [
         {
           heuristic: false,
-          type: UrlbarUtils.RESULT_TYPE.AI_CHAT,
+          type: UrlbarShared.RESULT_TYPE.AI_CHAT,
           suggestedIndex: 1,
           query: "search for cute cat pictures",
           icon: lazy.UrlbarProviderAiChat.CHAT_ICON_URL,
@@ -142,7 +143,7 @@ add_task(async function test_startQuery() {
       expectedResults: [
         {
           heuristic: true,
-          type: UrlbarUtils.RESULT_TYPE.AI_CHAT,
+          type: UrlbarShared.RESULT_TYPE.AI_CHAT,
           suggestedIndex: undefined,
           query: "tell me a joke",
           icon: lazy.UrlbarProviderAiChat.CHAT_ICON_URL,
@@ -150,8 +151,8 @@ add_task(async function test_startQuery() {
         },
         {
           heuristic: false,
-          type: UrlbarUtils.RESULT_TYPE.SEARCH,
-          suggestedIndex: undefined,
+          type: UrlbarShared.RESULT_TYPE.SEARCH,
+          suggestedIndex: 1,
           query: "tell me a joke",
           icon,
           engine: engine.name,
@@ -243,7 +244,7 @@ add_task(async function test_intentClassifierThrows() {
   );
   Assert.equal(
     result.type,
-    UrlbarUtils.RESULT_TYPE.AI_CHAT,
+    UrlbarShared.RESULT_TYPE.AI_CHAT,
     "The result is a chat result"
   );
   Assert.equal(

@@ -7,16 +7,18 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   ContentDOMReference: "resource://gre/modules/ContentDOMReference.sys.mjs",
   DeferredTask: "resource://gre/modules/DeferredTask.sys.mjs",
-  KEYBOARD_CONTROLS: "resource://gre/modules/PictureInPictureControls.sys.mjs",
+  KEYBOARD_CONTROLS:
+    "moz-src:///toolkit/components/pictureinpicture/PictureInPictureControls.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   Rect: "resource://gre/modules/Geometry.sys.mjs",
-  TOGGLE_POLICIES: "resource://gre/modules/PictureInPictureControls.sys.mjs",
+  TOGGLE_POLICIES:
+    "moz-src:///toolkit/components/pictureinpicture/PictureInPictureControls.sys.mjs",
   TOGGLE_POLICY_STRINGS:
-    "resource://gre/modules/PictureInPictureControls.sys.mjs",
+    "moz-src:///toolkit/components/pictureinpicture/PictureInPictureControls.sys.mjs",
 });
 
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
-import { WebVTT } from "resource://gre/modules/vtt.sys.mjs";
+import { WebVTT } from "moz-src:///dom/media/webvtt/vtt.sys.mjs";
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
@@ -87,6 +89,17 @@ const SEEK_TIME_SECS = 5;
 // windows themselves. This set contains all currently open PiP
 // players' content windows
 var gPlayerContents = new WeakSet();
+
+// Maps originating video elements to actor PictureInPictureChild
+// PictureInPictureChild is the actor for the PIP window, not the original window
+let gOriginatingVideoMap = new WeakMap();
+
+// Same-process hand-off from the launcher actor (in the originating browser)
+// to the player actor (in the cloned-about:blank browser) for the PiP web API
+// path. The player browser is configured to share the originating browser's
+// content process, so this WeakMap is visible to both actors. Keyed by the
+// originating <video>; value is its PictureInPictureWindow JS instance.
+let gVideoToPipWindow = new WeakMap();
 
 // To make it easier to write tests, we have a process-global
 // WeakSet of all <video> elements that are being tracked for
@@ -191,6 +204,7 @@ export class PictureInPictureLauncherChild extends JSWindowActorChild {
    * @param {object} pipObject
    * @param {HTMLVideoElement} pipObject.video
    * @param {string} pipObject.reason What toggled PiP, e.g. "shortcut"
+   * @param {PictureInPictureWindow} pipObject.pictureInPictureWindow The PictureInPictureWindow instance, exposed via webidl
    * @param {object} pipObject.eventExtraKeys Extra telemetry keys to record
    * @param {boolean} autoFocus Autofocus the PiP window (default: true)
    *
@@ -198,7 +212,12 @@ export class PictureInPictureLauncherChild extends JSWindowActorChild {
    *   Resolved once the new Picture-in-Picture window has been requested.
    */
   async togglePictureInPicture(pipObject, autoFocus = true) {
-    let { video, reason, eventExtraKeys = {} } = pipObject;
+    let {
+      video,
+      reason,
+      pictureInPictureWindow,
+      eventExtraKeys = {},
+    } = pipObject;
     if (video.isCloningElementVisually) {
       // The only way we could have entered here for the same video is if
       // we are toggling via the context menu or via the urlbar button,
@@ -246,17 +265,25 @@ export class PictureInPictureLauncherChild extends JSWindowActorChild {
     // All other requests to toggle PiP should open a new PiP
     // window
     const videoRef = lazy.ContentDOMReference.get(video);
-    this.sendAsyncMessage("PictureInPicture:Request", {
+    // For the PiP web API path, stash the PictureInPictureWindow keyed by the
+    // originating video. pictureInPictureWindow is a non-node and can't be used as a ContentDOMReference.
+    if (pictureInPictureWindow) {
+      gVideoToPipWindow.set(video, pictureInPictureWindow);
+    }
+
+    const res = this.sendQuery("PictureInPicture:Request", {
       isMuted: PictureInPictureChild.videoIsMuted(video),
       playing: PictureInPictureChild.videoIsPlaying(video),
       videoHeight: video.videoHeight,
       videoWidth: video.videoWidth,
       videoRef,
+      isPipApiRequest: !!pictureInPictureWindow,
       ccEnabled: lazy.DISPLAY_TEXT_TRACKS_PREF,
       webVTTSubtitles: !!video.textTracks?.length,
       scrubberPosition,
       timestamp,
       volume: PictureInPictureChild.videoWrapper.getVolume(video),
+      playbackRate: PictureInPictureChild.videoWrapper.getPlaybackRate(video),
       autoFocus,
     });
 
@@ -267,6 +294,7 @@ export class PictureInPictureLauncherChild extends JSWindowActorChild {
         ...eventExtraKeys,
       });
     }
+    await res;
   }
 
   /**
@@ -296,7 +324,7 @@ export class PictureInPictureLauncherChild extends JSWindowActorChild {
     let video = doc.activeElement;
     if (!HTMLVideoElement.isInstance(video)) {
       let listOfVideos = [...doc.querySelectorAll("video")].filter(
-        video => !isNaN(video.duration)
+        v => !isNaN(v.duration)
       );
       // Get the first non-paused video, otherwise the longest video. This
       // fallback is designed to skip over "preview"-style videos on sidebars.
@@ -1020,10 +1048,13 @@ export class PictureInPictureToggleChild extends JSWindowActorChild {
       return;
     }
 
+    // We don't listen for visibilityState = "visible" because we set the pip
+    // browser.docShellIsActive = true after auto pip-ing so we will never get
+    // a visibilityState change when switching back to the tab. Instead,
+    // PictureInPicture listens for TabSelect events and unpips the video if
+    // the video was auto pip'd
     if (this.document.visibilityState == "hidden") {
       this.sendAsyncMessage("PictureInPicture:VideoTabHidden");
-    } else if (this.document.visibilityState == "visible") {
-      this.sendAsyncMessage("PictureInPicture:VideoTabShown");
     }
   }
 
@@ -1639,6 +1670,15 @@ export class PictureInPictureChild extends JSWindowActorChild {
   // A reference to current WebVTT track currently displayed on the content window
   _currentWebVTTTrack = null;
 
+  // The TextTrackList currently observed for track lifecycle changes.
+  #textTrackList = null;
+
+  // Avoid registering duplicate wrapper observers on later setupTextTracks calls.
+  #captionChangeListenerRegistered = false;
+
+  // A weak reference to the PictureInPictureWindow (the one exposed to web content)
+  #weakPictureInPictureWindow;
+
   observerFunction = null;
 
   observe(subject, topic, data) {
@@ -1682,40 +1722,70 @@ export class PictureInPictureChild extends JSWindowActorChild {
   }
 
   /**
-   * Sets up Picture-in-Picture to support displaying text tracks from WebVTT
-   * or if WebVTT isn't supported we will register the caption change mutation observer if
-   * the site wrapper exists.
-   *
-   * If the originating video supports WebVTT, try to read the
-   * active track and cues. Display any active cues on the pip window
-   * right away if applicable.
+   * Listens for changes to the originating video's TextTrackList, including
+   * tracks added or removed after Picture-in-Picture opens, and displays any
+   * active WebVTT cues. A site wrapper caption observer may coexist with these
+   * listeners, but active WebVTT cues take priority over wrapper captions in
+   * PictureInPictureChildVideoWrapper.updatePiPTextTracks().
    *
    * @param originatingVideo {Element|null}
    *  The <video> being displayed in Picture-in-Picture mode, or null if that <video> no longer exists.
    */
   setupTextTracks(originatingVideo) {
-    const isWebVTTSupported = !!originatingVideo.textTracks?.length;
+    const textTracks = originatingVideo.textTracks;
 
-    if (!isWebVTTSupported) {
-      this.setUpCaptionChangeListener(originatingVideo);
-      return;
+    if (this.#textTrackList !== textTracks) {
+      this.removeTextTrackListeners(this.#textTrackList);
+      this.#textTrackList = textTracks;
+      this.addTextTrackListeners(this.#textTrackList);
     }
 
-    // Verify active track for originating video
+    this.syncWebVTTTextTrack(originatingVideo);
+
+    if (!this._currentWebVTTTrack && !this.#captionChangeListenerRegistered) {
+      this.setUpCaptionChangeListener(originatingVideo);
+    }
+  }
+
+  addTextTrackListeners(textTrackList) {
+    textTrackList?.addEventListener("change", this);
+    textTrackList?.addEventListener("addtrack", this);
+    textTrackList?.addEventListener("removetrack", this);
+  }
+
+  removeTextTrackListeners(textTrackList) {
+    textTrackList?.removeEventListener("change", this);
+    textTrackList?.removeEventListener("addtrack", this);
+    textTrackList?.removeEventListener("removetrack", this);
+  }
+
+  /**
+   * Updates the active WebVTT track for the current TextTrackList state.
+   *
+   * @param originatingVideo {Element}
+   *  The <video> being displayed in Picture-in-Picture mode.
+   */
+  syncWebVTTTextTrack(originatingVideo) {
+    const previousWebVTTTrack = this._currentWebVTTTrack;
+    this._currentWebVTTTrack?.removeEventListener(
+      "cuechange",
+      this.onCueChange
+    );
+
     this.setActiveTextTrack(originatingVideo.textTracks);
 
-    if (!this._currentWebVTTTrack) {
-      // If WebVTT track is invalid, try using a video wrapper
-      this.setUpCaptionChangeListener(originatingVideo);
+    if (this._currentWebVTTTrack) {
+      this._currentWebVTTTrack.addEventListener("cuechange", this.onCueChange);
+      this.updateWebVTTTextTracksDisplay(this._currentWebVTTTrack.activeCues);
       return;
     }
 
-    // Listen for changes in tracks and active cues
-    originatingVideo.textTracks.addEventListener("change", this);
-    this._currentWebVTTTrack.addEventListener("cuechange", this.onCueChange);
-
-    const cues = this._currentWebVTTTrack.activeCues;
-    this.updateWebVTTTextTracksDisplay(cues);
+    if (previousWebVTTTrack) {
+      this.updateWebVTTTextTracksDisplay(null);
+      if (!this.#captionChangeListenerRegistered) {
+        this.setUpCaptionChangeListener(originatingVideo);
+      }
+    }
   }
 
   /**
@@ -1737,16 +1807,11 @@ export class PictureInPictureChild extends JSWindowActorChild {
    *  The <video> being displayed in Picture-in-Picture mode, or null if that <video> no longer exists.
    */
   removeTextTracks(originatingVideo) {
-    const isWebVTTSupported = !!originatingVideo.textTracks;
-
     this.removeCaptionChangeListener(originatingVideo);
 
-    if (!isWebVTTSupported) {
-      return;
-    }
-
     // No longer listen for changes to tracks and active cues
-    originatingVideo.textTracks.removeEventListener("change", this);
+    this.removeTextTrackListeners(this.#textTrackList);
+    this.#textTrackList = null;
     this._currentWebVTTTrack?.removeEventListener(
       "cuechange",
       this.onCueChange
@@ -1886,6 +1951,15 @@ export class PictureInPictureChild extends JSWindowActorChild {
     } else if (allCuesArray.length >= 2) {
       allCuesArray.reverse();
     }
+  }
+
+  getPictureInPictureWindow() {
+    if (this.#weakPictureInPictureWindow) {
+      try {
+        return this.#weakPictureInPictureWindow.get();
+      } catch (e) {}
+    }
+    return null;
   }
 
   /**
@@ -2041,6 +2115,15 @@ export class PictureInPictureChild extends JSWindowActorChild {
         });
         break;
       }
+      case "ratechange": {
+        let video = this.getWeakVideo();
+        if (video === event.target) {
+          this.sendAsyncMessage("PictureInPicture:PlaybackRateChange", {
+            playbackRate: this.videoWrapper.getPlaybackRate(video),
+          });
+        }
+        break;
+      }
       case "resize": {
         let video = event.target;
         if (this.inPictureInPicture(video)) {
@@ -2071,34 +2154,13 @@ export class PictureInPictureChild extends JSWindowActorChild {
         }
         break;
       }
-      case "change": {
-        // Clear currently stored track data (webvtt support) before reading
-        // a new track.
-        if (this._currentWebVTTTrack) {
-          this._currentWebVTTTrack.removeEventListener(
-            "cuechange",
-            this.onCueChange
-          );
-          this._currentWebVTTTrack = null;
+      case "change":
+      case "addtrack":
+      case "removetrack": {
+        const originatingVideo = this.getWeakVideo();
+        if (originatingVideo && event.target === this.#textTrackList) {
+          this.syncWebVTTTextTrack(originatingVideo);
         }
-
-        const tracks = event.target;
-        this.setActiveTextTrack(tracks);
-        const isCurrentTrackAvailable = this._currentWebVTTTrack;
-
-        // If tracks are disabled or invalid while change occurs,
-        // remove text tracks from the pip window and stop here.
-        if (!isCurrentTrackAvailable || !tracks.length) {
-          this.updateWebVTTTextTracksDisplay(null);
-          return;
-        }
-
-        this._currentWebVTTTrack.addEventListener(
-          "cuechange",
-          this.onCueChange
-        );
-        const cues = this._currentWebVTTTrack.activeCues;
-        this.updateWebVTTTextTracksDisplay(cues);
         break;
       }
       case "timeupdate":
@@ -2137,9 +2199,10 @@ export class PictureInPictureChild extends JSWindowActorChild {
   async closePictureInPicture({ reason }) {
     let video = this.getWeakVideo();
     if (video) {
+      gOriginatingVideoMap.delete(video);
       this.untrackOriginatingVideo(video);
     }
-    this.sendAsyncMessage("PictureInPicture:Close", {
+    const query = this.sendQuery("PictureInPicture:Close", {
       reason,
     });
 
@@ -2158,6 +2221,7 @@ export class PictureInPictureChild extends JSWindowActorChild {
       // of it from this angle.
       this.weakPlayerContent = null;
     }
+    await query;
   }
 
   /**
@@ -2189,12 +2253,11 @@ export class PictureInPictureChild extends JSWindowActorChild {
     );
   }
 
-  receiveMessage(message) {
+  async receiveMessage(message) {
     switch (message.name) {
       case "PictureInPicture:SetupPlayer": {
-        const { videoRef } = message.data;
-        this.setupPlayer(videoRef);
-        break;
+        const { videoRef, isPipApiRequest, initDimension } = message.data;
+        return await this.setupPlayer(videoRef, isPipApiRequest, initDimension);
       }
       case "PictureInPicture:Play": {
         this.play();
@@ -2278,7 +2341,14 @@ export class PictureInPictureChild extends JSWindowActorChild {
         this.videoWrapper.setVolume(video, volume);
         break;
       }
+      case "PictureInPicture:SetPlaybackRate": {
+        const { playbackRate } = message.data;
+        let video = this.getWeakVideo();
+        this.videoWrapper.setPlaybackRate(video, playbackRate);
+        break;
+      }
     }
+    return undefined;
   }
 
   /**
@@ -2375,6 +2445,7 @@ export class PictureInPictureChild extends JSWindowActorChild {
       originatingVideo.addEventListener("playing", this);
       originatingVideo.addEventListener("pause", this);
       originatingVideo.addEventListener("volumechange", this);
+      originatingVideo.addEventListener("ratechange", this);
       originatingVideo.addEventListener("resize", this);
       originatingVideo.addEventListener("emptied", this);
       originatingVideo.addEventListener("timeupdate", this);
@@ -2400,12 +2471,14 @@ export class PictureInPictureChild extends JSWindowActorChild {
   setUpCaptionChangeListener(originatingVideo) {
     if (this.videoWrapper) {
       this.videoWrapper.setCaptionContainerObserver(originatingVideo, this);
+      this.#captionChangeListenerRegistered = true;
     }
   }
 
   removeCaptionChangeListener(originatingVideo) {
     if (this.videoWrapper) {
       this.videoWrapper.removeCaptionContainerObserver(originatingVideo, this);
+      this.#captionChangeListenerRegistered = false;
     }
   }
 
@@ -2428,6 +2501,7 @@ export class PictureInPictureChild extends JSWindowActorChild {
       originatingVideo.removeEventListener("playing", this);
       originatingVideo.removeEventListener("pause", this);
       originatingVideo.removeEventListener("volumechange", this);
+      originatingVideo.removeEventListener("ratechange", this);
       originatingVideo.removeEventListener("resize", this);
       originatingVideo.removeEventListener("emptied", this);
       originatingVideo.removeEventListener("timeupdate", this);
@@ -2462,11 +2536,20 @@ export class PictureInPictureChild extends JSWindowActorChild {
    * @param videoRef {ContentDOMReference}
    *    A reference to the video element that a Picture-in-Picture window
    *    is being created for
+   * @param isPipApiRequest {boolean}
+   *    True when the PiP window was requested via HTMLVideoElement.requestPictureInPicture().
+   *    In that case the PictureInPictureWindow instance is recovered from
+   *    gVideoToPipWindow, which the launcher actor populated in the same
+   *    content process.
+   * @param initWindowDimension {{width: number, height:number}}
+   *    The initial window dimensions. Needed to set PIP Window (for PIP API) dimensions
+   *    so that web content has correct dimensions before first resize.
+   *
    * @returns {Promise<void>}
    *   Resolves once the player window has been set up properly, or a pre-existing
    *   Picture-in-Picture window has gone away due to an unexpected error.
    */
-  async setupPlayer(videoRef) {
+  async setupPlayer(videoRef, isPipApiRequest, initWindowDimension) {
     const video = await lazy.ContentDOMReference.resolve(videoRef);
 
     this.weakVideo = Cu.getWeakReference(video);
@@ -2478,18 +2561,38 @@ export class PictureInPictureChild extends JSWindowActorChild {
       await this.closePictureInPicture({ reason: "SetupFailure" });
       return;
     }
+    // Now we can lookup this actor, using `video` element, which lives in the web content window
+    gOriginatingVideoMap.set(video, this);
 
     this.videoWrapper = applyWrapper(this, originatingVideo);
 
-    let loadPromise = new Promise(resolve => {
-      this.contentWindow.addEventListener("load", resolve, {
-        once: true,
-        mozSystemGroup: true,
-        capture: true,
+    if (isPipApiRequest) {
+      const pipInstance = gVideoToPipWindow.get(originatingVideo);
+      gVideoToPipWindow.delete(originatingVideo);
+      if (pipInstance) {
+        const { width, height } = initWindowDimension;
+        this.setPictureInPictureWindowInstance(pipInstance);
+        // We notify of dimension change, otherwise it'll report 0,0 as window size until first resize.
+        // Note, that we haven't given this instance to web content yet,
+        // so no listener will have been added, so no script should run here.
+        pipInstance.notifyDimensionsChanged(width, height);
+      }
+    }
+
+    // On Android the embedder has already loaded a document in the player session, so there is
+    // nothing to wait for. Reloading would swap the WindowGlobal and destroy this actor before
+    // it could reply to PictureInPicture:SetupPlayer.
+    if (AppConstants.platform != "android") {
+      let loadPromise = new Promise(resolve => {
+        this.contentWindow.addEventListener("load", resolve, {
+          once: true,
+          mozSystemGroup: true,
+          capture: true,
+        });
       });
-    });
-    this.contentWindow.location.reload();
-    await loadPromise;
+      this.contentWindow.location.reload();
+      await loadPromise;
+    }
 
     // We're committed to adding the video to this window now. Ensure we track
     // the content window before we do so, so that the toggle actor can
@@ -2536,20 +2639,46 @@ export class PictureInPictureChild extends JSWindowActorChild {
     // itself (e.g., the keyboard shortcut or the page action button). So we
     // manually record that the document has been activated via user gesture
     // to make sure the video can be played regardless of autoplay permissions.
-    originatingVideo.ownerDocument.notifyUserGestureActivation();
+    // N.B: If the PIP window was created using the PIP API, it consumed a user
+    // activation it's unclear that we should be granting it another one.
+    if (!isPipApiRequest) {
+      originatingVideo.ownerDocument.notifyUserGestureActivation();
+    }
 
     this.contentWindow.addEventListener(
       "unload",
       () => {
-        let video = this.getWeakVideo();
-        if (video) {
-          this.untrackOriginatingVideo(video);
-          video.stopCloningElementVisually();
+        let v = this.getWeakVideo();
+        if (v) {
+          this.untrackOriginatingVideo(v);
+          v.stopCloningElementVisually();
         }
         this.weakVideo = null;
       },
       { once: true }
     );
+  }
+
+  #onResizeNotifyPictureInPictureWindowInstance() {
+    const pipWindow = this.getPictureInPictureWindow();
+    if (pipWindow) {
+      pipWindow.notifyDimensionsChanged(
+        this.contentWindow.innerWidth,
+        this.contentWindow.innerHeight
+      );
+    }
+  }
+
+  setPictureInPictureWindowInstance(pipWindowInstance) {
+    this.#weakPictureInPictureWindow = pipWindowInstance
+      ? Cu.getWeakReference(pipWindowInstance)
+      : null;
+
+    if (pipWindowInstance) {
+      this.contentWindow.addEventListener("resize", () =>
+        this.#onResizeNotifyPictureInPictureWindowInstance()
+      );
+    }
   }
 
   /**
@@ -2826,6 +2955,10 @@ export class PictureInPictureChild extends JSWindowActorChild {
     return this.#subtitlesEnabled;
   }
 
+  get hasActiveWebVTTTrack() {
+    return !!this._currentWebVTTTrack;
+  }
+
   set isSubtitlesEnabled(val) {
     if (val) {
       Glean.pictureinpicture.subtitlesShownSubtitles.record({
@@ -2957,7 +3090,10 @@ class PictureInPictureChildVideoWrapper {
     });
 
     try {
-      Services.scriptloader.loadSubScript(wrapperScriptUrl, sandbox);
+      Services.scriptloader.loadSubScriptWithOptions(wrapperScriptUrl, {
+        target: sandbox,
+        allowUnsafeURL: true,
+      });
     } catch (e) {
       Cu.nukeSandbox(sandbox);
       lazy.logConsole.error(
@@ -3006,6 +3142,10 @@ class PictureInPictureChildVideoWrapper {
    * be displayed as plain text.
    */
   updatePiPTextTracks(text, type) {
+    if (this.#PictureInPictureChild.hasActiveWebVTTTrack) {
+      return;
+    }
+
     if (!this.#PictureInPictureChild.isSubtitlesEnabled && text) {
       this.#PictureInPictureChild.isSubtitlesEnabled = true;
       this.#PictureInPictureChild.sendAsyncMessage(
@@ -3245,6 +3385,45 @@ class PictureInPictureChildVideoWrapper {
   }
 
   /**
+   * OVERRIDABLE - calls the getPlaybackRate() method defined in the site wrapper script. Runs a fallback
+   * implementation if the method does not exist or if an error is thrown while calling it. This method is
+   * meant to get the playback rate of a video.
+   *
+   * @param {HTMLVideoElement} video
+   *  The originating video source element
+   * @returns {number} Playback rate of the video, where 1 is normal speed
+   */
+  getPlaybackRate(video) {
+    return this.#callWrapperMethod({
+      name: "getPlaybackRate",
+      args: [video],
+      fallback: () => video.playbackRate,
+      validateRetVal: retVal => this.#isNumber(retVal),
+    });
+  }
+
+  /**
+   * OVERRIDABLE - calls the setPlaybackRate() method defined in the site wrapper script. Runs a fallback
+   * implementation if the method does not exist or if an error is thrown while calling it. This method is
+   * meant to set the playback rate of a video.
+   *
+   * @param {HTMLVideoElement} video
+   *  The originating video source element
+   * @param {number} playbackRate
+   *  Playback rate of the video, where 1 is normal speed
+   */
+  setPlaybackRate(video, playbackRate) {
+    return this.#callWrapperMethod({
+      name: "setPlaybackRate",
+      args: [video, playbackRate],
+      fallback: () => {
+        video.playbackRate = playbackRate;
+      },
+      validateRetVal: retVal => retVal == null,
+    });
+  }
+
+  /**
    * OVERRIDABLE - calls the isMuted() method defined in the site wrapper script. Runs a fallback implementation
    * if the method does not exist or if an error is thrown while calling it. This method is meant to get the mute
    * state a video.
@@ -3381,4 +3560,8 @@ class PictureInPictureChildVideoWrapper {
       validateRetVal: retVal => this.#isBoolean(retVal),
     });
   }
+}
+
+export function getActorFor(videoElement) {
+  return gOriginatingVideoMap.get(videoElement);
 }

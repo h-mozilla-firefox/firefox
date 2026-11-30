@@ -36,6 +36,16 @@ struct LoadingSessionHistoryInfo;
 class SessionHistoryEntry;
 class SHEntrySharedParentState;
 
+// What a content process says about shared state it created, so that the parent
+// can create its own. The parent takes the principals from the document.
+struct NewSessionHistorySharedState {
+  // The SHEntrySharedState id, a process-specific id minted by the content
+  // process (SHEntrySharedState::GenerateId).
+  uint64_t mId = 0;
+  nsCOMPtr<nsIPolicyContainer> mPolicyContainer;
+  nsCString mContentType;
+};
+
 // SessionHistoryInfo stores session history data for a load. It can be sent
 // over IPC and is used in both the parent and the child processes.
 class SessionHistoryInfo {
@@ -53,14 +63,7 @@ class SessionHistoryInfo {
                      nsIPrincipal* aPartitionedPrincipalToInherit,
                      nsIPolicyContainer* aPolicyContainer);
 
-  void Reset(nsIURI* aURI, const nsID& aDocShellID, bool aDynamicCreation,
-             nsIPrincipal* aTriggeringPrincipal,
-             nsIPrincipal* aPrincipalToInherit,
-             nsIPrincipal* aPartitionedPrincipalToInherit,
-             nsIPolicyContainer* aPolicyContainer,
-             const nsACString& aContentType);
-
-  bool operator==(const SessionHistoryInfo& aInfo) const {
+  bool operator==(const SessionHistoryInfo& /*aInfo*/) const {
     return false;  // FIXME
   }
 
@@ -120,6 +123,10 @@ class SessionHistoryInfo {
     mStateData = aStateData;
   }
 
+  const Maybe<nsString>& GetSrcdocData() const { return mSrcdocData; }
+
+  nsIURI* GetBaseURI() const { return mBaseURI; }
+
   void SetLoadReplace(bool aLoadReplace) { mLoadReplace = aLoadReplace; }
 
   void SetURIWasModified(bool aURIWasModified) {
@@ -133,6 +140,13 @@ class SessionHistoryInfo {
   bool GetHasUserInteraction() const { return mHasUserInteraction; }
 
   uint64_t SharedId() const;
+
+  // In a content process, what the parent needs to create its own copy of this
+  // info's shared state, if this process created that state.
+  Maybe<NewSessionHistorySharedState> NewSharedStateRequest() const;
+
+  // Parent process only.
+  void SetSharedState(SHEntrySharedParentState* aState);
 
   nsILayoutHistoryState* GetLayoutHistoryState();
   void SetLayoutHistoryState(nsILayoutHistoryState* aState);
@@ -157,7 +171,7 @@ class SessionHistoryInfo {
 
   void FillLoadInfo(nsDocShellLoadState& aLoadState) const;
 
-  uint32_t LoadType() { return mLoadType; }
+  uint32_t LoadType() const { return mLoadType; }
 
   void SetSaveLayoutStateFlag(bool aSaveLayoutStateFlag);
 
@@ -453,9 +467,6 @@ class SessionHistoryEntry : public nsISHEntry, public nsSupportsWeakReference {
   bool ReplaceChild(SessionHistoryEntry* aNewChild);
   void GetChildAt(int32_t aIndex, SessionHistoryEntry** aChild);
 
-  SessionHistoryEntry* GetChildSHEntryIfHasNoDynamicallyAddedChild(
-      int32_t aChildOffset);
-
   already_AddRefed<SessionHistoryEntry> GetParent();
 
   void SetInfo(SessionHistoryInfo* aInfo);
@@ -534,6 +545,7 @@ namespace IPC {
 // Allow sending SessionHistoryInfo objects over IPC.
 template <>
 struct ParamTraits<mozilla::dom::SessionHistoryInfo> {
+  typedef mozilla::dom::SessionHistoryInfo paramType;
   static void Write(IPC::MessageWriter* aWriter,
                     const mozilla::dom::SessionHistoryInfo& aParam);
   static bool Read(IPC::MessageReader* aReader,
@@ -543,15 +555,27 @@ struct ParamTraits<mozilla::dom::SessionHistoryInfo> {
 // Allow sending PreviousSessionHistoryInfo objects over IPC.
 template <>
 struct ParamTraits<mozilla::dom::PreviousSessionHistoryInfo> {
+  typedef mozilla::dom::PreviousSessionHistoryInfo paramType;
   static void Write(IPC::MessageWriter* aWriter,
                     const mozilla::dom::PreviousSessionHistoryInfo& aParam);
   static bool Read(IPC::MessageReader* aReader,
                    mozilla::dom::PreviousSessionHistoryInfo* aResult);
 };
 
+// Allow sending NewSessionHistorySharedState objects over IPC.
+template <>
+struct ParamTraits<mozilla::dom::NewSessionHistorySharedState> {
+  typedef mozilla::dom::NewSessionHistorySharedState paramType;
+  static void Write(IPC::MessageWriter* aWriter,
+                    const mozilla::dom::NewSessionHistorySharedState& aParam);
+  static bool Read(IPC::MessageReader* aReader,
+                   mozilla::dom::NewSessionHistorySharedState* aResult);
+};
+
 // Allow sending LoadingSessionHistoryInfo objects over IPC.
 template <>
 struct ParamTraits<mozilla::dom::LoadingSessionHistoryInfo> {
+  typedef mozilla::dom::LoadingSessionHistoryInfo paramType;
   static void Write(IPC::MessageWriter* aWriter,
                     const mozilla::dom::LoadingSessionHistoryInfo& aParam);
   static bool Read(IPC::MessageReader* aReader,
@@ -569,6 +593,7 @@ struct ParamTraits<nsILayoutHistoryState*> {
 // Allow sending mozilla::dom::Wireframe objects over IPC.
 template <>
 struct ParamTraits<mozilla::dom::Wireframe> {
+  typedef mozilla::dom::Wireframe paramType;
   static void Write(IPC::MessageWriter* aWriter,
                     const mozilla::dom::Wireframe& aParam);
   static bool Read(IPC::MessageReader* aReader,

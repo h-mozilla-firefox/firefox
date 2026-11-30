@@ -5,11 +5,13 @@
 #include "VideoUtils.h"
 #include "base/message_loop.h"
 #include "gtest/gtest.h"
+#include "mozilla/AbstractThread.h"
 #include "mozilla/ChaosMode.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/SharedThreadPool.h"
 #include "mozilla/SpinEventLoopUntil.h"
 #include "mozilla/TaskQueue.h"
+#include "mozilla/gtest/MozHelpers.h"
 #include "nsISupportsImpl.h"
 
 using namespace mozilla;
@@ -20,10 +22,11 @@ typedef TestPromise::ResolveOrRejectValue RRValue;
 
 class MOZ_STACK_CLASS AutoTaskQueue {
  public:
-  AutoTaskQueue()
+  explicit AutoTaskQueue(
+      TailDispatchPolicy aPolicy = TailDispatchPolicy::NoTailDispatch)
       : mTaskQueue(
             TaskQueue::Create(GetMediaThreadPool(MediaThreadType::SUPERVISOR),
-                              "TestMozPromise AutoTaskQueue")) {}
+                              "TestMozPromise AutoTaskQueue", aPolicy)) {}
 
   ~AutoTaskQueue() { mTaskQueue->AwaitShutdownAndIdle(); }
 
@@ -85,8 +88,9 @@ struct DtorTracker {
 };
 
 template <typename FunctionType>
-void RunOnTaskQueue(TaskQueue* aQueue, FunctionType aFun) {
-  nsCOMPtr<nsIRunnable> r = NS_NewRunnableFunction("RunOnTaskQueue", aFun);
+void RunOnTaskQueue(TaskQueue* aQueue, FunctionType&& aFun) {
+  nsCOMPtr<nsIRunnable> r = NS_NewRunnableFunction(
+      "RunOnTaskQueue", std::forward<FunctionType>(aFun));
   (void)aQueue->Dispatch(r.forget());
 }
 
@@ -167,16 +171,16 @@ TEST(MozPromise, AsyncResolve)
   AutoTaskQueue atq;
   RefPtr<TaskQueue> queue = atq.Queue();
   RunOnTaskQueue(queue, [queue]() -> void {
-    RefPtr<TestPromise::Private> p = new TestPromise::Private(__func__);
+    RefPtr p = MakeRefPtr<TestPromise::Private>(__func__);
 
     // Kick off three racing tasks, and make sure we get the one that finishes
     // earliest.
-    RefPtr<DelayedResolveOrReject> a =
-        new DelayedResolveOrReject(queue, p, RRValue::MakeResolve(32), 10);
-    RefPtr<DelayedResolveOrReject> b =
-        new DelayedResolveOrReject(queue, p, RRValue::MakeResolve(42), 5);
-    RefPtr<DelayedResolveOrReject> c =
-        new DelayedResolveOrReject(queue, p, RRValue::MakeReject(32.0), 7);
+    RefPtr a = MakeRefPtr<DelayedResolveOrReject>(queue, p,
+                                                  RRValue::MakeResolve(32), 10);
+    RefPtr b = MakeRefPtr<DelayedResolveOrReject>(queue, p,
+                                                  RRValue::MakeResolve(42), 5);
+    RefPtr c = MakeRefPtr<DelayedResolveOrReject>(queue, p,
+                                                  RRValue::MakeReject(32.0), 7);
 
     nsCOMPtr<nsIRunnable> ref = a.get();
     (void)queue->Dispatch(ref.forget());
@@ -221,9 +225,8 @@ TEST(MozPromise, CompletionPromises)
         ->Then(
             queue, __func__,
             [queue](int aVal) -> RefPtr<TestPromise> {
-              RefPtr<TestPromise::Private> p =
-                  new TestPromise::Private(__func__);
-              nsCOMPtr<nsIRunnable> resolver = new DelayedResolveOrReject(
+              RefPtr p = MakeRefPtr<TestPromise::Private>(__func__);
+              RefPtr resolver = MakeRefPtr<DelayedResolveOrReject>(
                   queue, p, RRValue::MakeResolve(aVal - 8), 10);
               (void)queue->Dispatch(resolver.forget());
               return RefPtr<TestPromise>(p);
@@ -473,7 +476,7 @@ TEST(MozPromise, ResolveOrRejectValue)
   EXPECT_FALSE(val.IsResolve());
   EXPECT_FALSE(val.IsReject());
 
-  val.SetResolve(MakeUnique<int>(87));
+  val.SetResolve(std::make_unique<int>(87));
   EXPECT_FALSE(val.IsNothing());
   EXPECT_TRUE(val.IsResolve());
   EXPECT_FALSE(val.IsReject());
@@ -494,12 +497,12 @@ TEST(MozPromise, MoveOnlyType)
   AutoTaskQueue atq;
   RefPtr<TaskQueue> queue = atq.Queue();
 
-  MyPromise::CreateAndResolve(MakeUnique<int>(87), __func__)
+  MyPromise::CreateAndResolve(std::make_unique<int>(87), __func__)
       ->Then(
           queue, __func__, [](UniquePtr<int> aVal) { EXPECT_EQ(87, *aVal); },
           []() { EXPECT_TRUE(false); });
 
-  MyPromise::CreateAndResolve(MakeUnique<int>(87), __func__)
+  MyPromise::CreateAndResolve(std::make_unique<int>(87), __func__)
       ->Then(queue, __func__, [queue](RRValue&& aVal) {
         EXPECT_FALSE(aVal.IsNothing());
         EXPECT_TRUE(aVal.IsResolve());
@@ -529,11 +532,11 @@ TEST(MozPromise, HeterogeneousChaining)
   RefPtr<TaskQueue> queue = atq.Queue();
 
   RunOnTaskQueue(queue, [queue, &holder]() {
-    Promise1::CreateAndResolve(MakeUnique<char>(0), __func__)
+    Promise1::CreateAndResolve(std::make_unique<char>(0), __func__)
         ->Then(queue, __func__,
                [&holder]() {
                  holder.Disconnect();
-                 return Promise2::CreateAndResolve(MakeUnique<int>(0),
+                 return Promise2::CreateAndResolve(std::make_unique<int>(0),
                                                    __func__);
                })
         ->Then(queue, __func__,
@@ -544,25 +547,28 @@ TEST(MozPromise, HeterogeneousChaining)
         ->Track(holder);
   });
 
-  Promise1::CreateAndResolve(MakeUnique<char>(87), __func__)
+  Promise1::CreateAndResolve(std::make_unique<char>(87), __func__)
       ->Then(
           queue, __func__,
           [](UniquePtr<char> aVal) {
             EXPECT_EQ(87, *aVal);
-            return Promise2::CreateAndResolve(MakeUnique<int>(94), __func__);
+            return Promise2::CreateAndResolve(std::make_unique<int>(94),
+                                              __func__);
           },
           []() {
-            return Promise2::CreateAndResolve(MakeUnique<int>(95), __func__);
+            return Promise2::CreateAndResolve(std::make_unique<int>(95),
+                                              __func__);
           })
       ->Then(
           queue, __func__, [](UniquePtr<int> aVal) { EXPECT_EQ(94, *aVal); },
           []() { EXPECT_FALSE(true); });
 
-  Promise1::CreateAndResolve(MakeUnique<char>(87), __func__)
+  Promise1::CreateAndResolve(std::make_unique<char>(87), __func__)
       ->Then(queue, __func__,
              [](RRValue1&& aVal) {
                EXPECT_EQ(87, *aVal.ResolveValue());
-               return Promise2::CreateAndResolve(MakeUnique<int>(94), __func__);
+               return Promise2::CreateAndResolve(std::make_unique<int>(94),
+                                                 __func__);
              })
       ->Then(queue, __func__, [queue](RRValue2&& aVal) {
         EXPECT_EQ(94, *aVal.ResolveValue());
@@ -597,7 +603,7 @@ TEST(MozPromise, MessageLoopEventTarget)
 TEST(MozPromise, ChainTo)
 {
   RefPtr<TestPromise> promise1 = TestPromise::CreateAndResolve(42, __func__);
-  RefPtr<TestPromise::Private> promise2 = new TestPromise::Private(__func__);
+  RefPtr promise2 = MakeRefPtr<TestPromise::Private>(__func__);
   promise2->Then(
       GetCurrentSerialEventTarget(), __func__,
       [&](int aResolveValue) -> void { EXPECT_EQ(aResolveValue, 42); },
@@ -612,8 +618,7 @@ TEST(MozPromise, ChainTo)
 TEST(MozPromise, SynchronousTaskDispatch1)
 {
   bool value = false;
-  RefPtr<TestPromiseExcl::Private> promise =
-      new TestPromiseExcl::Private(__func__);
+  RefPtr promise = MakeRefPtr<TestPromiseExcl::Private>(__func__);
   promise->UseSynchronousTaskDispatch(__func__);
   promise->Resolve(42, __func__);
   EXPECT_EQ(value, false);
@@ -630,8 +635,7 @@ TEST(MozPromise, SynchronousTaskDispatch1)
 TEST(MozPromise, SynchronousTaskDispatch2)
 {
   bool value = false;
-  RefPtr<TestPromiseExcl::Private> promise =
-      new TestPromiseExcl::Private(__func__);
+  RefPtr promise = MakeRefPtr<TestPromiseExcl::Private>(__func__);
   promise->UseSynchronousTaskDispatch(__func__);
   promise->Then(
       GetCurrentSerialEventTarget(), __func__,
@@ -660,7 +664,7 @@ TEST(MozPromise, DirectTaskDispatch)
           value2 = true;
         }));
 
-    RefPtr<TestPromise::Private> promise = new TestPromise::Private(__func__);
+    RefPtr promise = MakeRefPtr<TestPromise::Private>(__func__);
     promise->UseDirectTaskDispatch(__func__);
     promise->Resolve(42, __func__);
     EXPECT_EQ(value1, false);
@@ -694,7 +698,7 @@ TEST(MozPromise, ChainedDirectTaskDispatch)
           value2 = true;
         }));
 
-    RefPtr<TestPromise::Private> promise1 = new TestPromise::Private(__func__);
+    RefPtr promise1 = MakeRefPtr<TestPromise::Private>(__func__);
     promise1->UseDirectTaskDispatch(__func__);
     promise1->Resolve(42, __func__);
     EXPECT_EQ(value1, false);
@@ -704,8 +708,7 @@ TEST(MozPromise, ChainedDirectTaskDispatch)
             [&](int aResolveValue) -> RefPtr<TestPromise> {
               EXPECT_EQ(aResolveValue, 42);
               EXPECT_EQ(value2, false);
-              RefPtr<TestPromise::Private> promise2 =
-                  new TestPromise::Private(__func__);
+              RefPtr promise2 = MakeRefPtr<TestPromise::Private>(__func__);
               promise2->UseDirectTaskDispatch(__func__);
               promise2->Resolve(43, __func__);
               return promise2;
@@ -741,10 +744,10 @@ TEST(MozPromise, ChainToDirectTaskDispatch)
           value2 = true;
         }));
 
-    RefPtr<TestPromise::Private> promise1 = new TestPromise::Private(__func__);
+    RefPtr promise1 = MakeRefPtr<TestPromise::Private>(__func__);
     promise1->UseDirectTaskDispatch(__func__);
 
-    RefPtr<TestPromise::Private> promise2 = new TestPromise::Private(__func__);
+    RefPtr promise2 = MakeRefPtr<TestPromise::Private>(__func__);
     promise2->Then(
         GetCurrentSerialEventTarget(), __func__,
         [&](int aResolveValue) -> void {
@@ -760,6 +763,119 @@ TEST(MozPromise, ChainToDirectTaskDispatch)
   }));
 
   // Spin the event loop.
+  NS_ProcessPendingEvents(nullptr);
+}
+
+TEST(MozPromise, RequireTailDispatch)
+{
+  AutoTaskQueue resolver(TailDispatchPolicy::ConsistentOrdering);
+  AutoTaskQueue target(TailDispatchPolicy::ConsistentOrdering);
+  RefPtr<TaskQueue> resolverQueue = resolver.Queue();
+  RefPtr<TaskQueue> targetQueue = target.Queue();
+
+  MozPromiseHolder<TestPromise> holder;
+  RefPtr<TestPromise> promise = holder.Ensure(__func__);
+  holder.RequireTailDispatch(__func__);
+
+  promise->Then(
+      targetQueue, __func__,
+      [targetQueue](int aResolveValue) -> void {
+        EXPECT_EQ(aResolveValue, 42);
+        targetQueue->BeginShutdown();
+      },
+      DO_FAIL);
+
+  RunOnTaskQueue(
+      resolverQueue,
+      [holder = std::move(holder), resolverQueue,
+       targetQueue]() mutable -> void {
+        holder.Resolve(42, __func__);
+        // The Then callback was queued on this thread's tail dispatcher rather
+        // than dispatched to the target directly.
+        EXPECT_TRUE(AbstractThread::GetCurrent()->HasTailTasksFor(targetQueue));
+        resolverQueue->BeginShutdown();
+      });
+}
+
+TEST(MozPromise, RequireTailDispatchWithSynchronousTaskDispatch)
+{
+  // Synchronous dispatch takes precedence, so the plain current thread target
+  // is fine despite not supporting tail dispatch.
+  bool value = false;
+  MozPromiseHolder<TestPromiseExcl> holder;
+  RefPtr<TestPromiseExcl> promise = holder.Ensure(__func__);
+  holder.UseSynchronousTaskDispatch(__func__);
+  holder.RequireTailDispatch(__func__);
+  promise->Then(
+      GetCurrentSerialEventTarget(), __func__,
+      [&](int aResolveValue) -> void {
+        EXPECT_EQ(aResolveValue, 42);
+        value = true;
+      },
+      DO_FAIL);
+  EXPECT_EQ(value, false);
+  holder.Resolve(42, __func__);
+  EXPECT_EQ(value, true);
+}
+
+TEST(MozPromise, RequireTailDispatchWithDirectTaskDispatch)
+{
+  // Direct task dispatch takes precedence, so the plain current thread target
+  // is fine despite not supporting tail dispatch.
+  bool value1 = false;
+  bool value2 = false;
+
+  // For direct task dispatch to be working, we must be within a
+  // nested event loop. So the test itself must be dispatched within
+  // a task.
+  GetCurrentSerialEventTarget()->Dispatch(NS_NewRunnableFunction("test", [&]() {
+    GetCurrentSerialEventTarget()->Dispatch(
+        NS_NewRunnableFunction("test", [&]() {
+          EXPECT_EQ(value1, true);
+          value2 = true;
+        }));
+
+    MozPromiseHolder<TestPromise> holder;
+    RefPtr<TestPromise> promise = holder.Ensure(__func__);
+    holder.UseDirectTaskDispatch(__func__);
+    holder.RequireTailDispatch(__func__);
+    promise->Then(
+        GetCurrentSerialEventTarget(), __func__,
+        [&](int aResolveValue) -> void {
+          EXPECT_EQ(aResolveValue, 42);
+          EXPECT_EQ(value2, false);
+          value1 = true;
+        },
+        DO_FAIL);
+    holder.Resolve(42, __func__);
+    EXPECT_EQ(value1, false);
+  }));
+
+  // Spin the event loop.
+  NS_ProcessPendingEvents(nullptr);
+}
+
+TEST(MozPromise, RequireTailDispatchWithoutSupportDeathTest)
+{
+#ifdef ANDROID
+  GTEST_SKIP() << "Death tests cannot re-execute the test binary on Android";
+#endif
+  SAVE_GDB_SLEEP_LOCAL();
+  EXPECT_DEBUG_DEATH_WRAP(
+      {
+        MozPromiseHolder<TestPromise> holder;
+        RefPtr<TestPromise> promise = holder.Ensure(__func__);
+        holder.RequireTailDispatch(__func__);
+        // The plain current thread target does not support tail dispatch.
+        promise->Then(
+            GetCurrentSerialEventTarget(), __func__, [](int) -> void {},
+            DO_FAIL);
+        holder.Resolve(42, __func__);
+      },
+      "requires that Then\\(\\) event targets support tail dispatch");
+  RESTORE_GDB_SLEEP_LOCAL();
+  // Non-debug builds run the statement in-process instead of expecting death.
+  // Run the callback it dispatched.
   NS_ProcessPendingEvents(nullptr);
 }
 
@@ -823,28 +939,28 @@ TEST(MozPromise, ObjectDestructionOrder)
   bool done = false;
 
   InvokeAsync(GetCurrentSerialEventTarget(), __func__,
-              [object = MakeUnique<DtorTracker>(list, 0u)]() {
+              [object = std::make_unique<DtorTracker>(list, 0u)]() {
                 return TestPromise::CreateAndResolve(42, __func__);
               })
       ->Then(queue, __func__,
-             [object = MakeUnique<DtorTracker>(list, 1u)](
+             [object = std::make_unique<DtorTracker>(list, 1u)](
                  const TestPromise::ResolveOrRejectValue& aValue) {
                ChaosMode::enterChaosMode();
                return TestPromise::CreateAndResolveOrReject(aValue, __func__);
              })
       ->Then(GetCurrentSerialEventTarget(), __func__,
-             [object = MakeUnique<DtorTracker>(list, 2u)](
+             [object = std::make_unique<DtorTracker>(list, 2u)](
                  const TestPromise::ResolveOrRejectValue& aValue) {
                return TestPromise::CreateAndResolveOrReject(aValue, __func__);
              })
       ->Then(queue, __func__,
-             [object = MakeUnique<DtorTracker>(list, 3u)](
+             [object = std::make_unique<DtorTracker>(list, 3u)](
                  const TestPromise::ResolveOrRejectValue& aValue) {
                ChaosMode::leaveChaosMode();
                return TestPromise::CreateAndResolveOrReject(aValue, __func__);
              })
       ->Then(GetCurrentSerialEventTarget(), __func__,
-             [object = MakeUnique<DtorTracker>(list, 4u),
+             [object = std::make_unique<DtorTracker>(list, 4u),
               &done](const TestPromise::ResolveOrRejectValue& aValue) {
                done = true;
                return TestPromise::CreateAndResolveOrReject(aValue, __func__);

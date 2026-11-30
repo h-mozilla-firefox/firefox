@@ -12,7 +12,6 @@
 #include "WebGL2Context.h"
 #include "WebGLBuffer.h"
 #include "WebGLContext.h"
-#include "WebGLContextUtils.h"
 #include "WebGLFormats.h"
 #include "WebGLFramebuffer.h"
 #include "WebGLProgram.h"
@@ -29,6 +28,7 @@
 #include "jsfriendapi.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/StaticPrefs_webgl.h"
+#include "mozilla/Vector.h"
 #include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/ImageData.h"
 #include "mozilla/dom/WebGLRenderingContextBinding.h"
@@ -41,9 +41,8 @@
 
 namespace mozilla {
 
-using namespace mozilla::dom;
-using namespace mozilla::gfx;
-using namespace mozilla::gl;
+using namespace gfx;
+using namespace gl;
 
 //
 //  WebGL API
@@ -252,7 +251,7 @@ RefPtr<WebGLProgram> WebGLContext::CreateProgram() {
   const FuncScope funcScope(*this, "createProgram");
   if (IsContextLost()) return nullptr;
 
-  return new WebGLProgram(this);
+  return MakeRefPtr<WebGLProgram>(this);
 }
 
 RefPtr<WebGLShader> WebGLContext::CreateShader(GLenum type) {
@@ -264,7 +263,7 @@ RefPtr<WebGLShader> WebGLContext::CreateShader(GLenum type) {
     return nullptr;
   }
 
-  return new WebGLShader(this, type);
+  return MakeRefPtr<WebGLShader>(this, type);
 }
 
 void WebGLContext::CullFace(GLenum face) {
@@ -584,7 +583,7 @@ RefPtr<WebGLTexture> WebGLContext::CreateTexture() {
   GLuint tex = 0;
   gl->fGenTextures(1, &tex);
 
-  return new WebGLTexture(this, tex);
+  return MakeRefPtr<WebGLTexture>(this, tex);
 }
 
 GLenum WebGLContext::GetError() {
@@ -655,7 +654,7 @@ webgl::GetUniformData WebGLContext::GetUniform(const WebGLProgram& prog,
       case LOCAL_GL_FLOAT_MAT4x2:
       case LOCAL_GL_FLOAT_MAT4x3:
         gl->fGetUniformfv(prog.mGLName, loc,
-                          reinterpret_cast<float*>(ret.data));
+                          reinterpret_cast<float*>(ret.data.data()));
         break;
 
       case LOCAL_GL_INT:
@@ -682,7 +681,7 @@ webgl::GetUniformData WebGLContext::GetUniform(const WebGLProgram& prog,
       case LOCAL_GL_BOOL_VEC3:
       case LOCAL_GL_BOOL_VEC4:
         gl->fGetUniformiv(prog.mGLName, loc,
-                          reinterpret_cast<int32_t*>(ret.data));
+                          reinterpret_cast<int32_t*>(ret.data.data()));
         break;
 
       case LOCAL_GL_UNSIGNED_INT:
@@ -690,7 +689,7 @@ webgl::GetUniformData WebGLContext::GetUniform(const WebGLProgram& prog,
       case LOCAL_GL_UNSIGNED_INT_VEC3:
       case LOCAL_GL_UNSIGNED_INT_VEC4:
         gl->fGetUniformuiv(prog.mGLName, loc,
-                           reinterpret_cast<uint32_t*>(ret.data));
+                           reinterpret_cast<uint32_t*>(ret.data.data()));
         break;
 
       default:
@@ -857,7 +856,15 @@ bool WebGLContext::DoReadPixelsAndConvert(
   const auto& x = desc.srcOffset.x;
   const auto& y = desc.srcOffset.y;
   const auto size = *ivec2::From(desc.size);
-  const auto& pi = desc.pi;
+  auto pi = desc.pi;
+
+  // Gecko normalizes WebGL 1's GL_HALF_FLOAT_OES to GL_HALF_FLOAT internally,
+  // but GLES 2 glReadPixels() still requires GL_HALF_FLOAT_OES rather than
+  // GL_HALF_FLOAT.
+  if (!IsWebGL2() && gl->IsGLES() && gl->Version() < 300 &&
+      pi.type == LOCAL_GL_HALF_FLOAT) {
+    pi.type = LOCAL_GL_HALF_FLOAT_OES;
+  }
 
   // On at least Win+NV, we'll get PBO errors if we don't have at least
   // `rowStride * height` bytes available to read into.
@@ -894,7 +901,7 @@ bool WebGLContext::DoReadPixelsAndConvert(
 }
 
 webgl::ReadPixelsResult WebGLContext::ReadPixelsInto(
-    const webgl::ReadPixelsDesc& desc, const Range<uint8_t>& dest) {
+    const webgl::ReadPixelsDesc& desc, const mozilla::Range<uint8_t>& dest) {
   const FuncScope funcScope(*this, "readPixels");
   if (IsContextLost()) return {};
 
@@ -1349,8 +1356,8 @@ void WebGLContext::UniformData(
   // -
 
   const auto lengthInType = data.size();
-  const auto elemCount = lengthInType / channels;
-  if (elemCount > 1 && !validationInfo.isArray) {
+  const size_t availElemCount = lengthInType / channels;
+  if (availElemCount > 1 && !validationInfo.isArray) {
     GenerateError(
         LOCAL_GL_INVALID_OPERATION,
         "(uniform %s) `values` length (%u) must exactly match size of %s.",
@@ -1358,44 +1365,71 @@ void WebGLContext::UniformData(
         EnumString(activeInfo.elemType).c_str());
     return;
   }
+  const size_t elemCount =
+      validationInfo.isArray
+          ? std::min(availElemCount, size_t(activeInfo.elemCount))
+          : availElemCount;
 
   // -
 
-  const auto& samplerInfo = locInfo->samplerInfo;
-  if (samplerInfo) {
-    const auto idata = ReinterpretToSpan<const uint32_t>::From(data);
-    const auto maxTexUnits = GLMaxTextureUnits();
-    for (const auto& val : idata) {
-      if (val >= maxTexUnits) {
-        ErrorInvalidValue(
-            "This uniform location is a sampler, but %d"
-            " is not a valid texture unit.",
-            val);
-        return;
+  // copy uniforms data from shared memory
+  Vector<webgl::UniformDataVal, 8> uniformValues;
+  {
+    // this should most often be a pure stack operation, so quite fast
+    if (uniformValues.append(data.data(), data.size()) == false) {
+      ErrorOutOfMemory("Failed to copy sampler uniform data.");
+      return;
+    }
+  }
+
+  // validate that all uniform values do not exceed maximum texture units
+  {
+    if (locInfo->HasSampleUniformInformation()) {
+      const auto maxTexUnits = GLMaxTextureUnits();
+      for (const auto& u32UniformValue : uniformValues) {
+        if (u32UniformValue.u32 >= maxTexUnits) {
+          ErrorInvalidValue(
+              "This uniform location is a sampler, but %d"
+              " is not a valid texture unit.",
+              u32UniformValue.u32);
+          return;
+        }
       }
     }
   }
 
   // -
 
-  // This is a little galaxy-brain, sorry!
-  const auto ptr = static_cast<const void*>(data.data());
-  (*pfn)(*gl, static_cast<GLint>(loc), elemCount, transpose, ptr);
+  // upload values to GPU
+  {
+    // This is a little galaxy-brain, sorry!
+    const auto uniformValuesVoidPointer =
+        static_cast<const void*>(uniformValues.begin());
+    (*pfn)(*gl, static_cast<GLint>(loc), elemCount, transpose,
+           uniformValuesVoidPointer);
+  }
 
   // -
 
-  if (samplerInfo) {
-    auto& texUnits = samplerInfo->texUnits;
+  // cache the uniform values in the texture units
+  {
+    if (!locInfo->HasSampleUniformInformation()) {
+      return;
+    }
 
-    const auto srcBegin = reinterpret_cast<const uint32_t*>(data.data());
-    auto destIndex = locInfo->indexIntoUniform;
-    if (destIndex < texUnits.length()) {
-      // Only sample as many indexes as available tex units allow.
-      const auto destCount = std::min(elemCount, texUnits.length() - destIndex);
-      for (const auto& val : Span<const uint32_t>(srcBegin, destCount)) {
-        texUnits[destIndex] = AssertedCast<uint8_t>(val);
-        destIndex += 1;
+    auto& targetTextureUnits = locInfo->GetSamplerUnformInformation()->texUnits;
+    uint32_t targetIndex = locInfo->indexIntoUniform;
+
+    // try to cache all uniform values in texture unit positions
+    for (auto& uniformValue : uniformValues) {
+      // it can be that not all uniform values fit
+      if (targetIndex >= targetTextureUnits.length()) {
+        break;
       }
+
+      // convert the uint32_t to uint8_t and store in texUnits
+      targetTextureUnits[targetIndex] = AssertedCast<uint8_t>(uniformValue.u32);
+      targetIndex += 1;
     }
   }
 }
@@ -1413,8 +1447,6 @@ void WebGLContext::UseProgram(WebGLProgram* prog) {
     funcScope.mBindFailureGuard = false;
     return;
   }
-
-  if (!ValidateObject("prog", *prog)) return;
 
   if (!prog->UseProgram()) return;
 
@@ -1438,7 +1470,7 @@ RefPtr<WebGLFramebuffer> WebGLContext::CreateFramebuffer() {
   GLuint fbo = 0;
   gl->fGenFramebuffers(1, &fbo);
 
-  return new WebGLFramebuffer(this, fbo);
+  return MakeRefPtr<WebGLFramebuffer>(this, fbo);
 }
 
 RefPtr<WebGLFramebuffer> WebGLContext::CreateOpaqueFramebuffer(
@@ -1450,20 +1482,20 @@ RefPtr<WebGLFramebuffer> WebGLContext::CreateOpaqueFramebuffer(
   samples = std::min(samples, gl->MaxSamples());
   const gfx::IntSize size = {options.width, options.height};
 
-  auto fbo =
-      gl::MozFramebuffer::Create(gl, size, samples, options.depthStencil);
+  auto fbo = gl::MozFramebuffer::Create(gl, size, samples, options.depthStencil,
+                                        options.depthStencil);
   if (!fbo) {
     return nullptr;
   }
 
-  return new WebGLFramebuffer(this, std::move(fbo));
+  return MakeRefPtr<WebGLFramebuffer>(this, std::move(fbo));
 }
 
 RefPtr<WebGLRenderbuffer> WebGLContext::CreateRenderbuffer() {
   const FuncScope funcScope(*this, "createRenderbuffer");
   if (IsContextLost()) return nullptr;
 
-  return new WebGLRenderbuffer(this);
+  return MakeRefPtr<WebGLRenderbuffer>(this);
 }
 
 void WebGLContext::Viewport(GLint x, GLint y, GLsizei width, GLsizei height) {
@@ -1490,8 +1522,6 @@ void WebGLContext::Viewport(GLint x, GLint y, GLsizei width, GLsizei height) {
 void WebGLContext::CompileShader(WebGLShader& shader) {
   const FuncScope funcScope(*this, "compileShader");
   if (IsContextLost()) return;
-
-  if (!ValidateObject("shader", shader)) return;
 
   shader.CompileShader();
 }
@@ -1555,6 +1585,17 @@ void WebGLContext::PolygonOffset(GLfloat factor, GLfloat units) {
   gl->fPolygonOffset(factor, units);
 }
 
+void WebGLContext::PolygonOffsetClampEXT(const GLfloat factor,
+                                         const GLfloat units,
+                                         const GLfloat clamp) {
+  const FuncScope funcScope(*this, "polygonOffsetClampEXT");
+  if (IsContextLost()) return;
+  MOZ_RELEASE_ASSERT(
+      IsExtensionEnabled(WebGLExtensionID::EXT_polygon_offset_clamp));
+
+  gl->fPolygonOffsetClamp(factor, units, clamp);
+}
+
 void WebGLContext::ProvokingVertex(const webgl::ProvokingVertex mode) const {
   const FuncScope funcScope(*this, "provokingVertex");
   if (IsContextLost()) return;
@@ -1569,6 +1610,23 @@ void WebGLContext::SampleCoverage(GLclampf value, WebGLboolean invert) {
   if (IsContextLost()) return;
 
   gl->fSampleCoverage(value, invert);
+}
+
+void WebGLContext::ClipControlEXT(const GLenum origin, const GLenum depth) {
+  const FuncScope funcScope(*this, "clipControlEXT");
+  if (IsContextLost()) return;
+  MOZ_RELEASE_ASSERT(IsExtensionEnabled(WebGLExtensionID::EXT_clip_control));
+
+  if (origin != LOCAL_GL_LOWER_LEFT && origin != LOCAL_GL_UPPER_LEFT) {
+    ErrorInvalidEnumArg("origin", origin);
+    return;
+  }
+  if (depth != LOCAL_GL_NEGATIVE_ONE_TO_ONE && depth != LOCAL_GL_ZERO_TO_ONE) {
+    ErrorInvalidEnumArg("depth", depth);
+    return;
+  }
+
+  gl->fClipControl(origin, depth);
 }
 
 }  // namespace mozilla

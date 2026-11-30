@@ -21,10 +21,12 @@
 #include "api/dtls_transport_interface.h"
 #include "api/media_stream_interface.h"
 #include "api/media_types.h"
+#include "api/rtp_packet_infos.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_receiver_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/transport/rtp/rtp_source.h"
+#include "api/units/timestamp.h"
 #include "media/base/media_channel.h"
 #include "pc/rtp_receiver.h"
 #include "test/gmock.h"
@@ -68,6 +70,10 @@ class MockRtpReceiverInternal : public RtpReceiverInternal {
 
   // RtpReceiverInternal methods.
   MOCK_METHOD(void, Stop, (), (override));
+  MOCK_METHOD(MediaReceiveChannelInterface*,
+              media_channel,
+              (),
+              (const, override));
   MOCK_METHOD(void,
               SetMediaChannel,
               (webrtc::MediaReceiveChannelInterface*),
@@ -81,6 +87,8 @@ class MockRtpReceiverInternal : public RtpReceiverInternal {
               (),
               (override));
   MOCK_METHOD(std::optional<uint32_t>, ssrc, (), (const, override));
+  MOCK_METHOD(std::optional<uint32_t>, ssrc_s, (), (const, override));
+  MOCK_METHOD(void, SetSsrc_s, (uint32_t), (override));
   MOCK_METHOD(void, NotifyFirstPacketReceived, (uint32_t), (override));
   MOCK_METHOD(void,
               NotifyFirstPacketReceivedAfterReceptiveChange,
@@ -94,6 +102,10 @@ class MockRtpReceiverInternal : public RtpReceiverInternal {
   MOCK_METHOD(void,
               SetStreams,
               (const std::vector<webrtc::scoped_refptr<MediaStreamInterface>>&),
+              (override));
+  MOCK_METHOD(void,
+              OnFrameDelivered,
+              (const RtpPacketInfos&, Timestamp),
               (override));
   MOCK_METHOD(int, AttachmentId, (), (const, override));
 };

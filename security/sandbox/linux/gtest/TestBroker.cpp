@@ -2,24 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "gtest/gtest.h"
-
-#include "broker/SandboxBroker.h"
-#include "broker/SandboxBrokerUtils.h"
-#include "SandboxBrokerClient.h"
-
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <stdlib.h>
 #include <sched.h>
 #include <semaphore.h>
+#include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "SandboxBrokerClient.h"
+#include "broker/SandboxBroker.h"
+#include "broker/SandboxBrokerUtils.h"
+#include "gtest/gtest.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/PodOperations.h"
 #include "mozilla/UniquePtr.h"
@@ -651,7 +649,7 @@ TEST(SandboxBrokerMisc, FileDescLeak)
 
   pid_t pid = getpid();
   for (size_t i = 0; i < kCycles; ++i) {
-    auto policy = MakeUnique<SandboxBroker::Policy>();
+    auto policy = std::make_unique<SandboxBroker::Policy>();
     // Currently nothing in `Create` tries to check for or
     // special-case an empty policy, but just in case:
     policy->AddPath(SandboxBroker::MAY_READ, "/dev/null",
@@ -691,7 +689,7 @@ TEST(SandboxBrokerMisc, DISABLED_StackLeak)
 
   pid_t pid = getpid();
   for (size_t i = 0; i < kCycles; ++i) {
-    auto policy = MakeUnique<SandboxBroker::Policy>();
+    auto policy = std::make_unique<SandboxBroker::Policy>();
     // Currently nothing in `Create` tries to check for or
     // special-case an empty policy, but just in case:
     policy->AddPath(SandboxBroker::MAY_READ, "/dev/null",

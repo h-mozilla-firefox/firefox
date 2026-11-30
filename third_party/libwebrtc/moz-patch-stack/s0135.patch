@@ -1,23 +1,33 @@
-From: Michael Froman <mfroman@mozilla.com>
-Date: Mon, 6 Apr 2026 18:41:00 -0500
-Subject: Bug 2029247 - (fix-4520c7897c) fix new usage of GetRealTimeClock in
- bitrate_adjuster.h
+From: Byron Campen <docfaraday@gmail.com>
+Date: Tue, 26 May 2026 14:02:00 -0500
+Subject: Bug 2040478 - (fix-d1ae1e9ad4) Explicitly convert these to a
+ std::string r?mjf
 
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/a88b1959591bc4ddbf6deb88ff76dcc24fd8ae5d
+Our toolchain does not yet support implicit conversion from string_view to string
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/1eae5aad7a7622115d156dea2dc974416046cd42
 ---
- common_video/include/bitrate_adjuster.h | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+ call/payload_type_picker.cc | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
 
-diff --git a/common_video/include/bitrate_adjuster.h b/common_video/include/bitrate_adjuster.h
-index 6cd92b7deb..d414fb7e25 100644
---- a/common_video/include/bitrate_adjuster.h
-+++ b/common_video/include/bitrate_adjuster.h
-@@ -40,7 +40,7 @@ class RTC_EXPORT BitrateAdjuster {
-   ABSL_DEPRECATE_AND_INLINE()
-   BitrateAdjuster(float min_adjusted_bitrate_pct,
-                   float max_adjusted_bitrate_pct)
--      : BitrateAdjuster(Clock::GetRealTimeClock(),
-+      : BitrateAdjuster(Clock::GetRealTimeClockRaw(),
-                         min_adjusted_bitrate_pct,
-                         max_adjusted_bitrate_pct) {}
-   virtual ~BitrateAdjuster() = default;
+diff --git a/call/payload_type_picker.cc b/call/payload_type_picker.cc
+index 5d8be2f782..5bb1fd6c90 100644
+--- a/call/payload_type_picker.cc
++++ b/call/payload_type_picker.cc
+@@ -406,7 +406,7 @@ void PayloadTypeRecorder::ReallowRedefinition() {
+ RTCError RtpHeaderExtensionRecorder::AddMapping(RtpHeaderExtensionId id,
+                                                 absl::string_view uri,
+                                                 bool encrypt) {
+-  auto it = uri_to_id_.find(std::pair{uri, encrypt});
++  auto it = uri_to_id_.find(std::pair{std::string(uri), encrypt});
+   if (it != uri_to_id_.end()) {
+     if (it->second != id) {
+       RTC_HISTOGRAM_BOOLEAN(
+@@ -429,7 +429,7 @@ RTCError RtpHeaderExtensionRecorder::AddMapping(RtpHeaderExtensionId id,
+ RTCErrorOr<RtpHeaderExtensionId> RtpHeaderExtensionRecorder::LookupId(
+     absl::string_view uri,
+     bool encrypt) const {
+-  auto it = uri_to_id_.find(std::pair{uri, encrypt});
++  auto it = uri_to_id_.find(std::pair{std::string(uri), encrypt});
+   if (it == uri_to_id_.end()) {
+     return RTCError(RTCErrorType::INVALID_PARAMETER,
+                     "No ID found for extension");

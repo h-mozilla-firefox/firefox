@@ -22,11 +22,12 @@
 #undef CurrentTime
 #include <dlfcn.h>
 
-#include <cstdint>
 #include <memory>
 #include <utility>
 
-#include "media/base/video_common.h"
+#include "api/units/time_delta.h"
+#include "api/units/timestamp.h"
+#include "api/video/video_common.h"
 #include "modules/desktop_capture/desktop_capture_options.h"
 #include "modules/desktop_capture/desktop_capture_types.h"
 #include "modules/desktop_capture/desktop_capturer.h"
@@ -40,12 +41,12 @@
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/sanitizer.h"
-#include "rtc_base/time_utils.h"
 #include "rtc_base/trace_event.h"
 
 namespace webrtc {
 
-ScreenCapturerX11::ScreenCapturerX11() {
+ScreenCapturerX11::ScreenCapturerX11(const DesktopCaptureOptions& options)
+    : options_(options), clock_(options.clock()) {
   helper_.SetLogGridSize(4);
 }
 
@@ -64,7 +65,7 @@ ScreenCapturerX11::~ScreenCapturerX11() {
 
 bool ScreenCapturerX11::Init(const DesktopCaptureOptions& options) {
   TRACE_EVENT0("webrtc", "ScreenCapturerX11::Init");
-  options_ = options;
+  // options_ is already set in constructor.
 
   atom_cache_ = std::make_unique<XAtomCache>(display());
 
@@ -245,9 +246,17 @@ void ScreenCapturerX11::Start(Callback* callback) {
   callback_ = callback;
 }
 
+void ScreenCapturerX11::SetSharedMemoryFactory(
+    std::unique_ptr<SharedMemoryFactory> shared_memory_factory) {
+  shared_memory_factory_ = std::move(shared_memory_factory);
+  // Drop buffers allocated without the factory so that the next capture
+  // allocates frames with the new factory.
+  queue_.Reset();
+}
+
 void ScreenCapturerX11::CaptureFrame() {
   TRACE_EVENT0("webrtc", "ScreenCapturerX11::CaptureFrame");
-  int64_t capture_start_time_nanos = TimeNanos();
+  Timestamp capture_start_time = clock_.CurrentTime();
 
   queue_.MoveToNextFrame();
   if (queue_.current_frame() && queue_.current_frame()->IsShared()) {
@@ -271,8 +280,20 @@ void ScreenCapturerX11::CaptureFrame() {
   // Note that we can't reallocate other buffers at this point, since the caller
   // may still be reading from them.
   if (!queue_.current_frame()) {
-    std::unique_ptr<DesktopFrame> frame(
-        new BasicDesktopFrame(selected_monitor_rect_.size(), FOURCC_ARGB));
+    std::unique_ptr<DesktopFrame> frame;
+    if (shared_memory_factory_) {
+      frame = SharedMemoryDesktopFrame::Create(selected_monitor_rect_.size(),
+                                               FOURCC_ARGB,
+                                               shared_memory_factory_.get());
+      if (!frame) {
+        RTC_LOG(LS_WARNING) << "Failed to create shared memory frame.";
+        callback_->OnCaptureResult(Result::ERROR_TEMPORARY, nullptr);
+        return;
+      }
+    } else {
+      frame = std::make_unique<BasicDesktopFrame>(selected_monitor_rect_.size(),
+                                                  FOURCC_ARGB);
+    }
 
     // We set the top-left of the frame so the mouse cursor will be composited
     // properly, and our frame buffer will not be overrun while blitting.
@@ -288,8 +309,7 @@ void ScreenCapturerX11::CaptureFrame() {
   }
 
   last_invalid_region_ = result->updated_region();
-  result->set_capture_time_ms((TimeNanos() - capture_start_time_nanos) /
-                              kNumNanosecsPerMillisec);
+  result->set_capture_time_ms((clock_.CurrentTime() - capture_start_time).ms());
   result->set_capturer_id(DesktopCapturerId::kX11CapturerLinux);
   callback_->OnCaptureResult(Result::SUCCESS, std::move(result));
 }
@@ -517,7 +537,7 @@ std::unique_ptr<DesktopCapturer> ScreenCapturerX11::CreateRawScreenCapturer(
 
   RTC_LOG(LS_INFO) << "ScreenCapturerX11::CreateRawScreenCapturer creates "
                       "DesktopCapturer of type ScreenCapturerX11";
-  std::unique_ptr<ScreenCapturerX11> capturer(new ScreenCapturerX11());
+  std::unique_ptr<ScreenCapturerX11> capturer(new ScreenCapturerX11(options));
   if (!capturer->Init(options)) {
     RTC_LOG(LS_INFO)
         << "ScreenCapturerX11::CreateRawScreenCapturer "

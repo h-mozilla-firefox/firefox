@@ -38,6 +38,7 @@ export default {
     imageWidth: {
       options: ["small", "large"],
       control: { type: "radio" },
+      if: { arg: "hasImageSlot", truthy: false },
     },
     imageAlignment: {
       options: ["start", "end", "center"],
@@ -46,6 +47,13 @@ export default {
     imageDisplay: {
       options: ["cover", "padded"],
       control: { type: "radio" },
+      if: { arg: "hasImageSlot", truthy: false },
+    },
+    imageSrc: {
+      if: { arg: "hasImageSlot", truthy: false },
+    },
+    dismissable: {
+      control: { type: "boolean" },
     },
   },
   parameters: {
@@ -74,6 +82,8 @@ const Template = ({
   imageDisplay,
   hasActionButton,
   hasSupportLink,
+  hasImageSlot,
+  dismissable,
 }) => html`
   <div style="width: 500px">
     <moz-promo
@@ -85,12 +95,23 @@ const Template = ({
       imageAlignment=${ifDefined(imageAlignment)}
       imageWidth=${ifDefined(imageWidth)}
       imageDisplay=${ifDefined(imageDisplay)}
+      ?dismissable=${dismissable}
     >
       ${hasActionButton
         ? html` <moz-button slot="actions">Actions button</moz-button>`
         : ""}
       ${hasSupportLink
         ? html` <a is="moz-support-link" slot="support-link" href="#"></a>`
+        : ""}
+      ${hasImageSlot
+        ? html`<div
+            slot="image"
+            style="display: flex; gap: var(--space-medium);"
+          >
+            <img src="chrome://global/skin/icons/info.svg" alt="" />
+            <img src="chrome://global/skin/icons/settings.svg" alt="" />
+            <img src="chrome://global/skin/icons/search-glass.svg" alt="" />
+          </div>`
         : ""}
     </moz-promo>
   </div>
@@ -102,6 +123,8 @@ Default.args = {
   l10nId: "moz-promo-message",
   hasActionButton: false,
   hasSupportLink: false,
+  hasImageSlot: false,
+  dismissable: false,
 };
 
 export const Vibrant = Template.bind({});
@@ -172,4 +195,37 @@ export const SlottedSupportLink = Template.bind({});
 SlottedSupportLink.args = {
   ...Default.args,
   hasSupportLink: true,
+};
+
+export const SlottedImage = Template.bind({});
+SlottedImage.args = {
+  ...Default.args,
+  imageAlignment: "center",
+  hasImageSlot: true,
+};
+
+export const Dismissable = Template.bind({});
+Dismissable.args = {
+  ...WithHeading.args,
+  dismissable: true,
+};
+
+export const DismissableOverCoverImage = Template.bind({});
+DismissableOverCoverImage.args = {
+  ...WithLargeImage.args,
+  dismissable: true,
+  imageAlignment: "end",
+};
+
+// A padded end-aligned image is inset from the edge, so the close button gets
+// its own space rather than sitting on the illustration.
+export const DismissableWithPaddedEndImage = Template.bind({});
+DismissableWithPaddedEndImage.args = {
+  ...Default.args,
+  imageSrc: "chrome://global/skin/illustrations/kit-happy.svg",
+  imageAlignment: "end",
+  imageWidth: "large",
+  imageDisplay: "padded",
+  l10nId: "moz-promo-message-heading-long",
+  dismissable: true,
 };

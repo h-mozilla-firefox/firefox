@@ -11,6 +11,7 @@ use crate::context::SharedStyleContext;
 use crate::dom::{TElement, TShadowRoot};
 use crate::properties::ComputedValues;
 use crate::sharing::{StyleSharingCandidate, StyleSharingTarget};
+use crate::values::specified::TreeCountingFunction;
 use selectors::matching::SelectorCaches;
 
 /// Determines whether a target and a candidate have compatible parents for
@@ -161,7 +162,8 @@ where
         };
         attrs.iter().all(|(name, namespaces)| {
             namespaces.iter().all(|namespace| {
-                target.get_attr(name, namespace) == candidate.get_attr(name, namespace)
+                TElement::get_attr(&**target, name, namespace)
+                    == TElement::get_attr(&**candidate, name, namespace)
             })
         })
     };
@@ -171,13 +173,44 @@ where
     }
 
     for pseudo_styles in styles.pseudos.as_array() {
-        let Some(ref styles) = pseudo_styles else {
+        let Some(styles) = pseudo_styles else {
             continue;
         };
         if !check_style(styles) {
             return false;
         }
     }
+    true
+}
+
+/// Whether two elements have compatible element-dependent functions, like
+/// `sibling-index()`, `sibling-count()`, and element-scoped `random()`.
+pub fn have_shareable_element_dependent_functions<E>(
+    target: &StyleSharingTarget<E>,
+    candidate: &StyleSharingCandidate<E>,
+) -> bool
+where
+    E: TElement,
+{
+    let borrowed_data = candidate.element.borrow_data().unwrap();
+    let styles = &borrowed_data.styles;
+
+    if styles.uses_tree_counting_function(TreeCountingFunction::SiblingIndex) {
+        // Two elements with the same parent will always have a different index.
+        return false;
+    }
+
+    if styles.uses_tree_counting_function(TreeCountingFunction::SiblingCount)
+        && target.parent_element() != candidate.parent_element()
+    {
+        return false;
+    }
+
+    if styles.uses_element_scoped_random() {
+        // Two elements will always have different element-scoped random values.
+        return false;
+    }
+
     true
 }
 

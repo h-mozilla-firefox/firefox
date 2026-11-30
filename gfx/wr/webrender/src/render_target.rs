@@ -5,27 +5,28 @@
 
 use api::units::*;
 use api::{ColorF, LineOrientation, BorderStyle};
-use crate::batch::{AlphaBatchBuilder, AlphaBatchContainer, BatchTextures};
-use crate::batch::{ClipBatcher, BatchBuilder, INVALID_SEGMENT_INDEX, ClipMaskInstanceList};
-use crate::render_task::{SubTask, RectangleClipSubTask, ImageClipSubTask};
+use crate::batch::{AlphaBatchBuilder, AlphaBatchContainer, BatchTextures, TextureSet};
+use crate::batch::{BatchBuilder, INVALID_SEGMENT_INDEX, ClipMaskInstanceList};
+use crate::render_task::{SubTask, RectangleClipSubTask, ImageClipSubTask, PathClipSubTask};
+use crate::path_tiler::{PathInfo, PathTiler, PathTilerOutput};
 use crate::command_buffer::{CommandBufferList, QuadFlags};
 use crate::pattern::{Pattern, PatternKind, PatternShaderInput};
 use crate::segment::EdgeMask;
 use crate::spatial_tree::SpatialTree;
-use crate::clip::ClipStore;
-use crate::frame_builder::FrameGlobalResources;
 use crate::gpu_types::{BorderInstance, SVGFEFilterInstance, BlurDirection, BlurInstance, PrimitiveHeaders, ScalingInstance};
-use crate::gpu_types::{ZBufferIdGenerator, MaskInstance, BlurEdgeMode};
+use crate::gpu_types::{ZBufferIdGenerator, MaskInstance, BlurEdgeMode, ClipSpace};
 use crate::gpu_types::{ZBufferId, PrimitiveInstanceData};
+use crate::transform::GpuTransformId;
+use crate::util::ScaleOffset;
 use crate::internal_types::{CacheTextureId, FastHashMap, FrameAllocator, FrameMemory, FrameVec, TextureSource};
 use crate::svg_filter::FilterGraphOp;
-use crate::picture::{SurfaceInfo, ResolvedSurfaceTexture};
+use crate::picture::ResolvedSurfaceTexture;
 use crate::tile_cache::{SliceId, TileCacheInstance};
 use crate::transform::TransformPalette;
 use crate::quad;
 use crate::prim_store::{PrimitiveInstance, PrimitiveStore, PrimitiveScratchBuffer};
 use crate::renderer::{BlendMode, GpuBufferAddress, GpuBufferBuilder};
-use crate::render_backend::DataStores;
+use crate::render_backend::{DataStores, DlStores};
 use crate::render_task::{RenderTaskKind, RenderTaskAddress};
 use crate::render_task::{RenderTask, ScalingTask, SVGFEFilterTask};
 use crate::render_task_graph::{RenderTaskGraph, RenderTaskId};
@@ -35,6 +36,7 @@ use crate::spatial_tree::SpatialNodeIndex;
 
 const STYLE_SOLID: i32 = ((BorderStyle::Solid as i32) << 8) | ((BorderStyle::Solid as i32) << 16);
 const STYLE_MASK: i32 = 0x00FF_FF00;
+const SUPERELLIPSE_MASK: i32 = 1 << 29;
 
 /// A tag used to identify the output format of a `RenderTarget`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -46,19 +48,16 @@ pub enum RenderTargetKind {
 }
 
 pub struct RenderTargetContext<'a, 'rc> {
-    pub global_device_pixel_scale: DevicePixelScale,
     pub prim_store: &'a PrimitiveStore,
     pub resource_cache: &'rc mut ResourceCache,
     pub use_dual_source_blending: bool,
-    pub use_advanced_blending: bool,
     pub break_advanced_blend_batches: bool,
     pub batch_lookback_count: usize,
     pub spatial_tree: &'a SpatialTree,
     pub data_stores: &'a DataStores,
-    pub surfaces: &'a [SurfaceInfo],
+    pub dl_stores: &'a DlStores,
     pub scratch: &'a PrimitiveScratchBuffer,
-    pub screen_world_rect: WorldRect,
-    pub globals: &'a FrameGlobalResources,
+    pub screen_device_rect: DeviceRect,
     pub tile_caches: &'a FastHashMap<SliceId, Box<TileCacheInstance>>,
     pub root_spatial_node_index: SpatialNodeIndex,
     pub frame_memory: &'a mut FrameMemory,
@@ -160,18 +159,17 @@ pub struct RenderTarget {
     pub svg_nodes: FrameVec<(BatchTextures, FrameVec<SVGFEFilterInstance>)>,
     pub blits: FrameVec<BlitJob>,
     alpha_tasks: FrameVec<RenderTaskId>,
-    pub resolve_ops: FrameVec<ResolveOp>,
 
-    pub prim_instances: [FastHashMap<TextureSource, FrameVec<PrimitiveInstanceData>>; NUM_PATTERNS],
-    pub prim_instances_with_scissor: FastHashMap<(DeviceIntRect, PatternKind), FastHashMap<TextureSource, FrameVec<PrimitiveInstanceData>>>,
+    pub prim_instances: [FastHashMap<TextureSet, FrameVec<PrimitiveInstanceData>>; NUM_PATTERNS],
+    pub prim_instances_with_scissor: FastHashMap<(DeviceIntRect, PatternKind), FastHashMap<TextureSet, FrameVec<PrimitiveInstanceData>>>,
 
     pub clip_masks: ClipMaskInstanceList,
 
     pub border_segments_complex: FrameVec<BorderInstance>,
     pub border_segments_solid: FrameVec<BorderInstance>,
+    pub border_segments_complex_superellipse: FrameVec<BorderInstance>,
+    pub border_segments_solid_superellipse: FrameVec<BorderInstance>,
     pub line_decorations: FrameVec<LineDecorationJob>,
-
-    pub clip_batcher: ClipBatcher,
 
     // Clearing render targets has a fair amount of special cases.
     // The general rules are:
@@ -208,7 +206,6 @@ impl RenderTarget {
         cached: bool,
         texture_id: CacheTextureId,
         screen_size: DeviceIntSize,
-        gpu_supports_fast_clears: bool,
         used_rect: Option<DeviceIntRect>,
         memory: &FrameMemory,
     ) -> Self {
@@ -225,20 +222,14 @@ impl RenderTarget {
             blits: memory.new_vec(),
             alpha_tasks: memory.new_vec(),
             used_rect,
-            resolve_ops: memory.new_vec(),
             clear_color: Some(ColorF::TRANSPARENT),
-            prim_instances: [
-                FastHashMap::default(),
-                FastHashMap::default(),
-                FastHashMap::default(),
-                FastHashMap::default(),
-                FastHashMap::default(),
-            ],
+            prim_instances: std::array::from_fn(|_| FastHashMap::default()),
             prim_instances_with_scissor: FastHashMap::default(),
             clip_masks: ClipMaskInstanceList::new(memory),
-            clip_batcher: ClipBatcher::new(gpu_supports_fast_clears, memory),
             border_segments_complex: memory.new_vec(),
             border_segments_solid: memory.new_vec(),
+            border_segments_complex_superellipse: memory.new_vec(),
+            border_segments_solid_superellipse: memory.new_vec(),
             clears: memory.new_vec(),
             line_decorations: memory.new_vec(),
         }
@@ -255,18 +246,24 @@ impl RenderTarget {
         cmd_buffers: &CommandBufferList,
         gpu_buffer_builder: &mut GpuBufferBuilder,
     ) {
-        profile_scope!("build");
+        tracy_rs::profile_scope!("build");
         let mut merged_batches = AlphaBatchContainer::new(None, &ctx.frame_memory);
 
         for task_id in &self.alpha_tasks {
-            profile_scope!("alpha_task");
+            tracy_rs::profile_scope!("alpha_task");
             let task = &render_tasks[*task_id];
 
             match task.kind {
                 RenderTaskKind::Picture(ref pic_task) => {
                     let target_rect = task.get_target_rect();
 
-                    let scissor_rect = if pic_task.can_merge {
+                    let content_rect = DeviceIntRect::from_origin_and_size(
+                        target_rect.min,
+                        pic_task.content_size,
+                    );
+                    let scissor_rect = if pic_task.capture_clear_color.is_some() {
+                        Some(content_rect)
+                    } else if pic_task.can_merge {
                         None
                     } else {
                         Some(target_rect)
@@ -275,7 +272,25 @@ impl RenderTarget {
                     if !pic_task.can_use_shared_surface {
                         self.clear_color = pic_task.clear_color;
                     }
-                    if let Some(clear_color) = pic_task.clear_color {
+                    if let Some(content_clear_color) = pic_task.capture_clear_color {
+                        // The renderer may skip a clear whose color matches the
+                        // target's, so the content and padding clears must not
+                        // overlap.
+                        self.clears.push((content_rect, content_clear_color));
+                        let right = DeviceIntRect::new(
+                            DeviceIntPoint::new(content_rect.max.x, target_rect.min.y),
+                            target_rect.max,
+                        );
+                        let bottom = DeviceIntRect::new(
+                            DeviceIntPoint::new(target_rect.min.x, content_rect.max.y),
+                            DeviceIntPoint::new(content_rect.max.x, target_rect.max.y),
+                        );
+                        for rect in [right, bottom] {
+                            if !rect.is_empty() {
+                                self.clears.push((rect, ColorF::TRANSPARENT));
+                            }
+                        }
+                    } else if let Some(clear_color) = pic_task.clear_color {
                         self.clears.push((target_rect, clear_color));
                     } else if self.cached {
                         self.clears.push((target_rect, ColorF::TRANSPARENT));
@@ -308,6 +323,7 @@ impl RenderTarget {
                             transforms,
                             pic_task.raster_spatial_node_index,
                             pic_task.surface_spatial_node_index,
+                            pic_task.device_pixel_scale,
                             z_generator,
                             prim_instances,
                             gpu_buffer_builder,
@@ -345,10 +361,10 @@ impl RenderTarget {
         ctx: &RenderTargetContext,
         gpu_buffer_builder: &mut GpuBufferBuilder,
         render_tasks: &RenderTaskGraph,
-        clip_store: &ClipStore,
         transforms: &mut TransformPalette,
+        path_tiler: &mut PathTiler,
     ) {
-        profile_scope!("add_task");
+        tracy_rs::profile_scope!("add_task");
         let task = &render_tasks[task_id];
         let target_rect = task.get_target_rect();
 
@@ -375,6 +391,7 @@ impl RenderTarget {
                     info.texture_input,
                     ZBufferId(0),
                     BlendMode::None, // This parameter is ignored
+                    None,
                     render_tasks,
                     gpu_buffer_builder,
                     |key, instance| {
@@ -382,12 +399,12 @@ impl RenderTarget {
                             self.prim_instances_with_scissor
                                 .entry((target_rect, info.pattern))
                                 .or_insert(FastHashMap::default())
-                                .entry(key.textures.input.colors[0])
+                                .entry(key.textures.input)
                                 .or_insert_with(|| ctx.frame_memory.new_vec())
                                 .push(instance);
                         } else {
                             self.prim_instances[info.pattern as usize]
-                                .entry(key.textures.input.colors[0])
+                                .entry(key.textures.input)
                                 .or_insert_with(|| ctx.frame_memory.new_vec())
                                 .push(instance);
                         }
@@ -426,10 +443,7 @@ impl RenderTarget {
                     &ctx.frame_memory,
                 );
             }
-            RenderTaskKind::Picture(ref pic_task) => {
-                if let Some(ref resolve_op) = pic_task.resolve_op {
-                    self.resolve_ops.push(resolve_op.clone());
-                }
+            RenderTaskKind::Picture(..) => {
                 self.alpha_tasks.push(task_id);
             }
             RenderTaskKind::SVGFENode(ref task_info) => {
@@ -450,36 +464,73 @@ impl RenderTarget {
                 //           prim region with blend disabled.
                 self.clears.push((target_rect, ColorF::WHITE));
             }
-            RenderTaskKind::CacheMask(ref task_info) => {
-                let clear_to_one = self.clip_batcher.add(
-                    task_info.clip_node_range,
-                    task_info.root_spatial_node_index,
-                    clip_store,
-                    transforms,
-                    task_info.actual_rect,
-                    task_info.device_pixel_scale,
-                    target_rect.min.to_f32(),
-                    task_info.actual_rect.min,
-                    ctx,
-                );
-                if task_info.clear_to_one || clear_to_one {
-                    self.clears.push((target_rect, ColorF::WHITE));
-                }
-            }
             RenderTaskKind::ClipRegion(ref region_task) => {
-                if region_task.clear_to_one {
-                    self.clears.push((target_rect, ColorF::WHITE));
-                }
-                let device_rect = DeviceRect::from_size(
-                    target_rect.size().to_f32(),
+                // The mask is accumulated with multiply blending in handle_clips,
+                // so the target must be initialized to one.
+                self.clears.push((target_rect, ColorF::WHITE));
+
+                let device_rect = DeviceRect::from_size(target_rect.size().to_f32());
+
+                let (clip_address, fast_path, superellipse) = quad::write_rounded_rect_clip_blocks(
+                    &mut gpu_buffer_builder.f32,
+                    region_task.clip_rect,
+                    &region_task.radius,
+                    region_task.inset,
+                    region_task.mode,
                 );
-                self.clip_batcher.add_clip_region(
-                    region_task.local_pos,
-                    device_rect,
-                    region_task.clip_data.clone(),
-                    target_rect.min.to_f32(),
-                    DevicePoint::zero(),
-                    region_task.device_pixel_scale.0,
+
+                let quad_address = quad::write_device_prim_blocks(
+                    &mut gpu_buffer_builder.f32,
+                    &device_rect,
+                    &device_rect,
+                    ColorF::WHITE,
+                    RenderTaskId::INVALID,
+                    &[],
+                    ScaleOffset::identity(),
+                );
+
+                // The clip parameters are in the clip's local space whereas the quad
+                // is positioned directly in device space, so the shader maps from
+                // device to clip space with the inverse device pixel scale.
+                let inv_scale = region_task.device_pixel_scale.inverse().get();
+                let clip_transform_id = transforms.gpu.get_custom(
+                    LayoutToPictureTransform::scale(inv_scale, inv_scale, 1.0),
+                );
+
+                let task_address = task_id.into();
+
+                quad::add_to_batch(
+                    PatternKind::Mask,
+                    PatternShaderInput::default(),
+                    task_address,
+                    GpuTransformId::IDENTITY,
+                    quad_address,
+                    QuadFlags::IS_MASK | QuadFlags::APPLY_RENDER_TASK_CLIP,
+                    EdgeMask::empty(),
+                    INVALID_SEGMENT_INDEX as u8,
+                    [RenderTaskId::INVALID; 3],
+                    ZBufferId(0),
+                    BlendMode::None, // This parameter is ignored.
+                    None,
+                    render_tasks,
+                    gpu_buffer_builder,
+                    |_, prim| {
+                        let instance = MaskInstance {
+                            prim,
+                            clip_transform_id,
+                            clip_address: clip_address.as_int(),
+                            clip_space: ClipSpace::Device.as_int(),
+                            unused: 0,
+                        };
+
+                        if fast_path {
+                            self.clip_masks.mask_instances_fast.push(instance);
+                        } else if superellipse {
+                            self.clip_masks.mask_instances_superellipse.push(instance);
+                        } else {
+                            self.clip_masks.mask_instances_slow.push(instance);
+                        }
+                    },
                 );
             }
             RenderTaskKind::Scaling(ref info) => {
@@ -526,16 +577,24 @@ impl RenderTarget {
                     // TODO(gw): It may be better to store the task origin in
                     //           the render task data instead of per instance.
                     instance.task_origin = task_origin;
+                    let superellipse = (instance.flags & SUPERELLIPSE_MASK) != 0;
                     if instance.flags & STYLE_MASK == STYLE_SOLID {
-                        self.border_segments_solid.push(instance);
+                        if superellipse {
+                            self.border_segments_solid_superellipse.push(instance);
+                        } else {
+                            self.border_segments_solid.push(instance);
+                        }
                     } else {
-                        self.border_segments_complex.push(instance);
+                        if superellipse {
+                            self.border_segments_complex_superellipse.push(instance);
+                        } else {
+                            self.border_segments_complex.push(instance);
+                        }
                     }
                 }
             }
             RenderTaskKind::Image(..) |
-            RenderTaskKind::Cached(..) |
-            RenderTaskKind::TileComposite(..) => {
+            RenderTaskKind::Cached(..) => {
                 panic!("Should not be added to color target!");
             }
             RenderTaskKind::Readback(..) => {}
@@ -569,6 +628,16 @@ impl RenderTarget {
                         &mut self.clip_masks
                     );
                 }
+                SubTask::PathClip(clip_task) => {
+                    add_path_clip_task_to_batch(
+                        clip_task,
+                        &target_rect,
+                        task_address,
+                        gpu_buffer_builder,
+                        path_tiler,
+                        &mut self.clip_masks
+                    );
+                }
             }
         }
     }
@@ -582,21 +651,9 @@ impl RenderTarget {
 
 #[cfg_attr(feature = "capture", derive(Serialize))]
 #[cfg_attr(feature = "replay", derive(Deserialize))]
-#[derive(Debug, PartialEq, Clone)]
-pub struct ResolveOp {
-    pub src_task_ids: Vec<RenderTaskId>,
-    pub dest_task_id: RenderTaskId,
-}
-
-#[cfg_attr(feature = "capture", derive(Serialize))]
-#[cfg_attr(feature = "replay", derive(Deserialize))]
 pub enum PictureCacheTargetKind {
     Draw {
         alpha_batch_container: AlphaBatchContainer,
-    },
-    Blit {
-        task_id: RenderTaskId,
-        sub_rect_offset: DeviceIntVector2D,
     },
 }
 
@@ -877,9 +934,10 @@ fn add_rect_clip_task_to_batch(
         task.quad_flags,
         EdgeMask::empty(),
         INVALID_SEGMENT_INDEX as u8,
-        RenderTaskId::INVALID,
+        [RenderTaskId::INVALID; 3],
         ZBufferId(0),
         BlendMode::None, // This parameter is ignored.
+        None,
         render_tasks,
         gpu_buffers,
         |_, prim| {
@@ -897,6 +955,11 @@ fn add_rect_clip_task_to_batch(
                             .entry(*target_rect)
                             .or_insert_with(|| memory.new_vec())
                             .push(instance);
+                } else if task.rounded_rect_superellipse {
+                    results.mask_instances_superellipse_with_scissor
+                            .entry(*target_rect)
+                            .or_insert_with(|| memory.new_vec())
+                            .push(instance);
                 } else {
                     results.mask_instances_slow_with_scissor
                             .entry(*target_rect)
@@ -906,11 +969,46 @@ fn add_rect_clip_task_to_batch(
             } else {
                 if task.rounded_rect_fast_path {
                     results.mask_instances_fast.push(instance);
+                } else if task.rounded_rect_superellipse {
+                    results.mask_instances_superellipse.push(instance);
                 } else {
                     results.mask_instances_slow.push(instance);
                 }
             }
         }
+    );
+}
+
+fn add_path_clip_task_to_batch(
+    task: &PathClipSubTask,
+    target_rect: &DeviceIntRect,
+    masked_task_address: RenderTaskAddress,
+    gpu_buffers: &mut GpuBufferBuilder,
+    tiler: &mut PathTiler,
+    results: &mut ClipMaskInstanceList,
+) {
+    let path_info = PathInfo {
+        render_task_address: masked_task_address.0 as u32,
+        fill_rule: task.fill_rule,
+        // The tiles cover the outside of the path, which dest-out removes.
+        inverted: true,
+        opacity: 1.0,
+    };
+    let mut writer = gpu_buffers.i32.write_blocks(1);
+    writer.push_one(path_info.encode());
+    let path_address = writer.finish();
+
+    tiler.begin_target(DeviceIntRect::from_size(target_rect.size()));
+    tiler.fill_path(
+        &task.path,
+        &task.transform,
+        task.fill_rule,
+        path_info.inverted,
+        path_address.as_u32(),
+        &mut PathTilerOutput {
+            edges: &mut gpu_buffers.edges,
+            tiles: &mut results.path_tiles,
+        },
     );
 }
 
@@ -939,9 +1037,10 @@ fn add_image_clip_task_to_batch(
         task.quad_flags,
         EdgeMask::empty(),
         segment_index,
-        task.src_task,
+        [task.src_task, RenderTaskId::INVALID, RenderTaskId::INVALID],
         ZBufferId(0),
         BlendMode::None, // This parameter is ignored.
+        None,
         render_tasks,
         gpu_buffers,
         |_, prim| {

@@ -3,52 +3,54 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "DrawTargetSkia.h"
-#include "SourceSurfaceSkia.h"
-#include "ScaledFontBase.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "Blur.h"
+#include "DataSurfaceHelpers.h"
 #include "FilterNodeSoftware.h"
 #include "HelpersSkia.h"
-
+#include "Logging.h"
+#include "PathHelpers.h"
+#include "PathSkia.h"
+#include "ScaledFontBase.h"
+#include "SourceSurfaceSkia.h"
+#include "Swizzle.h"
+#include "Tools.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/Vector.h"
-
 #include "skia/include/core/SkAnnotation.h"
 #include "skia/include/core/SkBitmap.h"
-#include "skia/include/core/SkData.h"
 #include "skia/include/core/SkCanvas.h"
+#include "skia/include/core/SkColorFilter.h"
+#include "skia/include/core/SkData.h"
 #include "skia/include/core/SkFont.h"
+#include "skia/include/core/SkRegion.h"
 #include "skia/include/core/SkSurface.h"
 #include "skia/include/core/SkTextBlob.h"
 #include "skia/include/core/SkTypeface.h"
-#include "skia/include/effects/SkGradientShader.h"
-#include "skia/include/core/SkColorFilter.h"
-#include "skia/include/core/SkRegion.h"
+#include "skia/include/effects/SkGradient.h"
 #include "skia/include/effects/SkImageFilters.h"
 #include "skia/include/private/base/SkMalloc.h"
 #include "skia/src/core/SkEffectPriv.h"
 #include "skia/src/core/SkRasterPipeline.h"
 #include "skia/src/core/SkWriteBuffer.h"
 #include "skia/src/shaders/SkEmptyShader.h"
-#include "Blur.h"
-#include "DataSurfaceHelpers.h"
-#include "Logging.h"
-#include "Tools.h"
-#include "PathHelpers.h"
-#include "PathSkia.h"
-#include "Swizzle.h"
-#include <algorithm>
-#include <cmath>
 
 #ifdef XP_DARWIN
-#  include "BorrowedContext.h"
 #  include <CoreGraphics/CGBitmapContext.h>
+
+#  include "BorrowedContext.h"
 #endif
 
 #ifdef XP_WIN
 #  include "ScaledFontDWrite.h"
 #endif
 
-#if defined(ACCESSIBILITY) && defined(MOZ_ENABLE_SKIA_PDF)
+#ifdef ACCESSIBILITY
 #  include "mozilla/a11y/PdfStructTreeBuilder.h"
 #  include "skia/include/docs/SkPDFDocument.h"
 #endif
@@ -91,23 +93,31 @@ class GradientStopsSkia : public GradientStops {
     mColors.resize(mCount);
     mPositions.resize(mCount);
     if (aStops[0].offset != 0) {
-      mColors[0] = ColorToSkColor(aStops[0].color, 1.0);
+      mColors[0] = ColorToSkColor4f(aStops[0].color);
       mPositions[0] = 0;
     }
     for (uint32_t i = 0; i < aNumStops; i++) {
-      mColors[i + shift] = ColorToSkColor(aStops[i].color, 1.0);
-      mPositions[i + shift] = SkFloatToScalar(aStops[i].offset);
+      mColors[i + shift] = ColorToSkColor4f(aStops[i].color);
+      mPositions[i + shift] = aStops[i].offset;
     }
     if (aStops[aNumStops - 1].offset != 1) {
-      mColors[mCount - 1] = ColorToSkColor(aStops[aNumStops - 1].color, 1.0);
-      mPositions[mCount - 1] = SK_Scalar1;
+      mColors[mCount - 1] = ColorToSkColor4f(aStops[aNumStops - 1].color);
+      mPositions[mCount - 1] = 1;
     }
   }
 
   BackendType GetBackendType() const override { return BackendType::SKIA; }
 
-  std::vector<SkColor> mColors;
-  std::vector<SkScalar> mPositions;
+  SkGradient GetSkGradient() const {
+    return SkGradient(
+        SkGradient::Colors(SkSpan(mColors.data(), mColors.size()),
+                           SkSpan(mPositions.data(), mPositions.size()),
+                           ExtendModeToTileMode(mExtendMode, Axis::BOTH)),
+        SkGradient::Interpolation());
+  }
+
+  std::vector<SkColor4f> mColors;
+  std::vector<float> mPositions;
   int mCount;
   ExtendMode mExtendMode;
 };
@@ -267,30 +277,35 @@ static sk_sp<SkImage> GetSkImageForSurface(SourceSurface* aSurface,
     return nullptr;
   }
 
-  // Wrapper surfaces (e.g. SourceSurfaceOffset) can hand back the inner
-  // SourceSurfaceSkia here; route it through GetImage so copy-on-write
-  // snapshots are detached/locked rather than borrowing a raw pixel pointer
-  // that can outlive the originating SkSurface.
-  if (dataSurface->GetType() == SurfaceType::SKIA) {
-    return static_cast<SourceSurfaceSkia*>(dataSurface.get())->GetImage(aLock);
-  }
-
   DataSourceSurface::MappedSurface map;
   void (*releaseProc)(const void*, void*);
-  if (dataSurface->GetType() == SurfaceType::DATA_SHARED_WRAPPER) {
-    // Technically all surfaces should be mapped and unmapped explicitly but it
-    // appears SourceSurfaceSkia and DataSourceSurfaceWrapper have issues with
-    // this. For now, we just map SourceSurfaceSharedDataWrapper to ensure we
-    // don't unmap the data during the transaction (for blob images).
-    if (!dataSurface->Map(DataSourceSurface::MapType::READ, &map)) {
-      gfxWarning() << "Failed mapping DataSourceSurface for Skia image";
-      return nullptr;
-    }
-    releaseProc = ReleaseTemporaryMappedSurface;
-  } else {
-    map.mData = dataSurface->GetData();
-    map.mStride = dataSurface->Stride();
-    releaseProc = ReleaseTemporarySurface;
+  switch (dataSurface->GetType()) {
+    case SurfaceType::SKIA:
+      // Wrapper surfaces (e.g. SourceSurfaceOffset) can hand back the inner
+      // SourceSurfaceSkia here; route it through GetImage so copy-on-write
+      // snapshots are detached/locked rather than borrowing a raw pixel pointer
+      // that can outlive the originating SkSurface.
+      return static_cast<SourceSurfaceSkia*>(dataSurface.get())
+          ->GetImage(aLock);
+    case SurfaceType::DATA_SHARED_WRAPPER:
+    case SurfaceType::DATA_SHARED:
+    case SurfaceType::DATA_RECYCLING_SHARED:
+      // Technically all surfaces should be mapped and unmapped explicitly but
+      // it appears SourceSurfaceSkia and DataSourceSurfaceWrapper have issues
+      // with this. For now, we just map SourceSurfaceSharedDataWrapper to
+      // ensure we don't unmap the data during the transaction (for blob
+      // images).
+      if (!dataSurface->Map(DataSourceSurface::MapType::READ, &map)) {
+        gfxWarning() << "Failed mapping DataSourceSurface for Skia image";
+        return nullptr;
+      }
+      releaseProc = ReleaseTemporaryMappedSurface;
+      break;
+    default:
+      map.mData = dataSurface->GetData();
+      map.mStride = dataSurface->Stride();
+      releaseProc = ReleaseTemporarySurface;
+      break;
   }
 
   if (!map.mData || map.mStride <= 0) {
@@ -522,21 +537,16 @@ static void SetPaintPattern(SkPaint& aPaint, const Pattern& aPattern,
           !pat.mEnd.IsFinite() || pat.mBegin == pat.mEnd) {
         aPaint.setColor(SK_ColorTRANSPARENT);
       } else {
-        SkTileMode mode = ExtendModeToTileMode(stops->mExtendMode, Axis::BOTH);
-        SkPoint points[2];
-        points[0] = SkPoint::Make(SkFloatToScalar(pat.mBegin.x),
-                                  SkFloatToScalar(pat.mBegin.y));
-        points[1] = SkPoint::Make(SkFloatToScalar(pat.mEnd.x),
-                                  SkFloatToScalar(pat.mEnd.y));
+        SkPoint points[2] = {PointToSkPoint(pat.mBegin),
+                             PointToSkPoint(pat.mEnd)};
 
         SkMatrix mat;
         GfxMatrixToSkiaMatrix(pat.mMatrix, mat);
         if (aMatrix) {
           mat.postConcat(*aMatrix);
         }
-        sk_sp<SkShader> shader = SkGradientShader::MakeLinear(
-            points, &stops->mColors.front(), &stops->mPositions.front(),
-            stops->mCount, mode, 0, &mat);
+        sk_sp<SkShader> shader =
+            SkShaders::LinearGradient(points, stops->GetSkGradient(), &mat);
         if (shader) {
           aPaint.setShader(shader);
         } else {
@@ -558,22 +568,15 @@ static void SetPaintPattern(SkPaint& aPaint, const Pattern& aPattern,
           (pat.mCenter1 == pat.mCenter2 && pat.mRadius1 == pat.mRadius2)) {
         aPaint.setColor(SK_ColorTRANSPARENT);
       } else {
-        SkTileMode mode = ExtendModeToTileMode(stops->mExtendMode, Axis::BOTH);
-        SkPoint points[2];
-        points[0] = SkPoint::Make(SkFloatToScalar(pat.mCenter1.x),
-                                  SkFloatToScalar(pat.mCenter1.y));
-        points[1] = SkPoint::Make(SkFloatToScalar(pat.mCenter2.x),
-                                  SkFloatToScalar(pat.mCenter2.y));
-
         SkMatrix mat;
         GfxMatrixToSkiaMatrix(pat.mMatrix, mat);
         if (aMatrix) {
           mat.postConcat(*aMatrix);
         }
-        sk_sp<SkShader> shader = SkGradientShader::MakeTwoPointConical(
-            points[0], SkFloatToScalar(pat.mRadius1), points[1],
-            SkFloatToScalar(pat.mRadius2), &stops->mColors.front(),
-            &stops->mPositions.front(), stops->mCount, mode, 0, &mat);
+        sk_sp<SkShader> shader = SkShaders::TwoPointConicalGradient(
+            PointToSkPoint(pat.mCenter1), SkFloatToScalar(pat.mRadius1),
+            PointToSkPoint(pat.mCenter2), SkFloatToScalar(pat.mRadius2),
+            stops->GetSkGradient(), &mat);
         if (shader) {
           aPaint.setShader(shader);
         } else {
@@ -599,21 +602,18 @@ static void SetPaintPattern(SkPaint& aPaint, const Pattern& aPattern,
           mat.postConcat(*aMatrix);
         }
 
-        SkScalar cx = SkFloatToScalar(pat.mCenter.x);
-        SkScalar cy = SkFloatToScalar(pat.mCenter.y);
+        SkPoint center = PointToSkPoint(pat.mCenter);
 
         // Skia's sweep gradient angles are relative to the x-axis, not the
         // y-axis.
         Float angle = (pat.mAngle * 180.0 / M_PI) - 90.0;
         if (angle != 0.0) {
-          mat.preRotate(angle, cx, cy);
+          mat.preRotate(angle, center.x(), center.y());
         }
 
-        SkTileMode mode = ExtendModeToTileMode(stops->mExtendMode, Axis::BOTH);
-        sk_sp<SkShader> shader = SkGradientShader::MakeSweep(
-            cx, cy, &stops->mColors.front(), &stops->mPositions.front(),
-            stops->mCount, mode, 360 * pat.mStartOffset, 360 * pat.mEndOffset,
-            0, &mat);
+        sk_sp<SkShader> shader = SkShaders::SweepGradient(
+            center, 360 * pat.mStartOffset, 360 * pat.mEndOffset,
+            stops->GetSkGradient(), &mat);
 
         if (shader) {
           aPaint.setShader(shader);
@@ -824,9 +824,6 @@ void DrawTargetSkia::DrawSurfaceWithShadow(SourceSurface* aSurface,
   mCanvas->save();
   mCanvas->resetMatrix();
 
-  SkPaint paint;
-  paint.setBlendMode(GfxOpToSkiaOp(aOperator));
-
   // bug 1201272
   // We can't use the SkDropShadowImageFilter here because it applies the xfer
   // mode first to render the bitmap to a temporary layer, and then implicitly
@@ -835,27 +832,35 @@ void DrawTargetSkia::DrawSurfaceWithShadow(SourceSurface* aSurface,
   // composite the resulting shadow, so we must instead use a SkBlurImageFilter
   // to blur the image ourselves.
 
-  SkPaint shadowPaint;
-  shadowPaint.setBlendMode(GfxOpToSkiaOp(aOperator));
-
-  auto shadowDest = IntPoint::Round(aDest + aShadow.mOffset);
-
-  sk_sp<SkImageFilter> blurFilter(
-      SkImageFilters::Blur(aShadow.mSigma, aShadow.mSigma, nullptr));
-
-  shadowPaint.setImageFilter(blurFilter);
-  shadowPaint.setColor(ColorToSkColor(aShadow.mColor, 1.0f));
-
   // Extract the alpha channel of the image into a bitmap. If the image is A8
   // format already, then we can directly reuse the bitmap rather than create a
   // new one as the surface only needs to be drawn from once.
   if (sk_sp<SkImage> alphaImage = ExtractAlphaImage(image, true)) {
-    mCanvas->drawImage(alphaImage, shadowDest.x, shadowDest.y,
-                       SkSamplingOptions(SkFilterMode::kLinear), &shadowPaint);
+    SkPaint shadowPaint;
+    shadowPaint.setBlendMode(GfxOpToSkiaOp(aOperator));
+    shadowPaint.setColor(ColorToSkColor(aShadow.mColor, 1.0f));
+    auto shadowDest = IntPoint::Round(aDest + aShadow.mOffset);
+    SkPoint offset = SkPoint::Make(0, 0);
+    sk_sp<SkImage> blurred(GaussianBlur::BlurAlphaMask(
+        alphaImage.get(), Point(aShadow.mSigma, aShadow.mSigma), offset));
+    if (blurred) {
+      mCanvas->drawImage(
+          blurred, shadowDest.x + offset.x(), shadowDest.y + offset.y(),
+          SkSamplingOptions(SkFilterMode::kLinear), &shadowPaint);
+    } else {
+      sk_sp<SkImageFilter> blurFilter(
+          SkImageFilters::Blur(aShadow.mSigma, aShadow.mSigma, nullptr));
+      shadowPaint.setImageFilter(blurFilter);
+      mCanvas->drawImage(alphaImage, shadowDest.x, shadowDest.y,
+                         SkSamplingOptions(SkFilterMode::kLinear),
+                         &shadowPaint);
+    }
   }
 
   if (aSurface->GetFormat() != SurfaceFormat::A8) {
     // Composite the original image after the shadow
+    SkPaint paint;
+    paint.setBlendMode(GfxOpToSkiaOp(aOperator));
     auto dest = IntPoint::Round(aDest);
     mCanvas->drawImage(image, dest.x, dest.y,
                        SkSamplingOptions(SkFilterMode::kLinear), &paint);
@@ -879,13 +884,15 @@ void DrawTargetSkia::FillRect(const Rect& aRect, const Pattern& aPattern,
   // The sprite blitting path in Skia can be faster than the shader blitter for
   // operators other than source (or source-over with opaque surface). So, when
   // possible/beneficial, route to DrawSurface which will use the sprite
-  // blitter.
+  // blitter. For vector canvases (e.g. PDF) we always want DrawSurface, since
+  // otherwise the image is emitted as a tiling pattern.
   if (aPattern.GetType() == PatternType::SURFACE &&
       aOptions.mCompositionOp != CompositionOp::OP_SOURCE) {
-    const SurfacePattern& pat = static_cast<const SurfacePattern&>(aPattern);
+    const auto& pat = static_cast<const SurfacePattern&>(aPattern);
     // Verify there is a valid surface and a pattern matrix without skew.
     if (pat.mSurface &&
-        (aOptions.mCompositionOp != CompositionOp::OP_OVER ||
+        (!IsBackedByPixels(mCanvas) ||
+         aOptions.mCompositionOp != CompositionOp::OP_OVER ||
          GfxFormatToSkiaAlphaType(pat.mSurface->GetFormat()) !=
              kOpaque_SkAlphaType) &&
         !pat.mMatrix.HasNonAxisAlignedTransform()) {
@@ -1227,8 +1234,8 @@ CGContextRef DrawTargetSkia::BorrowCGContext(const DrawOptions& aOptions) {
 
   mCG = CGBitmapContextCreateWithData(
       mCanvasData, mCGSize.width, mCGSize.height, 8, /* bits per component */
-      stride, mColorSpace, bitmapInfo, NULL, /* Callback when released */
-      NULL);
+      stride, mColorSpace, bitmapInfo, nullptr, /* Callback when released */
+      nullptr);
   if (!mCG) {
     if (mNeedLayer) {
       mCanvas->restore();
@@ -1282,7 +1289,6 @@ static bool CanDrawFont(ScaledFont* aFont) {
     case FontType::FREETYPE:
     case FontType::FONTCONFIG:
     case FontType::MAC:
-    case FontType::GDI:
     case FontType::DWRITE:
       return true;
     default:
@@ -1337,14 +1343,48 @@ void DrawTargetSkia::DrawGlyphs(ScaledFont* aFont, const GlyphBuffer& aBuffer,
   // Limit the amount of internal batch allocations Skia does.
   const uint32_t kMaxGlyphBatchSize = 8192;
 
+  const bool haveClusters =
+      mSupportsGlyphSourceText && aBuffer.mText && aBuffer.mClusters;
+
   for (uint32_t offset = 0; offset < aBuffer.mNumGlyphs;) {
     uint32_t batchSize =
         std::min(aBuffer.mNumGlyphs - offset, kMaxGlyphBatchSize);
+    if (haveClusters) {
+      // Each batch only includes the source text for its own glyphs, so avoid
+      // splitting glyphs which share a cluster across batches.
+      const uint32_t* clusters = aBuffer.mClusters + offset;
+      while (offset + batchSize < aBuffer.mNumGlyphs && batchSize > 1 &&
+             clusters[batchSize] == clusters[batchSize - 1]) {
+        --batchSize;
+      }
+    }
+    uint32_t minByte = 0;
+    uint32_t textSize = 0;
+    if (haveClusters) {
+      // Associate this run with the source text it was shaped from, so
+      // backends that support it (e.g. SkPDF) can produce a correct
+      // ToUnicode/ActualText mapping even for glyphs reached via OpenType
+      // substitution. mClusters specifies, for each glyph, the byte offset in
+      // mText of the source character(s) it came from.
+      minByte = aBuffer.mClusters[offset];
+      const uint32_t maxByte = offset + batchSize < aBuffer.mNumGlyphs
+                                   ? aBuffer.mClusters[offset + batchSize]
+                                   : aBuffer.mTextLength;
+      textSize = maxByte - minByte;
+    }
     SkTextBlobBuilder builder;
-    auto runBuffer = builder.allocRunPos(font, batchSize);
+    auto runBuffer = haveClusters
+                         ? builder.allocRunTextPos(font, batchSize, textSize)
+                         : builder.allocRunPos(font, batchSize);
+    if (haveClusters) {
+      memcpy(runBuffer.utf8text, aBuffer.mText + minByte, textSize);
+    }
     for (uint32_t i = 0; i < batchSize; i++, offset++) {
       runBuffer.glyphs[i] = aBuffer.mGlyphs[offset].mIndex;
       runBuffer.points()[i] = PointToSkPoint(aBuffer.mGlyphs[offset].mPosition);
+      if (haveClusters) {
+        runBuffer.clusters[i] = aBuffer.mClusters[offset] - minByte;
+      }
     }
 
     sk_sp<SkTextBlob> text = builder.make();
@@ -1492,6 +1532,46 @@ void DrawTargetSkia::StrokeGlyphs(ScaledFont* aFont, const GlyphBuffer& aBuffer,
 void DrawTargetSkia::Mask(const Pattern& aSource, const Pattern& aMask,
                           const DrawOptions& aOptions) {
   Maybe<MutexAutoLock> lock;
+
+  // Don't use clip shaders in PDF output, since SkPDF doesn't handle them.
+  if (!IsBackedByPixels(mCanvas)) {
+    SkIRect maskBounds;
+    if (!mCanvas->getDeviceClipBounds(&maskBounds)) {
+      return;
+    }
+    SkPoint maskOrigin;
+    maskOrigin.iset(maskBounds.fLeft, maskBounds.fTop);
+    SkMatrix maskMatrix = mCanvas->getTotalMatrix();
+    maskMatrix.postTranslate(-maskOrigin.fX, -maskOrigin.fY);
+
+    MarkChanged();
+    AutoPaintSetup paint(mCanvas, aOptions, aSource, nullptr, &maskMatrix);
+
+    SkPaint maskPaint;
+    SetPaintPattern(maskPaint, aMask, lock);
+
+    SkImageInfo maskInfo = SkImageInfo::MakeA8(maskBounds.size());
+    if (sk_sp<SkSurface> maskSurface = SkSurfaces::Raster(maskInfo)) {
+      if (SkCanvas* maskCanvas = maskSurface->getCanvas()) {
+        maskCanvas->setMatrix(maskMatrix);
+        maskCanvas->drawPaint(maskPaint);
+        if (sk_sp<SkImage> maskImage = maskSurface->makeTemporaryImage()) {
+          mCanvas->save();
+          mCanvas->resetMatrix();
+          mCanvas->drawImage(maskImage, maskOrigin.fX, maskOrigin.fY,
+                             SkSamplingOptions(SkFilterMode::kLinear),
+                             &paint.mPaint);
+          mCanvas->restore();
+          return;
+        }
+      }
+    }
+
+    gfxDebug()
+        << "Failed to create SkImage for Mask on non-pixel-backed canvas";
+    return;
+  }
+
   SkPaint maskPaint;
   SetPaintPattern(maskPaint, aMask, lock);
 
@@ -1529,11 +1609,29 @@ void DrawTargetSkia::MaskSurface(const Pattern& aSource, SourceSurface* aMask,
     return;
   }
 
-  SkMatrix maskOffset = SkMatrix::Translate(
-      PointToSkPoint(aOffset + Point(aMask->GetRect().TopLeft())));
-  sk_sp<SkShader> maskShader = maskImage->makeShader(
-      SkTileMode::kClamp, SkTileMode::kClamp,
-      SkSamplingOptions(SkFilterMode::kLinear), maskOffset);
+  Point maskOffset = aOffset + Point(aMask->GetRect().TopLeft());
+
+  // Don't use clip shaders in PDF output, since SkPDF doesn't handle them.
+  if (!IsBackedByPixels(mCanvas)) {
+    MarkChanged();
+    SkMatrix invOffset = SkMatrix::Translate(-aOffset.x, -aOffset.y);
+    AutoPaintSetup paint(mCanvas, aOptions, aSource, nullptr, &invOffset);
+    if (sk_sp<SkImage> alphaMask = ExtractAlphaImage(maskImage, true)) {
+      mCanvas->drawImage(alphaMask, maskOffset.x, maskOffset.y,
+                         SkSamplingOptions(SkFilterMode::kLinear),
+                         &paint.mPaint);
+      return;
+    }
+
+    gfxDebug() << "Failed to create SkImage for MaskSurface on "
+                  "non-pixel-backed canvas";
+    return;
+  }
+
+  sk_sp<SkShader> maskShader =
+      maskImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                            SkSamplingOptions(SkFilterMode::kLinear),
+                            SkMatrix::Translate(maskOffset.x, maskOffset.y));
   if (!maskShader) {
     gfxDebug() << "Failed creating Skia clip shader for MaskSurface";
     return;
@@ -1560,8 +1658,7 @@ bool DrawTarget::Draw3DTransformedSurface(SourceSurface* aSurface,
   }
   // Transform the surface bounds and clip to this DT.
   IntRect xformBounds = RoundedOut(fullMat.TransformAndClipBounds(
-      Rect(Point(0, 0), Size(aSurface->GetSize())),
-      Rect(Point(0, 0), Size(GetSize()))));
+      Rect(Point(0, 0), Size(aSurface->GetSize())), Rect(GetRect())));
   if (xformBounds.IsEmpty()) {
     return true;
   }
@@ -1660,7 +1757,7 @@ bool DrawTargetSkia::Draw3DTransformedSurface(SourceSurface* aSurface,
 already_AddRefed<SourceSurface> DrawTargetSkia::CreateSourceSurfaceFromData(
     unsigned char* aData, const IntSize& aSize, int32_t aStride,
     SurfaceFormat aFormat) const {
-  RefPtr<SourceSurfaceSkia> newSurf = new SourceSurfaceSkia();
+  RefPtr newSurf = MakeRefPtr<SourceSurfaceSkia>();
 
   if (!newSurf->InitFromData(aData, aSize, aStride, aFormat)) {
     gfxDebug() << *this
@@ -1674,7 +1771,7 @@ already_AddRefed<SourceSurface> DrawTargetSkia::CreateSourceSurfaceFromData(
 
 already_AddRefed<DrawTarget> DrawTargetSkia::CreateSimilarDrawTarget(
     const IntSize& aSize, SurfaceFormat aFormat) const {
-  RefPtr<DrawTargetSkia> target = new DrawTargetSkia();
+  RefPtr target = MakeRefPtr<DrawTargetSkia>();
 #ifdef DEBUG
   if (!IsBackedByPixels(mCanvas)) {
     // If our canvas is backed by vector storage such as PDF then we want to
@@ -1695,7 +1792,12 @@ bool DrawTargetSkia::CanCreateSimilarDrawTarget(const IntSize& aSize,
                                                 SurfaceFormat aFormat) const {
   return aSize.width > 0 && aSize.height > 0 &&
          size_t(std::max(aSize.width, aSize.height)) <= GetMaxSurfaceSize() &&
-         size_t(aSize.width) * size_t(aSize.height) <= GetMaxSurfaceArea();
+         size_t(aSize.width) * size_t(aSize.height) <= GetMaxSurfaceArea() &&
+         // Skia requires that raster surface buffer size fits in an int32_t.
+         BufferSizeFromStrideAndHeight(
+             GetAlignedStride<4>(aSize.width, BytesPerPixel(aFormat))
+                 .valueOr(0),
+             aSize.height) > 0;
 }
 
 RefPtr<DrawTarget> DrawTargetSkia::CreateClippedDrawTarget(
@@ -1895,16 +1997,16 @@ bool DrawTargetSkia::Init(const IntSize& aSize, SurfaceFormat aFormat) {
   }
   const SkSurfaceProps& props = GetSkSurfaceProps();
 
+  size_t bufSize = BufferSizeFromStrideAndHeight(stride.value(), info.height());
+  if (!bufSize) {
+    return false;
+  }
+
   if (aFormat == SurfaceFormat::A8) {
     // Skia does not fully allocate the last row according to stride.
     // Since some of our algorithms (i.e. blur) depend on this, we must allocate
     // the bitmap pixels manually.
-    CheckedInt<size_t> size = stride.value();
-    size *= info.height();
-    if (!size.isValid()) {
-      return false;
-    }
-    void* buf = sk_malloc_flags(size.value(), SK_MALLOC_ZERO_INITIALIZE);
+    void* buf = sk_malloc_flags(bufSize, SK_MALLOC_ZERO_INITIALIZE);
     if (!buf) {
       return false;
     }
@@ -1929,8 +2031,9 @@ bool DrawTargetSkia::Init(const IntSize& aSize, SurfaceFormat aFormat) {
   return true;
 }
 
-bool DrawTargetSkia::Init(SkCanvas* aCanvas) {
+bool DrawTargetSkia::Init(SkCanvas* aCanvas, bool aSupportsGlyphSourceText) {
   mCanvas = aCanvas;
+  mSupportsGlyphSourceText = aSupportsGlyphSourceText;
 
   SkImageInfo imageInfo = mCanvas->imageInfo();
 
@@ -2085,11 +2188,18 @@ void DrawTargetSkia::PushClipRect(const Rect& aRect) {
 }
 
 void DrawTargetSkia::PopClip() {
+  if (!mPushedLayers.empty() &&
+      mCanvas->getSaveCount() <= mPushedLayers.back().mSaveCount) {
+    return;
+  }
   mCanvas->restore();
   SetTransform(GetTransform());
 }
 
 bool DrawTargetSkia::RemoveAllClips() {
+  if (!mPushedLayers.empty()) {
+    return false;
+  }
   mCanvas->restoreToCount(1);
   SetTransform(GetTransform());
   return true;
@@ -2141,38 +2251,64 @@ void DrawTargetSkia::PushLayerWithBlend(bool aOpaque, Float aOpacity,
     }
   }
 
-  // We don't pass a lock object to GetSkImageForSurface here, to force a
-  // copy of the data if this is a copy-on-write snapshot. If we instead held
-  // the lock until the corresponding PopLayer, we'd risk deadlocking if someone
-  // tried to touch the originating DrawTarget while the layer was pushed.
-  sk_sp<SkImage> clipImage = GetSkImageForSurface(aMask, nullptr);
-  bool usedMask = false;
-  if (bool(clipImage)) {
-    Rect maskBounds(aMask->GetRect());
-    sk_sp<SkShader> shader = clipImage->makeShader(
-        SkTileMode::kClamp, SkTileMode::kClamp,
-        SkSamplingOptions(SkFilterMode::kLinear),
-        SkMatrix::Translate(PointToSkPoint(maskBounds.TopLeft())));
-    if (shader) {
-      usedMask = true;
-      mCanvas->save();
+  if (aMask) {
+    // OP_OVER can be handled by modulating the layer with the mask, which is
+    // supported by both non-pixel-backed and pixel-backed canvases. Other
+    // operators require more precise blending which must be routed through
+    // Skia clip shaders, which is only supported on a pixel-backed canvas, but
+    // not SkPDF.
+    if (!IsBackedByPixels(mCanvas)) {
+      if (aCompositionOp == CompositionOp::OP_OVER) {
+        // PopLayer only masks the area the mask covers, so clip anything
+        // outside of it out, since it would otherwise end up unmasked.
+        mCanvas->save();
+        auto oldMatrix = mCanvas->getLocalToDevice();
+        SkMatrix maskTransform;
+        GfxMatrixToSkiaMatrix(aMaskTransform, maskTransform);
+        mCanvas->concat(maskTransform);
+        mCanvas->clipRect(RectToSkRect(Rect(aMask->GetRect())));
+        mCanvas->setMatrix(oldMatrix);
+      } else {
+        gfxDebug() << "Unsupported blend with mask on non-pixel-backed canvas "
+                      "for PushLayerWithBlend";
+        aMask = nullptr;
+      }
+    } else if (sk_sp<SkImage> clipImage =
+                   GetSkImageForSurface(aMask, nullptr)) {
+      // We don't pass a lock object to GetSkImageForSurface here, to force a
+      // copy of the data if this is a copy-on-write snapshot. If we instead
+      // held the lock until the corresponding PopLayer, we'd risk deadlocking
+      // if someone tried to touch the originating DrawTarget while the layer
+      // was pushed.
+      Rect maskBounds(aMask->GetRect());
+      sk_sp<SkShader> shader = clipImage->makeShader(
+          SkTileMode::kClamp, SkTileMode::kClamp,
+          SkSamplingOptions(SkFilterMode::kLinear),
+          SkMatrix::Translate(PointToSkPoint(maskBounds.TopLeft())));
+      if (shader) {
+        mCanvas->save();
 
-      auto oldMatrix = mCanvas->getLocalToDevice();
-      SkMatrix clipMatrix;
-      GfxMatrixToSkiaMatrix(aMaskTransform, clipMatrix);
-      mCanvas->concat(clipMatrix);
+        auto oldMatrix = mCanvas->getLocalToDevice();
+        SkMatrix maskTransform;
+        GfxMatrixToSkiaMatrix(aMaskTransform, maskTransform);
+        mCanvas->concat(maskTransform);
 
-      mCanvas->clipRect(RectToSkRect(maskBounds));
-      mCanvas->clipShader(shader);
+        mCanvas->clipRect(RectToSkRect(maskBounds));
+        mCanvas->clipShader(shader);
 
-      mCanvas->setMatrix(oldMatrix);
-    } else {
-      gfxDebug() << "Failed to create Skia clip shader for PushLayerWithBlend";
+        mCanvas->setMatrix(oldMatrix);
+      } else {
+        gfxDebug()
+            << "Failed to create Skia clip shader for PushLayerWithBlend";
+        aMask = nullptr;
+      }
     }
   }
 
-  PushedLayer layer(GetPermitSubpixelAA(), usedMask ? aMask : nullptr);
-  mPushedLayers.push_back(layer);
+  // The layer may change the transform, so save the concatenated mask transform
+  // here.
+  mPushedLayers.emplace_back(aMask, aMaskTransform * mTransform, aCompositionOp,
+                             GetPermitSubpixelAA());
 
   SkCanvas::SaveLayerRec saveRec(
       aBounds.IsEmpty() ? nullptr : &bounds, &paint, nullptr,
@@ -2180,6 +2316,7 @@ void DrawTargetSkia::PushLayerWithBlend(bool aOpaque, Float aOpacity,
           (aCopyBackground ? SkCanvas::kInitWithPrevious_SaveLayerFlag : 0));
 
   mCanvas->saveLayer(saveRec);
+  mPushedLayers.back().mSaveCount = mCanvas->getSaveCount();
 
   SetPermitSubpixelAA(aOpaque);
 
@@ -2196,8 +2333,31 @@ void DrawTargetSkia::PopLayer() {
 
   const PushedLayer& layer = mPushedLayers.back();
 
-  mCanvas->restore();
+  // For a non-pixel backed canvas, OP_OVER is the only supported operator. It
+  // is handled by modulating the layer with the mask.
+  if (layer.mMask && !IsBackedByPixels(mCanvas)) {
+    Maybe<MutexAutoLock> lock;
+    if (sk_sp<SkImage> maskImage = GetSkImageForSurface(layer.mMask, &lock)) {
+      // Multiply the layer's alpha by the mask's while it's still the canvas'
+      // target, so that restoring it below composites the masked result. We
+      // can't use a clip shader for this because SkPDF doesn't support those.
+      SkMatrix maskToDevice;
+      GfxMatrixToSkiaMatrix(layer.mMaskToDevice, maskToDevice);
+      mCanvas->setMatrix(maskToDevice);
+      SkPaint maskPaint;
+      maskPaint.setBlendMode(SkBlendMode::kDstIn);
+      IntPoint maskOrigin = layer.mMask->GetRect().TopLeft();
+      mCanvas->drawImage(maskImage, maskOrigin.x, maskOrigin.y,
+                         SkSamplingOptions(SkFilterMode::kLinear), &maskPaint);
+    }
+  }
 
+  // Remove any unbalanced saves before the layer restore.
+  if (mCanvas->getSaveCount() > layer.mSaveCount) {
+    mCanvas->restoreToCount(layer.mSaveCount);
+  }
+  // Restore the layer itself, and the clip we pushed for the mask bounds.
+  mCanvas->restore();
   if (layer.mMask) {
     mCanvas->restore();
   }
@@ -2237,6 +2397,13 @@ void DrawTargetSkia::DetachAllSnapshots() {
   if (mSnapshot) {
     if (mSnapshot->hasOneRef()) {
       // No owners outside of this DrawTarget's own reference. Just dump it.
+      // Raster snapshot images borrow our pixels, which we're about to change,
+      // so nothing may hold on to them past the lock GetSkImageForSurface
+      // hands out either.
+      SkPixmap pixmap;
+      MOZ_DIAGNOSTIC_ASSERT(!mSnapshot->mImage || mSnapshot->mImage->unique() ||
+                                !mSnapshot->mImage->peekPixels(&pixmap),
+                            "Snapshot image outlived its lock");
       mSnapshot = nullptr;
       return;
     }
@@ -2256,11 +2423,10 @@ void DrawTargetSkia::MarkChanged() {
   mIsClear = false;
 }
 
-void DrawTargetSkia::AccessibleId(uint64_t aBrowsingContextId,
-                                  uint64_t aAccId) {
-#if defined(ACCESSIBILITY) && defined(MOZ_ENABLE_SKIA_PDF)
+void DrawTargetSkia::AccessibleId(uint64_t aInnerWindowId, uint64_t aAccId) {
+#ifdef ACCESSIBILITY
   int pdfId =
-      mozilla::a11y::PdfStructTreeBuilder::GetPdfId(aBrowsingContextId, aAccId);
+      mozilla::a11y::PdfStructTreeBuilder::GetPdfId(aInnerWindowId, aAccId);
   SkPDF::SetNodeId(mCanvas, pdfId);
 #endif
 }

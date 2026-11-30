@@ -50,25 +50,25 @@ add_task(async function test_muxer() {
 
   let matches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.TABS,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.TABS,
       payload: { url: "http://mozilla.org/tab/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.BOOKMARKS,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.BOOKMARKS,
       payload: { url: "http://mozilla.org/bookmark/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/history/" },
     }),
   ];
 
   let provider = registerBasicTestProvider(matches);
   let context = createContext(undefined, { providers: [provider.name] });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
   /**
    * A test muxer.
    */
@@ -78,13 +78,13 @@ add_task(async function test_muxer() {
     }
     sort(queryContext, unsortedResults) {
       queryContext.results = [...unsortedResults].sort((a, b) => {
-        if (b.source == UrlbarUtils.RESULT_SOURCE.TABS) {
+        if (b.source == UrlbarShared.RESULT_SOURCE.TABS) {
           return -1;
         }
-        if (b.source == UrlbarUtils.RESULT_SOURCE.BOOKMARKS) {
+        if (b.source == UrlbarShared.RESULT_SOURCE.BOOKMARKS) {
           return 1;
         }
-        return a.source == UrlbarUtils.RESULT_SOURCE.BOOKMARKS ? -1 : 1;
+        return a.source == UrlbarShared.RESULT_SOURCE.BOOKMARKS ? -1 : 1;
       });
     }
   }
@@ -94,7 +94,7 @@ add_task(async function test_muxer() {
   context.muxer = "TestMuxer";
 
   info("Check results, the order should be: bookmark, history, tab");
-  await providersManager.startQuery(context, controller);
+  await providersManager.startQuery(context, controller.parentController);
   Assert.deepEqual(context.results, [matches[1], matches[2], matches[0]]);
 
   // Sanity check, should not throw.
@@ -105,19 +105,19 @@ add_task(async function test_muxer() {
 add_task(async function test_preselectedHeuristic_singleProvider() {
   let matches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/a" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       heuristic: true,
       payload: { url: "http://mozilla.org/b" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/c" },
     }),
   ];
@@ -126,12 +126,11 @@ add_task(async function test_preselectedHeuristic_singleProvider() {
   let context = createContext(undefined, {
     providers: [provider.name],
   });
-  let controller = UrlbarTestUtils.newMockController();
 
   info("Check results, the order should be: b (heuristic), a, c");
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    controller
+    UrlbarTestUtils.mockChildController().parentController
   );
   Assert.deepEqual(context.results, [matches[1], matches[0], matches[2]]);
 });
@@ -139,37 +138,37 @@ add_task(async function test_preselectedHeuristic_singleProvider() {
 add_task(async function test_preselectedHeuristic_multiProviders() {
   let matches1 = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/a" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/b" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/c" },
     }),
   ];
 
   let matches2 = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/d" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       heuristic: true,
       payload: { url: "http://mozilla.org/e" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/f" },
     }),
   ];
@@ -180,12 +179,11 @@ add_task(async function test_preselectedHeuristic_multiProviders() {
   let context = createContext(undefined, {
     providers: [provider1.name, provider2.name],
   });
-  let controller = UrlbarTestUtils.newMockController();
 
   info("Check results, the order should be: e (heuristic), a, b, c, d, f");
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    controller
+    UrlbarTestUtils.mockChildController().parentController
   );
   Assert.deepEqual(context.results, [
     matches2[1],
@@ -200,18 +198,18 @@ add_task(async function test_suggestions() {
 
   let matches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/a" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/b" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.SEARCH,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.SEARCH,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: {
         engine: "mozSearch",
         query: "moz",
@@ -220,8 +218,8 @@ add_task(async function test_suggestions() {
       },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.SEARCH,
-      source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: UrlbarShared.RESULT_TYPE.SEARCH,
+      source: UrlbarShared.RESULT_SOURCE.SEARCH,
       payload: {
         engine: "mozSearch",
         query: "moz",
@@ -230,8 +228,8 @@ add_task(async function test_suggestions() {
       },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.SEARCH,
-      source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: UrlbarShared.RESULT_TYPE.SEARCH,
+      source: UrlbarShared.RESULT_SOURCE.SEARCH,
       payload: {
         engine: "mozSearch",
         query: "moz",
@@ -240,8 +238,8 @@ add_task(async function test_suggestions() {
       },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/c" },
     }),
   ];
@@ -251,12 +249,11 @@ add_task(async function test_suggestions() {
   let context = createContext(undefined, {
     providers: [provider.name],
   });
-  let controller = UrlbarTestUtils.newMockController();
 
   info("Check results, the order should be: mozzarella, moz, a, b, @moz, c");
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    controller
+    UrlbarTestUtils.mockChildController().parentController
   );
   Assert.deepEqual(context.results, [
     matches[2],
@@ -272,8 +269,8 @@ add_task(async function test_suggestions() {
 
 add_task(async function test_deduplicate_for_unitConversion() {
   const searchSuggestion = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.SEARCH,
-    source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+    type: UrlbarShared.RESULT_TYPE.SEARCH,
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     payload: {
       engine: "Google",
       query: "10cm to m",
@@ -283,12 +280,12 @@ add_task(async function test_deduplicate_for_unitConversion() {
   const searchProvider = registerBasicTestProvider(
     [searchSuggestion],
     null,
-    UrlbarUtils.PROVIDER_TYPE.PROFILE
+    UrlbarShared.PROVIDER_TYPE.PROFILE
   );
 
   const unitConversionSuggestion = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.DYNAMIC,
-    source: UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+    type: UrlbarShared.RESULT_TYPE.DYNAMIC,
+    source: UrlbarShared.RESULT_SOURCE.OTHER_LOCAL,
     suggestedIndex: 1,
     payload: {
       dynamicType: "unitConversion",
@@ -300,17 +297,17 @@ add_task(async function test_deduplicate_for_unitConversion() {
   const unitConversion = registerBasicTestProvider(
     [unitConversionSuggestion],
     null,
-    UrlbarUtils.PROVIDER_TYPE.PROFILE,
+    UrlbarShared.PROVIDER_TYPE.PROFILE,
     "UrlbarProviderUnitConversion"
   );
 
   const context = createContext(undefined, {
     providers: [searchProvider.name, unitConversion.name],
   });
-  const controller = UrlbarTestUtils.newMockController();
+  const controller = UrlbarTestUtils.mockChildController();
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    controller
+    controller.parentController
   );
   Assert.deepEqual(context.results, [unitConversionSuggestion]);
 });
@@ -321,28 +318,28 @@ add_task(async function test_deduplicate_for_unitConversion() {
 const BAD_HEURISTIC_RESULTS = [
   // heuristic
   new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     heuristic: true,
     payload: { url: "http://mozilla.org/heuristic-0" },
   }),
   // heuristic
   new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     heuristic: true,
     payload: { url: "http://mozilla.org/heuristic-1" },
   }),
   // non-heuristic
   new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     payload: { url: "http://mozilla.org/non-heuristic-0" },
   }),
   // non-heuristic
   new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     payload: { url: "http://mozilla.org/non-heuristic-1" },
   }),
 ];
@@ -359,11 +356,11 @@ add_task(async function test_badHeuristicGroups_multiple_0() {
       // 2 heuristics with child groups
       {
         maxResultCount: 2,
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -375,11 +372,11 @@ add_task(async function test_badHeuristicGroups_multiple_1() {
     [
       // infinite heuristics with child groups
       {
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -392,11 +389,11 @@ add_task(async function test_badHeuristicGroups_multiple_2() {
       // 2 heuristics
       {
         maxResultCount: 2,
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -408,11 +405,11 @@ add_task(async function test_badHeuristicGroups_multiple_3() {
     [
       // infinite heuristics
       {
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -425,16 +422,16 @@ add_task(async function test_badHeuristicGroups_multiple_4() {
       // 1 heuristic with child groups
       {
         maxResultCount: 1,
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // 1 heuristic with child groups
       {
         maxResultCount: 1,
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -446,15 +443,15 @@ add_task(async function test_badHeuristicGroups_multiple_5() {
     [
       // infinite heuristics with child groups
       {
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // infinite heuristics with child groups
       {
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -467,16 +464,16 @@ add_task(async function test_badHeuristicGroups_multiple_6() {
       // 1 heuristic
       {
         maxResultCount: 1,
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // 1 heuristic
       {
         maxResultCount: 1,
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -488,15 +485,15 @@ add_task(async function test_badHeuristicGroups_multiple_7() {
     [
       // infinite heuristics
       {
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
       // infinite general
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // infinite heuristics
       {
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
     ],
     [BAD_HEURISTIC_RESULTS_FIRST_HEURISTIC, ...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -508,12 +505,12 @@ add_task(async function test_badHeuristicsGroups_notFirst_0() {
     [
       // infinite general first
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // 1 heuristic with child groups second
       {
         maxResultCount: 1,
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
     ],
     [...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -525,11 +522,11 @@ add_task(async function test_badHeuristicsGroups_notFirst_1() {
     [
       // infinite general first
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // infinite heuristics with child groups second
       {
-        children: [{ group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST }],
+        children: [{ group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST }],
       },
     ],
     [...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -541,12 +538,12 @@ add_task(async function test_badHeuristicsGroups_notFirst_2() {
     [
       // infinite general first
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // 1 heuristic second
       {
         maxResultCount: 1,
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
     ],
     [...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -558,11 +555,11 @@ add_task(async function test_badHeuristicsGroups_notFirst_3() {
     [
       // infinite general first
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // infinite heuristics second
       {
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
     ],
     [...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -575,15 +572,15 @@ add_task(async function test_badHeuristicsGroups_notFirst_4() {
       // 1 general first
       {
         maxResultCount: 1,
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
       // infinite heuristics second
       {
-        group: UrlbarUtils.RESULT_GROUP.HEURISTIC_TEST,
+        group: UrlbarShared.RESULT_GROUP.HEURISTIC_TEST,
       },
       // infinite general third
       {
-        group: UrlbarUtils.RESULT_GROUP.GENERAL,
+        group: UrlbarShared.RESULT_GROUP.GENERAL,
       },
     ],
     [...BAD_HEURISTIC_RESULTS_GENERAL]
@@ -607,10 +604,9 @@ async function doBadHeuristicGroupsTest(resultGroups, expectedResults) {
 
   let provider = registerBasicTestProvider(BAD_HEURISTIC_RESULTS);
   let context = createContext("foo", { providers: [provider.name] });
-  let controller = UrlbarTestUtils.newMockController();
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    controller
+    UrlbarTestUtils.mockChildController().parentController
   );
   Assert.deepEqual(context.results, expectedResults);
 
@@ -625,14 +621,14 @@ async function doBadHeuristicGroupsTest(resultGroups, expectedResults) {
 add_task(async function roomForHeuristic_suggestedIndex() {
   let results = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       heuristic: true,
       payload: { url: "http://example.com/heuristic" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       suggestedIndex: 1,
       payload: { url: "http://example.com/suggestedIndex" },
     }),
@@ -657,8 +653,8 @@ add_task(async function roomForHeuristic_suggestedIndex() {
 add_task(async function roomForHeuristic_largeResultSpan() {
   let results = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       heuristic: true,
       resultSpan: 2,
       payload: { url: "http://example.com/heuristic" },
@@ -682,8 +678,8 @@ add_task(async function roomForHeuristic_largeResultSpan() {
 add_task(async function roomForHeuristic_maxRichResultsZero() {
   let results = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       heuristic: true,
       payload: { url: "http://example.com/heuristic" },
     }),
@@ -706,14 +702,14 @@ add_task(async function roomForHeuristic_maxRichResultsZero() {
 add_task(async function roomForHeuristic_maxRichResultsZero_suggestedIndex() {
   let results = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       heuristic: true,
       payload: { url: "http://example.com/heuristic" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       suggestedIndex: 1,
       payload: { url: "http://example.com/suggestedIndex" },
     }),
@@ -735,21 +731,21 @@ add_task(async function test_orderBy() {
   // The GENERAL groups has an orderBy property, so let's just add to history.
   let results1 = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://example.com/test1", frecency: 10 },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://example.com/test2", frecency: 1000 },
     }),
   ];
   let provider1 = registerBasicTestProvider(results1);
   let results2 = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://example.com/test3", frecency: 100 },
     }),
   ];
@@ -776,17 +772,17 @@ async function checkSemanticDedupe({
   semanticFirst,
   semanticUrl = "https://example.com/foo/",
   nonSemanticUrl = "https://example.com/foo/",
-  semanticType = UrlbarUtils.RESULT_TYPE.URL,
-  nonSemanticType = UrlbarUtils.RESULT_TYPE.URL,
+  semanticType = UrlbarShared.RESULT_TYPE.URL,
+  nonSemanticType = UrlbarShared.RESULT_TYPE.URL,
   description = "",
 }) {
   let makeMatch = (type, url) =>
     new UrlbarResult({
       type,
       source:
-        type == UrlbarUtils.RESULT_TYPE.TAB_SWITCH
-          ? UrlbarUtils.RESULT_SOURCE.TABS
-          : UrlbarUtils.RESULT_SOURCE.HISTORY,
+        type == UrlbarShared.RESULT_TYPE.TAB_SWITCH
+          ? UrlbarShared.RESULT_SOURCE.TABS
+          : UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url, title: "Example Page" },
     });
   let semanticMatch = makeMatch(semanticType, semanticUrl);
@@ -826,10 +822,9 @@ async function checkSemanticDedupe({
       ? [semanticProvider.name, nonSemanticProvider.name]
       : [nonSemanticProvider.name, semanticProvider.name],
   });
-  let controller = UrlbarTestUtils.newMockController();
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    controller
+    UrlbarTestUtils.mockChildController().parentController
   );
 
   Assert.deepEqual(
@@ -883,8 +878,8 @@ add_task(async function test_dedupe_semantic_tab_switch() {
       semanticFirst,
       semanticUrl: "https://example.com/tab/",
       nonSemanticUrl: "https://example.com/tab/",
-      semanticType: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      nonSemanticType: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
+      semanticType: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      nonSemanticType: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
       description: "tab switch, ",
     });
   }
@@ -901,13 +896,13 @@ add_task(async function test_semantic_only_survives() {
   }
 
   let urlMatch = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     payload: { url: "https://semantic-only.example.com/page/", title: "Page" },
   });
   let tabMatch = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-    source: UrlbarUtils.RESULT_SOURCE.TABS,
+    type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+    source: UrlbarShared.RESULT_SOURCE.TABS,
     payload: { url: "https://semantic-only.example.com/tab/", title: "Tab" },
   });
   let semanticProvider = registerBasicTestProvider(
@@ -922,7 +917,7 @@ add_task(async function test_semantic_only_survives() {
   });
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    UrlbarTestUtils.newMockController()
+    UrlbarTestUtils.mockChildController().parentController
   );
 
   Assert.deepEqual(
@@ -947,13 +942,13 @@ add_task(async function test_dedupe_two_semantic_prefixes() {
   }
 
   let httpsMatch = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     payload: { url: "https://example.com/foo/", title: "Example Page" },
   });
   let httpMatch = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.URL,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.URL,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     payload: { url: "http://example.com/foo/", title: "Example Page" },
   });
   let semanticProvider = registerBasicTestProvider(
@@ -968,7 +963,7 @@ add_task(async function test_dedupe_two_semantic_prefixes() {
   });
   await ProvidersManager.getInstanceForSap("urlbar").startQuery(
     context,
-    UrlbarTestUtils.newMockController()
+    UrlbarTestUtils.mockChildController().parentController
   );
 
   Assert.deepEqual(
@@ -1004,8 +999,8 @@ add_task(async function test_semantic_history_separate_group_ratio() {
 
   let makeUrlResult = (url, frecency) =>
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url, title: "Page", frecency },
     });
   let isSemantic = r => r.providerName == "UrlbarProviderSemanticHistorySearch";
@@ -1036,7 +1031,7 @@ add_task(async function test_semantic_history_separate_group_ratio() {
   });
   await providersManager.startQuery(
     limitedResultsContext,
-    UrlbarTestUtils.newMockController()
+    UrlbarTestUtils.mockChildController().parentController
   );
   Assert.equal(limitedResultsContext.results.length, 3, "Fills the budget");
   Assert.equal(
@@ -1052,7 +1047,7 @@ add_task(async function test_semantic_history_separate_group_ratio() {
   });
   await providersManager.startQuery(
     historyViewContext,
-    UrlbarTestUtils.newMockController()
+    UrlbarTestUtils.mockChildController().parentController
   );
   Assert.equal(historyViewContext.results.length, 10, "Fills the budget");
   Assert.equal(
@@ -1080,7 +1075,7 @@ add_task(async function test_semantic_history_separate_group_ratio() {
   });
   await providersManager.startQuery(
     sparseContext,
-    UrlbarTestUtils.newMockController()
+    UrlbarTestUtils.mockChildController().parentController
   );
   Assert.equal(
     sparseContext.results.filter(r => !isSemantic(r)).length,
@@ -1102,4 +1097,100 @@ add_task(async function test_semantic_history_separate_group_ratio() {
   providersManager.unregisterProvider(fewExactProvider);
   providersManager.unregisterProvider(semanticProvider);
   UrlbarPrefs.clear("suggest.semanticHistory.separateGroup");
+});
+
+/**
+ * Does a zero prefix query with history results and, optionally, 3 temporal
+ * search suggestions. The default of 15 history results is more than any max
+ * result count the tests expect, so the number of results is limited by
+ * `maxResultsActual` and not by the number of available results. Any number of
+ * temporal suggestions makes the muxer use `temporal.zeroPrefixMaxRichResults`.
+ * 3 matches the temporal row count of the 7:3:3 zero prefix layout.
+ *
+ * @param {object} options
+ * @param {boolean} options.temporal
+ *   Whether temporal search suggestions are included.
+ * @param {number} [options.historyCount]
+ *   The number of history results.
+ * @returns {Promise<UrlbarQueryContext>}
+ */
+async function doMaxResultsActualQuery({ temporal, historyCount = 15 }) {
+  let results = Array.from(
+    { length: historyCount },
+    (_, i) =>
+      new UrlbarResult({
+        type: UrlbarShared.RESULT_TYPE.URL,
+        source: UrlbarShared.RESULT_SOURCE.HISTORY,
+        payload: { url: `https://example.com/${i}`, title: "Page" },
+      })
+  );
+  if (temporal) {
+    for (let query of ["q1", "q2", "q3"]) {
+      results.push(
+        new UrlbarResult({
+          type: UrlbarShared.RESULT_TYPE.SEARCH,
+          source: UrlbarShared.RESULT_SOURCE.SEARCH,
+          group: UrlbarShared.RESULT_GROUP.TEMPORAL_SUGGESTION,
+          payload: {
+            engine: "Test",
+            suggestion: query,
+            lowerCaseSuggestion: query,
+            title: query,
+          },
+        })
+      );
+    }
+  }
+
+  let provider = registerBasicTestProvider(results);
+  let context = createContext("", { providers: [provider.name] });
+  let providersManager = ProvidersManager.getInstanceForSap("urlbar");
+  await providersManager.startQuery(
+    context,
+    UrlbarTestUtils.mockChildController().parentController
+  );
+  providersManager.unregisterProvider(provider);
+  return context;
+}
+
+// Without temporal suggestions, maxResultsActual is maxResults.
+add_task(async function test_maxResultsActual_noTemporalSuggestions() {
+  let context = await doMaxResultsActualQuery({ temporal: false });
+  Assert.equal(context.maxResultsActual, 10);
+  Assert.equal(context.results.length, 10);
+});
+
+// With temporal suggestions, temporal.zeroPrefixMaxRichResults is used.
+add_task(async function test_maxResultsActual_temporalSuggestions() {
+  let context = await doMaxResultsActualQuery({ temporal: true });
+  Assert.equal(context.maxResultsActual, 13);
+  Assert.equal(context.results.length, 13);
+});
+
+// maxResultsActual follows a modified temporal.zeroPrefixMaxRichResults.
+add_task(async function test_maxResultsActual_zeroPrefixMaxRichResults() {
+  UrlbarPrefs.set("temporal.zeroPrefixMaxRichResults", 8);
+  let context = await doMaxResultsActualQuery({ temporal: true });
+  Assert.equal(context.maxResultsActual, 8);
+  Assert.equal(context.results.length, 8);
+  UrlbarPrefs.clear("temporal.zeroPrefixMaxRichResults");
+});
+
+// A user-set maxRichResults takes precedence over temporal suggestions.
+add_task(async function test_maxResultsActual_userMaxRichResults() {
+  UrlbarPrefs.set("maxRichResults", 5);
+  let context = await doMaxResultsActualQuery({ temporal: true });
+  Assert.equal(context.maxResultsActual, 5);
+  Assert.equal(context.results.length, 5);
+  UrlbarPrefs.clear("maxRichResults");
+});
+
+// maxResultsActual is a max, so there can be fewer results than it.
+add_task(async function test_maxResultsActual_fewerResults() {
+  let context = await doMaxResultsActualQuery({
+    temporal: true,
+    historyCount: 5,
+  });
+  Assert.equal(context.maxResultsActual, 13);
+  Assert.equal(context.results.length, 8);
 });

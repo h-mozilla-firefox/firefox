@@ -11,9 +11,9 @@
 #elif defined(XP_DARWIN)
 #  include <CoreFoundation/CoreFoundation.h>
 #elif defined(XP_UNIX)
-#  include <unistd.h>
 #  include <stdlib.h>
 #  include <string.h>
+#  include <unistd.h>
 #endif
 #if defined(__FreeBSD__) || defined(__DragonFly__) || \
     defined(__FreeBSD_kernel__) || defined(__NetBSD__) || defined(__OpenBSD__)
@@ -22,7 +22,9 @@
 #if defined(__OpenBSD__)
 #  include <sys/stat.h>
 #endif
-#include "mozilla/UniquePtr.h"
+
+#include <memory>
+
 #include "mozilla/UniquePtrExtensions.h"
 
 #ifdef MOZILLA_INTERNAL_API
@@ -217,7 +219,7 @@ class BinaryPath {
       return NS_ERROR_FAILURE;
     }
 
-    auto argv = MakeUnique<const char*[]>(len / sizeof(const char*));
+    auto argv = std::make_unique<const char*[]>(len / sizeof(const char*));
     if (sysctl(mib, 4, argv.get(), &len, nullptr, 0) < 0) {
       return NS_ERROR_FAILURE;
     }

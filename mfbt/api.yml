@@ -55,6 +55,7 @@ Assertions.h:
     - MOZ_DIAGNOSTIC_ASSERT
     - MOZ_ASSERT
     - MOZ_RELEASE_ASSERT
+    - MOZ_CRASH_UNSAFE
     - MOZ_CRASH_UNSAFE_PRINTF
     - MOZ_DIAGNOSTIC_CRASH
     - MOZ_CRASH
@@ -70,6 +71,7 @@ Atomics.h:
     - Atomic
   functions:
     - cpu_pause
+    - AtomicRefCountDecrement
 
 Attributes.h:
   macros:
@@ -100,6 +102,7 @@ Attributes.h:
     - MOZ_GSL_POINTER
     - MOZ_LIFETIME_BOUND
     - MOZ_LIFETIME_CAPTURE_BY
+    - MOZ_LIFETIME_CAPTURE_BY_THIS
     - MOZ_STANDALONE_DEBUG
     - MOZ_NULL_AFTER_MOVE
     - MOZ_PUSH_DISABLE_NONTRIVIAL_UNION_WARNINGS
@@ -384,8 +387,8 @@ HashFunctions.h:
     - ScrambleHashCode
     - AddToHash
     - HashGeneric
-    - HashStringUntilZero
-    - HashStringKnownLength
+    - HashLatin1AsUTF16
+    - HashUTF8AsUTF16
     - HashString
     - HashBytes
 
@@ -808,6 +811,14 @@ TextUtils.h:
     - IsAsciiAlphanumeric
     - AsciiAlphanumericToNumber
 
+TiedFields.h:
+  types:
+    - PaddingField
+  functions:
+    - AreAllBytesTiedFields
+    - AssertTiedFieldsAreExhaustive
+    - TiedFields
+
 ThreadLocal.h:
   macros:
     - MOZ_THREAD_LOCAL
@@ -888,12 +899,27 @@ UniquePtrExtensions.h:
 
 UniquePtr.h:
   types:
-    - DefaultDelete
     - UniquePtr
   functions:
-    - MakeUnique
     - WrapUnique
     - TempPtrToSetter
+
+Utf16.h:
+  variables:
+    - kPlane1Base
+    - kReplacementChar
+    - kUnicodeMax
+  functions:
+    - IsInBMP
+    - IsHighSurrogate
+    - IsLowSurrogate
+    - IsSurrogate
+    - IsSurrogatePair
+    - IsValidCodePoint
+    - HighSurrogate
+    - LowSurrogate
+    - SurrogateToUCS4
+    - DecodeOneUtf16CodePoint
 
 Utf8.h:
   functions:
@@ -910,6 +936,7 @@ Utf8.h:
     - IsTrailingUnit
     - DecodeOneUtf8CodePointInline
     - DecodeOneUtf8CodePoint
+    - LossyDecodeOneUtf8CodePoint
   types:
     - Utf8Unit
 
@@ -980,3 +1007,7 @@ WrappingOperations.h:
 XorShift128PlusRNG.h:
   types:
     - XorShift128PlusRNG
+
+MaybeFmt.h:
+  types:
+    - Maybe

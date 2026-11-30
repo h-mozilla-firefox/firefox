@@ -28,7 +28,6 @@ void RenderTextureHostWrapper::EnsureTextureHost() const {
   }
 
   mTextureHost = RenderThread::Get()->GetRenderTexture(mExternalImageId);
-  MOZ_ASSERT(mTextureHost);
   if (!mTextureHost) {
     gfxCriticalNoteOnce << "Failed to get RenderTextureHost for extId:"
                         << AsUint64(mExternalImageId);
@@ -72,6 +71,12 @@ bool RenderTextureHostWrapper::LockSWGLCompositeSurface(
   }
 
   return mTextureHost->LockSWGLCompositeSurface(aContext, aInfo);
+}
+
+void RenderTextureHostWrapper::UnlockSWGLCompositeSurface() {
+  if (mTextureHost) {
+    mTextureHost->UnlockSWGLCompositeSurface();
+  }
 }
 
 void RenderTextureHostWrapper::ClearCachedResources() {
@@ -156,12 +161,28 @@ RenderDMABUFTextureHost* RenderTextureHostWrapper::AsRenderDMABUFTextureHost() {
   return mTextureHost->AsRenderDMABUFTextureHost();
 }
 
+RenderWaylandTextureHost*
+RenderTextureHostWrapper::AsRenderWaylandTextureHost() {
+  if (!mTextureHost) {
+    return nullptr;
+  }
+  return mTextureHost->AsRenderWaylandTextureHost();
+}
+
 RenderAndroidHardwareBufferTextureHost*
 RenderTextureHostWrapper::AsRenderAndroidHardwareBufferTextureHost() {
   if (!mTextureHost) {
     return nullptr;
   }
   return mTextureHost->AsRenderAndroidHardwareBufferTextureHost();
+}
+
+RenderAndroidImageReaderImageTextureHost*
+RenderTextureHostWrapper::AsRenderAndroidImageReaderImageTextureHost() {
+  if (!mTextureHost) {
+    return nullptr;
+  }
+  return mTextureHost->AsRenderAndroidImageReaderImageTextureHost();
 }
 
 RenderAndroidSurfaceTextureHost*
@@ -186,6 +207,13 @@ RenderTextureHostSWGL* RenderTextureHostWrapper::EnsureRenderTextureHostSWGL()
     return nullptr;
   }
   return mTextureHost->AsRenderTextureHostSWGL();
+}
+
+void RenderTextureHostWrapper::SetReadFenceFd(UniqueFileHandle&& aFenceFd) {
+  if (!mTextureHost) {
+    return;
+  }
+  mTextureHost->SetReadFenceFd(std::move(aFenceFd));
 }
 
 void RenderTextureHostWrapper::SetIsSoftwareDecodedVideo() {

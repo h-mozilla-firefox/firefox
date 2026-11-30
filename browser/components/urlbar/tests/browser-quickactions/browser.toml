@@ -1,4 +1,5 @@
 [DEFAULT]
+tags = "urlbar"
 support-files = [
   "../browser/head-common.js",
   "head.js",
@@ -9,6 +10,8 @@ support-files = [
 ["browser_devtools.js"]
 
 ["browser_general.js"]
+
+["browser_messaging_actions.js"]
 
 ["browser_mute.js"]
 support-files = ["!/toolkit/content/tests/browser/audio.ogg"]

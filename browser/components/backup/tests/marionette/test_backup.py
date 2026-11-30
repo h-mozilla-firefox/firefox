@@ -19,6 +19,17 @@ class BackupTest(MarionetteTestCase):
     def setUp(self):
         MarionetteTestCase.setUp(self)
 
+        # Profile backup is disabled while SQLite at-rest encryption is on, so
+        # the backup feature under test is unavailable then. We cannot just
+        # force the pref off: under a global encryption-on build the initial
+        # session already created an encrypted profile, and restarting with
+        # encryption off cannot reopen it. Skip instead -- on the shipping
+        # (encryption-off) configuration this is a no-op and the test runs.
+        if self.marionette.get_pref("security.storage.encryption.sqlite.enabled"):
+            self.skipTest(
+                "Profile backup is disabled when SQLite at-rest encryption is enabled"
+            )
+
         # We need to force the service to be enabled because it's disabled
         # by default for Marionette. Also "browser.backup.log" has to be set
         # to true before Firefox starts in order for it to be displayed.
@@ -34,6 +45,8 @@ class BackupTest(MarionetteTestCase):
             # Prevent WallpaperFeed from fetching Remote Settings attachments
             # from the CDN, which is blocked in CI test environments.
             "browser.newtabpage.activity-stream.newtabWallpapers.enabled": False,
+            # Prevent PictureOfTheDayFeed from fetching from Merino.
+            "browser.newtabpage.activity-stream.widgets.system.pictureOfTheDay.enabled": False,
         })
 
         self.marionette.set_context("chrome")
@@ -125,7 +138,7 @@ class BackupTest(MarionetteTestCase):
         archivePath = self.marionette.execute_async_script(
             """
 
-          const { BackupService } = ChromeUtils.importESModule("resource:///modules/backup/BackupService.sys.mjs");
+          const { BackupService } = ChromeUtils.importESModule("moz-src:///browser/components/backup/BackupService.sys.mjs");
           let bs = BackupService.init();
           if (!bs) {
             throw new Error("Could not get initialized BackupService.");
@@ -183,7 +196,7 @@ class BackupTest(MarionetteTestCase):
             """
           const { OSKeyStore } = ChromeUtils.importESModule("resource://gre/modules/OSKeyStore.sys.mjs");
           const { ClientID } = ChromeUtils.importESModule("resource://gre/modules/ClientID.sys.mjs");
-          const { BackupService } = ChromeUtils.importESModule("resource:///modules/backup/BackupService.sys.mjs");
+          const { BackupService } = ChromeUtils.importESModule("moz-src:///browser/components/backup/BackupService.sys.mjs");
           let bs = BackupService.get();
           if (!bs) {
             throw new Error("Could not get initialized BackupService.");
@@ -233,7 +246,7 @@ class BackupTest(MarionetteTestCase):
         # Ensure that all postRecovery actions have completed.
         self.marionette.execute_async_script(
             """
-          const { BackupService } = ChromeUtils.importESModule("resource:///modules/backup/BackupService.sys.mjs");
+          const { BackupService } = ChromeUtils.importESModule("moz-src:///browser/components/backup/BackupService.sys.mjs");
           let bs = BackupService.get();
           if (!bs) {
             throw new Error("Could not get initialized BackupService.");
@@ -320,7 +333,7 @@ class BackupTest(MarionetteTestCase):
 
         [archivePath, lastBackupFileName] = self.marionette.execute_async_script(
             """
-          const { BackupService } = ChromeUtils.importESModule("resource:///modules/backup/BackupService.sys.mjs");
+          const { BackupService } = ChromeUtils.importESModule("moz-src:///browser/components/backup/BackupService.sys.mjs");
           let bs = BackupService.init();
           if (!bs) {
             throw new Error("Could not get initialized BackupService.");
@@ -357,7 +370,7 @@ class BackupTest(MarionetteTestCase):
             """
 
           ChromeUtils.defineESModuleGetters(this, {
-            BackupService: "resource:///modules/backup/BackupService.sys.mjs",
+            BackupService: "moz-src:///browser/components/backup/BackupService.sys.mjs",
             ASRouterTargeting: "resource:///modules/asrouter/ASRouterTargeting.sys.mjs",
           });
 
@@ -427,7 +440,7 @@ class BackupTest(MarionetteTestCase):
           let [outerResolve] = arguments;
           (async () => {
             // Let's start with adding a single password
-            Services.logins.removeAllLogins();
+            await Services.logins.removeAllLoginsAsync();
 
             const nsLoginInfo = new Components.Constructor(
               "@mozilla.org/login-manager/loginInfo;1",
@@ -477,7 +490,7 @@ class BackupTest(MarionetteTestCase):
               Ci.nsIX509CertDB
             );
 
-            if (certDb.findCertByDBKey(certDbKey)) {
+            if (await certDb.asyncFindCertByDBKey(certDbKey)) {
               throw new Error("Should not have this certificate yet!");
             }
 
@@ -510,7 +523,7 @@ class BackupTest(MarionetteTestCase):
             let certDb = Cc["@mozilla.org/security/x509certdb;1"].getService(
               Ci.nsIX509CertDB
             );
-            return certDb.findCertByDBKey(certDbKey) != null;
+            return (await certDb.asyncFindCertByDBKey(certDbKey)) != null;
           })().then(outerResolve);
         """,
             script_args=[self._cert_db_key],
@@ -960,7 +973,7 @@ class BackupTest(MarionetteTestCase):
         [tabCount, url] = self.marionette.execute_script(
             """
           const { SessionStore } = ChromeUtils.importESModule(
-            "resource:///modules/sessionstore/SessionStore.sys.mjs"
+            "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs"
           );
           const session = SessionStore.getCurrentState(true);
           const win = session.windows[0];
@@ -980,7 +993,10 @@ class BackupTest(MarionetteTestCase):
             """
           const isCustom = Services.prefs.getStringPref("browser.newtabpage.activity-stream.newtabWallpapers.wallpaper", "") == "custom";
           const wallpaperUUID = Services.prefs.getStringPref("browser.newtabpage.activity-stream.newtabWallpapers.customWallpaper.uuid", "");
-          const wallpaperPath = PathUtils.join(PathUtils.profileDir, "wallpaper", wallpaperUUID);
+          // Ask the feed where saved images live rather than spelling the
+          // folder out here, so this cannot drift from where they are written.
+          const feed = AboutNewTab.activityStream.store.feeds.get("feeds.wallpaperfeed");
+          const wallpaperPath = PathUtils.join(feed.libraryDirectory, wallpaperUUID);
           return [isCustom, wallpaperPath];
         """
         )

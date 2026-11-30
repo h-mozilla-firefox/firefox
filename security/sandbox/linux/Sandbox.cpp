@@ -4,21 +4,7 @@
 
 #include "Sandbox.h"
 
-#include "LinuxSched.h"
-#include "SandboxBrokerClient.h"
-#include "SandboxChrootProto.h"
-#include "SandboxFilter.h"
-#include "SandboxInternal.h"
-#include "SandboxOpenedFiles.h"
-#include "SandboxReporterClient.h"
-
-#include "SandboxProfilerChild.h"
-#include "SandboxLogging.h"
-
 #include <dirent.h>
-#ifdef NIGHTLY_BUILD
-#  include "dlfcn.h"
-#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -32,7 +18,20 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef NIGHTLY_BUILD
+#  include <dlfcn.h>
+#endif
 
+#include "LinuxSched.h"
+#include "SandboxBrokerClient.h"
+#include "SandboxChrootProto.h"
+#include "SandboxFilter.h"
+#include "SandboxInternal.h"
+#include "SandboxLogging.h"
+#include "SandboxOpenedFiles.h"
+#include "SandboxProfilerChild.h"
+#include "SandboxReporterClient.h"
+#include "base/posix/eintr_wrapper.h"
 #include "mozilla/Array.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/Attributes.h"
@@ -41,7 +40,6 @@
 #include "mozilla/UniquePtr.h"
 #include "mozilla/ipc/UtilityProcessSandboxing.h"
 #include "prenv.h"
-#include "base/posix/eintr_wrapper.h"
 #include "sandbox/linux/bpf_dsl/bpf_dsl.h"
 #include "sandbox/linux/bpf_dsl/codegen.h"
 #include "sandbox/linux/bpf_dsl/dump_bpf.h"
@@ -798,26 +796,6 @@ void SetRemoteDataDecoderSandbox(int aBroker) {
   SetCurrentProcessSandbox(GetDecoderSandboxPolicy(sBroker));
 }
 
-void SetSocketProcessSandbox(SocketProcessSandboxParams&& aParams) {
-  if (!SandboxInfo::Get().Test(SandboxInfo::kHasSeccompBPF) ||
-      PR_GetEnv("MOZ_DISABLE_SOCKET_PROCESS_SANDBOX")) {
-    return;
-  }
-
-  gSandboxReporterClient = new SandboxReporterClient(
-      SandboxReport::ProcType::SOCKET_PROCESS, TakeSandboxReporterFd());
-
-  // FIXME(bug 1513773): merge this with the ones for content and RDD?
-  static SandboxBrokerClient* sBroker;
-  MOZ_ASSERT(!sBroker);  // This should only ever be called once.
-  if (aParams.mBroker) {
-    sBroker = new SandboxBrokerClient(aParams.mBroker.release());
-  }
-
-  SetCurrentProcessSandbox(
-      GetSocketProcessSandboxPolicy(sBroker, std::move(aParams)));
-}
-
 void SetUtilitySandbox(int aBroker, ipc::SandboxingKind aKind) {
   if (!SandboxInfo::Get().Test(SandboxInfo::kHasSeccompBPF) ||
       !IsUtilitySandboxEnabled(aKind)) {
@@ -838,6 +816,9 @@ void SetUtilitySandbox(int aBroker, ipc::SandboxingKind aKind) {
   UniquePtr<sandbox::bpf_dsl::Policy> policy;
   switch (aKind) {
     case ipc::SandboxingKind::GENERIC_UTILITY:
+#ifndef ANDROID
+    case ipc::SandboxingKind::HW_INFERENCE:
+#endif  // !ANDROID
       policy = GetUtilitySandboxPolicy(sBroker);
       break;
 

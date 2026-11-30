@@ -43,7 +43,7 @@ SVGElement::StringInfo SVGGradientElement::sStringInfo[2] = {
 // Implementation
 
 SVGGradientElement::SVGGradientElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : SVGGradientElementBase(std::move(aNodeInfo)) {}
 
 //----------------------------------------------------------------------
@@ -102,7 +102,7 @@ SVGElement::LengthInfo SVGLinearGradientElement::sLengthInfo[4] = {
 // Implementation
 
 SVGLinearGradientElement::SVGLinearGradientElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : SVGLinearGradientElementBase(std::move(aNodeInfo)) {}
 
 //----------------------------------------------------------------------
@@ -170,7 +170,7 @@ SVGElement::LengthInfo SVGRadialGradientElement::sLengthInfo[6] = {
 // Implementation
 
 SVGRadialGradientElement::SVGRadialGradientElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : SVGRadialGradientElementBase(std::move(aNodeInfo)) {}
 
 //----------------------------------------------------------------------
@@ -204,9 +204,10 @@ already_AddRefed<DOMSVGAnimatedLength> SVGRadialGradientElement::Fr() {
   return mLengthAttributes[ATTR_FR].ToDOMAnimatedLength(this);
 }
 
-bool SVGGradientElement::IsAttributeMapped(const nsAtom* aAttribute) const {
+bool SVGGradientElement::IsNoNamespaceAttrMapped(
+    const nsAtom* aAttribute) const {
   return aAttribute == nsGkAtoms::gradientTransform ||
-         SVGElement::IsAttributeMapped(aAttribute);
+         SVGElement::IsNoNamespaceAttrMapped(aAttribute);
 }
 
 //----------------------------------------------------------------------

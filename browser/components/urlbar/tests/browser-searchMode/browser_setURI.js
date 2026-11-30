@@ -16,6 +16,7 @@ add_task(async function setURI() {
   await SpecialPowers.pushPrefEnv({
     set: [["browser.urlbar.scotchBonnet.enableOverride", false]],
   });
+  UrlbarTestUtils.registerZeroPrefixProvider();
   for (let test of [
     // initialURL, searchString, url, expectSearchMode
 
@@ -93,7 +94,7 @@ async function doSetURITest(initialURL, searchString, url, expectSearchMode) {
 
     // Enter search mode and close the view.
     await UrlbarTestUtils.enterSearchMode(window, {
-      source: UrlbarUtils.RESULT_SOURCE.BOOKMARKS,
+      source: UrlbarShared.RESULT_SOURCE.BOOKMARKS,
     });
     await UrlbarTestUtils.promisePopupClose(window);
     Assert.strictEqual(
@@ -111,7 +112,7 @@ async function doSetURITest(initialURL, searchString, url, expectSearchMode) {
       !expectSearchMode
         ? null
         : {
-            source: UrlbarUtils.RESULT_SOURCE.BOOKMARKS,
+            source: UrlbarShared.RESULT_SOURCE.BOOKMARKS,
             entry: "oneoff",
           }
     );

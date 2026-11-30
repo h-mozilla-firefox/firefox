@@ -17,17 +17,23 @@ UNIFIED_SOURCES = [
     "QuotaManagerDependencyFixture.cpp",
     "QuotaManagerTestHelpers.cpp",
     "TestCheckedUnsafePtr.cpp",
+    "TestCipherKeyManager.cpp",
     "TestClientDirectoryLockHandle.cpp",
     "TestClientStorageScope.cpp",
     "TestClientUsageArray.cpp",
     "TestCommonMetadata.cpp",
     "TestDate.cpp",
     "TestDirectoryLock.cpp",
+    "TestEncryptedRandomAccessBlock.cpp",
+    "TestEncryptedRandomAccessStream.cpp",
     "TestEncryptedStream.cpp",
     "TestFileOutputStream.cpp",
     "TestFlatten.cpp",
     "TestForwardDecls.cpp",
+    "TestGroupInfo.cpp",
     "TestMozPromiseUtils.cpp",
+    "TestNSSCipherStrategy.cpp",
+    "TestNSSRandomAccessCipherStrategy.cpp",
     "TestOpenClientDirectoryInfo.cpp",
     "TestOriginParser.cpp",
     "TestOriginScope.cpp",
@@ -56,4 +62,8 @@ FINAL_LIBRARY = "xul-gtest"
 
 LOCAL_INCLUDES += [
     "/dom/quota",
+]
+
+SOURCE_HEADERS += [
+    "Common.h",
 ]

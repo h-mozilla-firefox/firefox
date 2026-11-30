@@ -50,6 +50,7 @@
 #include "modules/video_coding/include/video_error_codes.h"
 #include "modules/video_coding/utility/vp8_header_parser.h"
 #include "rtc_base/time_utils.h"
+#include "test/create_test_environment.h"
 #include "test/create_test_field_trials.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
@@ -149,7 +150,7 @@ TEST_F(TestVp8Impl, ErrorResilienceDisabledForNoTemporalLayers) {
   codec_settings_.simulcastStream[0].numberOfTemporalLayers = 1;
 
   auto* const vpx = new NiceMock<MockLibvpxInterface>();
-  LibvpxVp8Encoder encoder(CreateEnvironment(), {}, absl::WrapUnique(vpx));
+  LibvpxVp8Encoder encoder(CreateTestEnvironment(), {}, absl::WrapUnique(vpx));
   EXPECT_CALL(*vpx,
               codec_enc_init(
                   _, _, Field(&vpx_codec_enc_cfg_t::g_error_resilient, 0), _));
@@ -162,7 +163,7 @@ TEST_F(TestVp8Impl, DefaultErrorResilienceEnabledForTemporalLayers) {
   codec_settings_.VP8()->numberOfTemporalLayers = 2;
 
   auto* const vpx = new NiceMock<MockLibvpxInterface>();
-  LibvpxVp8Encoder encoder(CreateEnvironment(), {}, absl::WrapUnique(vpx));
+  LibvpxVp8Encoder encoder(CreateTestEnvironment(), {}, absl::WrapUnique(vpx));
   EXPECT_CALL(*vpx,
               codec_enc_init(_, _,
                              Field(&vpx_codec_enc_cfg_t::g_error_resilient,
@@ -194,7 +195,7 @@ TEST_F(TestVp8Impl,
 TEST_F(TestVp8Impl, SetRates) {
   codec_settings_.SetFrameDropEnabled(true);
   auto* const vpx = new NiceMock<MockLibvpxInterface>();
-  LibvpxVp8Encoder encoder(CreateEnvironment(), {}, absl::WrapUnique(vpx));
+  LibvpxVp8Encoder encoder(CreateTestEnvironment(), {}, absl::WrapUnique(vpx));
   EXPECT_EQ(WEBRTC_VIDEO_CODEC_OK,
             encoder.InitEncode(&codec_settings_,
                                VideoEncoder::Settings(kCapabilities, 1, 1000)));
@@ -368,6 +369,36 @@ TEST_F(TestVp8Impl, DecodedQpEqualsEncodedQp) {
   ASSERT_TRUE(decoded_qp);
   EXPECT_GT(I420PSNR(&input_frame, decoded_frame.get()), 36);
   EXPECT_EQ(encoded_frame.qp_, *decoded_qp);
+}
+
+TEST_F(TestVp8Impl, RejectsCorruptedDeltaFrame) {
+  VideoFrame input_frame = NextInputFrame();
+  EncodedImage key_frame;
+  CodecSpecificInfo codec_specific_info;
+  EncodeAndWaitForFrame(input_frame, &key_frame, &codec_specific_info,
+                        /*keyframe=*/true);
+  EXPECT_EQ(WEBRTC_VIDEO_CODEC_OK, decoder_->Decode(key_frame, -1));
+  std::unique_ptr<VideoFrame> decoded_frame;
+  std::optional<uint8_t> decoded_qp;
+  ASSERT_TRUE(WaitForDecodedFrame(&decoded_frame, &decoded_qp));
+
+  EncodedImage delta_frame;
+  EncodeAndWaitForFrame(NextInputFrame(), &delta_frame, &codec_specific_info,
+                        /*keyframe=*/false);
+
+  // Truncate the delta frame to corrupt the token partition while leaving
+  // the frame header and first partition intact. Libvpx will decode the frame
+  // with error and flag it as corrupted.
+  delta_frame.set_size(delta_frame.size() / 2);
+  EXPECT_EQ(WEBRTC_VIDEO_CODEC_ERROR, decoder_->Decode(delta_frame, -1));
+
+  // Verify that a subsequent key frame can still be decoded successfully.
+  EncodedImage new_key_frame;
+  EncodeAndWaitForFrame(NextInputFrame(), &new_key_frame, &codec_specific_info,
+                        /*keyframe=*/true);
+  EXPECT_EQ(WEBRTC_VIDEO_CODEC_OK, decoder_->Decode(new_key_frame, -1));
+  ASSERT_TRUE(WaitForDecodedFrame(&decoded_frame, &decoded_qp));
+  ASSERT_TRUE(decoded_frame);
 }
 
 TEST_F(TestVp8Impl, ChecksSimulcastSettings) {
@@ -669,7 +700,7 @@ TEST_F(TestVp8Impl, DontDropKeyframes) {
 
 TEST_F(TestVp8Impl, KeepsTimestampOnReencode) {
   auto* const vpx = new NiceMock<MockLibvpxInterface>();
-  LibvpxVp8Encoder encoder(CreateEnvironment(), {}, absl::WrapUnique(vpx));
+  LibvpxVp8Encoder encoder(CreateTestEnvironment(), {}, absl::WrapUnique(vpx));
 
   // Settings needed to trigger ScreenshareLayers usage, which is required for
   // overshoot-drop-reencode logic.
@@ -721,7 +752,7 @@ TEST_F(TestVp8Impl, PopulatesFilterSettings) {
 
 TEST(LibvpxVp8EncoderTest, GetEncoderInfoReturnsStaticInformation) {
   auto* const vpx = new NiceMock<MockLibvpxInterface>();
-  LibvpxVp8Encoder encoder(CreateEnvironment(), {}, absl::WrapUnique(vpx));
+  LibvpxVp8Encoder encoder(CreateTestEnvironment(), {}, absl::WrapUnique(vpx));
 
   const auto info = encoder.GetEncoderInfo();
 
@@ -773,7 +804,7 @@ TEST(LibvpxVp8EncoderTest, ResolutionBitrateLimitsFromFieldTrial) {
 TEST(LibvpxVp8EncoderTest,
      GetEncoderInfoReturnsEmptyResolutionBitrateLimitsByDefault) {
   auto* const vpx = new NiceMock<MockLibvpxInterface>();
-  LibvpxVp8Encoder encoder(CreateEnvironment(), {}, absl::WrapUnique(vpx));
+  LibvpxVp8Encoder encoder(CreateTestEnvironment(), {}, absl::WrapUnique(vpx));
 
   const auto info = encoder.GetEncoderInfo();
 
@@ -792,7 +823,7 @@ TEST(LibvpxVp8EncoderTest,
   settings.resolution_bitrate_limits = resolution_bitrate_limits;
 
   auto* const vpx = new NiceMock<MockLibvpxInterface>();
-  LibvpxVp8Encoder encoder(CreateEnvironment(), std::move(settings),
+  LibvpxVp8Encoder encoder(CreateTestEnvironment(), std::move(settings),
                            absl::WrapUnique(vpx));
 
   const auto info = encoder.GetEncoderInfo();
@@ -925,7 +956,7 @@ class TestVp8ImplWithMaxFrameDropTrial
       public WithParamInterface<std::tuple<std::string, TimeDelta, TimeDelta>> {
  public:
   TestVp8ImplWithMaxFrameDropTrial() {
-    field_trials_.Merge(FieldTrials(std::get<0>(GetParam())));
+    field_trials_.Merge(CreateTestFieldTrials(std::get<0>(GetParam())));
   }
 };
 

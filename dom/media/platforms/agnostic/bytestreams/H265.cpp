@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include <algorithm>
+
 #include "AnnexB.h"
 #include "BitReader.h"
 #include "BitWriter.h"
@@ -19,8 +21,8 @@
 
 mozilla::LazyLogModule gH265("H265");
 
-#define LOG(msg, ...) MOZ_LOG(gH265, LogLevel::Debug, (msg, ##__VA_ARGS__))
-#define LOGV(msg, ...) MOZ_LOG(gH265, LogLevel::Verbose, (msg, ##__VA_ARGS__))
+#define LOG(msg, ...) MOZ_LOG_FMT(gH265, LogLevel::Debug, msg, ##__VA_ARGS__)
+#define LOGV(msg, ...) MOZ_LOG_FMT(gH265, LogLevel::Verbose, msg, ##__VA_ARGS__)
 
 #define TRUE_OR_RETURN(condition)            \
   do {                                       \
@@ -65,7 +67,7 @@ H265NALU::H265NALU(const uint8_t* aData, uint32_t aByteSize)
   mNalUnitType = reader.ReadBits(6);
   mNuhLayerId = reader.ReadBits(6);
   mNuhTemporalIdPlus1 = reader.ReadBits(3);
-  LOGV("Created H265NALU, type=%hhu, size=%u", mNalUnitType, aByteSize);
+  LOGV("Created H265NALU, type={}, size={}", mNalUnitType, aByteSize);
 }
 
 /* static */ Result<HVCCConfig, nsresult> HVCCConfig::Parse(
@@ -75,12 +77,12 @@ H265NALU::H265NALU(const uint8_t* aData, uint32_t aByteSize)
     return mozilla::Err(NS_ERROR_FAILURE);
   }
   if (aSample->Size() < 3) {
-    LOG("Incorrect sample size %zu", aSample->Size());
+    LOG("Incorrect sample size {}", aSample->Size());
     return mozilla::Err(NS_ERROR_FAILURE);
   }
   if (aSample->mTrackInfo &&
       !aSample->mTrackInfo->mMimeType.EqualsLiteral("video/hevc")) {
-    LOG("Only allow 'video/hevc' (mimeType=%s)",
+    LOG("Only allow 'video/hevc' (mimeType={})",
         aSample->mTrackInfo->mMimeType.get());
     return mozilla::Err(NS_ERROR_FAILURE);
   }
@@ -96,7 +98,7 @@ Result<HVCCConfig, nsresult> HVCCConfig::Parse(
     return mozilla::Err(NS_ERROR_FAILURE);
   }
   if (aExtraData->Length() < 23) {
-    LOG("Incorrect extra-data size %zu", aExtraData->Length());
+    LOG("Incorrect extra-data size {}", aExtraData->Length());
     return mozilla::Err(NS_ERROR_FAILURE);
   }
   const auto& byteBuffer = *aExtraData;
@@ -139,12 +141,12 @@ Result<HVCCConfig, nsresult> HVCCConfig::Parse(
     (void)reader.ReadBits(2);  // array_completeness + reserved
     const uint8_t nalUnitType = reader.ReadBits(6);
     const uint16_t numNalus = reader.ReadBits(16);
-    LOGV("nalu-type=%u, nalu-num=%u", nalUnitType, numNalus);
+    LOGV("nalu-type={}, nalu-num={}", nalUnitType, numNalus);
     for (uint16_t nIdx = 0; nIdx < numNalus; nIdx++) {
       const uint16_t nalUnitLength = reader.ReadBits(16);
       if (reader.BitsLeft() < nalUnitLength * 8) {
-        LOG("Aborting parsing, NALU size (%u bits) is larger than remaining "
-            "(%zu bits)!",
+        LOG("Aborting parsing, NALU size ({} bits) is larger than remaining "
+            "({} bits)!",
             nalUnitLength * 8u, reader.BitsLeft());
         // We return what we've parsed so far and ignore the rest.
         hvcc.mByteBuffer = aExtraData;
@@ -160,7 +162,7 @@ Result<HVCCConfig, nsresult> HVCCConfig::Parse(
       if (nalu.IsSPS() || nalu.IsPPS() || nalu.IsVPS() || nalu.IsSEI()) {
         hvcc.mNALUs.AppendElement(nalu);
       } else {
-        LOG("Ignore NALU (%u) which is not SPS/PPS/VPS or SEI",
+        LOG("Ignore NALU ({}) which is not SPS/PPS/VPS or SEI",
             nalu.mNalUnitType);
       }
     }
@@ -552,32 +554,12 @@ uint32_t H265ProfileTierLevel::GetDpbMaxPicBuf() const {
 }
 
 bool H265ProfileTierLevel::operator==(
-    const H265ProfileTierLevel& aOther) const {
-  return COMPARE_FIELD(general_profile_space) &&
-         COMPARE_FIELD(general_tier_flag) &&
-         COMPARE_FIELD(general_profile_idc) &&
-         COMPARE_FIELD(general_profile_compatibility_flags) &&
-         COMPARE_FIELD(general_progressive_source_flag) &&
-         COMPARE_FIELD(general_interlaced_source_flag) &&
-         COMPARE_FIELD(general_non_packed_constraint_flag) &&
-         COMPARE_FIELD(general_frame_only_constraint_flag) &&
-         COMPARE_FIELD(general_level_idc);
-}
+    const H265ProfileTierLevel& aOther) const = default;
 
-bool H265StRefPicSet::operator==(const H265StRefPicSet& aOther) const {
-  return COMPARE_FIELD(num_negative_pics) && COMPARE_FIELD(num_positive_pics) &&
-         COMPARE_FIELD(numDeltaPocs) && COMPARE_ARRAY(usedByCurrPicS0) &&
-         COMPARE_ARRAY(usedByCurrPicS1) && COMPARE_ARRAY(deltaPocS0) &&
-         COMPARE_ARRAY(deltaPocS1);
-}
+bool H265StRefPicSet::operator==(const H265StRefPicSet& aOther) const = default;
 
-bool H265VUIParameters::operator==(const H265VUIParameters& aOther) const {
-  return COMPARE_FIELD(sar_width) && COMPARE_FIELD(sar_height) &&
-         COMPARE_FIELD(video_full_range_flag) &&
-         COMPARE_FIELD(colour_primaries) &&
-         COMPARE_FIELD(transfer_characteristics) &&
-         COMPARE_FIELD(matrix_coeffs);
-}
+bool H265VUIParameters::operator==(const H265VUIParameters& aOther) const =
+    default;
 
 bool H265VUIParameters::HasValidAspectRatio() const {
   return aspect_ratio_info_present_flag && mIsSARValid;
@@ -1355,15 +1337,8 @@ mozilla::Maybe<mozilla::gfx::HDRMetadata> H265::ParseSEIHDRMetadata(
   return Some(hdr);
 }
 
-#ifdef MOZ_WMF
-static void AppendSEIInt(MediaByteBuffer* aDest, size_t aValue) {
-  while (aValue >= 0xff) {
-    aDest->AppendElement(0xff);
-    aValue -= 0xff;
-  }
-  aDest->AppendElement(static_cast<uint8_t>(aValue));
-}
-
+// The reverse of H265::DecodeNALUnit: prepend the two-byte NAL unit header in
+// aHeader and re-apply emulation prevention to aRBSP.
 static already_AddRefed<MediaByteBuffer> EncodeH265NALUnit(
     const uint8_t* aHeader, const MediaByteBuffer* aRBSP) {
   RefPtr<MediaByteBuffer> nalu = new MediaByteBuffer;
@@ -1382,6 +1357,15 @@ static already_AddRefed<MediaByteBuffer> EncodeH265NALUnit(
     nalu->AppendElement(b);
   }
   return nalu.forget();
+}
+
+#ifdef MOZ_WMF
+static void AppendSEIInt(MediaByteBuffer* aDest, size_t aValue) {
+  while (aValue >= 0xff) {
+    aDest->AppendElement(0xff);
+    aValue -= 0xff;
+  }
+  aDest->AppendElement(static_cast<uint8_t>(aValue));
 }
 
 /* static */
@@ -1511,7 +1495,7 @@ already_AddRefed<mozilla::MediaByteBuffer> H265::ExtractHVCCExtraData(
       break;
     }
     const H265NALU nalu(p, nalLen);
-    LOGV("Found NALU, type=%u", nalu.mNalUnitType);
+    LOGV("Found NALU, type={}", nalu.mNalUnitType);
     if (nalu.IsSPS()) {
       auto rv = H265::DecodeSPSFromSPSNALU(nalu);
       if (rv.isErr()) {
@@ -1552,7 +1536,7 @@ already_AddRefed<mozilla::MediaByteBuffer> H265::ExtractHVCCExtraData(
   auto vpsEntry = nalusMap.Lookup(H265NALU::VPS_NUT);
   auto ppsEntry = nalusMap.Lookup(H265NALU::PPS_NUT);
 
-  LOGV("Found %zu SPS NALU, %zu VPS NALU, %zu PPS NALU",
+  LOGV("Found {} SPS NALU, {} VPS NALU, {} PPS NALU",
        spsEntry ? spsEntry.Data().Length() : 0,
        vpsEntry ? vpsEntry.Data().Length() : 0,
        ppsEntry ? ppsEntry.Data().Length() : 0);
@@ -1642,7 +1626,7 @@ bool H265::CompareExtraData(const mozilla::MediaByteBuffer* aExtraData1,
   const auto config1 = rv1.unwrap();
   const auto config2 = rv2.unwrap();
   uint8_t numSPS = config1.NumSPS();
-  if (numSPS == 0 || numSPS != config2.NumSPS()) {
+  if (numSPS != config2.NumSPS()) {
     return false;
   }
 
@@ -1672,6 +1656,17 @@ uint32_t H265::ComputeMaxRefFrames(const mozilla::MediaByteBuffer* aExtraData) {
     return 0;
   }
   return rv.unwrap().sps_max_dec_pic_buffering_minus1[0] + 1;
+}
+
+/* static */
+uint32_t H265::ComputeMaxReorderPics(
+    const mozilla::MediaByteBuffer* aExtraData) {
+  auto rv = DecodeSPSFromHVCCExtraData(aExtraData);
+  if (rv.isErr()) {
+    return 0;
+  }
+  const H265SPS& sps = rv.unwrap();
+  return sps.sps_max_num_reorder_pics[sps.sps_max_sub_layers_minus1];
 }
 
 /* static */
@@ -1771,10 +1766,147 @@ already_AddRefed<mozilla::MediaByteBuffer> H265::CreateNewExtraData(
   return extradata.forget();
 }
 
+// Replace the 96-bit general profile, tier and level fields from the H.265
+// 7.3.3 profile_tier_level() syntax.
+static void RewriteProfileTierLevel(BitReader& aReader, BitWriter& aWriter,
+                                    const H265CodecDetails& aDetails) {
+  (void)aReader.AdvanceBits(96);
+  aWriter.WriteBits(aDetails.general_profile_space, 2);
+  aWriter.WriteBit(aDetails.general_tier_flag);
+  aWriter.WriteBits(aDetails.general_profile_idc, 5);
+  aWriter.WriteU32(aDetails.general_profile_compatibility_flags);
+  aWriter.WriteBits(aDetails.general_constraint_indicator_flags, 48);
+  aWriter.WriteU8(aDetails.general_level_idc);
+}
+
 /* static */
-Result<bool, nsresult> H265::IsKeyFrame(const mozilla::MediaRawData* aSample) {
+already_AddRefed<mozilla::MediaByteBuffer> H265::CreateExtraData(
+    const H265CodecDetails& aDetails, const gfx::IntSize& aSize) {
+  // H.265 6.2: "The variables SubWidthC and SubHeightC are specified in
+  // Table 6-1, depending on the chroma format sampling structure, which is
+  // specified through chroma_format_idc and separate_colour_plane_flag."
+  // For chroma_format_idc == 1, Table 6-1 specifies
+  // SubWidthC == 2 and SubHeightC == 2.
+  static constexpr uint8_t kChromaFormatIdc420 = 1;
+  static constexpr uint32_t kSubWidthC = 2;
+  static constexpr uint32_t kSubHeightC = 2;
+  // H.265 7.4.3.2.1: "pic_width_in_luma_samples shall not be equal to 0 and
+  // shall be an integer multiple of MinCbSizeY." The same is true for
+  // pic_height_in_luma_samples. MinCbSizeY is 8 in the canned SPS.
+  static constexpr uint32_t kMinCbSizeY = 8;
+
+  RefPtr<MediaByteBuffer> fakeExtraData = CreateFakeExtraData();
+  auto parseResult = HVCCConfig::Parse(fakeExtraData);
+  MOZ_ASSERT(parseResult.isOk());
+  HVCCConfig hvcc = parseResult.unwrap();
+  const Maybe<H265NALU> vps =
+      hvcc.GetFirstAvaiableNALU(H265NALU::NAL_TYPES::VPS_NUT);
+  const Maybe<H265NALU> sps =
+      hvcc.GetFirstAvaiableNALU(H265NALU::NAL_TYPES::SPS_NUT);
+  const Maybe<H265NALU> pps =
+      hvcc.GetFirstAvaiableNALU(H265NALU::NAL_TYPES::PPS_NUT);
+  MOZ_ASSERT(vps && sps && pps);
+
+  const uint8_t bitDepthMinus8 =
+      aDetails.general_profile_idc == H265ProfileTierLevel::kProfileIdcMain10
+          ? 2
+          : 0;
+
+  RefPtr<MediaByteBuffer> newVPSRbsp = new MediaByteBuffer();
+  {
+    RefPtr<MediaByteBuffer> rbsp = DecodeNALUnit(vps->mNALU);
+    BitReader reader(rbsp, BitReader::GetBitLength(rbsp));
+    BitWriter writer(newVPSRbsp);
+    // Copy the H.265 7.3.2.1 fields from vps_video_parameter_set_id through
+    // vps_reserved_0xffff_16bits unchanged.
+    writer.WriteU32(reader.ReadU32());
+    RewriteProfileTierLevel(reader, writer, aDetails);
+    while (reader.BitsLeft()) {
+      writer.WriteBit(reader.ReadBit());
+    }
+    writer.CloseWithRbspTrailing();
+  }
+  RefPtr<MediaByteBuffer> newVPS =
+      EncodeH265NALUnit(vps->mNALU.Elements(), newVPSRbsp);
+
+  RefPtr<MediaByteBuffer> newSPSRbsp = new MediaByteBuffer();
+  {
+    RefPtr<MediaByteBuffer> rbsp = DecodeNALUnit(sps->mNALU);
+    BitReader reader(rbsp, BitReader::GetBitLength(rbsp));
+    BitWriter writer(newSPSRbsp);
+    // Copy the H.265 7.3.2.2.1 fields from sps_video_parameter_set_id through
+    // sps_temporal_id_nesting_flag unchanged.
+    writer.WriteBits(reader.ReadBits(8), 8);
+    RewriteProfileTierLevel(reader, writer, aDetails);
+    writer.WriteUE(reader.ReadUE());  // sps_seq_parameter_set_id
+
+    const uint32_t chromaFormatIdc = reader.ReadUE();
+    MOZ_ASSERT(chromaFormatIdc == kChromaFormatIdc420);
+    writer.WriteUE(chromaFormatIdc);
+
+    const uint32_t width = static_cast<uint32_t>(std::max(aSize.width, 1));
+    const uint32_t height = static_cast<uint32_t>(std::max(aSize.height, 1));
+    const uint32_t codedWidth =
+        ((width + kMinCbSizeY - 1) / kMinCbSizeY) * kMinCbSizeY;
+    const uint32_t codedHeight =
+        ((height + kMinCbSizeY - 1) / kMinCbSizeY) * kMinCbSizeY;
+    (void)reader.ReadUE();  // pic_width_in_luma_samples
+    (void)reader.ReadUE();  // pic_height_in_luma_samples
+    writer.WriteUE(codedWidth);
+    writer.WriteUE(codedHeight);
+
+    const bool needsConformanceWindow =
+        codedWidth != width || codedHeight != height;
+    (void)reader.ReadBit();  // conformance_window_flag
+    writer.WriteBit(needsConformanceWindow);
+    if (needsConformanceWindow) {
+      // conf_win_{left,right,top,bottom}_offset. The offsets are in chroma
+      // samples, so an odd difference rounds the visible size up by one luma
+      // sample, as it does in H264::CreateExtraData.
+      writer.WriteUE(0);
+      writer.WriteUE((codedWidth - width) / kSubWidthC);
+      writer.WriteUE(0);
+      writer.WriteUE((codedHeight - height) / kSubHeightC);
+    }
+
+    (void)reader.ReadUE();  // bit_depth_luma_minus8
+    (void)reader.ReadUE();  // bit_depth_chroma_minus8
+    writer.WriteUE(bitDepthMinus8);
+    writer.WriteUE(bitDepthMinus8);
+
+    while (reader.BitsLeft()) {
+      writer.WriteBit(reader.ReadBit());
+    }
+    writer.CloseWithRbspTrailing();
+  }
+  RefPtr<MediaByteBuffer> newSPS =
+      EncodeH265NALUnit(sps->mNALU.Elements(), newSPSRbsp);
+
+  hvcc.general_profile_space = aDetails.general_profile_space;
+  hvcc.general_tier_flag = aDetails.general_tier_flag;
+  hvcc.general_profile_idc = aDetails.general_profile_idc;
+  hvcc.general_profile_compatibility_flags =
+      aDetails.general_profile_compatibility_flags;
+  hvcc.general_constraint_indicator_flags =
+      aDetails.general_constraint_indicator_flags;
+  hvcc.general_level_idc = aDetails.general_level_idc;
+  hvcc.chroma_format_idc = kChromaFormatIdc420;
+  hvcc.bit_depth_luma_minus8 = bitDepthMinus8;
+  hvcc.bit_depth_chroma_minus8 = bitDepthMinus8;
+
+  // Appended in NALU type order, which the FFmpeg decoder on Linux requires.
+  nsTArray<H265NALU> nalus;
+  nalus.AppendElement(H265NALU(newVPS->Elements(), newVPS->Length()));
+  nalus.AppendElement(H265NALU(newSPS->Elements(), newSPS->Length()));
+  nalus.AppendElement(*pps);
+  return CreateNewExtraData(hvcc, nalus);
+}
+
+template <typename Pred>
+static Result<bool, nsresult> SampleContainsNalu(
+    const mozilla::MediaRawData* aSample, Pred aIsWantedNalu) {
   if (aSample->mCrypto.IsEncrypted()) {
-    LOG("Can't check if encrypted sample is keyframe");
+    LOG("Can't examine encrypted sample");
     return Err(NS_ERROR_DOM_MEDIA_DEMUXER_ERR);
   }
 
@@ -1788,7 +1920,7 @@ Result<bool, nsresult> H265::IsKeyFrame(const mozilla::MediaRawData* aSample) {
   BufferReader reader(aSample->Data(), sampleSize);
   RefPtr<mozilla::MediaByteBuffer> extradata = new mozilla::MediaByteBuffer;
   while (reader.Remaining() > nalLenSize) {
-    // ISO/IEC 14496-15, 4.2.3.2 Syntax. (NALUSample) Reading the size of NALU.
+    // ISO/IEC 14496-15 4.2.3.2, NALUSample syntax. Read the NAL unit size.
     uint32_t nalLen = 0;
     switch (nalLenSize) {
       case 1:
@@ -1814,11 +1946,24 @@ Result<bool, nsresult> H265::IsKeyFrame(const mozilla::MediaRawData* aSample) {
       break;
     }
     const H265NALU nalu(p, nalLen);
-    if (nalu.IsIframe()) {
+    if (aIsWantedNalu(nalu)) {
       return true;
     }
   }
   return false;
+}
+
+/* static */
+Result<bool, nsresult> H265::IsKeyFrame(const mozilla::MediaRawData* aSample) {
+  return SampleContainsNalu(
+      aSample, [](const H265NALU& aNalu) { return aNalu.IsIframe(); });
+}
+
+/* static */
+Result<bool, nsresult> H265::IsRandomAccessPoint(
+    const mozilla::MediaRawData* aSample) {
+  return SampleContainsNalu(
+      aSample, [](const H265NALU& aNalu) { return aNalu.IsIRAP(); });
 }
 
 #undef LOG

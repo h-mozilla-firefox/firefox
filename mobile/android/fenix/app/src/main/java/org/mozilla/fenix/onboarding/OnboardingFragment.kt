@@ -5,19 +5,16 @@
 package org.mozilla.fenix.onboarding
 
 import android.annotation.SuppressLint
-import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.os.Build
 import android.os.Bundle
 import android.os.StrictMode
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
-import androidx.core.app.NotificationManagerCompat
+import androidx.compose.runtime.toMutableStateList
 import androidx.fragment.app.Fragment
 import androidx.fragment.compose.content
 import androidx.lifecycle.lifecycleScope
@@ -26,14 +23,11 @@ import kotlinx.coroutines.launch
 import mozilla.components.browser.state.action.WebExtensionAction
 import mozilla.components.browser.state.state.extension.WebExtensionPromptRequest
 import mozilla.components.concept.engine.webextension.InstallationMethod
-import mozilla.components.lib.state.helpers.StoreProvider.Companion.fragmentStore
 import mozilla.components.service.nimbus.evalJexlSafe
 import mozilla.components.service.nimbus.messaging.use
-import mozilla.components.support.base.ext.areNotificationsEnabledSafe
 import mozilla.components.support.base.feature.ViewBoundFeatureWrapper
 import mozilla.components.support.base.log.logger.Logger
 import mozilla.components.support.utils.Browsers
-import mozilla.components.support.utils.BuildManufacturerChecker
 import org.mozilla.fenix.GleanMetrics.Pings
 import org.mozilla.fenix.R
 import org.mozilla.fenix.components.accounts.FenixFxAEntryPoint
@@ -51,12 +45,7 @@ import org.mozilla.fenix.ext.isLargeScreenSize
 import org.mozilla.fenix.ext.nav
 import org.mozilla.fenix.ext.openSetDefaultBrowserOption
 import org.mozilla.fenix.ext.requireComponents
-import org.mozilla.fenix.ext.settings
 import org.mozilla.fenix.nimbus.FxNimbus
-import org.mozilla.fenix.onboarding.store.DefaultOnboardingPreferencesRepository
-import org.mozilla.fenix.onboarding.store.OnboardingPreferencesMiddleware
-import org.mozilla.fenix.onboarding.store.OnboardingState
-import org.mozilla.fenix.onboarding.store.OnboardingStore
 import org.mozilla.fenix.onboarding.view.ManagePrivacyPreferencesDialogFragment
 import org.mozilla.fenix.onboarding.view.OnboardingPageUiData
 import org.mozilla.fenix.onboarding.view.OnboardingScreen
@@ -65,19 +54,21 @@ import org.mozilla.fenix.onboarding.view.telemetrySequenceId
 import org.mozilla.fenix.onboarding.view.toPageUiData
 import org.mozilla.fenix.settings.SupportUtils
 import org.mozilla.fenix.theme.FirefoxTheme
-import org.mozilla.fenix.utils.canShowAddSearchWidgetPrompt
-import org.mozilla.fenix.utils.maybeShowAddSearchWidgetPrompt
 
-/**
- * Fragment displaying the onboarding flow.
- */
+/** Fragment displaying the onboarding flow. */
 class OnboardingFragment : Fragment() {
     private val logger = Logger("OnboardingFragment")
 
-    private val removeMarketingFeature = ViewBoundFeatureWrapper<MarketingPageRemovalSupport>()
+    private val addMarketingFeature = ViewBoundFeatureWrapper<OnboardingPageAdditionSupport>()
+    private val addPairingSyncSignInFeature = ViewBoundFeatureWrapper<OnboardingPageAdditionSupport>()
 
     private val rtamoAttributionHandler by lazy {
-        RtamoAttributionHandler(requireContext(), requireContext().settings(), requireComponents.addonsProvider)
+        RtamoAttributionHandler(
+            requireContext(),
+            requireComponents.settings,
+            requireComponents.addonsProvider,
+            requireComponents.applicationScope,
+        )
     }
 
     private val termsOfServiceEventHandler by lazy {
@@ -85,50 +76,63 @@ class OnboardingFragment : Fragment() {
             telemetryRecorder = telemetryRecorder,
             openLink = this::launchSandboxCustomTab,
             showManagePrivacyPreferencesDialog = this::showPrivacyPreferencesDialog,
-            settings = requireContext().settings(),
+            settings = requireComponents.settings,
             startGlean = ::startGlean,
         )
     }
 
+    private val allOnboardingPages by lazy {
+        pagesToDisplay(showDefaultBrowserPage = displayDefaultBrowserPage(requireContext()))
+    }
+
+    private val marketingPage by lazy {
+        allOnboardingPages.find { it.type == OnboardingPageUiData.Type.MARKETING_DATA }
+    }
+
+    /**
+     * The Sync sign-in page available for pairing campaigns.
+     *
+     * Null if the page is absent or the prompt is disabled via Nimbus, preventing [addPairingSyncSignInFeature] from
+     * adding it when attribution resolves later.
+     */
+    private val pairingSyncSignInPage by lazy {
+        allOnboardingPages
+            .find { it.type == OnboardingPageUiData.Type.SYNC_SIGN_IN }
+            ?.takeIf { requireComponents.settings.isPairingSignInPromptEnabled }
+    }
+
     private val pagesToDisplay by lazy {
-        with(requireContext()) {
-            val appWidgetManager = AppWidgetManager.getInstance(this)
-            pagesToDisplay(
-                showDefaultBrowserPage = displayDefaultBrowserPage(this),
-                showNotificationPage = canShowNotificationPage(this),
-                showAddWidgetPage = !BuildManufacturerChecker().isXiaomi() &&
-                    canShowAddSearchWidgetPrompt(appWidgetManager),
-            ).toMutableList()
-        }
+        val settings = requireComponents.settings
+
+        allOnboardingPages
+            .filter { page ->
+                when (page.type) {
+                    OnboardingPageUiData.Type.MARKETING_DATA -> settings.shouldShowMarketingOnboarding
+                    OnboardingPageUiData.Type.SYNC_SIGN_IN ->
+                        pairingSyncSignInPage != null && settings.isUserPairingCampaignAttributed
+
+                    else -> true
+                }
+            }
+            .distinctBy { it.type }
+            .toMutableStateList()
     }
 
     private fun displayDefaultBrowserPage(context: Context): Boolean = isNotDefaultBrowser(context)
 
     private val telemetryRecorder by lazy {
         OnboardingTelemetryRecorder(
-            onboardingReason = if (requireComponents.settings.enablePersistentOnboarding) {
-                OnboardingReason.EXISTING_USER
-            } else {
-                OnboardingReason.NEW_USER
-            },
-            installSource = installSourcePackage(
-                packageManager = requireContext().application.packageManager,
-                packageName = requireContext().application.packageName,
-            ),
-        )
-    }
-
-    private val onboardingStore by fragmentStore(OnboardingState()) {
-        OnboardingStore(
-            initialState = it,
-            middleware = listOf(
-                OnboardingPreferencesMiddleware(
-                    repository = DefaultOnboardingPreferencesRepository(
-                        context = requireContext(),
-                        lifecycleOwner = viewLifecycleOwner,
-                    ),
+            onboardingReason =
+                if (requireComponents.settings.enablePersistentOnboarding) {
+                    OnboardingReason.EXISTING_USER
+                } else {
+                    OnboardingReason.NEW_USER
+                },
+            installSource =
+                installSourcePackage(
+                    packageManager = requireContext().application.packageManager,
+                    packageName = requireContext().application.packageName,
                 ),
-            ),
         )
     }
 
@@ -165,7 +169,6 @@ class OnboardingFragment : Fragment() {
         telemetryRecorder.onOnboardingStarted()
     }
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -177,13 +180,27 @@ class OnboardingFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        removeMarketingFeature.set(
-            feature = MarketingPageRemovalSupport(
-                prefKey = requireContext().getString(R.string.pref_key_should_show_marketing_onboarding),
-                pagesToDisplay = pagesToDisplay,
-                settings = requireContext().settings(),
-                lifecycleOwner = viewLifecycleOwner,
-            ),
+        addMarketingFeature.set(
+            feature =
+                OnboardingPageAdditionSupport(
+                    prefKey = requireContext().getString(R.string.pref_key_should_show_marketing_onboarding),
+                    pagesToDisplay = pagesToDisplay,
+                    settings = requireComponents.settings,
+                    page = marketingPage,
+                    lifecycleOwner = viewLifecycleOwner,
+                ),
+            owner = this,
+            view = view,
+        )
+        addPairingSyncSignInFeature.set(
+            feature =
+                OnboardingPageAdditionSupport(
+                    prefKey = requireContext().getString(R.string.pref_key_is_user_pairing_campaign_attributed),
+                    pagesToDisplay = pagesToDisplay,
+                    settings = requireComponents.settings,
+                    page = pairingSyncSignInPage,
+                    lifecycleOwner = viewLifecycleOwner,
+                ),
             owner = this,
             view = view,
         )
@@ -212,12 +229,12 @@ class OnboardingFragment : Fragment() {
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     @Composable
     @Suppress("LongMethod")
     private fun ScreenContent() {
         OnboardingScreen(
             pagesToDisplay = pagesToDisplay,
+            initialPageIndex = requireComponents.settings.onboardingCurrentPageIndex,
             onMakeFirefoxDefaultClick = {
                 promptToSetAsDefaultBrowser()
             },
@@ -228,12 +245,14 @@ class OnboardingFragment : Fragment() {
                 )
             },
             onSignInButtonClick = {
-                findNavController().nav(
-                    id = R.id.onboardingFragment,
-                    directions = OnboardingFragmentDirections.actionGlobalTurnOnSync(
-                        entrypoint = FenixFxAEntryPoint.NewUserOnboarding,
-                    ),
-                )
+                findNavController()
+                    .nav(
+                        id = R.id.onboardingFragment,
+                        directions =
+                            OnboardingFragmentDirections.actionGlobalTurnOnSync(
+                                entrypoint = FenixFxAEntryPoint.NewUserOnboarding
+                            ),
+                    )
                 telemetryRecorder.onSyncSignInClick(
                     sequenceId = pagesToDisplay.telemetrySequenceId(),
                     sequencePosition = pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.SYNC_SIGN_IN),
@@ -243,34 +262,6 @@ class OnboardingFragment : Fragment() {
                 telemetryRecorder.onSkipSignInClick(
                     pagesToDisplay.telemetrySequenceId(),
                     pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.SYNC_SIGN_IN),
-                )
-            },
-            onNotificationPermissionButtonClick = {
-                requireComponents.notificationsDelegate.requestNotificationPermission()
-                telemetryRecorder.onNotificationPermissionClick(
-                    sequenceId = pagesToDisplay.telemetrySequenceId(),
-                    sequencePosition =
-                        pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.NOTIFICATION_PERMISSION),
-                )
-            },
-            onSkipNotificationClick = {
-                telemetryRecorder.onSkipTurnOnNotificationsClick(
-                    sequenceId = pagesToDisplay.telemetrySequenceId(),
-                    sequencePosition =
-                        pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.NOTIFICATION_PERMISSION),
-                )
-            },
-            onAddFirefoxWidgetClick = {
-                telemetryRecorder.onAddSearchWidgetClick(
-                    pagesToDisplay.telemetrySequenceId(),
-                    pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.ADD_SEARCH_WIDGET),
-                )
-                maybeShowAddSearchWidgetPrompt(requireActivity())
-            },
-            onSkipFirefoxWidgetClick = {
-                telemetryRecorder.onSkipAddWidgetClick(
-                    pagesToDisplay.telemetrySequenceId(),
-                    pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.ADD_SEARCH_WIDGET),
                 )
             },
             onFinish = {
@@ -283,36 +274,24 @@ class OnboardingFragment : Fragment() {
                     sequencePosition = pagesToDisplay.sequencePosition(it.type),
                 )
 
-                defaultBrowserPromptManager.maybePromptToSetAsDefaultBrowser(
-                    pagesToDisplay = pagesToDisplay,
-                    currentCard = it,
-                )
+                defaultBrowserPromptManager.maybePromptToSetAsDefaultBrowser(it)
             },
-            onboardingStore = onboardingStore,
             termsOfServiceEventHandler = termsOfServiceEventHandler,
-            onCustomizeToolbarClick = {
-                requireContext().settings().hasCompletedSetupStepToolbar = true
-
-                telemetryRecorder.onSelectToolbarPlacementClick(
-                    pagesToDisplay.telemetrySequenceId(),
-                    pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.TOOLBAR_PLACEMENT),
-                    onboardingStore.state.toolbarOptionSelected.id,
-                )
-            },
             onMarketingDataLearnMoreClick = {
                 telemetryRecorder.onMarketingDataLearnMoreClick()
 
-                val url = SupportUtils.getSumoURLForTopic(
-                    requireContext(),
-                    SupportUtils.SumoTopic.MARKETING_DATA,
-                )
+                val url =
+                    SupportUtils.getSumoURLForTopic(
+                        requireContext(),
+                        SupportUtils.SumoTopic.MARKETING_DATA,
+                    )
                 launchSandboxCustomTab(url)
             },
             onMarketingOptInToggle = { optIn ->
                 telemetryRecorder.onMarketingDataOptInToggled(optIn)
             },
             onMarketingDataContinueClick = { allowMarketingDataCollection ->
-                with(requireContext().settings()) {
+                with(requireComponents.settings) {
                     isMarketingTelemetryEnabled = allowMarketingDataCollection
                     hasMadeMarketingTelemetrySelection = true
                 }
@@ -322,7 +301,7 @@ class OnboardingFragment : Fragment() {
                 telemetryRecorder.onMarketingDataSkipClicked()
             },
             currentIndex = { index ->
-                removeMarketingFeature.withFeature { it.currentPageIndex = index }
+                requireComponents.settings.onboardingCurrentPageIndex = index
             },
             onNavigateToNextPage = {
                 telemetryRecorder.onNavigatedToNextPage()
@@ -331,7 +310,7 @@ class OnboardingFragment : Fragment() {
     }
 
     private fun startGlean() {
-        val settings = requireContext().settings()
+        val settings = requireComponents.settings
         viewLifecycleOwner.lifecycleScope.launch {
             initializeGlean(
                 requireContext().applicationContext,
@@ -370,10 +349,7 @@ class OnboardingFragment : Fragment() {
             )
         }
 
-        requireComponents.fenixOnboarding.finish()
-
-        val settings = requireContext().settings()
-        settings.onboardingCompletedTimestamp = System.currentTimeMillis()
+        val settings = requireComponents.settings
 
         // Telemetry and daily usage ping get enabled after ToU acceptance.
         startMetricsIfEnabled(
@@ -384,10 +360,18 @@ class OnboardingFragment : Fragment() {
             isDailyUsagePingEnabled = false,
         )
 
-        findNavController().nav(
-            id = R.id.onboardingFragment,
-            directions = OnboardingFragmentDirections.actionHome(),
-        )
+        findNavController()
+            .nav(
+                id = R.id.onboardingFragment,
+                directions = OnboardingFragmentDirections.actionHome(),
+            )
+
+        // finish() synchronously notifies the onboarding completed listener in HomeActivity, which replays the launch
+        // intent and may navigate to the browser. Navigating home first keeps home on the back stack beneath it.
+        requireComponents.fenixOnboarding.finish()
+
+        settings.recordOnboardingCompleted()
+        settings.onboardingCurrentPageIndex = 0
 
         val downloadUrl = settings.rtamoAddonDownloadUrl
         if (downloadUrl.isNotBlank()) {
@@ -398,8 +382,8 @@ class OnboardingFragment : Fragment() {
                         name = settings.rtamoAddonName,
                         iconUrl = settings.rtamoAddonImageUrl,
                         installationMethod = InstallationMethod.RTAMO,
-                    ),
-                ),
+                    )
+                )
             )
         }
         settings.rtamoAddonDownloadUrl = ""
@@ -409,62 +393,48 @@ class OnboardingFragment : Fragment() {
         maybeAddMenuNotification()
     }
 
-    private fun isNotDefaultBrowser(context: Context) =
-        !Browsers.isDefaultBrowser(context)
+    private fun isNotDefaultBrowser(context: Context) = !Browsers.isDefaultBrowser(context)
 
-    private fun canShowNotificationPage(context: Context) =
-        !NotificationManagerCompat.from(context.applicationContext)
-            .areNotificationsEnabledSafe() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-
-    private fun pagesToDisplay(
-        showDefaultBrowserPage: Boolean,
-        showNotificationPage: Boolean,
-        showAddWidgetPage: Boolean,
-    ): List<OnboardingPageUiData> {
+    private fun pagesToDisplay(showDefaultBrowserPage: Boolean): List<OnboardingPageUiData> {
         val jexlConditions = FxNimbus.features.junoOnboarding.value().conditions
         val jexlHelper = requireContext().components.nimbus.createJexlHelper()
 
         return jexlHelper.use {
             FxNimbus.features.junoOnboarding.value().cards.values.toPageUiData(
                 showDefaultBrowserPage,
-                showNotificationPage,
-                showAddWidgetPage,
-                requireContext().settings().isTabStripEnabled.not(),
                 jexlConditions,
-            ) { condition -> jexlHelper.evalJexlSafe(condition) }
+            ) { condition ->
+                jexlHelper.evalJexlSafe(condition)
+            }
         }
     }
 
     private fun promptToSetAsDefaultBrowser() {
         activity?.openSetDefaultBrowserOption(useCustomTab = true)
-        requireContext().settings().coldStartsBetweenSetAsDefaultPrompts = 0
-        requireContext().settings().lastSetAsDefaultPromptShownTimeInMillis = System.currentTimeMillis()
+        requireComponents.settings.coldStartsBetweenSetAsDefaultPrompts = 0
+        requireComponents.settings.recordSetAsDefaultPromptShownTime()
         telemetryRecorder.onSetToDefaultClick(
             sequenceId = pagesToDisplay.telemetrySequenceId(),
             sequencePosition = pagesToDisplay.sequencePosition(OnboardingPageUiData.Type.DEFAULT_BROWSER),
         )
     }
 
-    private fun launchSandboxCustomTab(url: String) =
-        SupportUtils.launchSandboxCustomTab(requireContext(), url)
+    private fun launchSandboxCustomTab(url: String) = SupportUtils.launchSandboxCustomTab(requireContext(), url)
 
     private fun showPrivacyPreferencesDialog() {
-        ManagePrivacyPreferencesDialogFragment()
-            .show(parentFragmentManager, ManagePrivacyPreferencesDialogFragment.TAG)
+        ManagePrivacyPreferencesDialogFragment().show(parentFragmentManager, ManagePrivacyPreferencesDialogFragment.TAG)
     }
 
     private fun maybeAddMenuNotification() {
         with(requireContext()) {
             if (shouldAddMenuNotification()) {
                 requireComponents.appStore.dispatch(
-                    AppAction.MenuNotification.AddMenuNotification(
-                        SupportedMenuNotifications.NotDefaultBrowser,
-                    ),
+                    AppAction.MenuNotification.AddMenuNotification(SupportedMenuNotifications.NotDefaultBrowser)
                 )
             }
         }
     }
 
     private fun shouldAddMenuNotification() =
-        with(requireContext()) { !settings().isDefaultBrowser && settings().shouldShowMenuBanner }
+        with(requireComponents) { !settings.isDefaultBrowser && settings.shouldShowMenuBanner }
 }

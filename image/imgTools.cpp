@@ -6,34 +6,34 @@
 #include "imgTools.h"
 
 #include "DecodePool.h"
+#include "IProgressObserver.h"
+#include "Image.h"
+#include "ImageFactory.h"
+#include "Orientation.h"
+#include "ScriptedNotificationObserver.h"
+#include "gfxPlatform.h"
 #include "gfxUtils.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/gfx/Logging.h"
-#include "mozilla/RefPtr.h"
-#include "nsCOMPtr.h"
-#include "mozilla/dom/Document.h"
-#include "nsError.h"
-#include "imgLoader.h"
 #include "imgICache.h"
 #include "imgIContainer.h"
 #include "imgIEncoder.h"
-#include "nsComponentManagerUtils.h"
-#include "nsNetUtil.h"  // for NS_NewBufferedInputStream
-#include "nsStreamUtils.h"
-#include "nsStringStream.h"
-#include "nsContentUtils.h"
-#include "nsProxyRelease.h"
-#include "nsIStreamListener.h"
-#include "ImageFactory.h"
-#include "Image.h"
-#include "IProgressObserver.h"
-#include "ScriptedNotificationObserver.h"
 #include "imgIScriptedNotificationObserver.h"
-#include "gfxPlatform.h"
+#include "imgLoader.h"
 #include "js/ArrayBuffer.h"
 #include "js/RootingAPI.h"  // JS::{Handle,Rooted}
 #include "js/Value.h"       // JS::Value
-#include "Orientation.h"
+#include "mozilla/RefPtr.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/Logging.h"
+#include "nsCOMPtr.h"
+#include "nsComponentManagerUtils.h"
+#include "nsContentUtils.h"
+#include "nsError.h"
+#include "nsIStreamListener.h"
+#include "nsNetUtil.h"  // for NS_NewBufferedInputStream
+#include "nsProxyRelease.h"
+#include "nsStreamUtils.h"
+#include "nsStringStream.h"
 
 using namespace mozilla::gfx;
 
@@ -42,9 +42,9 @@ namespace image {
 
 namespace {
 
-static nsresult sniff_mimetype_callback(nsIInputStream* in, void* data,
+static nsresult sniff_mimetype_callback(nsIInputStream* /*in*/, void* data,
                                         const char* fromRawSegment,
-                                        uint32_t toOffset, uint32_t count,
+                                        uint32_t /*toOffset*/, uint32_t count,
                                         uint32_t* writeCount) {
   nsCString* mimeType = static_cast<nsCString*>(data);
   MOZ_ASSERT(mimeType, "mimeType is null!");
@@ -107,7 +107,7 @@ class ImageDecoderListener final : public nsIStreamListener,
   }
 
   NS_IMETHOD
-  OnStartRequest(nsIRequest* aRequest) override { return NS_OK; }
+  OnStartRequest(nsIRequest* /*aRequest*/) override { return NS_OK; }
 
   NS_IMETHOD
   OnStopRequest(nsIRequest* aRequest, nsresult aStatus) override {
@@ -130,7 +130,7 @@ class ImageDecoderListener final : public nsIStreamListener,
     }
   }
 
-  virtual void OnLoadComplete(bool aLastPart) override {
+  virtual void OnLoadComplete(bool /*aLastPart*/) override {
     // ProgressTracker dispatches LOAD_COMPLETE as OnLoadComplete, but *our*
     // observers need the Notify invocation for it.
     if (mObserver) {
@@ -244,7 +244,7 @@ class ImageDecoderHelper final : public Runnable,
   }
 
   NS_IMETHOD
-  OnInputStreamReady(nsIAsyncInputStream* aAsyncInputStream) override {
+  OnInputStreamReady(nsIAsyncInputStream* /*aAsyncInputStream*/) override {
     MOZ_ASSERT(!NS_IsMainThread());
     return Run();
   }

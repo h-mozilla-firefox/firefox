@@ -21,11 +21,16 @@
  * in place for that class */
 typedef enum {
     SFTKFIPSNone = 0,
-    SFTKFIPSDH,   /* allow only specific primes */
-    SFTKFIPSECC,  /* not just keys but specific curves */
-    SFTKFIPSAEAD, /* single shot AEAD functions not allowed in FIPS mode */
-    SFTKFIPSRSAPSS,
-    SFTKFIPSTlsKeyCheck
+    SFTKFIPSDH,           /* allow only specific primes */
+    SFTKFIPSECC,          /* not just keys but specific curves */
+    SFTKFIPSAEAD,         /* single shot AEAD functions not allowed in FIPS mode */
+    SFTKFIPSRSAPSS,       /* make sure salt isn't too big */
+    SFTKFIPSPBKDF2,       /* handle pbkdf2 FIPS restrictions */
+    SFTKFIPSTlsKeyCheck,  /* check the output of TLS prf functions */
+    SFTKFIPSChkHash,      /* make sure the base hash of KDF functions is FIPS */
+    SFTKFIPSChkHashTls,   /* make sure the base hash of TLS KDF functions is FIPS */
+    SFTKFIPSChkHashSp800, /* make sure the base hash of SP-800-108 KDF functions is FIPS */
+    SFTKFIPSRSAOAEP,      /* make sure that both hashes use the same FIPS compliant algorithm */
 } SFTKFIPSSpecialClass;
 
 typedef struct SFTKFIPSAlgorithmListStr SFTKFIPSAlgorithmList;
@@ -34,6 +39,7 @@ struct SFTKFIPSAlgorithmListStr {
     CK_MECHANISM_INFO info;
     CK_ULONG step;
     SFTKFIPSSpecialClass special;
+    size_t offset;
 };
 /* this file should be supplied by the vendor and include all the
  * algorithms which have Algorithm certs and have been reviewed by
@@ -42,6 +48,10 @@ struct SFTKFIPSAlgorithmListStr {
  * return PR_FALSE
  */
 #include "fips_algorithms.h"
+
+#ifndef SFTKFIPS_PBKDF2_MIN_PW_LEN /* allow fips_algorithms.h to override */
+#define SFTKFIPS_PBKDF2_MIN_PW_LEN 8
+#endif
 #define NSS_HAS_FIPS_INDICATORS 1
 #endif
 
@@ -127,28 +137,11 @@ sftk_MapVerifyError(int error)
  * to hold value.
  */
 static SFTKAttribute *
-sftk_NewAttribute(SFTKObject *object,
-                  CK_ATTRIBUTE_TYPE type, const void *value, CK_ULONG len)
+sftk_InitAttribute(SFTKSessionObject *so, int index,
+                   CK_ATTRIBUTE_TYPE type, const void *value, CK_ULONG len)
 {
     SFTKAttribute *attribute;
 
-    SFTKSessionObject *so = sftk_narrowToSessionObject(object);
-    int index;
-
-    if (so == NULL) {
-        /* allocate new attribute in a buffer */
-        PORT_Assert(0);
-        return NULL;
-    }
-    /*
-     * We attempt to keep down contention on Malloc and Arena locks by
-     * limiting the number of these calls on high traversed paths. This
-     * is done for attributes by 'allocating' them from a pool already
-     * allocated by the parent object.
-     */
-    PR_Lock(so->attributeLock);
-    index = so->nextAttr++;
-    PR_Unlock(so->attributeLock);
     PORT_Assert(index < MAX_OBJS_ATTRS);
     if (index >= MAX_OBJS_ATTRS)
         return NULL;
@@ -179,6 +172,58 @@ sftk_NewAttribute(SFTKObject *object,
     return attribute;
 }
 
+static SFTKAttribute *
+sftk_NewAttribute(SFTKObject *object,
+                  CK_ATTRIBUTE_TYPE type, const void *value, CK_ULONG len)
+{
+    SFTKSessionObject *so = sftk_narrowToSessionObject(object);
+    int index;
+
+    if (so == NULL) {
+        /* allocate new attribute in a buffer */
+        PORT_Assert(0);
+        return NULL;
+    }
+    /*
+     * We attempt to keep down contention on Malloc and Arena locks by
+     * limiting the number of these calls on high traversed paths. This
+     * is done for attributes by 'allocating' them from a pool already
+     * allocated by the parent object.
+     */
+    PR_Lock(so->attributeLock);
+    index = so->nextAttr++;
+    PR_Unlock(so->attributeLock);
+    return sftk_InitAttribute(so, index, type, value, len);
+}
+
+/*
+ * Return whether a non-NULL attribute value must be passed to PORT_Free,
+ * judged by where pValue points; abort if freeData disagrees. Freeing an
+ * inline value would hand the allocator a pointer into a live structure,
+ * which it may treat as freeing the whole structure. If so is not NULL, a
+ * heap value must also lie outside its attrList.
+ */
+static PRBool
+sftk_attributeOwnsHeapValue(const SFTKSessionObject *so,
+                            const SFTKAttribute *attribute)
+{
+    uintptr_t value = (uintptr_t)attribute->attrib.pValue;
+    PRBool freeData = attribute->freeData;
+
+    if (value == (uintptr_t)attribute->space) {
+        PORT_ReleaseAssert(freeData == PR_FALSE &&
+                           attribute->attrib.ulValueLen <= ATTR_SPACE);
+        return PR_FALSE;
+    }
+    PORT_ReleaseAssert(freeData == PR_TRUE);
+    if (so) {
+        uintptr_t start = (uintptr_t)so->attrList;
+        PORT_ReleaseAssert(value < start ||
+                           value >= start + sizeof(so->attrList));
+    }
+    return PR_TRUE;
+}
+
 /*
  * Free up all the memory associated with an attribute. Reference count
  * must be zero to call this.
@@ -187,10 +232,11 @@ static void
 sftk_DestroyAttribute(SFTKAttribute *attribute)
 {
     if (attribute->attrib.pValue) {
+        PRBool ownsHeapValue = sftk_attributeOwnsHeapValue(NULL, attribute);
         /* clear out the data in the attribute value... it may have been
          * sensitive data */
         PORT_Memset(attribute->attrib.pValue, 0, attribute->attrib.ulValueLen);
-        if (attribute->freeData) {
+        if (ownsHeapValue) {
             PORT_Free(attribute->attrib.pValue);
             attribute->attrib.pValue = NULL;
             attribute->freeData = PR_FALSE;
@@ -273,6 +319,46 @@ loser:
 }
 
 /*
+ * Make a detached, owned copy of a session object's attribute. Must be
+ * called with sessObject->attributeLock held so the (pValue, ulValueLen)
+ * pair is captured atomically with respect to sftk_forceAttribute() and
+ * friends. The copy carries freeAttr = PR_TRUE, so sftk_FreeAttribute()
+ * releases it; callers may read it without holding any lock.
+ */
+static SFTKAttribute *
+sftk_CopyAttribute(const SFTKAttribute *attribute)
+{
+    SFTKAttribute *copy = (SFTKAttribute *)PORT_Alloc(sizeof(SFTKAttribute));
+    if (copy == NULL) {
+        return NULL;
+    }
+    copy->next = copy->prev = NULL;
+    copy->freeAttr = PR_TRUE;
+    copy->freeData = PR_FALSE;
+    copy->handle = attribute->handle;
+    copy->attrib.type = attribute->attrib.type;
+    if (attribute->attrib.pValue == NULL) {
+        copy->attrib.pValue = NULL;
+        copy->attrib.ulValueLen = 0;
+        return copy;
+    }
+    if (attribute->attrib.ulValueLen <= ATTR_SPACE) {
+        copy->attrib.pValue = copy->space;
+    } else {
+        copy->attrib.pValue = PORT_Alloc(attribute->attrib.ulValueLen);
+        if (copy->attrib.pValue == NULL) {
+            PORT_Free(copy);
+            return NULL;
+        }
+        copy->freeData = PR_TRUE;
+    }
+    PORT_Memcpy(copy->attrib.pValue, attribute->attrib.pValue,
+                attribute->attrib.ulValueLen);
+    copy->attrib.ulValueLen = attribute->attrib.ulValueLen;
+    return copy;
+}
+
+/*
  * look up and attribute structure from a type and Object structure.
  * The returned attribute is referenced and needs to be freed when
  * it is no longer needed.
@@ -292,11 +378,54 @@ sftk_FindAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type)
         return sftk_FindTokenAttribute(sftk_narrowToTokenObject(object), type);
     }
 
+    /* Return a detached copy rather than the live pool entry: callers
+     * dereference attrib.pValue after the lock is dropped, while a
+     * concurrent sftk_forceAttribute() may free and reassign it.
+     * Snapshotting under the lock gives the caller a stable,
+     * private value (this matches the token-object path above). */
     PR_Lock(sessObject->attributeLock);
     sftkqueue_find(attribute, type, sessObject->head, sessObject->hashSize);
+    if (attribute != NULL) {
+        attribute = sftk_CopyAttribute(attribute);
+    }
     PR_Unlock(sessObject->attributeLock);
 
     return (attribute);
+}
+
+/*
+ * Look up an attribute while the caller holds the object's attributeLock.
+ * Returns a BORROWED reference to the live node in sessObject->head[] (or
+ * the object's embedded validation attribute): valid only until the lock is
+ * released, and never to be passed to sftk_FreeAttribute().
+ *
+ * This is only valid for session objects (and CKA_OBJECT_VALIDATION_FLAGS).
+ * Token objects have no live node; callers that may see one must fall back
+ * to sftk_FindAttribute(). Returns NULL if the attribute is absent.
+ *
+ * The lock is NOT reentrant: while holding it, the caller must not call any
+ * attribute API that takes it itself (sftk_FindAttribute,
+ * sftk_AddAttributeType, sftk_forceAttribute, sftk_DeleteAttributeType).
+ */
+static SFTKAttribute *
+sftk_FindAttributeLocked(SFTKObject *object, CK_ATTRIBUTE_TYPE type)
+{
+    SFTKSessionObject *sessObject;
+    SFTKAttribute *attribute;
+
+    /* validation flags are stored as FIPS indicators */
+    if (type == CKA_OBJECT_VALIDATION_FLAGS) {
+        return &object->validation_attribute;
+    }
+
+    sessObject = sftk_narrowToSessionObject(object);
+    PORT_Assert(sessObject != NULL);
+    if (sessObject == NULL) {
+        return NULL;
+    }
+
+    sftkqueue_find(attribute, type, sessObject->head, sessObject->hashSize);
+    return attribute;
 }
 
 /*
@@ -339,20 +468,37 @@ sftk_ConstrainAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
                         int minLength, int maxLength, int minMultiple)
 {
     SFTKAttribute *attribute;
-    int size;
+    int size = 0;
     unsigned char *ptr;
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
+    CK_RV crv = CKR_OK;
 
-    attribute = sftk_FindAttribute(object, type);
+    if (sessObject != NULL) {
+        PR_Lock(sessObject->attributeLock);
+        attribute = sftk_FindAttributeLocked(object, type);
+    } else {
+        attribute = sftk_FindAttribute(object, type);
+    }
+
     if (!attribute) {
-        return CKR_TEMPLATE_INCOMPLETE;
+        crv = CKR_TEMPLATE_INCOMPLETE;
+    } else {
+        ptr = (unsigned char *)attribute->attrib.pValue;
+        if (ptr == NULL) {
+            crv = CKR_ATTRIBUTE_VALUE_INVALID;
+        } else {
+            size = sftk_GetLengthInBits(ptr, attribute->attrib.ulValueLen);
+        }
     }
-    ptr = (unsigned char *)attribute->attrib.pValue;
-    if (ptr == NULL) {
+
+    if (sessObject != NULL) {
+        PR_Unlock(sessObject->attributeLock);
+    } else {
         sftk_FreeAttribute(attribute);
-        return CKR_ATTRIBUTE_VALUE_INVALID;
     }
-    size = sftk_GetLengthInBits(ptr, attribute->attrib.ulValueLen);
-    sftk_FreeAttribute(attribute);
+    if (crv != CKR_OK) {
+        return crv;
+    }
 
     if ((minLength != 0) && (size < minLength)) {
         return CKR_ATTRIBUTE_VALUE_INVALID;
@@ -432,22 +578,36 @@ CK_RV
 sftk_Attribute2SSecItem(PLArenaPool *arena, SECItem *item, SFTKObject *object,
                         CK_ATTRIBUTE_TYPE type)
 {
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
     SFTKAttribute *attribute;
+    CK_RV crv = CKR_OK;
 
     item->data = NULL;
 
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
-        return CKR_TEMPLATE_INCOMPLETE;
-
-    (void)SECITEM_AllocItem(arena, item, attribute->attrib.ulValueLen);
-    if (item->data == NULL) {
-        sftk_FreeAttribute(attribute);
-        return CKR_HOST_MEMORY;
+    if (sessObject != NULL) {
+        PR_Lock(sessObject->attributeLock);
+        attribute = sftk_FindAttributeLocked(object, type);
+    } else {
+        attribute = sftk_FindAttribute(object, type);
     }
-    PORT_Memcpy(item->data, attribute->attrib.pValue, item->len);
-    sftk_FreeAttribute(attribute);
-    return CKR_OK;
+
+    if (attribute == NULL) {
+        crv = CKR_TEMPLATE_INCOMPLETE;
+    } else {
+        (void)SECITEM_AllocItem(arena, item, attribute->attrib.ulValueLen);
+        if (item->data == NULL) {
+            crv = CKR_HOST_MEMORY;
+        } else {
+            PORT_Memcpy(item->data, attribute->attrib.pValue, item->len);
+        }
+    }
+
+    if (sessObject != NULL) {
+        PR_Unlock(sessObject->attributeLock);
+    } else {
+        sftk_FreeAttribute(attribute);
+    }
+    return crv;
 }
 
 /*
@@ -551,69 +711,37 @@ loser:
 }
 
 /*
- * delete an attribute from an object
- */
-static void
-sftk_DeleteAttribute(SFTKObject *object, SFTKAttribute *attribute)
-{
-    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
-
-    if (sessObject == NULL) {
-        return;
-    }
-    PR_Lock(sessObject->attributeLock);
-    if (sftkqueue_is_queued(attribute, attribute->handle,
-                            sessObject->head, sessObject->hashSize)) {
-        sftkqueue_delete(attribute, attribute->handle,
-                         sessObject->head, sessObject->hashSize);
-    }
-    PR_Unlock(sessObject->attributeLock);
-}
-
-/*
  * this is only valid for CK_BBOOL type attributes. Return the state
  * of that attribute.
  */
 PRBool
 sftk_isTrue(SFTKObject *object, CK_ATTRIBUTE_TYPE type)
 {
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
     SFTKAttribute *attribute;
     PRBool tok = PR_FALSE;
 
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL) {
-        return PR_FALSE;
+    /* For a session object read the live single-byte value under the lock
+     * rather than copying it out (this is a very hot path); for a token
+     * object fall back to a freed copy. */
+    if (sessObject != NULL) {
+        PR_Lock(sessObject->attributeLock);
+        attribute = sftk_FindAttributeLocked(object, type);
+    } else {
+        attribute = sftk_FindAttribute(object, type);
     }
-    tok = (PRBool)(*(CK_BBOOL *)attribute->attrib.pValue);
-    sftk_FreeAttribute(attribute);
+
+    if (attribute != NULL && attribute->attrib.pValue != NULL) {
+        tok = (PRBool)(*(CK_BBOOL *)attribute->attrib.pValue);
+    }
+
+    if (sessObject != NULL) {
+        PR_Unlock(sessObject->attributeLock);
+    } else {
+        sftk_FreeAttribute(attribute);
+    }
 
     return tok;
-}
-
-/*
- * force an attribute to null.
- * this is for sensitive keys which are stored in the database, we don't
- * want to keep this info around in memory in the clear.
- */
-void
-sftk_nullAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type)
-{
-    SFTKAttribute *attribute;
-
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
-        return;
-
-    if (attribute->attrib.pValue != NULL) {
-        PORT_Memset(attribute->attrib.pValue, 0, attribute->attrib.ulValueLen);
-        if (attribute->freeData) {
-            PORT_Free(attribute->attrib.pValue);
-        }
-        attribute->freeData = PR_FALSE;
-        attribute->attrib.pValue = NULL;
-        attribute->attrib.ulValueLen = 0;
-    }
-    sftk_FreeAttribute(attribute);
 }
 
 static CK_RV
@@ -651,6 +779,7 @@ sftk_forceAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
     SFTKAttribute *attribute;
     void *att_val = NULL;
     PRBool freeData = PR_FALSE;
+    PRBool oldOwnsHeapValue;
 
     PORT_Assert(object);
     PORT_Assert(object->refCount);
@@ -680,9 +809,24 @@ sftk_forceAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
     if (sftk_isToken(object->handle)) {
         return sftk_forceTokenAttribute(object, type, value, len);
     }
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
+    /* After the token/validation dispatch above, this is a session
+     * object. Look up and mutate the live node under attributeLock so the
+     * (pValue, ulValueLen) pair stays consistent for concurrent readers,
+     * which snapshot it under the same lock in sftk_FindAttribute(). */
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
+    PORT_Assert(sessObject);
+    if (sessObject == NULL) {
+        return CKR_DEVICE_ERROR;
+    }
+
+    PR_Lock(sessObject->attributeLock);
+    sftkqueue_find(attribute, type, sessObject->head, sessObject->hashSize);
+    if (attribute == NULL) {
+        PR_Unlock(sessObject->attributeLock);
         return sftk_AddAttributeType(object, type, value, len);
+    }
+    oldOwnsHeapValue = attribute->attrib.pValue != NULL &&
+                       sftk_attributeOwnsHeapValue(sessObject, attribute);
 
     if (value) {
         if (len <= ATTR_SPACE) {
@@ -692,6 +836,7 @@ sftk_forceAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
             freeData = PR_TRUE;
         }
         if (att_val == NULL) {
+            PR_Unlock(sessObject->attributeLock);
             return CKR_HOST_MEMORY;
         }
         if (attribute->attrib.pValue == att_val) {
@@ -705,8 +850,8 @@ sftk_forceAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
             PORT_Memset(attribute->attrib.pValue, 0,
                         attribute->attrib.ulValueLen);
         }
-        if (attribute->freeData) {
-            PORT_Assert(attribute->attrib.pValue != att_val);
+        if (oldOwnsHeapValue) {
+            PORT_ReleaseAssert(attribute->attrib.pValue != att_val);
             PORT_Free(attribute->attrib.pValue);
         }
         attribute->freeData = PR_FALSE;
@@ -718,37 +863,8 @@ sftk_forceAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
         attribute->attrib.ulValueLen = len;
         attribute->freeData = freeData;
     }
-    sftk_FreeAttribute(attribute);
+    PR_Unlock(sessObject->attributeLock);
     return CKR_OK;
-}
-
-/*
- * return a null terminated string from attribute 'type'. This string
- * is allocated and needs to be freed with PORT_Free() When complete.
- */
-char *
-sftk_getString(SFTKObject *object, CK_ATTRIBUTE_TYPE type)
-{
-    SFTKAttribute *attribute;
-    char *label = NULL;
-
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
-        return NULL;
-
-    if (attribute->attrib.pValue != NULL) {
-        label = (char *)PORT_Alloc(attribute->attrib.ulValueLen + 1);
-        if (label == NULL) {
-            sftk_FreeAttribute(attribute);
-            return NULL;
-        }
-
-        PORT_Memcpy(label, attribute->attrib.pValue,
-                    attribute->attrib.ulValueLen);
-        label[attribute->attrib.ulValueLen] = 0;
-    }
-    sftk_FreeAttribute(attribute);
-    return label;
 }
 
 /*
@@ -880,79 +996,140 @@ CK_RV
 sftk_Attribute2SecItem(PLArenaPool *arena, SECItem *item, SFTKObject *object,
                        CK_ATTRIBUTE_TYPE type)
 {
-    int len;
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
     SFTKAttribute *attribute;
+    CK_RV crv = CKR_OK;
+    int len;
 
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
-        return CKR_TEMPLATE_INCOMPLETE;
-    len = attribute->attrib.ulValueLen;
-
-    if (arena) {
-        item->data = (unsigned char *)PORT_ArenaAlloc(arena, len);
+    if (sessObject != NULL) {
+        PR_Lock(sessObject->attributeLock);
+        attribute = sftk_FindAttributeLocked(object, type);
     } else {
-        item->data = (unsigned char *)PORT_Alloc(len);
+        attribute = sftk_FindAttribute(object, type);
     }
-    if (item->data == NULL) {
+
+    if (attribute == NULL) {
+        crv = CKR_TEMPLATE_INCOMPLETE;
+    } else {
+        len = attribute->attrib.ulValueLen;
+        if (arena) {
+            item->data = (unsigned char *)PORT_ArenaAlloc(arena, len);
+        } else {
+            item->data = (unsigned char *)PORT_Alloc(len);
+        }
+        if (item->data == NULL) {
+            crv = CKR_HOST_MEMORY;
+        } else {
+            item->len = len;
+            PORT_Memcpy(item->data, attribute->attrib.pValue, len);
+        }
+    }
+
+    if (sessObject != NULL) {
+        PR_Unlock(sessObject->attributeLock);
+    } else {
         sftk_FreeAttribute(attribute);
-        return CKR_HOST_MEMORY;
     }
-    item->len = len;
-    PORT_Memcpy(item->data, attribute->attrib.pValue, len);
-    sftk_FreeAttribute(attribute);
-    return CKR_OK;
+    return crv;
 }
 
 CK_RV
 sftk_GetULongAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
                        CK_ULONG *longData)
 {
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
     SFTKAttribute *attribute;
+    CK_RV crv = CKR_OK;
 
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
-        return CKR_TEMPLATE_INCOMPLETE;
-
-    if (attribute->attrib.ulValueLen != sizeof(CK_ULONG)) {
-        return CKR_ATTRIBUTE_VALUE_INVALID;
+    /* For a session object read the live value under the lock instead of
+     * copying it out; for a token object fall back to a freed copy. */
+    if (sessObject != NULL) {
+        PR_Lock(sessObject->attributeLock);
+        attribute = sftk_FindAttributeLocked(object, type);
+    } else {
+        attribute = sftk_FindAttribute(object, type);
     }
 
-    *longData = *(CK_ULONG *)attribute->attrib.pValue;
-    sftk_FreeAttribute(attribute);
-    return CKR_OK;
+    if (attribute == NULL) {
+        crv = CKR_TEMPLATE_INCOMPLETE;
+    } else if (attribute->attrib.ulValueLen != sizeof(CK_ULONG)) {
+        crv = CKR_ATTRIBUTE_VALUE_INVALID;
+    } else {
+        *longData = *(CK_ULONG *)attribute->attrib.pValue;
+    }
+
+    if (sessObject != NULL) {
+        PR_Unlock(sessObject->attributeLock);
+    } else {
+        sftk_FreeAttribute(attribute);
+    }
+    return crv;
 }
 
 CK_RV
 sftk_ReadAttribute(SFTKObject *object, CK_ATTRIBUTE_TYPE type,
                    unsigned char *data, unsigned int maxLen, unsigned int *lenp)
 {
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
     SFTKAttribute *attribute;
+    CK_RV crv = CKR_OK;
 
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
-        return CKR_TEMPLATE_INCOMPLETE;
-
-    *lenp = attribute->attrib.ulValueLen;
-    if (*lenp > maxLen) {
-        /* normally would be CKR_BUFFER_TOO_SMALL, but
-         * it used with internal buffers, so if the value is
-         * to long, the original attribute was invalid */
-        return CKR_ATTRIBUTE_VALUE_INVALID;
+    /* For a session object read the live value under the lock instead of
+     * copying it out; for a token object fall back to a freed copy. */
+    if (sessObject != NULL) {
+        PR_Lock(sessObject->attributeLock);
+        attribute = sftk_FindAttributeLocked(object, type);
+    } else {
+        attribute = sftk_FindAttribute(object, type);
     }
-    PORT_Memcpy(data, attribute->attrib.pValue, *lenp);
-    sftk_FreeAttribute(attribute);
-    return CKR_OK;
+
+    if (attribute == NULL) {
+        crv = CKR_TEMPLATE_INCOMPLETE;
+    } else {
+        *lenp = attribute->attrib.ulValueLen;
+        if (*lenp > maxLen) {
+            /* normally would be CKR_BUFFER_TOO_SMALL, but
+             * it used with internal buffers, so if the value is
+             * to long, the original attribute was invalid */
+            crv = CKR_ATTRIBUTE_VALUE_INVALID;
+        } else {
+            PORT_Memcpy(data, attribute->attrib.pValue, *lenp);
+        }
+    }
+
+    if (sessObject != NULL) {
+        PR_Unlock(sessObject->attributeLock);
+    } else {
+        sftk_FreeAttribute(attribute);
+    }
+    return crv;
 }
 
 void
 sftk_DeleteAttributeType(SFTKObject *object, CK_ATTRIBUTE_TYPE type)
 {
     SFTKAttribute *attribute;
-    attribute = sftk_FindAttribute(object, type);
-    if (attribute == NULL)
+    SFTKSessionObject *sessObject = sftk_narrowToSessionObject(object);
+
+    if (sessObject == NULL) {
         return;
-    sftk_DeleteAttribute(object, attribute);
-    sftk_DestroyAttribute(attribute);
+    }
+
+    /* Find, unlink, and destroy the live node atomically under the lock.
+     * Once unlinked from head[] the node is unreachable by any other
+     * thread (readers snapshot copies under the same lock), so destroying
+     * it here cannot race a concurrent reader or a second deleter. */
+    PR_Lock(sessObject->attributeLock);
+    sftkqueue_find(attribute, type, sessObject->head, sessObject->hashSize);
+    if (attribute != NULL) {
+        if (sftkqueue_is_queued(attribute, attribute->handle,
+                                sessObject->head, sessObject->hashSize)) {
+            sftkqueue_delete(attribute, attribute->handle,
+                             sessObject->head, sessObject->hashSize);
+        }
+        sftk_DestroyAttribute(attribute);
+    }
+    PR_Unlock(sessObject->attributeLock);
 }
 
 CK_RV
@@ -1035,14 +1212,13 @@ sftk_GetObjectFromList(PRBool *hasLocks, PRBool optimizeSpace,
         }
         PR_Unlock(list->lock);
         if (object) {
-            // As a safeguard against misuse of the library, ensure we don't
-            // hand out live objects that somehow land in the free list.
-            PORT_Assert(object->refCount == 0);
-            if (object->refCount == 0) {
-                object->next = object->prev = NULL;
-                *hasLocks = PR_TRUE;
-                return object;
-            }
+            /* A live object on the free list means it was destroyed
+             * twice; some other thread still holds a pointer to it and
+             * will corrupt it if it is handed out again. */
+            PORT_ReleaseAssert(object->refCount == 0);
+            object->next = object->prev = NULL;
+            *hasLocks = PR_TRUE;
+            return object;
         }
     }
     size = isSessionObject ? sizeof(SFTKSessionObject) + hashSize * sizeof(SFTKAttribute *) : sizeof(SFTKTokenObject);
@@ -1222,14 +1398,20 @@ sftk_DestroySessionObjectData(SFTKSessionObject *so)
     int i;
 
     for (i = 0; i < MAX_OBJS_ATTRS; i++) {
-        unsigned char *value = so->attrList[i].attrib.pValue;
+        SFTKAttribute *attribute = &so->attrList[i];
+        unsigned char *value = attribute->attrib.pValue;
         if (value) {
-            PORT_Memset(value, 0, so->attrList[i].attrib.ulValueLen);
-            if (so->attrList[i].freeData) {
+            /* Aborts rather than zeroize or free through a wild pointer if
+             * this object's memory was already destroyed and reused, or has
+             * been corrupted. */
+            PRBool ownsHeapValue = sftk_attributeOwnsHeapValue(so, attribute);
+            PORT_Memset(value, 0, attribute->attrib.ulValueLen);
+            if (ownsHeapValue) {
                 PORT_Free(value);
             }
-            so->attrList[i].attrib.pValue = NULL;
-            so->attrList[i].freeData = PR_FALSE;
+            attribute->attrib.pValue = NULL;
+            attribute->attrib.ulValueLen = 0;
+            attribute->freeData = PR_FALSE;
         }
     }
     /*  PR_DestroyLock(so->attributeLock);*/
@@ -1276,7 +1458,9 @@ void
 sftk_ReferenceObject(SFTKObject *object)
 {
     PR_Lock(object->refLock);
-    PORT_Assert(object->refCount > 0);
+    /* A zero count means this object has already been destroyed; abort
+     * before the new reference is used to operate on freed memory. */
+    PORT_ReleaseAssert(object->refCount > 0);
     object->refCount++;
     PR_Unlock(object->refLock);
 }
@@ -1323,6 +1507,10 @@ sftk_FreeObject(SFTKObject *object)
     CK_RV crv;
 
     PR_Lock(object->refLock);
+    /* A zero count means this object has already been destroyed. Abort,
+     * like an allocator that detects a double free, rather than tear the
+     * object down a second time. */
+    PORT_ReleaseAssert(object->refCount > 0);
     if (object->refCount == 1)
         destroy = PR_TRUE;
     object->refCount--;
@@ -1369,33 +1557,61 @@ sftk_getNextHandle(SFTKSlot *slot)
 }
 
 /*
- * add an object to a slot and session queue. These two functions
- * adopt the object.
+ * Claim the right to remove a session object from the slot's object hash.
+ * Must be called with slot->objectLock held.
+ *
+ * Several threads can reach the same object: handles are slot-global, so any
+ * session can resolve one through sftk_ObjectFromHandle, and
+ * sftk_ClearSession claims removals too when the owning session is closed.
+ * Only the thread that finds the object still queued unlinks it; without that,
+ * each would unlink again and drop the queues' reference a second time.
+ *
+ * Returns PR_TRUE if this caller owns the removal, and with it the reference
+ * the queues held. Drop that reference with sftk_FreeObject() after releasing
+ * slot->objectLock.
  */
-void
-sftk_AddSlotObject(SFTKSlot *slot, SFTKObject *object)
+static PRBool
+sftk_ClaimObjectRemovalLocked(SFTKSlot *slot, SFTKObject *object)
 {
     PRUint32 index = sftk_hash(object->handle, slot->sessObjHashSize);
-    sftkqueue_init_element(object);
-    PR_Lock(slot->objectLock);
-    sftkqueue_add2(object, object->handle, index, slot->sessObjHashTable);
-    PR_Unlock(slot->objectLock);
+
+    if (!object->next && !object->prev &&
+        slot->sessObjHashTable[index] != object) {
+        return PR_FALSE;
+    }
+    sftkqueue_delete2(object, object->handle, index, slot->sessObjHashTable);
+    /* sftkqueue_delete2 patches the neighbours but leaves object->next/prev
+     * pointing at them. Clear them here so the next thread to take the lock
+     * sees an unqueued object and does not re-claim the removal. */
+    sftkqueue_clear_deleted_element(object);
+    return PR_TRUE;
 }
 
+/*
+ * add an object to the slot's object hash and to its session's object list
+ */
 void
 sftk_AddObject(SFTKSession *session, SFTKObject *object)
 {
     SFTKSlot *slot = sftk_SlotFromSession(session);
     SFTKSessionObject *so = sftk_narrowToSessionObject(object);
+    PRUint32 index = sftk_hash(object->handle, slot->sessObjHashSize);
 
-    if (so) {
-        PR_Lock(session->objectLock);
-        sftkqueue_add(&so->sessionList, 0, session->objects, 0);
-        so->session = session;
-        PR_Unlock(session->objectLock);
-    }
-    sftk_AddSlotObject(slot, object);
+    /* the reference the queues hold, taken before the object is reachable */
     sftk_ReferenceObject(object);
+
+    /* Both queues are linked under slot->objectLock in one critical section.
+     * That gives the invariant the teardown paths depend on: a session object
+     * is on its owning session's list if and only if it is in the slot's
+     * object hash. See sftk_DeleteObject(). */
+    sftkqueue_init_element(object);
+    PR_Lock(slot->objectLock);
+    if (so) {
+        so->session = session;
+        sftkqueue_add(&so->sessionList, 0, session->objects, 0);
+    }
+    sftkqueue_add2(object, object->handle, index, slot->sessObjHashTable);
+    PR_Unlock(slot->objectLock);
 }
 
 /*
@@ -1407,19 +1623,29 @@ sftk_DeleteObject(SFTKSession *session, SFTKObject *object)
     SFTKSlot *slot = sftk_SlotFromSession(session);
     SFTKSessionObject *so = sftk_narrowToSessionObject(object);
     CK_RV crv = CKR_OK;
-    PRUint32 index = sftk_hash(object->handle, slot->sessObjHashSize);
 
     /* Handle Token case */
     if (so && so->session) {
-        session = so->session;
-        PR_Lock(session->objectLock);
-        sftkqueue_delete(&so->sessionList, 0, session->objects, 0);
-        PR_Unlock(session->objectLock);
+        PRBool ownsRemove;
+
+        /* so->session is the session that created the object; it need not be
+         * the caller's session, and we hold no reference on it. Winning the
+         * claim is what makes it safe to touch: the object was still in the
+         * slot hash, so by the invariant in sftk_AddObject() it is still on
+         * so->session's list, so sftk_ClearSession() has not run for that
+         * session and the session has not been freed. */
         PR_Lock(slot->objectLock);
-        sftkqueue_delete2(object, object->handle, index, slot->sessObjHashTable);
+        ownsRemove = sftk_ClaimObjectRemovalLocked(slot, object);
+        if (ownsRemove) {
+            PORT_Assert(sftkqueue_is_queued(&so->sessionList, 0,
+                                            so->session->objects, 0));
+            sftkqueue_delete(&so->sessionList, 0, so->session->objects, 0);
+        }
         PR_Unlock(slot->objectLock);
-        sftkqueue_clear_deleted_element(object);
-        sftk_FreeObject(object); /* free the reference owned by the queue */
+
+        if (ownsRemove) {
+            sftk_FreeObject(object); /* drop the queues' reference */
+        }
     } else {
         SFTKDBHandle *handle = sftk_getDBForTokenObject(slot, object->handle);
 #ifdef DEBUG
@@ -1490,6 +1716,13 @@ static const CK_ATTRIBUTE_TYPE mldsaPubKeyAttrs[] = {
 };
 static const CK_ULONG mldsaPubKeyAttrsCount = PR_ARRAY_SIZE(mldsaPubKeyAttrs);
 
+/* the vendor ML-KEM key types carry CKA_NSS_PARAMETER_SET rather than
+ * CKA_PARAMETER_SET; list both and let the missing one be skipped */
+static const CK_ATTRIBUTE_TYPE mlkemPubKeyAttrs[] = {
+    CKA_PARAMETER_SET, CKA_NSS_PARAMETER_SET, CKA_VALUE
+};
+static const CK_ULONG mlkemPubKeyAttrsCount = PR_ARRAY_SIZE(mlkemPubKeyAttrs);
+
 static const CK_ATTRIBUTE_TYPE commonPrivKeyAttrs[] = {
     CKA_DECRYPT, CKA_SIGN, CKA_SIGN_RECOVER, CKA_UNWRAP, CKA_SUBJECT,
     CKA_SENSITIVE, CKA_EXTRACTABLE, CKA_NSS_DB, CKA_PUBLIC_KEY_INFO
@@ -1525,6 +1758,11 @@ static const CK_ATTRIBUTE_TYPE mldsaPrivKeyAttrs[] = {
     CKA_PARAMETER_SET, CKA_VALUE, CKA_SEED
 };
 static const CK_ULONG mldsaPrivKeyAttrsCount = PR_ARRAY_SIZE(mldsaPrivKeyAttrs);
+
+static const CK_ATTRIBUTE_TYPE mlkemPrivKeyAttrs[] = {
+    CKA_PARAMETER_SET, CKA_NSS_PARAMETER_SET, CKA_VALUE, CKA_SEED
+};
+static const CK_ULONG mlkemPrivKeyAttrsCount = PR_ARRAY_SIZE(mlkemPrivKeyAttrs);
 
 static const CK_ATTRIBUTE_TYPE certAttrs[] = {
     CKA_CERTIFICATE_TYPE, CKA_VALUE, CKA_SUBJECT, CKA_ISSUER, CKA_SERIAL_NUMBER
@@ -1639,11 +1877,18 @@ stfk_CopyTokenPrivateKey(SFTKObject *destObject, SFTKTokenObject *src_to)
             crv = stfk_CopyTokenAttributes(destObject, src_to, mldsaPrivKeyAttrs,
                                            mldsaPrivKeyAttrsCount);
             break;
+        case CKK_NSS_ML_KEM:
+        case CKK_ML_KEM:
+            crv = stfk_CopyTokenAttributes(destObject, src_to, mlkemPrivKeyAttrs,
+                                           mlkemPrivKeyAttrsCount);
+            break;
         case CKK_DH:
             crv = stfk_CopyTokenAttributes(destObject, src_to, dhPrivKeyAttrs,
                                            dhPrivKeyAttrsCount);
             break;
         case CKK_EC:
+        case CKK_EC_EDWARDS:
+        case CKK_EC_MONTGOMERY:
             crv = stfk_CopyTokenAttributes(destObject, src_to, ecPrivKeyAttrs,
                                            ecPrivKeyAttrsCount);
             break;
@@ -1703,11 +1948,18 @@ stfk_CopyTokenPublicKey(SFTKObject *destObject, SFTKTokenObject *src_to)
             crv = stfk_CopyTokenAttributes(destObject, src_to, mldsaPubKeyAttrs,
                                            mldsaPubKeyAttrsCount);
             break;
+        case CKK_NSS_ML_KEM:
+        case CKK_ML_KEM:
+            crv = stfk_CopyTokenAttributes(destObject, src_to, mlkemPubKeyAttrs,
+                                           mlkemPubKeyAttrsCount);
+            break;
         case CKK_DH:
             crv = stfk_CopyTokenAttributes(destObject, src_to, dhPubKeyAttrs,
                                            dhPubKeyAttrsCount);
             break;
         case CKK_EC:
+        case CKK_EC_EDWARDS:
+        case CKK_EC_MONTGOMERY:
             crv = stfk_CopyTokenAttributes(destObject, src_to, ecPubKeyAttrs,
                                            ecPubKeyAttrsCount);
             break;
@@ -1802,6 +2054,7 @@ sftk_CopyObject(SFTKObject *destObject, SFTKObject *srcObject)
 {
     SFTKAttribute *attribute;
     SFTKSessionObject *src_so = sftk_narrowToSessionObject(srcObject);
+    SFTKSessionObject *dest_so = sftk_narrowToSessionObject(destObject);
     unsigned int i;
 
     destObject->validation_value = srcObject->validation_value;
@@ -1809,22 +2062,31 @@ sftk_CopyObject(SFTKObject *destObject, SFTKObject *srcObject)
     if (src_so == NULL) {
         return sftk_CopyTokenObject(destObject, srcObject);
     }
+    PORT_Assert(dest_so != NULL);
+    if (dest_so == NULL) {
+        return CKR_ARGUMENTS_BAD;
+    }
 
     PR_Lock(src_so->attributeLock);
     for (i = 0; i < src_so->hashSize; i++) {
         attribute = src_so->head[i];
         do {
             if (attribute) {
-                if (!sftk_hasAttribute(destObject, attribute->handle)) {
+                SFTKAttribute *existing;
+                sftkqueue_find(existing, attribute->handle,
+                               dest_so->head, dest_so->hashSize);
+                if (!existing) {
                     /* we need to copy the attribute since each attribute
                      * only has one set of link list pointers */
-                    SFTKAttribute *newAttribute = sftk_NewAttribute(
-                        destObject, sftk_attr_expand(&attribute->attrib));
+                    SFTKAttribute *newAttribute = sftk_InitAttribute(
+                        dest_so, dest_so->nextAttr++,
+                        sftk_attr_expand(&attribute->attrib));
                     if (newAttribute == NULL) {
                         PR_Unlock(src_so->attributeLock);
                         return CKR_HOST_MEMORY;
                     }
-                    sftk_AddAttribute(destObject, newAttribute);
+                    sftkqueue_add(newAttribute, newAttribute->handle,
+                                  dest_so->head, dest_so->hashSize);
                 }
                 attribute = attribute->next;
             }
@@ -1979,7 +2241,7 @@ sftk_update_all_states(SFTKSlot *slot)
     SFTKSession *session;
 
     for (i = 0; i < slot->sessHashSize; i++) {
-        PRLock *lock = SFTK_SESSION_LOCK(slot, i);
+        PRLock *lock = SFTK_HEAD_BUCKET_LOCK(slot, i);
         PR_Lock(lock);
         for (session = slot->head[i]; session; session = session->next) {
             sftk_update_state(slot, session);
@@ -2020,15 +2282,13 @@ sftk_InitSession(SFTKSession *session, SFTKSlot *slot, CK_SLOT_ID slotID,
                  CK_NOTIFY notify, CK_VOID_PTR pApplication, CK_FLAGS flags)
 {
     session->next = session->prev = NULL;
+    session->refCount = 1;
     session->enc_context = NULL;
     session->hash_context = NULL;
-    session->sign_context = NULL;
     session->search = NULL;
     session->objectIDCount = 1;
-    session->objectLock = PR_NewLock();
-    if (session->objectLock == NULL) {
-        return CKR_HOST_MEMORY;
-    }
+    /* session->objects[] is protected by slot->objectLock, not by a
+     * per-session lock -- see the lock notes on SFTKSlotStr. */
     session->objects[0] = NULL;
 
     session->slot = slot;
@@ -2073,36 +2333,69 @@ sftk_NewSession(CK_SLOT_ID slotID, CK_NOTIFY notify, CK_VOID_PTR pApplication,
 void
 sftk_ClearSession(SFTKSession *session)
 {
+    SFTKSlot *slot = sftk_SlotFromSession(session);
     SFTKObjectList *op, *next;
+    SFTKObjectList *toFree = NULL;
 
-    /* clean out the attributes */
-    /* since no one is referencing us, it's safe to walk the chain
-     * without a lock */
+    /* Detach every object this session still owns.
+     *
+     * No one references the session any more, but that does not make it safe
+     * to walk this chain unlocked: object handles are slot-global, so a
+     * C_DestroyObject on any other session may be removing one of these
+     * objects right now. slot->objectLock arbitrates both queues and belongs
+     * to the slot, which outlives every session on it.
+     */
+    PR_Lock(slot->objectLock);
     for (op = session->objects[0]; op != NULL; op = next) {
         next = op->next;
-        /* paranoia */
+        /* Unlink by hand: we are discarding the whole list, so there is no
+         * point patching neighbours. */
         op->next = op->prev = NULL;
-        sftk_DeleteObject(session, op->parent);
+        /* Everything on this list is still in the slot hash -- a claimant
+         * unlinks it from both under this lock -- so the claim normally
+         * succeeds. The test guards against a path that ever removes an
+         * object from only one queue. */
+        if (sftk_ClaimObjectRemovalLocked(slot, op->parent)) {
+            /* We own the queues' reference, so the object stays alive until
+             * we drop it; chain the unlinked element up and free below. */
+            op->next = toFree;
+            toFree = op;
+        }
     }
-    PR_DestroyLock(session->objectLock);
+    session->objects[0] = NULL;
+    PR_Unlock(slot->objectLock);
+
+    /* An object that outlives us -- because another thread still holds a
+     * reference -- keeps a stale so->session pointing here. That is safe:
+     * so->session is only dereferenced under slot->objectLock by a thread
+     * that has just won the removal claim, and the claim can no longer
+     * succeed for an object we have already pulled out of the slot hash. */
+    for (op = toFree; op != NULL; op = next) {
+        next = op->next;
+        op->next = NULL;
+        sftk_FreeObject(op->parent); /* drop the queues' reference */
+    }
+
     if (session->enc_context) {
         sftk_FreeContext(session->enc_context);
+        session->enc_context = NULL;
     }
     if (session->hash_context) {
         sftk_FreeContext(session->hash_context);
-    }
-    if (session->sign_context) {
-        sftk_FreeContext(session->sign_context);
+        session->hash_context = NULL;
     }
     if (session->search) {
         sftk_FreeSearch(session->search);
+        session->search = NULL;
     }
 }
 
-/* free the data associated with the session, and the session */
-void
+/* free the data associated with the session, and the session.
+ * Caller must have driven refCount to 0; reachable only via sftk_FreeSession. */
+static void
 sftk_DestroySession(SFTKSession *session)
 {
+    PORT_ReleaseAssert(session->refCount == 0);
     sftk_ClearSession(session);
     PORT_Free(session);
 }
@@ -2124,20 +2417,37 @@ sftk_SessionFromHandle(CK_SESSION_HANDLE handle)
 
     PR_Lock(lock);
     sftkqueue_find(session, handle, slot->head, slot->sessHashSize);
+    if (session)
+        session->refCount++;
     PR_Unlock(lock);
 
     return (session);
 }
 
 /*
- * release a reference to a session handle. This method of using SFTKSessions
- * is deprecated, but the pattern should be retained until a future effort
- * to refactor all SFTKSession users at once is completed.
+ * release a reference to a session. The slot's session bucket holds the
+ * initial reference (created by sftk_InitSession); sftk_SessionFromHandle
+ * adds another for the duration of the caller's use. NSC_CloseSession and
+ * sftk_CloseAllSessions drop the bucket's reference once the session has
+ * been removed from the queue. The thread that drives refCount to 0
+ * destroys the session.
  */
 void
 sftk_FreeSession(SFTKSession *session)
 {
-    return;
+    PRBool destroy = PR_FALSE;
+    SFTKSlot *slot = sftk_SlotFromSession(session);
+    PRLock *lock = SFTK_SESSION_LOCK(slot, session->handle);
+
+    PR_Lock(lock);
+    PORT_ReleaseAssert(session->refCount > 0);
+    if (session->refCount == 1)
+        destroy = PR_TRUE;
+    session->refCount--;
+    PR_Unlock(lock);
+
+    if (destroy)
+        sftk_DestroySession(session);
 }
 
 void
@@ -2567,6 +2877,28 @@ sftk_checkKeyLength(CK_ULONG keyLength, CK_ULONG min,
     return PR_TRUE;
 }
 
+PRBool
+sftk_checkFIPSHash(CK_MECHANISM_TYPE hash, PRBool allowSmall, PRBool allowCMAC)
+{
+    switch (hash) {
+        case CKM_AES_CMAC:
+            return allowCMAC;
+        case CKM_SHA_1:
+        case CKM_SHA_1_HMAC:
+        case CKM_SHA224:
+        case CKM_SHA224_HMAC:
+            return allowSmall;
+        case CKM_SHA256:
+        case CKM_SHA256_HMAC:
+        case CKM_SHA384:
+        case CKM_SHA384_HMAC:
+        case CKM_SHA512:
+        case CKM_SHA512_HMAC:
+            return PR_TRUE;
+    }
+    return PR_FALSE;
+}
+
 /*
  * handle specialized FIPS semantics that are too complicated to
  * handle with just a table. NOTE: this means any additional semantics
@@ -2576,6 +2908,8 @@ sftk_handleSpecial(SFTKSlot *slot, CK_MECHANISM *mech,
                    SFTKFIPSAlgorithmList *mechInfo, SFTKObject *source,
                    CK_ULONG keyLength, CK_ULONG targetKeyLength)
 {
+    PRBool allowSmall = PR_FALSE;
+    PRBool allowCMAC = PR_FALSE;
     switch (mechInfo->special) {
         case SFTKFIPSDH: {
             SECItem dhPrime;
@@ -2645,8 +2979,70 @@ sftk_handleSpecial(SFTKSlot *slot, CK_MECHANISM *mech,
             }
             return PR_TRUE;
         }
+        case SFTKFIPSPBKDF2: {
+            /* from NIST SP 800-132
+             * PBKDF2 must have the following addition restrictions
+             * (independent of keysize).
+             *    1. iteration count must be at least 1000.
+             *    2. salt must be at least 128 bits (16 bytes).
+             *    3. password must match the length specified in the SP
+             */
+            CK_PKCS5_PBKD2_PARAMS2 *pbkdf2 = (CK_PKCS5_PBKD2_PARAMS2 *)
+                                                 mech->pParameter;
+            if (mech->ulParameterLen != sizeof(*pbkdf2)) {
+                return PR_FALSE;
+            }
+            if (pbkdf2 == NULL) {
+                return PR_FALSE;
+            }
+            if (pbkdf2->iterations < 1000) {
+                return PR_FALSE;
+            }
+            if (pbkdf2->ulSaltSourceDataLen < 16) {
+                return PR_FALSE;
+            }
+            if (pbkdf2->ulPasswordLen < SFTKFIPS_PBKDF2_MIN_PW_LEN) {
+                return PR_FALSE;
+            }
+            return PR_TRUE;
+        }
+        /* check the hash mechanisms to make sure they themselves are FIPS */
+        case SFTKFIPSChkHashSp800:
+            allowCMAC = PR_TRUE;
+            /* fallthrough... will pick up allowSmall as well */
+        case SFTKFIPSChkHash:
+            allowSmall = PR_TRUE;
+            /* fallthrough */
+        case SFTKFIPSChkHashTls:
+            if (mech->ulParameterLen < mechInfo->offset + sizeof(CK_ULONG)) {
+                return PR_FALSE;
+            }
+            return sftk_checkFIPSHash(*(CK_MECHANISM_TYPE *)(((char *)mech->pParameter) + mechInfo->offset),
+                                      allowSmall, allowCMAC);
         case SFTKFIPSTlsKeyCheck:
+            if (mech->mechanism != CKM_NSS_TLS_KEY_AND_MAC_DERIVE_SHA256) {
+                /* unless the mechnism has a built-in hash, check the hash */
+                if (mech->ulParameterLen < mechInfo->offset + sizeof(CK_ULONG)) {
+                    return PR_FALSE;
+                }
+                if (!sftk_checkFIPSHash(*(CK_MECHANISM_TYPE *)(((char *)mech->pParameter) + mechInfo->offset),
+                                        PR_FALSE, PR_FALSE)) {
+                    return PR_FALSE;
+                }
+            }
             return sftk_checkKeyLength(targetKeyLength, 112, 512, 1);
+        case SFTKFIPSRSAOAEP: {
+            CK_RSA_PKCS_OAEP_PARAMS *rsaoaep = (CK_RSA_PKCS_OAEP_PARAMS *)
+                                                   mech->pParameter;
+
+            HASH_HashType hash_msg = sftk_GetHashTypeFromMechanism(rsaoaep->hashAlg);
+            HASH_HashType hash_pad = sftk_GetHashTypeFromMechanism(rsaoaep->mgf);
+            /* message hash and mask generation function must be the same */
+            if (hash_pad != hash_msg)
+                return PR_FALSE;
+
+            return sftk_checkFIPSHash(rsaoaep->hashAlg, PR_FALSE, PR_FALSE);
+        }
         default:
             break;
     }

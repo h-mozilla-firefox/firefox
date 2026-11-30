@@ -6,6 +6,7 @@
 #define mozilla_dom_SanitizerTypes_h
 
 #include "fmt/format.h"
+#include "mozilla/HashFunctions.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/dom/SanitizerBinding.h"
 #include "nsHashtablesFwd.h"
@@ -36,7 +37,8 @@ class CanonicalAttribute : public PLDHashEntryHdr {
 
   static KeyTypePointer KeyToPointer(KeyType aKey) { return &aKey; }
   static PLDHashNumber HashKey(KeyTypePointer aKey) {
-    return mozilla::HashGeneric(aKey->mLocalName.get(), aKey->mNamespace.get());
+    return AddToHash(aKey->mLocalName->hash(),
+                     aKey->mNamespace ? aKey->mNamespace->hash() : 0);
   }
 
   enum { ALLOW_MEMMOVE = true };
@@ -79,7 +81,8 @@ class CanonicalElement : public PLDHashEntryHdr {
 
   static KeyTypePointer KeyToPointer(KeyType aKey) { return &aKey; }
   static PLDHashNumber HashKey(KeyTypePointer aKey) {
-    return mozilla::HashGeneric(aKey->mLocalName.get(), aKey->mNamespace.get());
+    return AddToHash(aKey->mLocalName->hash(),
+                     aKey->mNamespace ? aKey->mNamespace->hash() : 0);
   }
 
   enum { ALLOW_MEMMOVE = true };
@@ -111,6 +114,7 @@ std::ostream& operator<<(std::ostream& aStream, const CanonicalElement& aName);
 
 using CanonicalAttributeSet = nsTHashSet<CanonicalAttribute>;
 using CanonicalElementSet = nsTHashSet<CanonicalElement>;
+using CanonicalPISet = nsTHashSet<RefPtr<nsAtom>>;
 
 struct CanonicalElementAttributes {
   Maybe<CanonicalAttributeSet> mAttributes;
@@ -141,6 +145,11 @@ inline const auto& GetAsDictionary(
 }
 
 inline const auto& GetAsDictionary(
+    const OwningStringOrSanitizerProcessingInstruction& aOwning) {
+  return aOwning.GetAsSanitizerProcessingInstruction();
+}
+
+inline const auto& GetAsDictionary(
     const StringOrSanitizerElementNamespace& aElement) {
   return aElement.GetAsSanitizerElementNamespace();
 }
@@ -148,6 +157,11 @@ inline const auto& GetAsDictionary(
 inline const auto& GetAsDictionary(
     const StringOrSanitizerElementNamespaceWithAttributes& aElement) {
   return aElement.GetAsSanitizerElementNamespaceWithAttributes();
+}
+
+inline const auto& GetAsDictionary(
+    const StringOrSanitizerProcessingInstruction& aElement) {
+  return aElement.GetAsSanitizerProcessingInstruction();
 }
 
 template <typename SanitizerNameNamespace>
@@ -197,6 +211,25 @@ class MOZ_STACK_CLASS SanitizerComparator final {
 
     // Step 3. Return itemA["name"] is code unit less thanitemB["name"].
     return itemA.mName < itemB.mName;
+  }
+};
+
+class MOZ_STACK_CLASS PIComparator final {
+ public:
+  bool Equals(
+      const OwningStringOrSanitizerProcessingInstruction& aItemA,
+      const OwningStringOrSanitizerProcessingInstruction& aItemB) const {
+    const auto& itemA = GetAsDictionary(aItemA);
+    const auto& itemB = GetAsDictionary(aItemB);
+    return itemA.mTarget == itemB.mTarget;
+  }
+
+  bool LessThan(
+      const OwningStringOrSanitizerProcessingInstruction& aItemA,
+      const OwningStringOrSanitizerProcessingInstruction& aItemB) const {
+    const auto& itemA = GetAsDictionary(aItemA);
+    const auto& itemB = GetAsDictionary(aItemB);
+    return itemA.mTarget < itemB.mTarget;
   }
 };
 

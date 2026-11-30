@@ -292,7 +292,7 @@ void LIRGeneratorShared::defineReturn(LInstruction* lir, MDefinition* mir) {
                                  LFloatReg(ReturnDoubleReg)));
       break;
     case MIRType::Simd128:
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
       lir->setDef(0, LDefinition(vreg, LDefinition::SIMD128,
                                  LFloatReg(ReturnSimd128Reg)));
       break;
@@ -379,6 +379,11 @@ void LIRGeneratorShared::redefine(MDefinition* def, MDefinition* as) {
         replacement =
             MConstant::NewInt32(alloc(), as->toConstant()->toBoolean());
       }
+      def->block()->insertBefore(def->toInstruction(), replacement);
+      emitAtUses(replacement->toInstruction());
+    } else if (as->isWasmNullConstant() && as->wasmRefType().hierarchy() !=
+                                               def->wasmRefType().hierarchy()) {
+      replacement = MWasmNullConstant::New(alloc(), def->wasmRefType());
       def->block()->insertBefore(def->toInstruction(), replacement);
       emitAtUses(replacement->toInstruction());
     } else {
@@ -498,6 +503,13 @@ LAllocation LIRGeneratorShared::useAnyOrInt32Constant(MDefinition* mir) {
     return LAllocation(mir->toConstant());
   }
   return useAny(mir);
+}
+
+LAllocation LIRGeneratorShared::useAnyOrInt32ConstantAtStart(MDefinition* mir) {
+  if (CanUseInt32Constant(mir)) {
+    return LAllocation(mir->toConstant());
+  }
+  return useAnyAtStart(mir);
 }
 
 LAllocation LIRGeneratorShared::useRegisterOrZero(MDefinition* mir) {
@@ -653,7 +665,7 @@ LDefinition LIRGeneratorShared::tempDouble() {
   return temp(LDefinition::DOUBLE);
 }
 
-#ifdef ENABLE_WASM_SIMD
+#ifdef ENABLE_JIT_SIMD
 LDefinition LIRGeneratorShared::tempSimd128() {
   return temp(LDefinition::SIMD128);
 }
@@ -726,15 +738,6 @@ LUse LIRGeneratorShared::usePayloadAtStart(MDefinition* mir,
 
 LUse LIRGeneratorShared::usePayloadInRegisterAtStart(MDefinition* mir) {
   return usePayloadAtStart(mir, LUse::REGISTER);
-}
-
-void LIRGeneratorShared::fillBoxUses(LInstruction* lir, size_t n,
-                                     MDefinition* mir) {
-  ensureDefined(mir);
-  lir->getOperand(n)->toUse()->setVirtualRegister(mir->virtualRegister() +
-                                                  VREG_TYPE_OFFSET);
-  lir->getOperand(n + 1)->toUse()->setVirtualRegister(
-      VirtualRegisterOfPayload(mir));
 }
 #endif
 
@@ -887,6 +890,24 @@ LInt64Allocation LIRGeneratorShared::useInt64RegisterAtStart(MDefinition* mir) {
 LInt64Allocation LIRGeneratorShared::useInt64RegisterOrConstantAtStart(
     MDefinition* mir) {
   return useInt64RegisterOrConstant(mir, /* useAtStart = */ true);
+}
+
+LInt64Allocation LIRGeneratorShared::useInt64RegisterOrZero(MDefinition* mir,
+                                                            bool useAtStart) {
+  if (mir->isConstant() &&
+      (mir->toConstant()->isInt32(0) || mir->toConstant()->isInt64(0))) {
+#if defined(JS_NUNBOX32)
+    return LInt64Allocation(LAllocation(), LAllocation());
+#else
+    return LInt64Allocation(LAllocation());
+#endif
+  }
+  return useInt64Register(mir, useAtStart);
+}
+
+LInt64Allocation LIRGeneratorShared::useInt64RegisterOrZeroAtStart(
+    MDefinition* mir) {
+  return useInt64RegisterOrZero(mir, /* useAtStart = */ true);
 }
 
 LInt64Allocation LIRGeneratorShared::useInt64OrConstantAtStart(

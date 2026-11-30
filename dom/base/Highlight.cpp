@@ -14,13 +14,14 @@
 #include "mozilla/StaticAnalysisFunctions.h"
 #include "mozilla/dom/HighlightBinding.h"
 #include "nsFrameSelection.h"
+#include "nsIContentInlines.h"
 #include "nsLayoutUtils.h"
 #include "nsPIDOMWindow.h"
 #include "nsPresContext.h"
 
 namespace mozilla::dom {
 
-NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE(Highlight, mRanges, mWindow)
+NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE(Highlight, mSetData, mWindow)
 
 NS_IMPL_CYCLE_COLLECTING_ADDREF(Highlight)
 NS_IMPL_CYCLE_COLLECTING_RELEASE(Highlight)
@@ -32,13 +33,12 @@ NS_INTERFACE_MAP_END
 
 Highlight::Highlight(
     const Sequence<OwningNonNull<AbstractRange>>& aInitialRanges,
-    nsPIDOMWindowInner* aWindow, ErrorResult& aRv)
+    nsPIDOMWindowInner* aWindow)
     : mWindow(aWindow) {
-  for (RefPtr<AbstractRange> range : aInitialRanges) {
-    Add(*range, aRv);
-    if (aRv.Failed()) {
-      return;
-    }
+  // No registry references this highlight yet, so the initial ranges only need
+  // to reach the storage.
+  for (const auto& range : aInitialRanges) {
+    Setlike().Add(RefPtr<AbstractRange>(range));
   }
 }
 
@@ -56,8 +56,7 @@ already_AddRefed<Highlight> Highlight::Constructor(
     return nullptr;
   }
 
-  RefPtr<Highlight> highlight = new Highlight(aInitialRanges, window, aRv);
-  return aRv.Failed() ? nullptr : highlight.forget();
+  return MakeAndAddRef<Highlight>(aInitialRanges, window);
 }
 
 void Highlight::AddToHighlightRegistry(HighlightRegistry& aHighlightRegistry,
@@ -100,26 +99,10 @@ void Highlight::SetType(HighlightType aHighlightType) {
   Repaint();
 }
 
-Highlight* Highlight::Add(AbstractRange& aRange, ErrorResult& aRv) {
-  // Manually check if the range `aKey` is already present in this highlight,
-  // because `SetlikeHelpers::Add()` doesn't indicate this.
-  // To keep the setlike and the mirrored array in sync, the range must not
-  // be added to `mRanges` if it was already present.
-  // `SetlikeHelpers::Has()` is much faster in checking this than
-  // `nsTArray<>::Contains()`.
-  if (Highlight_Binding::SetlikeHelpers::Has(this, aRange, aRv) ||
-      aRv.Failed()) {
-    return this;
+void Highlight::Add(AbstractRange& aRange, ErrorResult& aRv) {
+  if (!Setlike().Add(&aRange)) {
+    return;
   }
-  Highlight_Binding::SetlikeHelpers::Add(this, aRange, aRv);
-  if (aRv.Failed()) {
-    return this;
-  }
-
-  MOZ_ASSERT(!mRanges.Contains(&aRange),
-             "setlike and DOM mirror are not in sync");
-
-  mRanges.AppendElement(&aRange);
   AutoFrameSelectionBatcher selectionBatcher(__FUNCTION__,
                                              mHighlightRegistries.Count());
   for (const RefPtr<HighlightRegistry>& registry :
@@ -129,37 +112,27 @@ Highlight* Highlight::Add(AbstractRange& aRange, ErrorResult& aRv) {
     // since this is run in a context guarded by a selection batcher,
     // no strong reference is needed to keep `registry` alive.
     MOZ_KnownLive(registry)->MaybeAddRangeToHighlightSelection(aRange, *this);
-    if (aRv.Failed()) {
-      return this;
-    }
-  }
-  return this;
-}
-
-void Highlight::Clear(ErrorResult& aRv) {
-  Highlight_Binding::SetlikeHelpers::Clear(this, aRv);
-  if (!aRv.Failed()) {
-    mRanges.Clear();
-    AutoFrameSelectionBatcher selectionBatcher(__FUNCTION__,
-                                               mHighlightRegistries.Count());
-
-    for (const RefPtr<HighlightRegistry>& registry :
-         mHighlightRegistries.Keys()) {
-      auto frameSelection = registry->GetFrameSelection();
-      selectionBatcher.AddFrameSelection(frameSelection);
-      // since this is run in a context guarded by a selection batcher,
-      // no strong reference is needed to keep `registry` alive.
-      MOZ_KnownLive(registry)->RemoveHighlightSelection(*this);
-    }
   }
 }
 
-bool Highlight::Delete(AbstractRange& aRange, ErrorResult& aRv) {
-  if (Highlight_Binding::SetlikeHelpers::Delete(this, aRange, aRv)) {
-    mRanges.RemoveElement(&aRange);
+void Highlight::Clear() {
+  SetlikeMixin::Clear();
+  AutoFrameSelectionBatcher selectionBatcher(__FUNCTION__,
+                                             mHighlightRegistries.Count());
+  for (const RefPtr<HighlightRegistry>& registry :
+       mHighlightRegistries.Keys()) {
+    auto frameSelection = registry->GetFrameSelection();
+    selectionBatcher.AddFrameSelection(frameSelection);
+    // since this is run in a context guarded by a selection batcher,
+    // no strong reference is needed to keep `registry` alive.
+    MOZ_KnownLive(registry)->RemoveHighlightSelection(*this);
+  }
+}
+
+bool Highlight::Delete(AbstractRange& aRange) {
+  if (SetlikeMixin::Delete(aRange)) {
     AutoFrameSelectionBatcher selectionBatcher(__FUNCTION__,
                                                mHighlightRegistries.Count());
-
     for (const RefPtr<HighlightRegistry>& registry :
          mHighlightRegistries.Keys()) {
       auto frameSelection = registry->GetFrameSelection();
@@ -190,7 +163,11 @@ struct PointHitCallback : public RectCallback {
 nsTArray<RefPtr<AbstractRange>> Highlight::RangesAtPoint(
     float aX, float aY,
     const Sequence<OwningNonNull<mozilla::dom::ShadowRoot>>& aShadowRoots,
-    ShadowRoot* aPointShadowRoot) const {
+    Element* aElementAtPoint) const {
+  if (!aElementAtPoint) {
+    return {};
+  }
+
   AutoTArray<RefPtr<AbstractRange>, 4> rangesAtPoint;
 
   // Convert once; all client rects from CollectClientRects() are in app units.
@@ -198,7 +175,19 @@ nsTArray<RefPtr<AbstractRange>> Highlight::RangesAtPoint(
   const nscoord yAppUnits = nsPresContext::CSSPixelsToAppUnits(aY);
 
   // 3.2. For each AbstractRange abstractRange in highlight:
-  for (const auto& range : mRanges) {
+  ShadowRoot* const containingShadowAtPoint =
+      aElementAtPoint->GetContainingShadowForSelection();
+  ShadowRoot* const shadowRootCoveredByElementAtPoint = [&]() {
+    // If aElementAtPoint is an inclusive descendant of an assigned node of a
+    // <slot>, the range in an assigned node hides the shadow at the point.
+    // Then, we should not append ranges that appear in the shadow.
+    ShadowRoot* const closestShadowRootInFlattenedTree =
+        aElementAtPoint->GetClosestShadowRootInFlattenedTreeForSelection();
+    return containingShadowAtPoint != closestShadowRootInFlattenedTree
+               ? closestShadowRootInFlattenedTree
+               : nullptr;
+  }();
+  for (const auto& range : Setlike()) {
     // 3.2.1. If abstractRange is an invalid StaticRange, then continue.
     if (range->IsStaticRange() && !range->AsStaticRange()->IsValid()) {
       continue;
@@ -216,18 +205,30 @@ nsTArray<RefPtr<AbstractRange>> Highlight::RangesAtPoint(
     //  - If the point is in the light DOM, skip ranges whose
     //    closestCommonAncestorContainer is in a shadow tree not listed in
     //    options.shadowRoots.
-    const nsINode* closestCommonAncestor =
+    const nsINode* const closestCommonAncestor =
         range->GetClosestCommonInclusiveAncestor();
     if (!closestCommonAncestor) {
       continue;
     }
-    if (aPointShadowRoot) {
-      if (closestCommonAncestor->GetContainingShadow() != aPointShadowRoot) {
+    const ShadowRoot* const containingShadow =
+        closestCommonAncestor->GetContainingShadow();
+    if (containingShadowAtPoint) {
+      if (containingShadow != containingShadowAtPoint) {
+        // The range is not selecting content in the shadow root.
         continue;
       }
     } else if (closestCommonAncestor->IsInShadowTree() &&
-               !aShadowRoots.Contains(
-                   closestCommonAncestor->GetContainingShadow())) {
+               !aShadowRoots.Contains(containingShadow)) {
+      // The range is in a shadow, but the shadow root is not listed in
+      // options.shadowRoots.
+      continue;
+    }
+
+    // The range in the shadow should not be appended when the element at the
+    // point is an assigned slot of a <slot> in the shadow since the element
+    // covers the shadow and is not contained by the shadow.
+    if (shadowRootCoveredByElementAtPoint &&
+        containingShadow == shadowRootCoveredByElementAtPoint) {
       continue;
     }
 

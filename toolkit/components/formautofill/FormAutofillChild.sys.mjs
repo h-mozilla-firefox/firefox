@@ -7,12 +7,13 @@ import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  AddressResult: "resource://autofill/ProfileAutoCompleteResult.sys.mjs",
+  AutofillDataTypes: "resource://gre/modules/shared/AutofillDataTypes.sys.mjs",
   AutofillFormFactory:
     "resource://gre/modules/shared/AutofillFormFactory.sys.mjs",
   AutofillTelemetry: "resource://gre/modules/shared/AutofillTelemetry.sys.mjs",
-  CreditCardResult: "resource://autofill/ProfileAutoCompleteResult.sys.mjs",
-  GenericAutocompleteItem: "resource://gre/modules/FillHelpers.sys.mjs",
+  adaptExternalAutocompleteItem: "resource://gre/modules/FillHelpers.sys.mjs",
+  ProfileAutoCompleteResult:
+    "resource://autofill/ProfileAutoCompleteResult.sys.mjs",
   InsecurePasswordUtils: "resource://gre/modules/InsecurePasswordUtils.sys.mjs",
   FieldDetail: "resource://gre/modules/shared/FieldScanner.sys.mjs",
   FormAutofill: "resource://autofill/FormAutofill.sys.mjs",
@@ -58,6 +59,20 @@ export class FormAutofillChild extends JSWindowActorChild {
    * notification to re-fill fields after a form change
    */
   #handlerWaitingForFillOnFormChangeComplete = new Set();
+
+  /**
+   * Inputs whose dropdown was withheld for an unrecognized autocomplete value
+   * since they were last focused, so that telemetry records it once per focus.
+   */
+  #dropdownSuppressedInputs = new WeakSet();
+
+  /**
+   * Number of times the dropdown was withheld per form handler, recorded as a
+   * total when the form is submitted or the page is left.
+   */
+  #dropdownSuppressedCounts = new Map();
+
+  #isListeningForPageHideToRecordSuppressedTotals = false;
 
   /**
    * Keep track of handler that are waiting for the parent process
@@ -129,26 +144,36 @@ export class FormAutofillChild extends JSWindowActorChild {
       handler.setIdentifiedFieldDetails(fieldDetails);
       handler.setUpDynamicFormChangeObserver();
 
-      let addressFields = [];
-      let creditcardFields = [];
-
-      handler.fieldDetails.forEach(fd => {
-        if (lazy.FormAutofillUtils.isAddressField(fd.fieldName)) {
-          addressFields.push(fd);
-        } else if (lazy.FormAutofillUtils.isCreditCardField(fd.fieldName)) {
-          creditcardFields.push(fd);
+      // Collect every detected field, plus the address fields separately for
+      // the address-specific handling below.
+      let fields = [];
+      const addressFields = [];
+      for (const fd of handler.fieldDetails) {
+        const typeId = lazy.AutofillDataTypes.typeIdForFieldName(fd.fieldName);
+        if (!typeId) {
+          continue;
         }
-      });
+        fields.push(fd);
+        if (typeId == lazy.AutofillDataTypes.ADDRESS) {
+          addressFields.push(fd);
+        }
+      }
 
-      // Bug 1905040. This is only a temporarily workaround for now to skip marking address fields
-      // autocompletable whenever we detect an address field. We only mark address field when
-      // it is a valid address section (This is done in the parent)
-      if (!lazy.FormAutofillUtils.isValidSection(addressFields)) {
-        addressFields = [];
+      // Bug 1905040. This is only a temporarily workaround for now to skip
+      // marking address fields autocompletable whenever we detect an address
+      // field. We only mark address field when it is a valid address section
+      // (This is done in the parent). Drop the address fields when they don't
+      // yet form a valid section; other data types are offered as soon as they
+      // are detected.
+      if (
+        addressFields.length &&
+        !lazy.FormAutofillUtils.isValidSection(addressFields)
+      ) {
+        fields = fields.filter(field => !addressFields.includes(field));
       }
 
       // Inform the autocomplete controller these fields are autofillable
-      [...addressFields, ...creditcardFields].forEach(fieldDetail => {
+      for (const fieldDetail of fields) {
         this.#markAsAutofillField(fieldDetail);
 
         if (
@@ -157,7 +182,7 @@ export class FormAutofillChild extends JSWindowActorChild {
         ) {
           this.showPopupIfEmpty(fieldDetail.element, fieldDetail.fieldName);
         }
-      });
+      }
 
       if (isUpdate) {
         // The fields detection was re-run because of a form change, this means
@@ -166,20 +191,22 @@ export class FormAutofillChild extends JSWindowActorChild {
         return;
       }
 
-      // Do not need to listen to form submission event because if the address fields do not contain
-      // 'street-address' or `address-linx`, we will not save the address.
-      if (
-        creditcardFields.length ||
-        (addressFields.length &&
-          [
-            "street-address",
-            "address-line1",
-            "address-line2",
-            "address-line3",
-          ].some(fieldName =>
-            addressFields.some(fd => fd.fieldName == fieldName)
-          ))
-      ) {
+      // Listen for form submission only if a remaining field is worth saving.
+      // An address is saved only when it has a 'street-address'/'address-linex'
+      // field; any other data type is saved as soon as one of its fields is
+      // present.
+      const STREET_ADDRESS_FIELDS = [
+        "street-address",
+        "address-line1",
+        "address-line2",
+        "address-line3",
+      ];
+      const worthCapturing = fields.some(field =>
+        addressFields.includes(field)
+          ? STREET_ADDRESS_FIELDS.includes(field.fieldName)
+          : true
+      );
+      if (worthCapturing) {
         this.manager
           .getActor("FormHandler")
           .registerFormSubmissionInterest(this, {
@@ -194,6 +221,27 @@ export class FormAutofillChild extends JSWindowActorChild {
         }
       }
     } finally {
+      fieldsDetectedResolver?.();
+    }
+  }
+
+  onFieldsDetectedNone(fieldDetails) {
+    if (!fieldDetails.length) {
+      return;
+    }
+
+    // Reset the state if no fields ended up being detected.
+
+    const handler = this._fieldDetailsManager.getFormHandlerByRootElementId(
+      fieldDetails[0].rootElementId
+    );
+    if (handler) {
+      handler.setIdentifiedFieldDetails(fieldDetails);
+
+      const fieldsDetectedResolver =
+        this.#handlerWaitingForDetectedComplete.get(handler);
+      this.#handlerWaitingForDetectedComplete.delete(handler);
+
       fieldsDetectedResolver?.();
     }
   }
@@ -285,17 +333,18 @@ export class FormAutofillChild extends JSWindowActorChild {
         handler.form
       );
 
-      // If none of the detected fields are credit card or address fields,
-      // there's no need to notify the parent because nothing will change.
-      if (
-        !detectedFields.some(
-          fd =>
-            lazy.FormAutofillUtils.isCreditCardField(fd.fieldName) ||
-            lazy.FormAutofillUtils.isAddressField(fd.fieldName)
-        )
-      ) {
-        handler.setIdentifiedFieldDetails(detectedFields);
-        return null;
+      if (!lazy.FormAutofillUtils.useMLInference) {
+        // If none of the detected fields belong to a known data type, there's
+        // no need to notify the parent because nothing will change.
+        if (
+          !detectedFields.some(
+            fd =>
+              lazy.AutofillDataTypes.typeIdForFieldName(fd.fieldName) != null
+          )
+        ) {
+          handler.setIdentifiedFieldDetails(detectedFields);
+          return null;
+        }
       }
 
       return new Promise(resolve => {
@@ -458,10 +507,7 @@ export class FormAutofillChild extends JSWindowActorChild {
       return true;
     }
 
-    if (
-      !lazy.FormAutofill.isAutofillCreditCardsAvailable &&
-      !lazy.FormAutofill.isAutofillAddressesAvailable
-    ) {
+    if (!lazy.FormAutofill.isAnyAutofillFeatureAvailable) {
       return true;
     }
 
@@ -518,6 +564,8 @@ export class FormAutofillChild extends JSWindowActorChild {
   }
 
   handleFocus(element) {
+    this.#dropdownSuppressedInputs.delete(element);
+
     const handler = this._fieldDetailsManager.getFormHandler(element);
     // When autofilling and clearing a field, we focus on the element before modifying the value.
     // (See FormAutofillHandler.fillFieldValue and FormAutofillHandler.clearFilledFields).
@@ -648,10 +696,13 @@ export class FormAutofillChild extends JSWindowActorChild {
       if (!anchorElement) {
         // Unable to find an anchor element under the previously tracked fields.
         // So going over the elements that were added/became visible on form change
-        const addedElements = changes[lazy.FORM_CHANGE_REASON.ADDED_NODES];
+        const addedElements = changes[lazy.FORM_CHANGE_REASON.NODES_ADDED];
         const visibleElements =
           changes[lazy.FORM_CHANGE_REASON.ELEMENT_VISIBLE];
-        anchorElement = findAnchorElement([addedElements, visibleElements]);
+        anchorElement = findAnchorElement([
+          ...(addedElements ?? []),
+          ...(visibleElements ?? []),
+        ]);
       }
       if (anchorElement) {
         currentForm = lazy.AutofillFormFactory.createFromField(anchorElement);
@@ -768,6 +819,10 @@ export class FormAutofillChild extends JSWindowActorChild {
           }, 0);
         });
       }
+      case "FormAutofill:RepopulateAutocompletePopup": {
+        lazy.FormAutofillContent.repopulatePopup();
+        break;
+      }
       case "FormAutofill:ClearFilledFields": {
         const { focusedId, ids } = message.data;
         this.clearFields(focusedId, ids);
@@ -796,7 +851,14 @@ export class FormAutofillChild extends JSWindowActorChild {
           this._fieldDetailsManager.getFormHandlerByRootElementId(
             rootElementId
           );
-        return handler?.collectFormFilledData();
+        if (!handler) {
+          return undefined;
+        }
+        // The fields may not have been identified yet when a subframe is asked
+        // for its filled data, in which case nothing was filled in it.
+        return handler.hasIdentifiedFields()
+          ? handler.collectFormFilledData()
+          : new Map();
       }
       case "FormAutofill:InspectFields": {
         const fieldDetails = this.inspectFields();
@@ -817,6 +879,10 @@ export class FormAutofillChild extends JSWindowActorChild {
         );
         const isUpdate = true;
         this.onFieldsDetectedComplete(fieldDetails, isUpdate);
+        break;
+      }
+      case "FormAutofill:onFieldsDetectedNone": {
+        this.onFieldsDetectedNone(message.data.fds);
         break;
       }
       case "FormAutofill:onFormSubmissionComplete": {
@@ -845,6 +911,9 @@ export class FormAutofillChild extends JSWindowActorChild {
     lazy.AutofillTelemetry.recordFormSubmissionHeuristicCount(
       formSubmissionReason
     );
+    this.#recordDropdownSuppressedTotal(
+      handler ?? this._fieldDetailsManager.getFormHandler(formElement)
+    );
 
     if (!lazy.FormAutofill.isAutofillEnabled) {
       this.debug("Form Autofill is disabled");
@@ -869,6 +938,13 @@ export class FormAutofillChild extends JSWindowActorChild {
     }
 
     if (this.#handlerWaitingForFormSubmissionComplete.has(handler)) {
+      return;
+    }
+
+    // The form can be submitted before the parent replies with the identified
+    // fields, in which case nothing was filled and there is nothing to record.
+    if (!handler.hasIdentifiedFields()) {
+      this.debug("Fields have not been identified yet");
       return;
     }
 
@@ -1087,6 +1163,7 @@ export class FormAutofillChild extends JSWindowActorChild {
     return {
       fieldName: fieldDetail?.fieldName,
       elementId: fieldDetail?.elementId,
+      inputType: input.type,
       scenarioName,
     };
   }
@@ -1099,19 +1176,45 @@ export class FormAutofillChild extends JSWindowActorChild {
    * @returns {boolean} true if we shold search for autocomplete entries
    */
   shouldSearchForAutoComplete(input) {
-    const fieldDetail = this._fieldDetailsManager
-      .getFormHandler(input)
-      ?.getFieldDetailByElement(input);
+    const handler = this._fieldDetailsManager.getFormHandler(input);
+    const fieldDetail = handler?.getFieldDetailByElement(input);
     if (!fieldDetail) {
       return false;
     }
+
+    // Some sites may change the `autocomplete` attribute when a user focuses on a field
+    // (e.g., from `"shipping address-line1"` to `"none"`) and then restore the original
+    // value when the field loses focus. This is intended to suppress the autocomplete dropdown
+    // offered by the browser. Since we don't monitor attribute changes dynamically, we re-check
+    // the live element each time we're about to show the autocomplete dropdown (Bug 2078883).
+    if (
+      lazy.FormAutofill.suppressUnrecognizedAutocomplete &&
+      lazy.FormAutofillUtils.hasUnrecognizedAutocomplete(
+        input,
+        input.getAutocompleteInfo()
+      )
+    ) {
+      if (!this.#dropdownSuppressedInputs.has(input)) {
+        this.#dropdownSuppressedInputs.add(input);
+        Glean.formautofill.dropdownSuppressed.record({
+          category: lazy.AutofillDataTypes.typeIdForFieldName(
+            fieldDetail.fieldName
+          ),
+          field_name: fieldDetail.fieldName,
+        });
+        this.#dropdownSuppressedCounts.set(
+          handler,
+          (this.#dropdownSuppressedCounts.get(handler) ?? 0) + 1
+        );
+        this.#listenForPageHideToRecordSuppressedTotals();
+      }
+      return false;
+    }
+
     const fieldName = fieldDetail.fieldName;
-    const isAddressField = lazy.FormAutofillUtils.isAddressField(fieldName);
-    const searchPermitted = isAddressField
-      ? lazy.FormAutofill.isAutofillAddressesEnabled
-      : lazy.FormAutofill.isAutofillCreditCardsEnabled;
-    // If the specified autofill feature is pref off, do not search
-    if (!searchPermitted) {
+    const typeId = lazy.AutofillDataTypes.typeIdForFieldName(fieldName);
+    // If the field's autofill feature is pref off, do not search.
+    if (!lazy.FormAutofill.isAutofillTypeEnabled(typeId)) {
       return false;
     }
 
@@ -1126,6 +1229,32 @@ export class FormAutofillChild extends JSWindowActorChild {
     }
 
     return true;
+  }
+
+  #recordDropdownSuppressedTotal(handler) {
+    const count = this.#dropdownSuppressedCounts.get(handler);
+    if (!count) {
+      return;
+    }
+    this.#dropdownSuppressedCounts.delete(handler);
+    Glean.formautofill.dropdownSuppressedTotal.record({ count });
+  }
+
+  #listenForPageHideToRecordSuppressedTotals() {
+    if (this.#isListeningForPageHideToRecordSuppressedTotals) {
+      return;
+    }
+    this.#isListeningForPageHideToRecordSuppressedTotals = true;
+    this.contentWindow.addEventListener(
+      "pagehide",
+      () => {
+        this.#isListeningForPageHideToRecordSuppressedTotals = false;
+        for (const handler of [...this.#dropdownSuppressedCounts.keys()]) {
+          this.#recordDropdownSuppressedTotal(handler);
+        }
+      },
+      { once: true }
+    );
   }
 
   /**
@@ -1152,13 +1281,11 @@ export class FormAutofillChild extends JSWindowActorChild {
     const isInputAutofilled =
       input.autofillState == lazy.FormAutofillUtils.FIELD_STATES.AUTO_FILLED;
 
-    const AutocompleteResult = lazy.FormAutofillUtils.isAddressField(
+    const typeId = lazy.AutofillDataTypes.typeIdForFieldName(
       fieldDetail.fieldName
-    )
-      ? lazy.AddressResult
-      : lazy.CreditCardResult;
-
-    const acResult = new AutocompleteResult(
+    );
+    const acResult = lazy.ProfileAutoCompleteResult.createResult(
+      typeId,
       searchString,
       fieldDetail,
       records.allFieldNames,
@@ -1169,16 +1296,7 @@ export class FormAutofillChild extends JSWindowActorChild {
     const externalEntries = records.externalEntries;
 
     acResult.externalEntries.push(
-      ...externalEntries.map(
-        entry =>
-          new lazy.GenericAutocompleteItem(
-            entry.image,
-            entry.label,
-            entry.secondary,
-            entry.fillMessageName,
-            entry.fillMessageData
-          )
-      )
+      ...externalEntries.map(lazy.adaptExternalAutocompleteItem)
     );
 
     return acResult;

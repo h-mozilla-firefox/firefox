@@ -6,16 +6,18 @@ import {
   UrlbarProvider,
   UrlbarUtils,
 } from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   ContentRelevancyManager:
     "resource://gre/modules/ContentRelevancyManager.sys.mjs",
   QuickSuggest: "moz-src:///browser/components/urlbar/QuickSuggest.sys.mjs",
   SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
-  UrlbarResult: "moz-src:///browser/components/urlbar/UrlbarResult.sys.mjs",
+  UrlbarProviderTopSites:
+    "moz-src:///browser/components/urlbar/UrlbarProviderTopSites.sys.mjs",
+  UrlbarResult: "chrome://browser/content/urlbar/UrlbarResult.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
   UrlbarSearchUtils:
     "moz-src:///browser/components/urlbar/UrlbarSearchUtils.sys.mjs",
 });
@@ -29,10 +31,10 @@ const DEFAULT_SUGGESTION_SCORE = 0.2;
  */
 export class UrlbarProviderQuickSuggest extends UrlbarProvider {
   /**
-   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
+   * @returns {Values<typeof lazy.UrlbarShared.PROVIDER_TYPE>}
    */
   get type() {
-    return UrlbarUtils.PROVIDER_TYPE.NETWORK;
+    return lazy.UrlbarShared.PROVIDER_TYPE.NETWORK;
   }
 
   /**
@@ -56,9 +58,9 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     // If the sources don't include search or the user used a restriction
     // character other than search, don't allow any suggestions.
     if (
-      !queryContext.sources.includes(UrlbarUtils.RESULT_SOURCE.SEARCH) ||
+      !queryContext.sources.includes(lazy.UrlbarShared.RESULT_SOURCE.SEARCH) ||
       (queryContext.restrictSource &&
-        queryContext.restrictSource != UrlbarUtils.RESULT_SOURCE.SEARCH)
+        queryContext.restrictSource != lazy.UrlbarShared.RESULT_SOURCE.SEARCH)
     ) {
       return false;
     }
@@ -66,24 +68,29 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     if (
       !lazy.UrlbarPrefs.get("quickSuggestEnabled") ||
       queryContext.isPrivate ||
-      queryContext.searchMode
+      queryContext.restrictInSearchMode()
     ) {
       return false;
     }
 
     // Trim only the start of the search string because a trailing space can
     // affect the suggestions.
-    let trimmedSearchString = queryContext.searchString.trimStart();
-
-    // Per product requirements, at least two characters must be typed to
-    // trigger a Suggest suggestion. Suggestion keywords should always be at
-    // least two characters long, but we check here anyway to be safe. Note we
-    // called `trimStart()` above, so we only call `trimEnd()` here.
-    if (trimmedSearchString.trimEnd().length < 2) {
-      return false;
-    }
-    this._trimmedSearchString = trimmedSearchString;
+    this._trimmedSearchString = queryContext.searchString.trimStart();
     return true;
+  }
+
+  /**
+   * Uses the same priority as `UrlbarProviderTopSites` in the zero prefix view
+   * so that Suggest features can show results there.
+   *
+   * @param {UrlbarQueryContext} queryContext
+   * @returns {number}
+   */
+  getPriority(queryContext) {
+    if (!queryContext.searchString && !queryContext.restrictSource) {
+      return lazy.UrlbarProviderTopSites.PRIORITY;
+    }
+    return 0;
   }
 
   /**
@@ -91,9 +98,9 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
    *
    * @param {UrlbarQueryContext} queryContext
    * @param {(provider: UrlbarProvider, result: UrlbarResult) => void} addCallback
-   *   Callback invoked by the provider to add a new result.
+   * @param {UrlbarParentController} controller
    */
-  async startQuery(queryContext, addCallback) {
+  async startQuery(queryContext, addCallback, controller) {
     let instance = this.queryInstance;
     let searchString = this._trimmedSearchString;
 
@@ -120,7 +127,7 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
         break;
       }
 
-      let result = await this.#makeResult(queryContext, suggestion);
+      let result = await this.#makeResult(queryContext, suggestion, controller);
       if (instance != this.queryInstance) {
         return;
       }
@@ -216,6 +223,13 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     return filteredSuggestions;
   }
 
+  /**
+   * @param {string} state
+   * @param {UrlbarQueryContext} queryContext
+   * @param {UrlbarParentController} controller
+   * @param {{index: number, result: UrlbarResult}[]} resultsAndIndexes
+   * @param {object|null} details
+   */
   onImpression(state, queryContext, controller, resultsAndIndexes, details) {
     // Build a map from each feature to its results in `resultsAndIndexes`.
     let resultsByFeature = resultsAndIndexes.reduce((memo, { result }) => {
@@ -243,6 +257,11 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     }
   }
 
+  /**
+   * @param {UrlbarQueryContext} queryContext
+   * @param {UrlbarParentController} controller
+   * @param {object} details
+   */
   onEngagement(queryContext, controller, details) {
     let { result } = details;
 
@@ -268,6 +287,11 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     }
   }
 
+  /**
+   * @param {UrlbarQueryContext} queryContext
+   * @param {UrlbarParentController} controller
+   * @param {object} details
+   */
   onSearchSessionEnd(queryContext, controller, details) {
     for (let backend of lazy.QuickSuggest.enabledBackends) {
       backend.onSearchSessionEnd(queryContext, controller, details);
@@ -281,22 +305,22 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
    * @returns {object} An object of view template.
    */
   getViewTemplate(result) {
-    return lazy.QuickSuggest.getFeatureByResult(result)?.getViewTemplate?.(
+    return lazy.QuickSuggest.getFeatureByResult(result)?.getViewTemplate(
       result
     );
   }
 
   /**
-   * This is called only for dynamic result types, when the urlbar view updates
-   * the view of one of the results of the provider.  It should return an object
-   * describing the view update.
+   * This is called only for dynamic result types.
    *
-   * @param {UrlbarResult} result The result whose view will be updated.
-   * @returns {object} An object describing the view update.
+   * @param {UrlbarResult} result
+   * @param {UrlbarParentController} controller
+   * @returns {object}
    */
-  getViewUpdate(result) {
-    return lazy.QuickSuggest.getFeatureByResult(result)?.getViewUpdate?.(
-      result
+  getViewUpdate(result, controller) {
+    return lazy.QuickSuggest.getFeatureByResult(result)?.getViewUpdate(
+      result,
+      controller
     );
   }
 
@@ -336,7 +360,7 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     return suggestion.provider;
   }
 
-  async #makeResult(queryContext, suggestion) {
+  async #makeResult(queryContext, suggestion, controller) {
     let result = null;
     let feature = lazy.QuickSuggest.getFeatureBySource(suggestion);
     if (!feature) {
@@ -372,8 +396,15 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     result.payload.telemetryType = this.#getSuggestionTelemetryType(suggestion);
 
     // Handle icons here unless the feature already did.
-    result.payload.icon ||= suggestion.icon;
     result.payload.iconBlob ||= suggestion.icon_blob;
+    result.payload.icon ||= suggestion.icon;
+    if (result.payload.icon) {
+      result.payload.icon = UrlbarUtils.getRemoteImageUrl({
+        controller,
+        url: result.payload.icon,
+        size: lazy.UrlbarShared.TOP_PICK_ICON_SIZE,
+      });
+    }
 
     switch (suggestion.source) {
       case "merino":
@@ -401,8 +432,8 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
     }
 
     // Set the appropriate suggested index and related properties unless the
-    // feature did it already.
-    if (!result.hasSuggestedIndex) {
+    // feature did it already or assigned the result to a group.
+    if (!result.hasSuggestedIndex && !result.group) {
       if (result.isBestMatch) {
         result.isRichSuggestion = true;
         result.richSuggestionIconSize ||= 52;
@@ -475,7 +506,7 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
       let { value, highlights } =
         lazy.QuickSuggest.getFullKeywordTitleAndHighlights({
           tokens: queryContext.tokens,
-          highlightType: UrlbarUtils.HIGHLIGHT.SUGGESTED,
+          highlightType: lazy.UrlbarShared.HIGHLIGHT.SUGGESTED,
           fullKeyword: suggestion.full_keyword,
           title: suggestion.title,
         });
@@ -483,13 +514,13 @@ export class UrlbarProviderQuickSuggest extends UrlbarProvider {
       titleHighlights = highlights;
     } else {
       payload.title = suggestion.title;
-      titleHighlights = UrlbarUtils.HIGHLIGHT.TYPED;
+      titleHighlights = lazy.UrlbarShared.HIGHLIGHT.TYPED;
       payload.shouldShowUrl = true;
     }
 
     return new lazy.UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: lazy.UrlbarShared.RESULT_TYPE.URL,
+      source: lazy.UrlbarShared.RESULT_SOURCE.SEARCH,
       isBestMatch: !!suggestion.is_top_pick,
       payload,
       highlights: {

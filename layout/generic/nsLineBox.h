@@ -29,14 +29,13 @@ class PresShell;
  * it's better to use the next function that does that for you in an
  * optimal way.
  */
-nsLineBox* NS_NewLineBox(mozilla::PresShell* aPresShell, nsIFrame* aFrame,
-                         bool aIsBlock);
+nsLineBox* NS_NewLineBox(nsIFrame* aFrame, bool aIsBlock);
 /**
  * Function to create a line box and initialize it with aCount frames
  * that are currently on aFromLine.  The allocation is infallible.
  */
-nsLineBox* NS_NewLineBox(mozilla::PresShell* aPresShell, nsLineBox* aFromLine,
-                         nsIFrame* aFrame, int32_t aCount);
+nsLineBox* NS_NewLineBox(nsLineBox* aFromLine, nsIFrame* aFrame,
+                         int32_t aCount);
 
 /**
  * Users must have the class that is to be part of the list inherit
@@ -66,37 +65,35 @@ class nsLineBox final : public nsLineLink {
   nsLineBox(nsIFrame* aFrame, int32_t aCount, bool aIsBlock);
   ~nsLineBox();
 
-  // Infallible overloaded new operator. Uses an arena (which comes from the
-  // presShell) to perform the allocation.
-  void* operator new(size_t sz, mozilla::PresShell* aPresShell);
+  // Infallible overloaded new operator. Uses the frame arena to perform the
+  // allocation.
+  void* operator new(size_t sz);
 
  public:
   void operator delete(void* aPtr, size_t sz) = delete;
   // Use these functions to allocate and destroy line boxes
-  friend nsLineBox* NS_NewLineBox(mozilla::PresShell* aPresShell,
-                                  nsIFrame* aFrame, bool aIsBlock);
-  friend nsLineBox* NS_NewLineBox(mozilla::PresShell* aPresShell,
-                                  nsLineBox* aFromLine, nsIFrame* aFrame,
+  friend nsLineBox* NS_NewLineBox(nsIFrame* aFrame, bool aIsBlock);
+  friend nsLineBox* NS_NewLineBox(nsLineBox* aFromLine, nsIFrame* aFrame,
                                   int32_t aCount);
-  void Destroy(mozilla::PresShell* aPresShell);
+  void Destroy();
 
   // mBlock bit
   bool IsBlock() const { return mFlags.mBlock; }
   bool IsInline() const { return !mFlags.mBlock; }
 
   // mDirty bit
-  void MarkDirty() { mFlags.mDirty = 1; }
-  void ClearDirty() { mFlags.mDirty = 0; }
+  void MarkDirty() { mFlags.mDirty = true; }
+  void ClearDirty() { mFlags.mDirty = false; }
   bool IsDirty() const { return mFlags.mDirty; }
 
   // mPreviousMarginDirty bit
-  void MarkPreviousMarginDirty() { mFlags.mPreviousMarginDirty = 1; }
-  void ClearPreviousMarginDirty() { mFlags.mPreviousMarginDirty = 0; }
+  void MarkPreviousMarginDirty() { mFlags.mPreviousMarginDirty = true; }
+  void ClearPreviousMarginDirty() { mFlags.mPreviousMarginDirty = false; }
   bool IsPreviousMarginDirty() const { return mFlags.mPreviousMarginDirty; }
 
   // mHasClearance bit
-  void SetHasClearance() { mFlags.mHasClearance = 1; }
-  void ClearHasClearance() { mFlags.mHasClearance = 0; }
+  void SetHasClearance() { mFlags.mHasClearance = true; }
+  void ClearHasClearance() { mFlags.mHasClearance = false; }
   bool HasClearance() const { return mFlags.mHasClearance; }
 
   // mImpactedByFloat bit
@@ -150,6 +147,25 @@ class nsLineBox final : public nsLineLink {
   void ClearMovedFragments() { mFlags.mMovedFragments = false; }
   bool MovedFragments() const { return mFlags.mMovedFragments; }
 
+  // mTextBoxTrimStartApplied bit
+  void SetTextBoxTrimStartApplied() { mFlags.mTextBoxTrimStartApplied = true; }
+  void ClearTextBoxTrimStartApplied() {
+    mFlags.mTextBoxTrimStartApplied = false;
+  }
+  bool TextBoxTrimStartApplied() const {
+    return mFlags.mTextBoxTrimStartApplied;
+  }
+
+  // mTextBoxTrimEndApplied bit
+  void SetTextBoxTrimEndApplied() { mFlags.mTextBoxTrimEndApplied = true; }
+  void ClearTextBoxTrimEndApplied() { mFlags.mTextBoxTrimEndApplied = false; }
+  bool TextBoxTrimEndApplied() const { return mFlags.mTextBoxTrimEndApplied; }
+
+  // mTextBoxTrimEndForced bit
+  void SetTextBoxTrimEndForced() { mFlags.mTextBoxTrimEndForced = true; }
+  void ClearTextBoxTrimEndForced() { mFlags.mTextBoxTrimEndForced = false; }
+  bool TextBoxTrimEndForced() const { return mFlags.mTextBoxTrimEndForced; }
+
  private:
   // Add a hash table for fast lookup when the line has more frames than this.
   static const uint32_t kMinChildCountForHashtable = 200;
@@ -171,7 +187,7 @@ class nsLineBox final : public nsLineLink {
   void SwitchToHashtable() {
     MOZ_ASSERT(!mFlags.mHasHashedFrames);
     uint32_t count = GetChildCount();
-    mFlags.mHasHashedFrames = 1;
+    mFlags.mHasHashedFrames = true;
     uint32_t minLength =
         std::max(kMinChildCountForHashtable,
                  uint32_t(PLDHashTable::kDefaultInitialLength));
@@ -184,7 +200,7 @@ class nsLineBox final : public nsLineLink {
     MOZ_ASSERT(mFlags.mHasHashedFrames);
     uint32_t count = GetChildCount();
     delete mFrames;
-    mFlags.mHasHashedFrames = 0;
+    mFlags.mHasHashedFrames = false;
     mChildCount = count;
   }
 
@@ -494,6 +510,11 @@ class nsLineBox final : public nsLineLink {
   // reflowing it) and the end of reflowing the block.
   bool CachedIsEmpty();
 
+  // This line box is considered to not exist when identifying the
+  // first formatted line or when applying text-box-trim.
+  // https://drafts.csswg.org/css-inline-3/#invisible-line-boxes
+  bool IsPhantom() const { return IsEmpty() && !HasForcedLineBreakAfter(); }
+
   void InvalidateCachedIsEmpty() { mFlags.mEmptyCacheValid = false; }
 
   // For debugging purposes
@@ -576,6 +597,14 @@ class nsLineBox final : public nsLineLink {
     // Note: This bit is unrelated to CSS break-after property because it is all
     // about line break-after for inline-level boxes.
     bool mHasForcedLineBreakAfter : 1;
+    // Indicates that text-box-trim was successfully applied to the start or end
+    // side of this line box.
+    bool mTextBoxTrimStartApplied : 1;
+    bool mTextBoxTrimEndApplied : 1;
+    // Indicates that this line box requires text-box-trim on the trim-end side
+    // when being reflowed, as it was identified as the last formatted line of
+    // a fragmented box in a prior reflow.
+    bool mTextBoxTrimEndForced : 1;
     // mFloatClearType indicates that there's a float clearance before a block
     // line, or after an inline line.
     mozilla::UsedClear mFloatClearType;
@@ -755,7 +784,6 @@ class GenericLineListIterator {
                "comparing iterators over different lists");
     return mCurrent == aOther.mCurrent;
   }
-  bool operator!=(const self_type&) const = default;
 
 #ifdef DEBUG
   bool IsInSameList(const self_type& aOther) const {

@@ -2,14 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-const lazy = {};
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-import { UrlbarUtils } from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs";
-
-ChromeUtils.defineESModuleGetters(lazy, {
-  BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+const lazy = XPCOMUtils.declareLazy({
+  ConfigSearchEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
   RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
+  logger: () =>
+    lazy.UrlbarShared.getLogger({ prefix: "UrlbarSearchTermsPersistence" }),
 });
 
 /**
@@ -28,10 +30,6 @@ ChromeUtils.defineESModuleGetters(lazy, {
  *   The parameters that should be excluded in determining if the search page URL matches.
  */
 
-ChromeUtils.defineLazyGetter(lazy, "logger", () =>
-  UrlbarUtils.getLogger({ prefix: "UrlbarSearchTermsPersistence" })
-);
-
 const URLBAR_PERSISTENCE_SETTINGS_KEY = "urlbar-persisted-search-terms";
 
 /**
@@ -49,14 +47,16 @@ class _UrlbarSearchTermsPersistence {
   #originalProviderInfo = [];
 
   /**
+   * The current search provider info.
+   *
    * @type {PersistedTermsProviderInfo[]}
-   *  The current search provider info.
    */
   #searchProviderInfo = [];
 
   /**
-   * @type {RemoteSettingsClient}
    * An instance of remote settings that is used to access the provider info.
+   *
+   * @type {RemoteSettingsClient}
    */
   #urlbarSearchTermsPersistenceSettings;
 
@@ -67,11 +67,6 @@ class _UrlbarSearchTermsPersistence {
     if (this.#initialized) {
       return;
     }
-
-    this.QueryInterface = ChromeUtils.generateQI([
-      "nsIObserver",
-      "nsISupportsWeakReference",
-    ]);
 
     this.#urlbarSearchTermsPersistenceSettings = lazy.RemoteSettings(
       URLBAR_PERSISTENCE_SETTINGS_KEY
@@ -92,8 +87,6 @@ class _UrlbarSearchTermsPersistence {
 
     this.#originalProviderInfo = rawProviderInfo;
     this.#setSearchProviderInfo(rawProviderInfo);
-
-    Services.obs.addObserver(this, "urlbar-searchmodechanged", true);
 
     this.#initialized = true;
   }
@@ -117,18 +110,7 @@ class _UrlbarSearchTermsPersistence {
     this.#urlbarSearchTermsPersistenceSettings = null;
     this.#urlbarSearchTermsPersistenceSettingsSync = null;
 
-    Services.obs.removeObserver(this, "urlbar-searchmodechanged");
-
     this.#initialized = false;
-  }
-
-  observe(_subject, topic, _data) {
-    switch (topic) {
-      case "urlbar-searchmodechanged": {
-        this.onSearchModeChanged();
-        break;
-      }
-    }
   }
 
   getSearchProviderInfo() {
@@ -178,7 +160,7 @@ class _UrlbarSearchTermsPersistence {
     if (provider) {
       let result = lazy.SearchService.parseSubmissionURL(uri.spec);
       if (
-        !result.engine?.isConfigEngine ||
+        !(result.engine instanceof lazy.ConfigSearchEngine) ||
         !this.isDefaultPage(uri, provider)
       ) {
         return "";
@@ -186,13 +168,13 @@ class _UrlbarSearchTermsPersistence {
       searchTerm = result.terms;
     } else {
       let result = lazy.SearchService.parseSubmissionURL(uri.spec);
-      if (!result.engine?.isConfigEngine) {
+      if (!(result.engine instanceof lazy.ConfigSearchEngine)) {
         return "";
       }
       searchTerm = result.engine.searchTermFromResult(uri);
     }
 
-    if (!searchTerm || searchTerm.length > UrlbarUtils.MAX_TEXT_LENGTH) {
+    if (!searchTerm || searchTerm.length > lazy.UrlbarShared.MAX_TEXT_LENGTH) {
       return "";
     }
 
@@ -376,13 +358,8 @@ class _UrlbarSearchTermsPersistence {
     return false;
   }
 
-  onSearchModeChanged() {
-    let window = lazy.BrowserWindowTracker.getTopWindow();
-    let urlbar = window.gURLBar;
-    if (!urlbar) {
-      return;
-    }
-    let state = urlbar.getBrowserState(window.gBrowser.selectedBrowser);
+  onSearchModeChanged(window) {
+    let state = window.gURLBar.getBrowserState(window.gBrowser.selectedBrowser);
     if (!state?.persist) {
       return;
     }
@@ -394,7 +371,7 @@ class _UrlbarSearchTermsPersistence {
       !this.searchModeMatchesState(state.searchModes?.confirmed, state)
     ) {
       state.persist.shouldPersist = false;
-      urlbar.removeAttribute("persistsearchterms");
+      window.gURLBar.removeAttribute("persistsearchterms");
     }
   }
 
@@ -423,7 +400,7 @@ class _UrlbarSearchTermsPersistence {
       return null;
     }
     let result = lazy.SearchService.parseSubmissionURL(url);
-    if (!result.engine?.isConfigEngine) {
+    if (!(result.engine instanceof lazy.ConfigSearchEngine)) {
       return null;
     }
     return {

@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "ConvolutionFilter.h"
+
 #include "HelpersSkia.h"
 #include "SkConvolver.h"
 #include "skia/include/core/SkBitmap.h"
@@ -10,7 +11,7 @@
 namespace mozilla::gfx {
 
 ConvolutionFilter::ConvolutionFilter()
-    : mFilter(MakeUnique<skia::SkConvolutionFilter1D>()) {}
+    : mFilter(std::make_unique<skia::SkConvolutionFilter1D>()) {}
 
 ConvolutionFilter::~ConvolutionFilter() = default;
 

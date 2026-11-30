@@ -542,6 +542,7 @@ class RequestListContextMenu {
     showMenu(menu, {
       screenX: event.screenX,
       screenY: event.screenY,
+      accesskeyConflictsBug: 2073896,
     });
   }
 
@@ -558,7 +559,7 @@ class RequestListContextMenu {
    */
   openInStyleEditor(url) {
     const toolbox = this.props.connector.getToolbox();
-    toolbox.viewGeneratedSourceInStyleEditor(url);
+    toolbox.viewStyleGeneratedSource(url);
   }
 
   /**

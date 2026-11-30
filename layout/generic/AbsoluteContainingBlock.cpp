@@ -17,11 +17,14 @@
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/ServoStyleSet.h"
 #include "mozilla/ViewportFrame.h"
+#include "mozilla/WritingModes.h"
 #include "mozilla/dom/ViewTransition.h"
+#include "nsBlockFrame.h"
 #include "nsCSSFrameConstructor.h"
 #include "nsContainerFrame.h"
 #include "nsGridContainerFrame.h"
 #include "nsIFrameInlines.h"
+#include "nsLayoutUtils.h"
 #include "nsPlaceholderFrame.h"
 #include "nsPresContext.h"
 #include "nsPresContextInlines.h"
@@ -87,14 +90,6 @@ void AbsoluteContainingBlock::RemoveFrame(FrameDestroyContext& aContext,
                                           nsIFrame* aOldFrame) {
   MOZ_ASSERT(aListID == FrameChildListID::Absolute, "unexpected child list");
 
-  if (!aOldFrame->PresContext()->FragmentainerAwarePositioningEnabled()) {
-    if (nsIFrame* nif = aOldFrame->GetNextInFlow()) {
-      nif->GetParent()->DeleteNextInFlowChild(aContext, nif, false);
-    }
-    mAbsoluteFrames.DestroyFrame(aContext, aOldFrame);
-    return;
-  }
-
   AutoTArray<nsIFrame*, 8> delFrames;
   for (nsIFrame* f = aOldFrame; f; f = f->GetNextInFlow()) {
     delFrames.AppendElement(f);
@@ -151,6 +146,129 @@ static LogicalSize* GetUnfragmentedSize(const ReflowInput& aCBReflowInput,
              : aFrame->FirstInFlow()->GetProperty(UnfragmentedSizeProperty());
 }
 
+// Return aInlineFrame's previous inline continuation if it shares
+// aInlineFrame's fragmentainer, or nullptr otherwise.
+static nsIFrame* GetPrevInlineContinuationInFragmentainer(
+    const nsIFrame* aInlineFrame) {
+  MOZ_ASSERT(aInlineFrame->IsInlineFrameOrSubclass());
+  const nsBlockFrame* myBlock =
+      nsLayoutUtils::FindNearestBlockAncestor(aInlineFrame);
+  for (nsIFrame* prev =
+           nsLayoutUtils::GetPrevContinuationOrIBSplitSibling(aInlineFrame);
+       prev; prev = nsLayoutUtils::GetPrevContinuationOrIBSplitSibling(prev)) {
+    if (prev->IsBlockFrameOrSubclass()) {
+      // Skip IB-split block siblings.
+      continue;
+    }
+    return nsLayoutUtils::FindNearestBlockAncestor(prev) == myBlock ? prev
+                                                                    : nullptr;
+  }
+  return nullptr;
+}
+
+// Return true if aInlineFrame is the first inline continuation in its
+// fragmentainer, i.e. no previous continuation shares its nearest block
+// ancestor.
+static bool IsFirstInlineContinuationInFragmentainer(
+    const nsIFrame* aInlineFrame) {
+  return !GetPrevInlineContinuationInFragmentainer(aInlineFrame);
+}
+
+nsIFrame* AbsoluteContainingBlock::FirstInlineContinuationInFragmentainer(
+    nsIFrame* aInlineFrame) {
+  MOZ_ASSERT(aInlineFrame->IsInlineFrameOrSubclass());
+  nsIFrame* first = aInlineFrame;
+  while (nsIFrame* prev = GetPrevInlineContinuationInFragmentainer(first)) {
+    first = prev;
+  }
+  return first;
+}
+
+// Walk aInlineFrame's continuation chain and return the *first* continuation
+// (near the start-most edges) of the previous fragmentainer (not the first
+// fragment we encountered during the walk). Or return nullptr if no such
+// continuation in the previous fragmentainer or no previous fragmentainer.
+static nsIFrame* GetFirstInlineContinuationInPrevFragmentainer(
+    const nsIFrame* aInlineFrame) {
+  MOZ_ASSERT(aInlineFrame->IsInlineFrameOrSubclass());
+  // An inline always has a block ancestor, and that block is continued per
+  // fragmentainer, so two continuations share a fragmentainer iff their nearest
+  // block ancestors are the same frame.
+  const nsBlockFrame* myBlock =
+      nsLayoutUtils::FindNearestBlockAncestor(aInlineFrame);
+  nsIFrame* candidate = nullptr;
+  const nsBlockFrame* candidateBlock = nullptr;
+  for (nsIFrame* prev =
+           nsLayoutUtils::GetPrevContinuationOrIBSplitSibling(aInlineFrame);
+       prev; prev = nsLayoutUtils::GetPrevContinuationOrIBSplitSibling(prev)) {
+    if (prev->IsBlockFrameOrSubclass()) {
+      // Skip IB-split block siblings.
+      continue;
+    }
+    const nsBlockFrame* prevBlock =
+        nsLayoutUtils::FindNearestBlockAncestor(prev);
+    if (prevBlock == myBlock) {
+      continue;
+    }
+    if (!candidate) {
+      candidate = prev;
+      candidateBlock = prevBlock;
+    } else if (prevBlock == candidateBlock) {
+      // Continue to walk until we reach the first fragment in the previous
+      // fragmentainer.
+      candidate = prev;
+    } else {
+      // Walked back past the candidate fragmentainer. Stop here.
+      break;
+    }
+  }
+  return candidate;
+}
+
+// Walk aInlineFrame's continuation chain and return the *first* continuation
+// near the start-most edges of the next fragmentainer. Or return nullptr if no
+// such fragment in the next fragmentainer or no next fragmentainer.
+static nsIFrame* GetFirstInlineContinuationInNextFragmentainer(
+    const nsIFrame* aInlineFrame) {
+  MOZ_ASSERT(aInlineFrame->IsInlineFrameOrSubclass());
+  const nsBlockFrame* myBlock =
+      nsLayoutUtils::FindNearestBlockAncestor(aInlineFrame);
+  for (nsIFrame* next =
+           nsLayoutUtils::GetNextContinuationOrIBSplitSibling(aInlineFrame);
+       next; next = nsLayoutUtils::GetNextContinuationOrIBSplitSibling(next)) {
+    if (next->IsBlockFrameOrSubclass()) {
+      // Skip IB-split block siblings.
+      continue;
+    }
+    if (nsLayoutUtils::FindNearestBlockAncestor(next) != myBlock) {
+      return next;
+    }
+  }
+  return nullptr;
+}
+
+// Return aFrame's first fragment in the previous fragmentainer, or nullptr if
+// there is none. For a block CB this is just the prev-in-flow. For an inline
+// CB, multiple fragments can live in a fragmentainer, but only the first
+// fragment in each fragmentainer owns and reflows the abspos children, so we
+// walk back to that first fragment rather than the immediate prev-in-flow.
+static nsIFrame* GetFirstContinuationInPrevFragmentainer(
+    const nsIFrame* aFrame) {
+  return StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() &&
+                 aFrame->IsInlineFrameOrSubclass()
+             ? GetFirstInlineContinuationInPrevFragmentainer(aFrame)
+             : aFrame->GetPrevInFlow();
+}
+
+// See the comment in GetFirstContinuationInPrevFragmentainer().
+static nsIFrame* GetFirstContinuationInNextFragmentainer(
+    const nsIFrame* aFrame) {
+  return StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() &&
+                 aFrame->IsInlineFrameOrSubclass()
+             ? GetFirstInlineContinuationInNextFragmentainer(aFrame)
+             : aFrame->GetNextInFlow();
+}
+
 nsFrameList AbsoluteContainingBlock::StealPushedChildList() {
   return std::move(mPushedAbsoluteFrames);
 }
@@ -179,18 +297,58 @@ void AbsoluteContainingBlock::DrainPushedChildList(
   }
 }
 
-bool AbsoluteContainingBlock::PrepareAbsoluteFrames(
-    nsContainerFrame* aDelegatingFrame) {
-  if (!aDelegatingFrame->PresContext()
-           ->FragmentainerAwarePositioningEnabled()) {
-    return HasAbsoluteFrames();
+void AbsoluteContainingBlock::PullAbsoluteFramesFrom(
+    nsContainerFrame* aDelegatingFrame, nsIFrame* aContinuation,
+    PullKind aPullKind) {
+  AbsoluteContainingBlock* absCB = aContinuation->GetAbsoluteContainingBlock();
+  MOZ_ASSERT(absCB,
+             "If this delegating frame has an absCB, aContinuation must "
+             "have one, too!");
+
+  absCB->DrainPushedChildList(aContinuation);
+
+  for (auto iter = absCB->GetChildList().begin();
+       iter != absCB->GetChildList().end();) {
+    // Advance the iterator first, so it's safe to move |child|.
+    nsIFrame* const child = *iter++;
+    nsIFrame* const childPrevInFlow = child->GetPrevInFlow();
+    if (aPullKind == PullKind::FirstInFlows && childPrevInFlow) {
+      continue;
+    }
+    absCB->StealFrame(child);
+    if (childPrevInFlow && childPrevInFlow->GetParent() == aDelegatingFrame) {
+      // We already hold child's prev-in-flow, so child should be appended
+      // into our pushed child list to keep the continuations in order.
+      mPushedAbsoluteFrames.AppendFrame(aDelegatingFrame, child);
+    } else {
+      // Either child is a first-in-flow or its prev-in-flow lives in another
+      // absolute containing block, so it moves into our child list to be
+      // reflowed.
+      mAbsoluteFrames.AppendFrame(aDelegatingFrame, child);
+      if (!childPrevInFlow) {
+        child->RemoveStateBits(NS_FRAME_IS_PUSHED_OUT_OF_FLOW);
+      }
+    }
   }
 
-  if (const nsIFrame* prevInFlow = aDelegatingFrame->GetPrevInFlow()) {
-    AbsoluteContainingBlock* prevAbsCB =
-        prevInFlow->GetAbsoluteContainingBlock();
+  if (aPullKind == PullKind::All) {
+    // We are told to pull every frame from aContinuation. Move aContinuation's
+    // pushed child list by appending into our pushed child list.
+    nsFrameList pushedFrames = absCB->StealPushedChildList();
+    if (pushedFrames.NotEmpty()) {
+      mPushedAbsoluteFrames.AppendFrames(aDelegatingFrame,
+                                         std::move(pushedFrames));
+    }
+  }
+}
+
+bool AbsoluteContainingBlock::PrepareAbsoluteFrames(
+    nsContainerFrame* aDelegatingFrame, PrepareReason aReason) {
+  if (const nsIFrame* prev =
+          GetFirstContinuationInPrevFragmentainer(aDelegatingFrame)) {
+    AbsoluteContainingBlock* prevAbsCB = prev->GetAbsoluteContainingBlock();
     MOZ_ASSERT(prevAbsCB,
-               "If this delegating frame has an absCB, its prev-in-flow must "
+               "If this delegating frame has an absCB, |prev| must "
                "have one, too!");
 
     // Prepend the pushed absolute frames from the previous absCB to our
@@ -199,27 +357,6 @@ bool AbsoluteContainingBlock::PrepareAbsoluteFrames(
     if (pushedFrames.NotEmpty()) {
       mAbsoluteFrames.InsertFrames(aDelegatingFrame, nullptr,
                                    std::move(pushedFrames));
-
-      // After stealing children from the previous absCB, traverse our children
-      // and see if any child has a prev-in-flow that is also in our child list.
-      // If so, we insert them at the front of our pushed child list.
-      nsFrameList newPushedAbsoluteFrames;
-      for (auto iter = mAbsoluteFrames.begin();
-           iter != mAbsoluteFrames.end();) {
-        // Advance the iterator first, so it's safe to move |child|.
-        nsIFrame* const child = *iter++;
-        nsIFrame* const childPrevInFlow = child->GetPrevInFlow();
-        if (childPrevInFlow &&
-            childPrevInFlow->GetParent() == aDelegatingFrame) {
-          mAbsoluteFrames.RemoveFrame(child);
-          newPushedAbsoluteFrames.AppendFrame(nullptr, child);
-        }
-      }
-      if (newPushedAbsoluteFrames.NotEmpty()) {
-        // Prepend the new pushed frames to the front of mPushedAbsoluteFrames.
-        mPushedAbsoluteFrames.InsertFrames(nullptr, nullptr,
-                                           std::move(newPushedAbsoluteFrames));
-      }
     }
   }
 
@@ -228,27 +365,67 @@ bool AbsoluteContainingBlock::PrepareAbsoluteFrames(
   // our child list.
   DrainPushedChildList(aDelegatingFrame);
 
-  // Steal absolute frame's first-in-flow from our next-in-flow's child lists.
-  for (const nsIFrame* nextInFlow = aDelegatingFrame->GetNextInFlow();
-       nextInFlow; nextInFlow = nextInFlow->GetNextInFlow()) {
-    AbsoluteContainingBlock* nextAbsCB =
-        nextInFlow->GetAbsoluteContainingBlock();
-    MOZ_ASSERT(nextAbsCB,
-               "If this delegating frame has an absCB, its next-in-flow must "
-               "have one, too!");
-
-    nextAbsCB->DrainPushedChildList(nextInFlow);
-
-    for (auto iter = nextAbsCB->GetChildList().begin();
-         iter != nextAbsCB->GetChildList().end();) {
-      // Advance the iterator first, so it's safe to move |child|.
-      nsIFrame* const child = *iter++;
-      if (!child->GetPrevInFlow()) {
-        nextAbsCB->StealFrame(child);
-        mAbsoluteFrames.AppendFrame(aDelegatingFrame, child);
-        child->RemoveStateBits(NS_FRAME_IS_PUSHED_OUT_OF_FLOW);
+  // After column balancing chooses a larger column height, inline continuations
+  // that hold abspos children in a later column may be moved into the current
+  // fragmentainer. Reparent those abspos children under us (the first
+  // continuation in the fragmentainer) so that the rest of the
+  // same-fragmentainer continuations don't have any abspos children. We enforce
+  // this invariant in SanityCheckChildLists().
+  //
+  // Under PrepareReason::Destroy, walk past the fragmentainer boundary as well,
+  // to reparent the abspos children in later fragmentainers under us. This is
+  // to prevent them from being destroyed along with their containing blocks.
+  if (StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() &&
+      aDelegatingFrame->IsInlineFrameOrSubclass() &&
+      IsFirstInlineContinuationInFragmentainer(aDelegatingFrame)) {
+    const nsBlockFrame* myBlock =
+        nsLayoutUtils::FindNearestBlockAncestor(aDelegatingFrame);
+    const bool stopAtFragmentainerBoundary = aReason == PrepareReason::Reflow;
+    for (nsIFrame* next = nsLayoutUtils::GetNextContinuationOrIBSplitSibling(
+             aDelegatingFrame);
+         next;
+         next = nsLayoutUtils::GetNextContinuationOrIBSplitSibling(next)) {
+      if (next->IsBlockFrameOrSubclass()) {
+        // Skip IB-split block siblings.
+        continue;
       }
+      if (stopAtFragmentainerBoundary &&
+          nsLayoutUtils::FindNearestBlockAncestor(next) != myBlock) {
+        // Reached a continuation in a later fragmentainer.
+        break;
+      }
+      PullAbsoluteFramesFrom(aDelegatingFrame, next, PullKind::All);
     }
+  }
+
+  // Steal absolute frame's first-in-flow from the child list of our
+  // continuations that appear as the first continuation in each fragmentainer.
+  for (nsIFrame* next =
+           GetFirstContinuationInNextFragmentainer(aDelegatingFrame);
+       next; next = GetFirstContinuationInNextFragmentainer(next)) {
+    PullAbsoluteFramesFrom(aDelegatingFrame, next, PullKind::FirstInFlows);
+  }
+
+  // The steps above may leave more than one continuation of the same abspos
+  // frame in our child list. Ensure at most one continuation of each abspos
+  // frame remains in our child list by pushing the rest to our pushed child
+  // list.
+  nsFrameList newPushedAbsoluteFrames;
+  for (auto iter = mAbsoluteFrames.begin(); iter != mAbsoluteFrames.end();) {
+    // Advance the iterator first, so it's safe to move |child|.
+    nsIFrame* const child = *iter++;
+    nsIFrame* const childPrevInFlow = child->GetPrevInFlow();
+    if (childPrevInFlow && childPrevInFlow->GetParent() == aDelegatingFrame) {
+      mAbsoluteFrames.RemoveFrame(child);
+      newPushedAbsoluteFrames.AppendFrame(nullptr, child);
+    }
+  }
+  if (newPushedAbsoluteFrames.NotEmpty()) {
+    // These new pushed frames have continuations already in our child list,
+    // preceding anything already deferred to a later containing block
+    // continuation. Prepend to keep mPushedAbsoluteFrames in order.
+    mPushedAbsoluteFrames.InsertFrames(nullptr, nullptr,
+                                       std::move(newPushedAbsoluteFrames));
   }
 
   return HasAbsoluteFrames();
@@ -262,11 +439,19 @@ void AbsoluteContainingBlock::StealFrame(nsIFrame* aFrame) {
 }
 
 #ifdef DEBUG
-void AbsoluteContainingBlock::SanityCheckChildListsBeforeReflow(
+void AbsoluteContainingBlock::SanityCheckChildLists(
     const nsIFrame* aDelegatingFrame) const {
-  if (!aDelegatingFrame->PresContext()
-           ->FragmentainerAwarePositioningEnabled()) {
-    return;
+  if (StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() &&
+      aDelegatingFrame->IsInlineFrameOrSubclass() &&
+      !IsFirstInlineContinuationInFragmentainer(aDelegatingFrame)) {
+    // Only the first inline continuation in a fragmentainer serves as the
+    // abspos containing block.
+    MOZ_ASSERT(GetChildList().IsEmpty(),
+               "A non-first inline continuation in a fragmentainer should not "
+               "have any abspos children in the child list!");
+    MOZ_ASSERT(GetPushedChildList().IsEmpty(),
+               "A non-first inline continuation in a fragmentainer should not "
+               "have any abspos children in the pushed child list!");
   }
 
   // TODO(TYLin): This is potentially O(N^2), where N is the number of
@@ -407,6 +592,7 @@ static AnchorPosResolutionCache PopulateAnchorResolutionCache(
     const nsIFrame* aKidFrame, AnchorPosReferenceData* aData,
     bool aReuseUnfragmentedAnchorPosReferences) {
   MOZ_ASSERT(aKidFrame->HasAnchorPosReference());
+  aData->mFrameTreeDepth = aKidFrame->GetDepthInFrameTree();
   if (aReuseUnfragmentedAnchorPosReferences) [[unlikely]] {
     MOZ_ASSERT(
         aKidFrame->FirstInFlow()->HasProperty(UnfragmentedPositionProperty()));
@@ -417,7 +603,7 @@ static AnchorPosResolutionCache PopulateAnchorResolutionCache(
       const auto* presShell = aKidFrame->PresShell();
       cache.mAnchor = presShell->GetAnchorPosAnchor(
           ScopedNameRef{aData->mDefaultAnchorName, aData->mAnchorTreeScope},
-          aKidFrame->FirstInFlow());
+          aKidFrame->FirstInFlow(), aData->mFrameTreeDepth);
       MOZ_ASSERT(cache.mAnchor);
       cache.mScrollContainer =
           AnchorPositioningUtils::GetNearestScrollFrame(cache.mAnchor)
@@ -483,7 +669,7 @@ static SideBits GetScrollCompensatedSidesFor(
   } else if (aPositionArea.second == StylePositionAreaKeyword::Bottom ||
              aPositionArea.second == StylePositionAreaKeyword::SpanBottom) {
     sides |= SideBits::eTop;
-  } else if (aPositionArea.first == StylePositionAreaKeyword::Center) {
+  } else if (aPositionArea.second == StylePositionAreaKeyword::Center) {
     sides |= SideBits::eTopBottom;
   }
 
@@ -536,7 +722,7 @@ static ModifiedContainingBlock ComputeContainingBlock(
     if (const auto positionArea = aKidFrame->StylePosition()->mPositionArea;
         !positionArea.IsNone()) {
       return ModifiedContainingBlock{
-          referenceData->mDefaultScrollShift,
+          referenceData->AppliedScrollShift(),
           AnchorPositioningUtils::PhysicalizePositionArea(positionArea,
                                                           aKidFrame),
           referenceData->mOriginalContainingBlockRect,
@@ -632,6 +818,9 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
                                      const nsRect& aContainingBlock,
                                      AbsPosReflowFlags aFlags,
                                      OverflowAreas* aOverflowAreas) {
+  MOZ_ASSERT(aReflowStatus.IsEmpty(),
+             "Caller should pass a fresh reflow status!");
+
   const auto scrollableContainingBlock = ComputeScrollableContainingBlock(
       aDelegatingFrame, aContainingBlock, aOverflowAreas);
   const ContainingBlockRects passedContainingBlock{aContainingBlock,
@@ -662,13 +851,14 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
           : nullptr;
 
 #ifdef DEBUG
-  SanityCheckChildListsBeforeReflow(aDelegatingFrame);
+  SanityCheckChildLists(aDelegatingFrame);
 #endif
 
-  if (nsIFrame* prevInFlow = aDelegatingFrame->GetPrevInFlow()) {
-    const auto* prevAbsCB = prevInFlow->GetAbsoluteContainingBlock();
+  if (const nsIFrame* prev =
+          GetFirstContinuationInPrevFragmentainer(aDelegatingFrame)) {
+    const auto* prevAbsCB = prev->GetAbsoluteContainingBlock();
     MOZ_ASSERT(prevAbsCB,
-               "If this delegating frame has an absCB, its prev-in-flow must "
+               "If this delegating frame has an absCB, |prev| must "
                "have one, too!");
     mCumulativeContainingBlockBSize =
         prevAbsCB->mCumulativeContainingBlockBSize;
@@ -676,18 +866,14 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
     mCumulativeContainingBlockBSize = 0;
   }
 
-  nsReflowStatus reflowStatus;
   // Assume all the kids may need a reflow when they are in a fragmented
   // context. We'll perform more targeted check below. For example, skip reflow
   // them when they are positioned in a later fragment.
-  const bool reflowAll =
-      aReflowInput.ShouldReflowAllKids() ||
-      (aPresContext->FragmentainerAwarePositioningEnabled() &&
-       aReflowInput.IsInFragmentedContext());
+  const bool reflowAll = aReflowInput.ShouldReflowAllKids() ||
+                         aReflowInput.IsInFragmentedContext();
   const bool cbWidthChanged = aFlags.contains(AbsPosReflowFlag::CBWidthChanged);
   const bool cbHeightChanged =
       aFlags.contains(AbsPosReflowFlag::CBHeightChanged);
-  nsOverflowContinuationTracker tracker(aDelegatingFrame, true);
   const nscoord availBSize = aReflowInput.AvailableBSize();
   const WritingMode containerWM = aReflowInput.GetWritingMode();
   nsFrameList newPushedAbsoluteFrames;
@@ -699,7 +885,6 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
     if (kidFrame->HasAnchorPosReference()) {
       AnchorPosReferenceData* referenceData = nullptr;
       if (const auto* firstInFlow = kidFrame->FirstInFlow();
-          aPresContext->FragmentainerAwarePositioningEnabled() &&
           GetUnfragmentedPosition(aReflowInput, firstInFlow)) {
         // Ok, we've done a measuring reflow with no fragmentation, and so the
         // unfragmented position property is now set. Use the existing
@@ -710,11 +895,18 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
         reuseUnfragmentedAnchorPosReferences = true;
       }
       if (!referenceData) {
-        referenceData = kidFrame->SetOrUpdateDeletableProperty(
+        referenceData = kidFrame->GetOrCreateDeletableProperty(
             nsIFrame::AnchorPosReferences());
+        referenceData->Reset();
       }
       anchorPosResolutionCache = Some(PopulateAnchorResolutionCache(
           kidFrame, referenceData, reuseUnfragmentedAnchorPosReferences));
+      // PopulateAnchorResolutionCache() resolves the default anchor, so we can
+      // now tell if the remembered scroll offset is obsolete. The default
+      // anchor can change without a fallback change (e.g. the frame has no
+      // position fallbacks), in which case TriggerFallbackReflow() won't update
+      // the remembered scroll offset, so we forget it here.
+      referenceData->ForgetRememberedScrollOffsetIfDefaultAnchorChanged();
     } else {
       kidFrame->RemoveProperty(nsIFrame::AnchorPosReferences());
     }
@@ -726,43 +918,6 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
     if (kidFrame->IsSubtreeDirty()) {
       MaybeMarkAncestorsAsHavingDescendantDependentOnItsStaticPos(
           kidFrame, aDelegatingFrame);
-    }
-    if (!kidNeedsReflow && availBSize != NS_UNCONSTRAINEDSIZE) {
-      MOZ_ASSERT(
-          !aPresContext->FragmentainerAwarePositioningEnabled(),
-          "We should not be here when "
-          "layout.abspos.fragmentainer-aware-positioning.enabled is enabled!");
-
-      // If we need to redo pagination on the kid, we need to reflow it.
-      // This can happen either if the available height shrunk and the
-      // kid (or its overflow that creates overflow containers) is now
-      // too large to fit in the available height, or if the available
-      // height has increased and the kid has a next-in-flow that we
-      // might need to pull from.
-      WritingMode kidWM = kidFrame->GetWritingMode();
-      if (containerWM.GetBlockDir() != kidWM.GetBlockDir()) {
-        // Not sure what the right test would be here.
-        kidNeedsReflow = true;
-      } else {
-        nscoord kidBEnd =
-            kidFrame
-                ->GetLogicalRect(
-                    unfragmentedContainingBlockRects->mLocal.Size())
-                .BEnd(kidWM);
-        nscoord kidOverflowBEnd =
-            LogicalRect(containerWM,
-                        // Use ...RelativeToSelf to ignore transforms
-                        kidFrame->ScrollableOverflowRectRelativeToSelf() +
-                            kidFrame->GetPosition(),
-                        unfragmentedContainingBlockRects->mLocal.Size())
-                .BEnd(containerWM);
-        NS_ASSERTION(kidOverflowBEnd >= kidBEnd,
-                     "overflow area should be at least as large as frame rect");
-        if (kidOverflowBEnd > availBSize ||
-            (kidBEnd < availBSize && kidFrame->GetNextInFlow())) {
-          kidNeedsReflow = true;
-        }
-      }
     }
     if (kidNeedsReflow && !aPresContext->HasPendingInterrupt()) {
       const LogicalSize cbSize(containerWM,
@@ -787,7 +942,6 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
         }
       }
 
-      OverflowAreas kidOverflowAreas;
       nsReflowStatus kidStatus;
       if (!kidFrameNeedsPush) {
         ReflowAbsoluteFrame(aDelegatingFrame, aPresContext, aReflowInput,
@@ -798,9 +952,26 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
                             reuseUnfragmentedAnchorPosReferences);
 
         if (aReflowInput.mFlags.mIsInFragmentainerMeasuringReflow) {
-          kidFrame->SetOrUpdateDeletableProperty(
-              UnfragmentedPositionProperty(),
-              kidFrame->GetLogicalPosition(containerWM, cbBorderBoxSize));
+          LogicalPoint unfragPos(containerWM);
+          if (StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() &&
+              aDelegatingFrame->IsInlineFrameOrSubclass()) {
+            // Translate the kid's unfragmented position to the block ancestor's
+            // coordinate space so that it is easier to compute its position
+            // later in the normal fragmented reflow.
+            nsIFrame* blockAncestor =
+                nsLayoutUtils::FindNearestBlockAncestor(aDelegatingFrame);
+            nsSize blockAncestorSize =
+                aReflowInput.mContainingBlockSize.GetPhysicalSize(containerWM);
+            nsRect kidRect = kidFrame->GetRectRelativeToSelf() +
+                             kidFrame->GetOffsetTo(blockAncestor);
+            unfragPos = LogicalRect(containerWM, kidRect, blockAncestorSize)
+                            .Origin(containerWM);
+          } else {
+            unfragPos =
+                kidFrame->GetLogicalPosition(containerWM, cbBorderBoxSize);
+          }
+          kidFrame->SetOrUpdateDeletableProperty(UnfragmentedPositionProperty(),
+                                                 unfragPos);
 
           const LogicalSize kidSize =
               kidFrame->StylePosition()->mBoxSizing == StyleBoxSizing::BorderBox
@@ -825,64 +996,35 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
       }
 
       nsIFrame* nextFrame = kidFrame->GetNextInFlow();
-      if (aPresContext->FragmentainerAwarePositioningEnabled()) {
-        if (kidFrameNeedsPush) {
-          StealFrame(kidFrame);
-          kidFrame->AddStateBits(NS_FRAME_IS_PUSHED_OUT_OF_FLOW);
-          newPushedAbsoluteFrames.AppendFrame(nullptr, kidFrame);
-        } else if (!kidStatus.IsFullyComplete()) {
-          if (!nextFrame) {
-            nextFrame = aPresContext->PresShell()
-                            ->FrameConstructor()
-                            ->CreateContinuingFrame(kidFrame, aDelegatingFrame);
-            nextFrame->AddStateBits(NS_FRAME_IS_PUSHED_OUT_OF_FLOW);
-            newPushedAbsoluteFrames.AppendFrame(nullptr, nextFrame);
-          } else if (nextFrame->GetParent() !=
-                     aDelegatingFrame->GetNextInFlow()) {
-            nextFrame->GetParent()->GetAbsoluteContainingBlock()->StealFrame(
-                nextFrame);
-            // nextFrame is in a later absCB continuation. To keep the
-            // continuations in order, append it to mPushedAbsoluteFrames.
-            mPushedAbsoluteFrames.AppendFrame(aDelegatingFrame, nextFrame);
-          }
-          reflowStatus.MergeCompletionStatusFrom(kidStatus);
-        } else if (nextFrame) {
-          // kidFrame is fully-complete. Delete all its next-in-flows.
-          FrameDestroyContext context(aPresContext->PresShell());
-          nextFrame->GetParent()->GetAbsoluteContainingBlock()->RemoveFrame(
-              context, FrameChildListID::Absolute, nextFrame);
+      if (kidFrameNeedsPush) {
+        StealFrame(kidFrame);
+        kidFrame->AddStateBits(NS_FRAME_IS_PUSHED_OUT_OF_FLOW);
+        newPushedAbsoluteFrames.AppendFrame(nullptr, kidFrame);
+      } else if (!kidStatus.IsFullyComplete()) {
+        if (!nextFrame) {
+          nextFrame = aPresContext->PresShell()
+                          ->FrameConstructor()
+                          ->CreateContinuingFrame(kidFrame, aDelegatingFrame);
+          nextFrame->AddStateBits(NS_FRAME_IS_PUSHED_OUT_OF_FLOW);
+          newPushedAbsoluteFrames.AppendFrame(nullptr, nextFrame);
+        } else if (nextFrame->GetParent() != aDelegatingFrame &&
+                   nextFrame->GetParent() !=
+                       aDelegatingFrame->GetNextInFlow()) {
+          nextFrame->GetParent()->GetAbsoluteContainingBlock()->StealFrame(
+              nextFrame);
+          // nextFrame is in a later absCB continuation. To keep the
+          // continuations in order, append it to mPushedAbsoluteFrames.
+          mPushedAbsoluteFrames.AppendFrame(aDelegatingFrame, nextFrame);
         }
-      } else {
-        if (!kidStatus.IsFullyComplete() &&
-            aDelegatingFrame->CanContainOverflowContainers()) {
-          // Need a continuation
-          if (!nextFrame) {
-            nextFrame = aPresContext->PresShell()
-                            ->FrameConstructor()
-                            ->CreateContinuingFrame(kidFrame, aDelegatingFrame);
-          }
-          // Add it as an overflow container.
-          // XXXfr This is a hack to fix some of our printing dataloss.
-          // See bug 154892. Not sure how to do it "right" yet; probably want
-          // to keep continuations within an AbsoluteContainingBlock eventually.
-          //
-          // NOTE(TYLin): we're now trying to conditionally do this "right" in
-          // the other branch here, inside of the StaticPrefs pref-check.
-          tracker.Insert(nextFrame, kidStatus);
-          reflowStatus.MergeCompletionStatusFrom(kidStatus);
-        } else if (nextFrame) {
-          // Delete any continuations
-          nsOverflowContinuationTracker::AutoFinish fini(&tracker, kidFrame);
-          FrameDestroyContext context(aPresContext->PresShell());
-          nextFrame->GetParent()->DeleteNextInFlowChild(context, nextFrame,
-                                                        true);
-        }
+        aReflowStatus.MergeCompletionStatusFrom(kidStatus);
+      } else if (nextFrame) {
+        // kidFrame is fully-complete. Delete all its next-in-flows.
+        FrameDestroyContext context(aPresContext->PresShell());
+        nextFrame->GetParent()->GetAbsoluteContainingBlock()->RemoveFrame(
+            context, FrameChildListID::Absolute, nextFrame);
       }
     } else {
       if (aOverflowAreas) {
-        if (!aPresContext->FragmentainerAwarePositioningEnabled()) {
-          tracker.Skip(kidFrame, reflowStatus);
-        }
         aDelegatingFrame->ConsiderChildOverflow(*aOverflowAreas, kidFrame);
       }
     }
@@ -920,12 +1062,14 @@ void AbsoluteContainingBlock::Reflow(nsContainerFrame* aDelegatingFrame,
 
   // Abspos frames can't cause their parent to be incomplete,
   // only overflow incomplete.
-  if (reflowStatus.IsIncomplete() || mPushedAbsoluteFrames.NotEmpty()) {
-    reflowStatus.SetOverflowIncomplete();
-    reflowStatus.SetNextInFlowNeedsReflow();
+  if (aReflowStatus.IsIncomplete() || mPushedAbsoluteFrames.NotEmpty()) {
+    aReflowStatus.SetOverflowIncomplete();
+    aReflowStatus.SetNextInFlowNeedsReflow();
   }
 
-  aReflowStatus.MergeCompletionStatusFrom(reflowStatus);
+#ifdef DEBUG
+  SanityCheckChildLists(aDelegatingFrame);
+#endif
 }
 
 static inline bool IsFixedPaddingSize(const LengthPercentage& aCoord) {
@@ -1638,8 +1782,8 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
   if (nsBlockFrame::gNoisyReflow) {
     nsIFrame::IndentBy(stdout, nsBlockFrame::gNoiseIndent);
     fmt::println("abspos {}: begin reflow: availSize={}, orig cbRect={}",
-                 aKidFrame->ListTag(), ToString(aReflowInput.AvailableSize()),
-                 ToString(aContainingBlockRects.mLocal));
+                 aKidFrame->ListTag(), aReflowInput.AvailableSize(),
+                 aContainingBlockRects.mLocal);
   }
   AutoNoisyIndenter indent(nsBlockFrame::gNoisy);
 #endif  // DEBUG
@@ -1816,19 +1960,14 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
         // Don't split if told not to (e.g. for fixed frames)
         aFlags.contains(AbsPosReflowFlag::AllowFragmentation) &&
 
-        // XXX we don't handle splitting frames for inline absolute containing
-        // blocks yet
-        !aDelegatingFrame->IsInlineFrame() &&
+        // In the legacy (pref-off) behavior, don't split abspos frames whose
+        // containing block is formed by an inline frame.
+        (StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() ||
+         !aDelegatingFrame->IsInlineFrameOrSubclass()) &&
 
         // Bug 1588623: Support splitting absolute positioned multicol
         // containers.
-        !aKidFrame->IsColumnSetWrapperFrame() &&
-
-        // Allow splitting when fragmentainer-aware positioning is enabled, or
-        // when the item starts within the available block-size.
-        (aPresContext->FragmentainerAwarePositioningEnabled() ||
-         aKidFrame->GetLogicalRect(cb.mFinalRect.Size()).BStart(wm) <=
-             aReflowInput.AvailableBSize());
+        !aKidFrame->IsColumnSetWrapperFrame();
 
     // Get the border values
     const LogicalMargin border =
@@ -1930,18 +2069,6 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
     if (aKidFrame->IsMenuPopupFrame()) {
       // Do nothing. Popup frame will handle its own positioning.
     } else if (unfragmentedPosition || kidPrevInFlow) {
-      // We can have reflows in a spanner that is also a multicol.
-      const auto maybeFragmentedCbSize =
-          (aFragmentedContainingBlockRects ? *aFragmentedContainingBlockRects
-                                           : aContainingBlockRects)
-              .mLocal.Size();
-      // TODO(dshin): Fix this up for anchor positioning. Scroll containers are
-      // monolithic and will not fragment, but an anchor-positioned frame's
-      // percentage size still needs to resolve against the correct containing
-      // block.
-      const LogicalSize unmodifiedCBSize(outerWM, maybeFragmentedCbSize);
-      const nsSize cbBorderBoxSize =
-          (unmodifiedCBSize + border.Size(outerWM)).GetPhysicalSize(outerWM);
       LogicalPoint kidPos(outerWM);
       if (unfragmentedPosition) {
         MOZ_ASSERT(!kidPrevInFlow, "aKidFrame should be a first-in-flow!");
@@ -1952,13 +2079,51 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
         kidPos.B(outerWM) -= mCumulativeContainingBlockBSize;
       } else {
         // aKidFrame is a next-in-flow. Place it at the block-edge start of its
-        // containing block, with the same inline-position as its prev-in-flow.
-        kidPos = LogicalPoint(
-            outerWM, kidPrevInFlow->IStart(outerWM, cbBorderBoxSize), 0);
+        // containing block, with the same inline-position as in its
+        // unfragmented position.
+        const LogicalPoint* unfragPos =
+            GetUnfragmentedPosition(aReflowInput, aKidFrame->FirstInFlow());
+        MOZ_ASSERT(unfragPos,
+                   "A first-in-flow should have stored an unfragmented "
+                   "position during a measuring reflow!");
+        if (unfragPos) [[likely]] {
+          kidPos = *unfragPos;
+          kidPos.B(outerWM) = 0;
+        }
       }
       const LogicalSize kidSize = kidDesiredSize.Size(outerWM);
-      const LogicalRect kidRect(outerWM, kidPos, kidSize);
-      aKidFrame->SetRect(outerWM, kidRect, cbBorderBoxSize);
+      nsRect kidRect;
+      if (StaticPrefs::layout_abspos_fragment_aware_inline_cb_enabled() &&
+          aDelegatingFrame->IsInlineFrameOrSubclass()) {
+        nsIFrame* blockAncestor =
+            nsLayoutUtils::FindNearestBlockAncestor(aDelegatingFrame);
+
+        // The block ancestor's size, stashed in the inline reflow input's
+        // containing block size, used to translate the coordinate spaces
+        // between the block ancestor and aDelegatingFrame (Note we cannot use
+        // the block ancestor's GetSize() because it is still in reflow).
+        const nsSize blockAncestorSize =
+            aReflowInput.mContainingBlockSize.GetPhysicalSize(outerWM);
+        kidRect = LogicalRect(outerWM, kidPos, kidSize)
+                      .GetPhysicalRect(outerWM, blockAncestorSize) -
+                  aDelegatingFrame->GetOffsetTo(blockAncestor);
+      } else {
+        // We can have reflows in a spanner that is also a multicol.
+        const auto maybeFragmentedCbSize =
+            (aFragmentedContainingBlockRects ? *aFragmentedContainingBlockRects
+                                             : aContainingBlockRects)
+                .mLocal.Size();
+        // TODO(dshin): Fix this up for anchor positioning. Scroll containers
+        // are monolithic and will not fragment, but an anchor-positioned
+        // frame's percentage size still needs to resolve against the correct
+        // containing block.
+        const LogicalSize unmodifiedCBSize(outerWM, maybeFragmentedCbSize);
+        const nsSize cbBorderBoxSize =
+            (unmodifiedCBSize + border.Size(outerWM)).GetPhysicalSize(outerWM);
+        kidRect = LogicalRect(outerWM, kidPos, kidSize)
+                      .GetPhysicalRect(outerWM, cbBorderBoxSize);
+      }
+      aKidFrame->SetRect(kidRect);
     } else {
       // Position the child relative to our padding edge.
       const LogicalSize kidSize = kidDesiredSize.Size(outerWM);
@@ -2110,8 +2275,10 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
             aAnchorPosResolutionCache->mDefaultAnchorCache);
       }();
       if (aAnchorPosResolutionCache) {
-        aAnchorPosResolutionCache->mReferenceData->mDefaultScrollShift =
-            scrollShift;
+        auto* referenceData = aAnchorPosResolutionCache->mReferenceData;
+        const auto& remembered = referenceData->mRememberedScrollOffset;
+        referenceData->mDefaultScrollShift =
+            remembered ? scrollShift - remembered->mOffset : scrollShift;
       }
       r -= scrollShift;
       aKidFrame->SetRect(r);
@@ -2137,24 +2304,16 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
     // containing-block, see:
     // https://drafts.csswg.org/css-anchor-position-1/#fallback-apply
     const auto fits = aStatus.IsComplete() && FitsInContainingBlock();
+    // If the position-try-order is normal and the base style fits, we
+    // can skip the comparison of other styles. However, if position-try-order
+    // is anything other than normal, we have to check all the styles in that
+    // order including the base style.
     if (fallbacks.IsEmpty() || finalizing ||
-        (fits && (tryOrder == StylePositionTryOrder::Normal ||
-                  currentFallbackIndex == firstTryIndex))) {
+        (fits && tryOrder == StylePositionTryOrder::Normal)) {
       // We completed the reflow - Either we had a fallback that fit, or we
       // didn't have any to try in the first place.
       isOverflowingCB = !fits;
       fallback.CommitCurrentFallback();
-      if (currentFallbackIndex.isNothing()) {
-        if (auto* prop = aKidFrame->GetProperty(
-                nsIFrame::LastSuccessfulPositionFallback())) {
-          // When the fallback list changes, we clear the recorded fallback data
-          // as per spec, so we shouldn't get there in this case.
-          MOZ_ASSERT(!fallbacks.IsEmpty(), "how?");
-          prop->mLastIndex.reset();
-          prop->mLastStyle = nullptr;
-          prop->mTriedAllFallbacks = isOverflowingCB;
-        }
-      }
       break;
     }
 
@@ -2238,14 +2397,19 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
       return;
     }
     aKidFrame->SetPosition(rect.TopLeft());
-    aKidFrame->UpdateOverflow();
+    if (aKidFrame->FrameMaintainsOverflow()) {
+      aKidFrame->UpdateOverflow();
+    }
   }();
 
-  if (currentFallbackIndex) {
-    auto* lastSuccessfulPosition = aKidFrame->GetOrCreateDeletableProperty(
-        nsIFrame::LastSuccessfulPositionFallback());
-    // NOTE: We don't touch the last recorded index, that's done at resize
-    // observer time.
+  // NOTE: We don't touch the last recorded index, that's done at resize
+  // observer time.
+  auto* lastSuccessfulPosition =
+      currentFallbackIndex
+          ? aKidFrame->GetOrCreateDeletableProperty(
+                nsIFrame::LastSuccessfulPositionFallback())
+          : aKidFrame->GetProperty(nsIFrame::LastSuccessfulPositionFallback());
+  if (lastSuccessfulPosition) {
     lastSuccessfulPosition->mLastIndex = currentFallbackIndex;
     lastSuccessfulPosition->mLastStyle = std::move(currentFallbackStyle);
     lastSuccessfulPosition->mTriedAllFallbacks = isOverflowingCB;
@@ -2254,8 +2418,8 @@ void AbsoluteContainingBlock::ReflowAbsoluteFrame(
 #ifdef DEBUG
   if (nsBlockFrame::gNoisyReflow) {
     nsIFrame::IndentBy(stdout, nsBlockFrame::gNoiseIndent - 1);
-    fmt::println("abspos {}: rect {}", aKidFrame->ListTag().get(),
-                 ToString(aKidFrame->GetRect()));
+    fmt::println("abspos {}: rect {}", aKidFrame->ListTag(),
+                 aKidFrame->GetRect());
   }
 #endif
   // If author asked for `position-visibility: no-overflow` and we overflow

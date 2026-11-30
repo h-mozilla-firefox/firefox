@@ -42,6 +42,7 @@
 #include "nsCharTraits.h"
 #include "nsComponentManagerUtils.h"
 #include "mozilla/dom/ContentList.h"
+#include "mozilla/Utf16.h"
 #include "nsDebug.h"
 #include "nsDependentSubstring.h"
 #include "nsError.h"
@@ -408,7 +409,7 @@ nsresult TextEditor::HandleKeyPressEvent(WidgetKeyboardEvent* aKeyboardEvent) {
   if (!StaticPrefs::dom_event_keypress_dispatch_once_per_surrogate_pair() &&
       !StaticPrefs::dom_event_keypress_key_allow_lone_surrogate() &&
       aKeyboardEvent->mKeyValue.IsEmpty() &&
-      IS_SURROGATE(aKeyboardEvent->mCharCode)) {
+      mozilla::IsSurrogate(aKeyboardEvent->mCharCode)) {
     return NS_OK;
   }
   // Our widget shouldn't set `\r` to `mKeyValue`, but it may be synthesized
@@ -645,6 +646,14 @@ bool TextEditor::IsCopyToClipboardAllowedInternal() const {
     return true;
   }
 
+  // The reveal button makes the value visible to the user, so copying it
+  // leaks nothing they cannot already read off the screen.
+  if (const Element* const textControlElement = GetExposedRoot()) {
+    if (textControlElement->State().HasState(ElementState::REVEALED)) {
+      return true;
+    }
+  }
+
   // If we're a password editor, we should allow selected text to be copied
   // to the clipboard only when selection range is in unmasked range.
   if (IsAllMasked() || IsMaskingPassword() || !UnmaskedLength()) {
@@ -838,46 +847,47 @@ nsresult TextEditor::OnFocus(const nsINode& aOriginalEventTargetNode) {
           ("%p: OnFocus(aOriginalEventTargetNode=%s)", this,
            ToString(RefPtr{&aOriginalEventTargetNode}).c_str()));
 
-  RefPtr<PresShell> presShell = GetPresShell();
-  if (MOZ_UNLIKELY(!presShell)) {
-    LogOrWarn(this, gTextEditorLog, LogLevel::Error, "!presShell");
-    return NS_ERROR_FAILURE;
-  }
-  // Let's update the layout information right now because there are some
-  // pending notifications and flushing them may cause destroying the editor.
-  presShell->FlushPendingNotifications(FlushType::Layout);
-  if (MOZ_UNLIKELY(!CanKeepHandlingFocusEvent(aOriginalEventTargetNode))) {
-    MOZ_LOG(gTextEditorLog, LogLevel::Debug,
-            ("%p: CanKeepHandlingFocusEvent() returned false", this));
-    return NS_OK;
-  }
-
   AutoEditActionDataSetter editActionData(*this, EditAction::eNotEditing);
   if (MOZ_UNLIKELY(!editActionData.CanHandle())) {
     LogOrWarn(this, gTextEditorLog, LogLevel::Error,
               "AutoEditActionDataSetter::CanHandle() failed");
     return NS_ERROR_FAILURE;
   }
+  return EditorBase::OnFocus(aOriginalEventTargetNode);
+}
+
+void TextEditor::PostHandleFocusEvent(const nsINode& aFocusEventTargetNode) {
+  MOZ_LOG(gTextEditorLog, LogLevel::Info,
+          ("%p: PostHandleFocusEvent(aFocusEvent={ "
+           "GetOriginalEventTarget()=%s }), %s",
+           this, ToString(RefPtr{&aFocusEventTargetNode}).c_str(),
+           GetFocusedElement() ? "but already lost focus" : "still has focus"));
+
+  AutoEditActionDataSetter editActionData(*this, EditAction::eNotEditing);
+  if (MOZ_UNLIKELY(!editActionData.CanHandle())) {
+    LogOrWarn(this, gTextEditorLog, LogLevel::Error,
+              "AutoEditActionDataSetter::CanHandle() failed");
+    return;
+  }
 
   // Spell check a textarea the first time that it is focused.
   nsresult rv = FlushPendingSpellCheck();
-  if (MOZ_UNLIKELY(rv == NS_ERROR_EDITOR_DESTROYED)) {
+  if (rv == NS_ERROR_EDITOR_DESTROYED) [[unlikely]] {
     LogOrWarn(this, gTextEditorLog, LogLevel::Error,
               "EditorBase::FlushPendingSpellCheck() failed");
-    return NS_ERROR_EDITOR_DESTROYED;
+    return;
   }
   NS_WARNING_ASSERTION(
       NS_SUCCEEDED(rv),
       "EditorBase::FlushPendingSpellCheck() failed, but ignored");
-  if (MOZ_UNLIKELY(!CanKeepHandlingFocusEvent(aOriginalEventTargetNode))) {
+  if (!CanKeepHandlingFocusEvent(aFocusEventTargetNode)) [[unlikely]] {
     MOZ_LOG(gTextEditorLog, LogLevel::Debug,
             ("%p: CanKeepHandlingFocusEvent() returned false after "
              "FlushPendingSpellCheck()",
              this));
-    return NS_OK;
+    return;
   }
-
-  return EditorBase::OnFocus(aOriginalEventTargetNode);
+  EditorBase::PostHandleFocusEvent(aFocusEventTargetNode);
 }
 
 nsresult TextEditor::OnBlur(const EventTarget* aEventTarget) {
@@ -1012,9 +1022,17 @@ void TextEditor::MaskString(nsString& aString, const Text& aTextNode,
   MOZ_ASSERT(aTextNode.HasFlag(NS_MAYBE_MASKED));
   MOZ_ASSERT(aStartOffsetInString == 0 || aStartOffsetInText == 0);
 
-  uint32_t unmaskStart = UINT32_MAX, unmaskLength = 0;
   const TextEditor* const textEditor =
       nsContentUtils::GetExtantTextEditorFromAnonymousNode(&aTextNode);
+  if (textEditor) {
+    // The reveal button shows the whole value, so nothing should be masked.
+    const Element* const textControlElement = textEditor->GetExposedRoot();
+    if (textControlElement &&
+        textControlElement->State().HasState(ElementState::REVEALED)) {
+      return;
+    }
+  }
+  uint32_t unmaskStart = UINT32_MAX, unmaskLength = 0;
   if (textEditor && textEditor->UnmaskedLength() > 0) {
     unmaskStart = textEditor->UnmaskedStart();
     unmaskLength = textEditor->UnmaskedLength();
@@ -1042,9 +1060,9 @@ void TextEditor::MaskString(nsString& aString, const Text& aTextNode,
 
   const char16_t kPasswordMask = TextEditor::PasswordMask();
   for (uint32_t i = aStartOffsetInString; i < aString.Length(); ++i) {
-    bool isSurrogatePair = NS_IS_HIGH_SURROGATE(aString.CharAt(i)) &&
+    bool isSurrogatePair = mozilla::IsHighSurrogate(aString.CharAt(i)) &&
                            i < aString.Length() - 1 &&
-                           NS_IS_LOW_SURROGATE(aString.CharAt(i + 1));
+                           mozilla::IsLowSurrogate(aString.CharAt(i + 1));
     if (i < unmaskStart || i >= unmaskStart + unmaskLength) {
       if (isSurrogatePair) {
         aString.SetCharAt(kPasswordMask, i);
@@ -1201,10 +1219,8 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP TextEditor::Notify(nsITimer* aTimer) {
 
   if (StaticPrefs::editor_password_testing_mask_delay()) {
     if (RefPtr<Element> target = GetInputEventTargetElement()) {
-      RefPtr<Document> document = target->OwnerDoc();
       DebugOnly<nsresult> rvIgnored = nsContentUtils::DispatchTrustedEvent(
-          document, target, u"MozLastInputMasked"_ns, CanBubble::eYes,
-          Cancelable::eNo);
+          target, u"MozLastInputMasked"_ns, CanBubble::eYes, Cancelable::eNo);
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
                            "nsContentUtils::DispatchTrustedEvent("
                            "MozLastInputMasked) failed, but ignored");

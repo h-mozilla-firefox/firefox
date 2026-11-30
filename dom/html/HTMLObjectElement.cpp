@@ -15,6 +15,7 @@
 #include "nsGkAtoms.h"
 #include "nsIContentInlines.h"
 #include "nsIWidget.h"
+#include "nsPIDOMWindowInlines.h"
 #ifdef XP_MACOSX
 #  include "mozilla/EventDispatcher.h"
 #  include "mozilla/dom/Event.h"
@@ -24,8 +25,7 @@
 namespace mozilla::dom {
 
 HTMLObjectElement::HTMLObjectElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo,
-    FromParser aFromParser)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo, FromParser aFromParser)
     : nsGenericHTMLFormControlElement(std::move(aNodeInfo),
                                       FormControlType::Object),
       mIsDoneAddingChildren(!aFromParser) {
@@ -101,7 +101,7 @@ void HTMLObjectElement::AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,
   AfterMaybeChangeAttr(aNamespaceID, aName, aNotify);
 
   if (aName == nsGkAtoms::data) {
-    RefreshFeaturePolicy();
+    RefreshPermissionsPolicy();
   }
 
   return nsGenericHTMLFormControlElement::AfterSetAttr(
@@ -220,8 +220,8 @@ void HTMLObjectElement::MapAttributesIntoRule(
   MapCommonAttributesInto(aBuilder);
 }
 
-NS_IMETHODIMP_(bool)
-HTMLObjectElement::IsAttributeMapped(const nsAtom* aAttribute) const {
+bool HTMLObjectElement::IsNoNamespaceAttrMapped(
+    const nsAtom* aAttribute) const {
   static const MappedAttributeEntry* const map[] = {
       sCommonAttributeMap,
       sImageMarginSizeAttributeMap,

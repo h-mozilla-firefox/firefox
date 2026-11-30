@@ -28,6 +28,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   TabManager: "chrome://remote/content/shared/TabManager.sys.mjs",
   unregisterProcessDataActor:
     "chrome://remote/content/shared/webdriver/process-actors/WebDriverProcessDataParent.sys.mjs",
+  UserContextManager:
+    "chrome://remote/content/shared/UserContextManager.sys.mjs",
   WebDriverBiDiConnection:
     "chrome://remote/content/webdriver-bidi/WebDriverBiDiConnection.sys.mjs",
   WebSocketHandshake:
@@ -37,16 +39,6 @@ ChromeUtils.defineESModuleGetters(lazy, {
 
 ChromeUtils.defineLazyGetter(lazy, "logger", () => lazy.Log.get());
 
-// Bug 1999693: This preference is a temporary workaround until clients can use
-// the unhandledPromptBehavior capability to decide if file pickers should be
-// dismissed or not.
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "dismissFilePickersEnabled",
-  "remote.bidi.dismiss_file_pickers.enabled",
-  false
-);
-
 XPCOMUtils.defineLazyServiceGetter(
   lazy,
   "aomStartup",
@@ -54,8 +46,24 @@ XPCOMUtils.defineLazyServiceGetter(
   Ci.amIAddonManagerStartup
 );
 
+// Hidden pref, for tests only. Use the dedicated container for all sessions,
+// including the ones created for browser automation.
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "forceContainer",
+  "remote.experimental.dynamicstart.force-container",
+  false
+);
+
 // Global singleton that holds active WebDriver sessions
 const webDriverSessions = new Map();
+
+// Global singleton that maps the id of the MessageHandler network of a session
+// to the WebDriver session itself.
+const webDriverSessionsByInternalSessionId = new Map();
+
+// Notification emitted when a session is created or destroyed.
+const NOTIFY_WEBDRIVER_SESSION_CHANGED = "webdriver-session-changed";
 
 /**
  * @typedef {Set} SessionConfigurationFlags
@@ -84,6 +92,7 @@ export class WebDriverSession {
   #messageHandler;
   #navigableSeenNodes;
   #path;
+  #userContext;
 
   static SESSION_FLAG_BIDI = "bidi";
   static SESSION_FLAG_HTTP = "http";
@@ -131,6 +140,11 @@ export class WebDriverSession {
    *
    *  <dt><code>moz:webdriverClick</code> (boolean)
    *  <dd>(HTTP only) Use a WebDriver conforming <i>WebDriver::ElementClick</i>.
+   *
+   *  <dt><code>moz:userContext</code> (string)
+   *  <dd>Returned only for sessions which are restricted to a user context.
+   *   The user context id the session is restricted to. This capability can
+   *   only be returned, it is never accepted as an input capability.
    * </dl>
    *
    * <h4>WebAuthn</h4>
@@ -220,14 +234,20 @@ export class WebDriverSession {
    *     above.
    * @param {SessionConfigurationFlags} flags
    *     Session configuration flags.
-   * @param {WebDriverBiDiConnection=} connection
+   * @param {object=} options
+   * @param {WebDriverBiDiConnection=} options.connection
    *     An optional existing WebDriver BiDi connection to associate with the
    *     new session.
+   * @param {boolean=} options.useDedicatedContainer
+   *     True if the session should use a dedicated container (typically for
+   *     dynamically started servers). Defaults to false.
    *
    * @throws {SessionNotCreatedError}
    *     If, for whatever reason, a session could not be created.
    */
-  constructor(capabilities, flags, connection) {
+  constructor(capabilities, flags, options = {}) {
+    const { connection, useDedicatedContainer = false } = options;
+
     // List of handles for registered chrome:// URLs
     this.#chromeProtocolHandles = new Map();
 
@@ -259,6 +279,17 @@ export class WebDriverSession {
       this.#capabilities = lazy.Capabilities.fromJSON(capabilities, this.#bidi);
     } catch (e) {
       throw new lazy.error.SessionNotCreatedError(e);
+    }
+
+    this.#userContext =
+      useDedicatedContainer || lazy.forceContainer
+        ? getRemoteControlUserContextId()
+        : null;
+    if (this.#userContext !== null) {
+      this.#capabilities.set("moz:userContext", this.#userContext);
+      lazy.logger.debug(
+        `Session restricted to user context ${this.#userContext}`
+      );
     }
 
     if (this.proxy.init()) {
@@ -298,7 +329,13 @@ export class WebDriverSession {
     lazy.NavigableManager.startTracking();
     lazy.windowManager.startTracking();
 
+    if (this.#shouldDismissFileDialog()) {
+      lazy.FilePickerHandler.dismissFilePickers(this);
+    }
+
     webDriverSessions.set(this.#id, this);
+
+    Services.obs.notifyObservers(null, NOTIFY_WEBDRIVER_SESSION_CHANGED);
   }
 
   destroy() {
@@ -313,7 +350,9 @@ export class WebDriverSession {
 
     this.#navigableSeenNodes = null;
 
-    lazy.Certificates.enableSecurityChecks();
+    if (this.acceptInsecureCerts) {
+      lazy.Certificates.enableSecurityChecks();
+    }
 
     // Close all open connections which unregister themselves.
     this.#connections.forEach(connection => connection.close());
@@ -329,22 +368,27 @@ export class WebDriverSession {
 
     // Destroy the dedicated MessageHandler instance if we created one.
     if (this.#messageHandler) {
+      webDriverSessionsByInternalSessionId.delete(
+        this.#messageHandler.internalSessionId
+      );
       this.#messageHandler.off(
         "message-handler-protocol-event",
         this._onMessageHandlerProtocolEvent
       );
       this.#messageHandler.destroy();
 
-      // Note: do not check lazy.dismissFilePickersEnabled, the preference might
-      // have been updated at runtime. allowFilePickers(this) is safe to call,
-      // if there was no corresponding dismissFilePickers(this), it will be a
-      // no-op.
+      // allowFilePickers(this) is safe to call. If there was no call to
+      // dismissFilePickers(this), it will be a no-op.
+      // Only needed if BiDi was enabled (and therefore a messageHandler
+      // instance was created).
       lazy.FilePickerHandler.allowFilePickers(this);
     }
 
     for (const id of this.#chromeProtocolHandles.keys()) {
       this.unregisterChromeHandler(id);
     }
+
+    Services.obs.notifyObservers(null, NOTIFY_WEBDRIVER_SESSION_CHANGED);
   }
 
   get a11yChecks() {
@@ -361,6 +405,9 @@ export class WebDriverSession {
 
   set bidi(value) {
     this.#bidi = value;
+    if (this.#shouldDismissFileDialog()) {
+      lazy.FilePickerHandler.dismissFilePickers(this);
+    }
   }
 
   get capabilities() {
@@ -377,23 +424,24 @@ export class WebDriverSession {
 
   get messageHandler() {
     if (!this.#messageHandler) {
+      // The session id is a secret used by clients to authenticate against the
+      // WebDriver endpoints, and as such must never be shared with content
+      // processes. Identify the MessageHandler network, which is broadcast to
+      // all content processes, with a dedicated id instead.
+      const internalSessionId = lazy.generateUUID();
+
       this.#messageHandler =
-        lazy.RootMessageHandlerRegistry.getOrCreateMessageHandler(this.#id);
+        lazy.RootMessageHandlerRegistry.getOrCreateMessageHandler(
+          internalSessionId
+        );
+      webDriverSessionsByInternalSessionId.set(internalSessionId, this);
+
       this._onMessageHandlerProtocolEvent =
         this._onMessageHandlerProtocolEvent.bind(this);
       this.#messageHandler.on(
         "message-handler-protocol-event",
         this._onMessageHandlerProtocolEvent
       );
-
-      // Bug 2005673: Only enable dismissing file pickers lazily if the session
-      // explicitly starts handling BiDi commands.
-      if (lazy.dismissFilePickersEnabled) {
-        // Temporarily dismiss all file pickers.
-        // Bug 1999693: File pickers should only be dismissed when the unhandled
-        // prompt behaviour for type "file" is not set to "ignore".
-        lazy.FilePickerHandler.dismissFilePickers(this);
-      }
     }
 
     return this.#messageHandler;
@@ -427,6 +475,18 @@ export class WebDriverSession {
     this.#capabilities.set("timeouts", timeouts);
   }
 
+  /**
+   * The user context id of the container created for this session.
+   * WebDriver BiDi commands and events are restricted to this user context
+   * when remote.experimental.dynamicstart.container-isolation-enabled is true.
+   *
+   * @returns {string|null}
+   *     The user context id, or null if no user context was created.
+   */
+  get userContext() {
+    return this.#userContext;
+  }
+
   get userPromptHandler() {
     return this.#capabilities.get("unhandledPromptBehavior");
   }
@@ -434,6 +494,28 @@ export class WebDriverSession {
   get webSocketUrl() {
     return this.#capabilities.get("webSocketUrl");
   }
+
+  /**
+   * Implements the last steps of https://w3c.github.io/webdriver-bidi/#webdriver-bidi-file-dialog-opened
+   *
+   * Compared to the spec, this is only invoked to setup the FilePickerHandler and
+   * not on each file dialog opened event. This allows to keep the FilePickerHandler
+   * simple and simply cancel the picker.
+   */
+  #shouldDismissFileDialog = () => {
+    // Only relevant for active BiDi sessions.
+    if (!this.bidi) {
+      return false;
+    }
+
+    // Unlike other prompt handlers, the default behavior is to allow the file
+    // dialog to be opened. Only dismiss if the capability was explicitly set.
+    if (this.userPromptHandler.activePromptHandlers === null) {
+      return false;
+    }
+
+    return this.userPromptHandler.getPromptHandler("file").handler !== "ignore";
+  };
 
   async execute(module, command, params) {
     // XXX: At the moment, commands do not describe consistently their destination,
@@ -562,19 +644,50 @@ export class WebDriverSession {
   QueryInterface = ChromeUtils.generateQI(["nsIHttpRequestHandler"]);
 }
 
+const REMOTE_CONTROL_CONTAINER_NAME = "remote-control-container";
+
+/**
+ * Retrieve the user context id for the dedicated container created for sessions
+ * using dynamically started servers.
+ *
+ * @returns {string}
+ *     The user context id.
+ */
+function getRemoteControlUserContextId() {
+  const existingUserContexts = lazy.UserContextManager.getUserContextIdsByName(
+    REMOTE_CONTROL_CONTAINER_NAME
+  );
+
+  // If any container already matches the hardcoded REMOTE_CONTROL_CONTAINER_NAME
+  // pick the first one, users should be able to reuse the same container across
+  // sessions.
+  if (existingUserContexts.length) {
+    return existingUserContexts[0];
+  }
+
+  return lazy.UserContextManager.createContext({
+    // Use a color reminiscent of the color applied to the URL bar.
+    color: "red",
+    // Bug 2074485: Add a new container icon matching the robot icon for the
+    // remote control panel. In the meantime, use a circle as a generic icon.
+    icon: "circle",
+    name: REMOTE_CONTROL_CONTAINER_NAME,
+  });
+}
+
 /**
  * Get the list of seen nodes for the given browsing context unique to a
  * WebDriver session.
  *
- * @param {string} sessionId
- *     The id of the WebDriver session to use.
+ * @param {WebDriverSession} session
+ *     The WebDriver session to use.
  * @param {BrowsingContext} browsingContext
  *     Browsing context the node is part of.
  *
  * @returns {Set}
  *     The list of seen nodes.
  */
-export function getSeenNodesForBrowsingContext(sessionId, browsingContext) {
+export function getSeenNodesForBrowsingContext(session, browsingContext) {
   if (!lazy.TabManager.isValidCanonicalBrowsingContext(browsingContext)) {
     // If browsingContext is not a valid Browsing Context, return an empty set.
     return new Set();
@@ -582,7 +695,6 @@ export function getSeenNodesForBrowsingContext(sessionId, browsingContext) {
 
   const navigable =
     lazy.NavigableManager.getNavigableForBrowsingContext(browsingContext);
-  const session = getWebDriverSessionById(sessionId);
 
   if (!session.navigableSeenNodes.has(navigable)) {
     // The navigable hasn't been seen yet.
@@ -594,12 +706,24 @@ export function getSeenNodesForBrowsingContext(sessionId, browsingContext) {
 
 /**
  *
- * @param {string} sessionId
- *     The ID of the WebDriver session to retrieve.
+ * @param {string} internalSessionId
+ *     The id of the MessageHandler network of the WebDriver session to
+ *     retrieve.
  *
  * @returns {WebDriverSession|undefined}
  *     The WebDriver session or undefined if the id is not known.
  */
-export function getWebDriverSessionById(sessionId) {
-  return webDriverSessions.get(sessionId);
+export function getWebDriverSessionByInternalSessionId(internalSessionId) {
+  return webDriverSessionsByInternalSessionId.get(internalSessionId);
+}
+
+/**
+ * Check if at least one WebDriver session is currently active, which means that
+ * a remote application is connected to this browser instance.
+ *
+ * @returns {boolean}
+ *     True if a WebDriver session is active, false otherwise.
+ */
+export function hasActiveWebDriverSession() {
+  return webDriverSessions.size > 0;
 }

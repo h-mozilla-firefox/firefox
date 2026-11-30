@@ -47,15 +47,15 @@ permissions-status =
     .label = Status
 
 permissions-remove =
-    .label = Remove Website
+    .label = Remove website
     .accesskey = R
 
 permissions-remove-all =
-    .label = Remove All Websites
+    .label = Remove all websites
     .accesskey = e
 
-permission-dialog =
-    .buttonlabelaccept = Save Changes
+permissions-save-changes-2 =
+    .buttonlabelaccept = Save changes
     .buttonaccesskeyaccept = S
 
 permissions-autoplay-menu = Default for all websites:
@@ -108,6 +108,13 @@ permissions-exceptions-cookie-window2 =
     .style = { permissions-window2.style }
 permissions-exceptions-cookie-desc = You can specify which websites are always or never allowed to use cookies and site data.  Type the exact address of the site you want to manage and then click Block, Allow for Session, or Allow.
 
+## Exceptions - Clear on Shutdown
+
+permissions-exceptions-shutdown-clearing-window =
+    .title = Exceptions - Clear History on Shutdown
+    .style = { permissions-window2.style }
+permissions-exceptions-shutdown-clearing-desc = You can specify which websites will keep their data when { -brand-short-name } clears history on close. Type the exact address of the site you want to manage and then click Allow.
+
 ## Exceptions - HTTPS-Only Mode
 
 permissions-exceptions-https-only-window2 =
@@ -125,7 +132,7 @@ permissions-exceptions-popup-desc2 = You can specify which websites are allowed 
 ## Exceptions - Saved Passwords
 
 permissions-exceptions-saved-passwords-window =
-    .title = Exceptions - Saved Passwords
+    .title = Exceptions - saved passwords
     .style = { permissions-window2.style }
 permissions-exceptions-saved-passwords-desc = { -brand-short-name } won’t save passwords for sites listed here.
 
@@ -152,6 +159,12 @@ permissions-site-notification-desc = The following websites have requested to se
 permissions-site-notification-disable-label =
     .label = Block new requests asking to allow notifications
 permissions-site-notification-disable-desc = This will prevent any websites not listed above from requesting permission to send notifications. Blocking notifications may break some website features.
+# Shown only where notifications can be delivered while the browser is closed.
+permissions-site-notification-closed-delivery-label =
+    .label = Allow website notifications when { -brand-short-name } is closed
+# Notes that the operating system's own notification settings can still block
+# notifications delivered while the browser is closed.
+permissions-site-notification-closed-delivery-desc = Your OS notification settings also apply.
 
 ## Site Permissions - Location
 
@@ -172,6 +185,15 @@ permissions-site-xr-desc = The following websites have requested to access your 
 permissions-site-xr-disable-label =
     .label = Block new requests asking to access your virtual reality devices
 permissions-site-xr-disable-desc = This will prevent any websites not listed above from requesting permission to access your virtual reality devices. Blocking access to your virtual reality devices may break some website features.
+
+## Site Permissions - App Links
+## App links are links that a website can ask to open for you, like email
+## (mailto:) links. Sites in this list are blocked from asking.
+
+permissions-site-app-links-window =
+    .title = Settings - Blocked Sites for App Links
+    .style = { permissions-window2.style }
+permissions-site-app-links-desc = These sites are blocked from asking to open app links, like email (mailto:). Remove a site to allow it to ask again.
 
 ## Site Permissions - Camera
 

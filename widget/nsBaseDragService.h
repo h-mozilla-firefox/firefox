@@ -5,22 +5,23 @@
 #ifndef nsBaseDragService_h_
 #define nsBaseDragService_h_
 
-#include "nsIDragService.h"
-#include "nsIDragSession.h"
-#include "nsCOMPtr.h"
-#include "nsIFrame.h"
-#include "nsRect.h"
-#include "nsPoint.h"
-#include "nsString.h"
+#include "Units.h"
+#include "mozilla/Logging.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/WeakPtr.h"
 #include "mozilla/dom/HTMLCanvasElement.h"
 #include "mozilla/dom/MouseEventBinding.h"
 #include "mozilla/dom/RemoteDragStartData.h"
-#include "mozilla/Logging.h"
 #include "mozilla/widget/WidgetLogging.h"
-#include "nsTArray.h"
+#include "nsCOMPtr.h"
+#include "nsIDragService.h"
+#include "nsIDragSession.h"
+#include "nsIFrame.h"
+#include "nsPoint.h"
+#include "nsRect.h"
 #include "nsRegion.h"
-#include "Units.h"
+#include "nsString.h"
+#include "nsTArray.h"
 
 #define MOZ_DRAGSERVICE_LOG DRAGSERVICE_LOGD
 #define MOZ_DRAGSERVICE_LOG_ENABLED() \
@@ -239,7 +240,7 @@ class nsBaseDragSession : public nsIDragSession {
   nsCOMPtr<mozilla::dom::Element> mDragPopup;
 
   // Weak references to PBrowsers that are currently engaged in drags
-  nsTArray<nsWeakPtr> mBrowsers;
+  nsTArray<mozilla::WeakPtr<mozilla::dom::BrowserParent>> mBrowsers;
   // remote drag data
   RefPtr<mozilla::dom::RemoteDragStartData> mDragStartData;
 
@@ -282,6 +283,13 @@ class nsBaseDragSession : public nsIDragSession {
 
   bool mIsDraggingTextInTextControl = false;
   bool mSessionIsSynthesizedForTests = false;
+  // True if this session was started by a synthesized (test) event that was
+  // dispatched asynchronously through WebDriver.  Such a session has no native
+  // drag loop, but (unlike a plain synthesized session) it is started from the
+  // parent process so it goes through the normal cross-process drag path: the
+  // content process must send PBrowser::InvokeDragSession so the parent owns
+  // the session.  See nsBaseDragSession::InvokeDragSession.
+  bool mSessionIsAsyncSynthesizedForTests = false;
 
   // true if in EndDragSession
   bool mEndingSession = false;
@@ -305,7 +313,10 @@ class nsBaseDragService : public nsIDragService {
 
   uint32_t GetSuppressLevel() { return mSuppressLevel; };
 
-  nsTArray<nsWeakPtr> TakeSessionBrowserList() { return std::move(mBrowsers); }
+  nsTArray<mozilla::WeakPtr<mozilla::dom::BrowserParent>>
+  TakeSessionBrowserList() {
+    return std::move(mBrowsers);
+  }
 
   void ClearCurrentParentDragSession() { mCurrentParentDragSession = nullptr; }
 
@@ -329,7 +340,7 @@ class nsBaseDragService : public nsIDragService {
   // Weak references to PBrowsers that are currently engaged in drags.
   // Once an nsIDragSession is created for the remote drag, these browsers
   // will be moved to that object.
-  nsTArray<nsWeakPtr> mBrowsers;
+  nsTArray<mozilla::WeakPtr<mozilla::dom::BrowserParent>> mBrowsers;
 
   uint32_t mSuppressLevel = 0;
 

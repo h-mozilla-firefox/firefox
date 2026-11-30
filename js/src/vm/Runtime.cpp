@@ -17,6 +17,7 @@
 #include "gc/GC.h"
 #include "gc/PublicIterators.h"
 #include "jit/IonCompileTask.h"
+#include "jit/JitOptions.h"  // js::fuzzingSafe
 #include "jit/JitRuntime.h"
 #include "jit/Simulator.h"
 #include "js/AllocationLogging.h"  // JS_COUNT_CTOR, JS_COUNT_DTOR
@@ -231,6 +232,9 @@ void JSRuntime::destroyRuntime() {
     CancelOffThreadDelazify(this);
     CancelOffThreadCompressions(this);
 
+    /* Wait for GC tasks to finish, including background allocation. */
+    gc.waitForBackgroundTasks();
+
     /*
      * Flag us as being destroyed. This allows the GC to free things like
      * interned atoms and Ion trampolines.
@@ -256,11 +260,6 @@ void JSRuntime::destroyRuntime() {
 #endif
 
   gc.finish();
-
-  for (auto [f, data] : cleanupClosures.ref()) {
-    f(data);
-  }
-  cleanupClosures.ref().clear();
 
   js_delete(jitRuntime_.ref());
 
@@ -369,7 +368,7 @@ void JSRuntime::addSizeOfIncludingThis(mozilla::MallocSizeOf mallocSizeOf,
   }
 
   rtSizes->wasmRuntime +=
-      wasmInstances.lock()->sizeOfExcludingThis(mallocSizeOf);
+      wasmInstances.lock()->shallowSizeOfExcludingThis(mallocSizeOf);
 
 #ifdef ENABLE_WASM_JSPI
   rtSizes->wasmContStacks +=
@@ -421,9 +420,12 @@ static bool HandleInterrupt(JSContext* cx, bool invokeCallback,
 
   if (!InvokeInterruptCallbacks(cx)) {
     // Debugger treats invoking the interrupt callback as a "step", so
-    // invoke the onStep handler.
-    if (cx->realm()->isDebuggee()) {
+    // invoke the onStep handler. Skip this in --fuzzing-safe mode because
+    // fuzzer-generated onStep handlers can mutate state that native/builtin
+    // code (e.g. TypedArrayJoinKernel) assumes is stable.
+    if (cx->realm()->isDebuggee() && !fuzzingSafe) {
       ScriptFrameIter iter(cx);
+      MOZ_ASSERT_IF(!iter.done(), !iter.isResumingGenerator());
       if (!iter.done() && cx->compartment() == iter.compartment() &&
           DebugAPI::stepModeEnabled(iter.script())) {
         if (!DebugAPI::onSingleStep(cx)) {
@@ -733,6 +735,8 @@ void JSRuntime::commitPendingWrapperPreservations() {
 
 void JSRuntime::commitPendingWrapperPreservations(JS::Zone* zone) {
   for (JSObject* wrapper : zone->slurpPendingWrapperPreservations()) {
+    MOZ_RELEASE_ASSERT(!IsWrapper(wrapper));
+
     JS::Value objectWrapperSlot =
         JS::GetReservedSlot(wrapper, JS_OBJECT_WRAPPER_SLOT);
     // This mirrors logic in MaybePreserveDOMWrapper, and should be kept in
@@ -741,13 +745,8 @@ void JSRuntime::commitPendingWrapperPreservations(JS::Zone* zone) {
       continue;
     }
 
-    if (IsWrapper(wrapper)) {
-      wrapper = UncheckedUnwrap(wrapper);
-    }
-
     Rooted<JSObject*> rooted(mainContextFromOwnThread(), wrapper);
-    bool success = preserveWrapperCallback(mainContextFromOwnThread(), rooted);
-    MOZ_RELEASE_ASSERT(success);
+    preserveWrapperCallback(mainContextFromOwnThread(), rooted);
   }
 
   // The callback must not cause more wrappers to be preserved or they will
@@ -844,21 +843,21 @@ void JSRuntime::startRecordingAllocations(
 
   // Go through all of the existing realms, and turn on allocation tracking.
   for (RealmsIter realm(this); !realm.done(); realm.next()) {
-    realm->setAllocationMetadataBuilder(&SavedStacks::metadataBuilder);
+    realm->enableAllocationMetadataBuilder();
     realm->chooseAllocationSamplingProbability();
   }
 }
 
 void JSRuntime::stopRecordingAllocations() {
   recordAllocationCallback = nullptr;
-  // Go through all of the existing realms, and turn on allocation tracking.
+  // Go through all of the existing realms, and turn off allocation tracking.
   for (RealmsIter realm(this); !realm.done(); realm.next()) {
     js::GlobalObject* global = realm->maybeGlobal();
     if (!realm->isDebuggee() || !global ||
         !DebugAPI::isObservedByDebuggerTrackingAllocations(*global)) {
-      // Only remove the allocation metadata builder if no Debuggers are
+      // Only disable the allocation metadata builder if no Debuggers are
       // tracking allocations.
-      realm->forgetAllocationMetadataBuilder();
+      realm->disableAllocationMetadataBuilder();
     }
   }
 }
@@ -868,11 +867,7 @@ void JSRuntime::stopRecordingAllocations() {
 void JSRuntime::ensureRealmIsRecordingAllocations(
     Handle<GlobalObject*> global) {
   if (recordAllocationCallback) {
-    if (!global->realm()->isRecordingAllocations()) {
-      // This is a new realm, turn on allocations for it.
-      global->realm()->setAllocationMetadataBuilder(
-          &SavedStacks::metadataBuilder);
-    }
+    global->realm()->enableAllocationMetadataBuilder();
     // Ensure the probability is up to date with the current combination of
     // debuggers and runtime profiling.
     global->realm()->chooseAllocationSamplingProbability();

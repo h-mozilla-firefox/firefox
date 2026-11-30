@@ -8,7 +8,6 @@ prefs = [
   "browser.ipProtection.features.siteExceptions=true",
   "dom.security.https_first=false",
   "browser.ipProtection.bandwidth.enabled=true",
-  "browser.ipProtection.fxa.useActivateFlow=false",
 ]
 
 ["browser_IPPChannelFilter.js"]
@@ -27,9 +26,13 @@ prefs = [
 
 ["browser_ipprotection_confirmation_hints_site_exclusion.js"]
 
+["browser_ipprotection_confirmation_hints_site_inclusion.js"]
+
 ["browser_ipprotection_content.js"]
 
 ["browser_ipprotection_content_site_exclusion.js"]
+
+["browser_ipprotection_content_site_rules.js"]
 
 ["browser_ipprotection_content_unauthenticated.js"]
 
@@ -67,3 +70,7 @@ skip-if = [
 ]
 
 ["browser_ipprotection_utils.js"]
+
+["browser_ipprotection_viewer_site_exclusion.js"]
+
+["browser_ipprotection_window_close.js"]

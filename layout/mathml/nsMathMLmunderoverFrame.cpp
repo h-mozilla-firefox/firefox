@@ -29,8 +29,7 @@ using namespace mozilla;
 
 nsIFrame* NS_NewMathMLmunderoverFrame(PresShell* aPresShell,
                                       ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsMathMLmunderoverFrame(aStyle, aPresShell->GetPresContext());
+  return new nsMathMLmunderoverFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsMathMLmunderoverFrame)
@@ -238,7 +237,7 @@ XXX The winner is the outermost setting in conflicting settings like these:
                    MathMLEmbellishFlag::AccentUnder)) {
       AutoTArray<nsString, 1> params;
       params.AppendElement(mContent->NodeInfo()->NodeName());
-      PresContext()->Document()->WarnOnceAbout(
+      PresContext()->Document()->WarnOnceAndReportAbout(
           dom::DeprecatedOperations::
               eMathML_DeprecatedMunderNonExplicitAccentunder,
           false, params);
@@ -266,7 +265,7 @@ XXX The winner is the outermost setting in conflicting settings like these:
     } else if (mEmbellishData.flags.contains(MathMLEmbellishFlag::AccentOver)) {
       AutoTArray<nsString, 1> params;
       params.AppendElement(mContent->NodeInfo()->NodeName());
-      PresContext()->Document()->WarnOnceAbout(
+      PresContext()->Document()->WarnOnceAndReportAbout(
           dom::DeprecatedOperations::eMathML_DeprecatedMoverNonExplicitAccent,
           false, params);
     }

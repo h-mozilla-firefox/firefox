@@ -5,8 +5,9 @@
 #ifndef NSFONTMETRICS_H_
 #define NSFONTMETRICS_H_
 
-#include <stdint.h>          // for uint32_t
-#include <sys/types.h>       // for int32_t
+#include <stdint.h>     // for uint32_t
+#include <sys/types.h>  // for int32_t
+
 #include "mozilla/RefPtr.h"  // for RefPtr
 #include "nsCoord.h"         // for nscoord
 #include "nsFont.h"          // for nsFont
@@ -180,6 +181,13 @@ class nsFontMetrics final {
   nscoord EmHeight() const;
 
   /**
+   * Returns the "normal" line-height for the font. If internal and
+   * external leading values are both zero, this will return the em-height
+   * scaled by kNormalLineHeightFactor.
+   */
+  nscoord CalcNormalLineHeight() const;
+
+  /**
    * Returns the ascent with half the internal leading trimmed.
    */
   nscoord TrimmedAscent() const;
@@ -230,7 +238,7 @@ class nsFontMetrics final {
   /**
    * Returns the inter-script spacing width for this font, in app units.
    */
-  nscoord InterScriptSpacingWidth() const;
+  nscoord InterScriptSpacingWidth(float aAutospaceSize) const;
 
   /**
    * Returns the font associated with these metrics. The return value
@@ -298,6 +306,8 @@ class nsFontMetrics final {
 #ifdef XP_WIN
   bool AllowForceGDIClassic() const { return mAllowForceGDIClassic; }
 #endif
+
+  static constexpr float kNormalLineHeightFactor = 1.2f;
 
  private:
   // Private destructor, to discourage deletion outside of Release():

@@ -22,19 +22,6 @@ function getBrowser(panel) {
     return Promise.resolve(browser);
   }
 
-  if (panel.viewType === "sidebar" && gSidebarRevampEnabled) {
-    if (!customElements.get("sidebar-panel-header")) {
-      ChromeUtils.importESModule(
-        "chrome://browser/content/sidebar/sidebar-panel-header.mjs",
-        { global: "current" }
-      );
-    }
-    const heading =
-      panel.extension.manifest.sidebar_action.default_title ??
-      panel.extension.name;
-    document.getElementById("sidebar-panel-header").heading = heading;
-  }
-
   let stack = document.getElementById("webext-panels-stack");
   if (!stack) {
     stack = document.createXULElement("stack");
@@ -68,17 +55,9 @@ function getBrowser(panel) {
   let readyPromise;
   if (panel.extension.remote) {
     browser.setAttribute("remote", "true");
-    let oa = E10SUtils.predictOriginAttributes({ browser });
     browser.setAttribute(
       "remoteType",
-      E10SUtils.getRemoteTypeForURI(
-        panel.uri,
-        /* remote */ true,
-        /* fission */ false,
-        E10SUtils.EXTENSION_REMOTE_TYPE,
-        null,
-        oa
-      )
+      ChromeUtils.predictRemoteTypeForURI(panel.uri, { window })
     );
     browser.setAttribute("maychangeremoteness", "true");
 

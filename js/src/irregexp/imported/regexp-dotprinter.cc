@@ -255,10 +255,6 @@ void DotPrinterImpl::VisitAction(ActionNode* that) {
           << that->register_to() << "\", shape=septagon";
       break;
     }
-    case ActionNode::MODIFY_FLAGS: {
-      os_ << "label=\"flags $" << that->flags() << "\", shape=septagon";
-      break;
-    }
     case ActionNode::EATS_AT_LEAST: {
       os_ << "label=\"eats at least $" << that->stored_eats_at_least()
           << "\", shape=septagon";
@@ -266,6 +262,14 @@ void DotPrinterImpl::VisitAction(ActionNode* that) {
     }
   }
   os_ << "];\n";
+  PrintAttributes(that);
+  Node* successor = that->on_success();
+  os_ << "  n" << that << " -> n" << successor << ";\n";
+  Visit(successor);
+}
+
+void DotPrinterImpl::VisitUnanchoredAdvance(UnanchoredAdvanceNode* that) {
+  os_ << "  n" << that << " [label=\"unanchored advance\", shape=septagon];\n";
   PrintAttributes(that);
   Node* successor = that->on_success();
   os_ << "  n" << that << " -> n" << successor << ";\n";

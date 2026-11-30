@@ -13,11 +13,11 @@
 
 namespace mozilla {
 
-WebGLVertexArray* WebGLVertexArray::Create(WebGLContext* webgl) {
+RefPtr<WebGLVertexArray> WebGLVertexArray::Create(WebGLContext* webgl) {
   if (webgl->gl->IsSupported(gl::GLFeature::vertex_array_object)) {
-    return new WebGLVertexArrayGL(webgl);
+    return MakeRefPtr<WebGLVertexArrayGL>(webgl);
   }
-  return new WebGLVertexArrayFake(webgl);
+  return MakeRefPtr<WebGLVertexArrayFake>(webgl);
 }
 
 WebGLVertexArray::WebGLVertexArray(WebGLContext* const webgl)
@@ -64,6 +64,23 @@ Maybe<double> WebGLVertexArray::GetVertexAttrib(const uint32_t index,
     default:
       return {};
   }
+}
+
+void WebGLVertexArray::AttribPointer(
+    const uint32_t index, WebGLBuffer* const buffer,
+    const webgl::VertAttribPointerDesc& desc,
+    const webgl::VertAttribPointerCalculated& calc) {
+  mDescs[index] = desc;
+
+  auto& binding = mBindings.at(index);
+  binding.buffer = buffer;
+  binding.layout.byteSize = calc.byteSize;
+  binding.layout.byteStride = calc.byteStride;
+  binding.layout.baseType = calc.baseType;
+  binding.layout.byteOffset = desc.byteOffset;
+
+  mAttribIsArrayWithNullBuffer[index] =
+      binding.layout.isArray && !binding.buffer;
 }
 
 }  // namespace mozilla

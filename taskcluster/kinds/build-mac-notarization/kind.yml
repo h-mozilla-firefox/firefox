@@ -17,9 +17,6 @@ kind-dependencies:
 only-for-attributes:
     - shippable
 
-task-defaults:
-    run-on-repo-type: [hg]
-
 tasks:
     build-mac-notarization:
         from-deps:
@@ -31,7 +28,6 @@ tasks:
             - taskType: signing
               paths:
                   - public/build/target.tar.gz
-                  - public/build/target.pkg
               formats: ["apple_notarization_stacked"]
               taskId:
                   task-reference: <build-mac-signing>

@@ -4,7 +4,8 @@
 
 import React, { useCallback } from "react";
 import { useSelector } from "react-redux";
-import { actionCreators as ac, actionTypes as at } from "common/Actions.mjs";
+import { actionTypes as at } from "common/Actions.mjs";
+import { WALLPAPER_CATEGORIES } from "content-src/lib/constants.mjs";
 import { FeatureHighlight } from "./FeatureHighlight";
 
 export function WallpaperFeatureHighlight({
@@ -16,6 +17,8 @@ export function WallpaperFeatureHighlight({
 }) {
   // @nova-cleanup(remove-pref): Remove the nova.enabled pref check and keep the Nova copy and image path as the default once Nova ships.
   const isNova = useSelector(state => state.Prefs.values["nova.enabled"]);
+  // Message content from OMC; drives the copy, feature id, and deep-link category.
+  const { messageData } = useSelector(state => state.Messages);
   const onDismiss = useCallback(() => {
     handleDismiss();
     handleBlock();
@@ -23,16 +26,36 @@ export function WallpaperFeatureHighlight({
 
   const onToggleClick = useCallback(
     elementId => {
-      dispatch({ type: at.SHOW_PERSONALIZE });
-      dispatch(ac.UserEvent({ event: "SHOW_PERSONALIZE" }));
+      // Deep-link the customize panel into a wallpaper category. OMC can
+      // target any known category per-message (not just Firefox): an unset
+      // value defaults to Firefox to keep existing messages working, a known
+      // category is forwarded as-is, and an explicit empty or unrecognized
+      // value opens the top-level panel (no deep-link).
+      const { wallpaperCategory } = messageData?.content || {};
+      let category = WALLPAPER_CATEGORIES.Firefox;
+      if (wallpaperCategory !== undefined) {
+        category = Object.values(WALLPAPER_CATEGORIES).includes(
+          wallpaperCategory
+        )
+          ? wallpaperCategory
+          : null;
+      }
+      // The custom-wallpaper category has no dedicated subsection yet, so
+      // deep-linking into it opens a blank panel. Fall back to the top-level
+      // panel for now; remove this guard once a user's uploaded custom
+      // wallpapers get their own subsection.
+      if (category === WALLPAPER_CATEGORIES.CustomWallpaper) {
+        category = null;
+      }
+      dispatch({
+        type: at.SHOW_PERSONALIZE,
+        data: { wallpaperCategory: category },
+      });
       handleClick(elementId);
       onDismiss();
     },
-    [dispatch, onDismiss, handleClick]
+    [dispatch, onDismiss, handleClick, messageData]
   );
-
-  // Extract the strings and feature ID from OMC
-  const { messageData } = useSelector(state => state.Messages);
 
   return (
     <div
@@ -78,35 +101,35 @@ export function WallpaperFeatureHighlight({
               />
             </picture>
             <div className="wallpaper-feature-highlight-copy">
-              {!isNova && messageData.content?.cardTitle ? (
+              {messageData.content?.cardTitle ? (
                 <p className="title">{messageData.content.cardTitle}</p>
               ) : (
                 <p
                   className="title"
                   data-l10n-id={
-                    isNova
+                    messageData.content.title ||
+                    (isNova
                       ? "newtab-wallpaper-feature-highlight-title"
-                      : messageData.content.title ||
-                        "newtab-new-user-custom-wallpaper-title"
+                      : "newtab-new-user-custom-wallpaper-title")
                   }
                 />
               )}
-              {!isNova && messageData.content?.cardMessage ? (
+              {messageData.content?.cardMessage ? (
                 <p className="subtitle">{messageData.content.cardMessage}</p>
               ) : (
                 <p
                   className="subtitle"
                   data-l10n-id={
-                    isNova
+                    messageData.content.subtitle ||
+                    (isNova
                       ? "newtab-wallpaper-feature-highlight-subtitle"
-                      : messageData.content.subtitle ||
-                        "newtab-new-user-custom-wallpaper-subtitle"
+                      : "newtab-new-user-custom-wallpaper-subtitle")
                   }
                 />
               )}
             </div>
             <span className="button-wrapper">
-              {!isNova && messageData.content?.cardCta ? (
+              {messageData.content?.cardCta ? (
                 <moz-button
                   type={isNova ? "primary" : "default"}
                   onClick={() => onToggleClick("open-customize-menu")}
@@ -117,10 +140,10 @@ export function WallpaperFeatureHighlight({
                   type={isNova ? "primary" : "default"}
                   onClick={() => onToggleClick("open-customize-menu")}
                   data-l10n-id={
-                    isNova
+                    messageData.content.cta ||
+                    (isNova
                       ? "newtab-wallpaper-feature-highlight-cta"
-                      : messageData.content.cta ||
-                        "newtab-new-user-custom-wallpaper-cta"
+                      : "newtab-new-user-custom-wallpaper-cta")
                   }
                 />
               )}

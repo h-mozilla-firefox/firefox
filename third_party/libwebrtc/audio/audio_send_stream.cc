@@ -33,6 +33,7 @@
 #include "api/function_view.h"
 #include "api/rtc_error.h"
 #include "api/rtc_event_log/rtc_event_log.h"
+#include "api/rtp_header_extension_id.h"
 #include "api/rtp_parameters.h"
 #include "api/rtp_sender_interface.h"
 #include "api/scoped_refptr.h"
@@ -131,7 +132,6 @@ AudioSendStream::AudioSendStream(
                       audio_state,
                       rtp_transport,
                       bitrate_allocator,
-                      suspended_rtp_state,
                       voe::CreateChannelSend(env,
                                              config.send_transport,
                                              rtcp_rtt_stats,
@@ -140,6 +140,8 @@ AudioSendStream::AudioSendStream(
                                              config.rtp.extmap_allow_mixed,
                                              config.rtcp_report_interval_ms,
                                              config.rtp.ssrc,
+                                             suspended_rtp_state,
+                                             config.rtp.mid,
                                              config.frame_transformer,
                                              rtp_transport)) {}
 
@@ -149,7 +151,6 @@ AudioSendStream::AudioSendStream(
     const scoped_refptr<webrtc::AudioState>& audio_state,
     RtpTransportControllerSendInterface* rtp_transport,
     BitrateAllocatorInterface* bitrate_allocator,
-    const std::optional<RtpState>& suspended_rtp_state,
     std::unique_ptr<voe::ChannelSendInterface> channel_send)
     : env_(env),
       allocate_audio_without_feedback_(
@@ -166,8 +167,7 @@ AudioSendStream::AudioSendStream(
           !env_.field_trials().IsDisabled("WebRTC-Audio-PriorityBitrate")),
       bitrate_allocator_(bitrate_allocator),
       rtp_transport_(rtp_transport),
-      rtp_rtcp_module_(channel_send_->GetRtpRtcp()),
-      suspended_rtp_state_(suspended_rtp_state) {
+      rtp_rtcp_module_(channel_send_->GetRtpRtcp()) {
   RTC_LOG(LS_INFO) << "AudioSendStream: " << config.rtp.ssrc;
   RTC_DCHECK(audio_state_);
   RTC_DCHECK(channel_send_);
@@ -222,7 +222,8 @@ AudioSendStream::ExtensionIds AudioSendStream::FindExtensionIds(
   return ids;
 }
 
-int AudioSendStream::TransportSeqNumId(const AudioSendStream::Config& config) {
+RtpHeaderExtensionId AudioSendStream::TransportSeqNumId(
+    const AudioSendStream::Config& config) {
   return FindExtensionIds(config.rtp.extensions).transport_sequence_number;
 }
 
@@ -241,9 +242,7 @@ void AudioSendStream::ConfigureStream(
   RTC_DCHECK(first_time ||
              old_config.send_transport == new_config.send_transport);
   RTC_DCHECK(first_time || old_config.rtp.ssrc == new_config.rtp.ssrc);
-  if (suspended_rtp_state_ && first_time) {
-    rtp_rtcp_module_->SetRtpState(*suspended_rtp_state_);
-  }
+  RTC_DCHECK(first_time || old_config.rtp.mid == new_config.rtp.mid);
   if (first_time || old_config.rtp.c_name != new_config.rtp.c_name) {
     channel_send_->SetRTCP_CNAME(new_config.rtp.c_name);
   }
@@ -273,14 +272,13 @@ void AudioSendStream::ConfigureStream(
 
   // Audio level indication
   if (first_time || new_ids.audio_level != old_ids.audio_level) {
-    channel_send_->SetSendAudioLevelIndicationStatus(new_ids.audio_level != 0,
-                                                     new_ids.audio_level);
+    channel_send_->SetSendAudioLevelIndicationStatus(new_ids.audio_level);
   }
 
   if (first_time || new_ids.abs_send_time != old_ids.abs_send_time) {
     absl::string_view uri = AbsoluteSendTime::Uri();
     rtp_rtcp_module_->DeregisterSendRtpHeaderExtension(uri);
-    if (new_ids.abs_send_time) {
+    if (new_ids.abs_send_time.IsSet()) {
       rtp_rtcp_module_->RegisterRtpHeaderExtension(uri, new_ids.abs_send_time);
     }
   }
@@ -297,7 +295,7 @@ void AudioSendStream::ConfigureStream(
     rtp_rtcp_module_->DeregisterSendRtpHeaderExtension(uri);
 
     if (!allocate_audio_without_feedback_ &&
-        new_ids.transport_sequence_number != 0) {
+        new_ids.transport_sequence_number.IsSet()) {
       rtp_rtcp_module_->RegisterRtpHeaderExtension(
           uri, new_ids.transport_sequence_number);
       // Probing in application limited region is only used in combination with
@@ -312,17 +310,15 @@ void AudioSendStream::ConfigureStream(
     channel_send_->RegisterSenderCongestionControlObjects(rtp_transport_);
   }
   // MID RTP header extension.
-  if ((first_time || new_ids.mid != old_ids.mid ||
-       new_config.rtp.mid != old_config.rtp.mid) &&
-      new_ids.mid != 0 && !new_config.rtp.mid.empty()) {
+  if ((first_time || new_ids.mid != old_ids.mid) && new_ids.mid.IsSet() &&
+      !new_config.rtp.mid.empty()) {
     rtp_rtcp_module_->RegisterRtpHeaderExtension(RtpMid::Uri(), new_ids.mid);
-    rtp_rtcp_module_->SetMid(new_config.rtp.mid);
   }
 
   if (first_time || new_ids.abs_capture_time != old_ids.abs_capture_time) {
     absl::string_view uri = AbsoluteCaptureTimeExtension::Uri();
     rtp_rtcp_module_->DeregisterSendRtpHeaderExtension(uri);
-    if (new_ids.abs_capture_time) {
+    if (new_ids.abs_capture_time.IsSet()) {
       rtp_rtcp_module_->RegisterRtpHeaderExtension(uri,
                                                    new_ids.abs_capture_time);
     }
@@ -506,6 +502,12 @@ void AudioSendStream::DeliverRtcp(std::span<const uint8_t> packet) {
 
 uint32_t AudioSendStream::OnBitrateUpdated(BitrateAllocationUpdate update) {
   RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+  if (transport_overhead_per_packet_bytes_ !=
+      update.packet_overhead.bytes<size_t>()) {
+    transport_overhead_per_packet_bytes_ =
+        update.packet_overhead.bytes<size_t>();
+    UpdateOverheadPerPacket();
+  }
   // Pick a target bitrate between the constraints. Overrules the allocator if
   // it 1) allocated a bitrate of zero to disable the stream or 2) allocated a
   // higher than max to allow for e.g. extra FEC.
@@ -523,13 +525,6 @@ uint32_t AudioSendStream::OnBitrateUpdated(BitrateAllocationUpdate update) {
 
 std::optional<DataRate> AudioSendStream::GetUsedRate() const {
   return channel_send_->GetUsedRate();
-}
-
-void AudioSendStream::SetTransportOverhead(
-    int transport_overhead_per_packet_bytes) {
-  RTC_DCHECK_RUN_ON(&worker_thread_checker_);
-  transport_overhead_per_packet_bytes_ = transport_overhead_per_packet_bytes;
-  UpdateOverheadPerPacket();
 }
 
 void AudioSendStream::UpdateOverheadPerPacket() {
@@ -681,7 +676,8 @@ bool AudioSendStream::ReconfigureSendCodec(const Config& new_config) {
       new_config.send_codec_spec->payload_type !=
           old_config.send_codec_spec->payload_type ||
       new_config.send_codec_spec->red_payload_type !=
-          old_config.send_codec_spec->red_payload_type) {
+          old_config.send_codec_spec->red_payload_type ||
+      new_config.encoder_factory != old_config.encoder_factory) {
     return SetupSendCodec(new_config);
   }
 
@@ -787,7 +783,8 @@ void AudioSendStream::ReconfigureBitrateObserver(
 
   if (!new_config.has_dscp && new_config.min_bitrate_bps != -1 &&
       new_config.max_bitrate_bps != -1 &&
-      new_config.include_in_congestion_control_allocation) {
+      (allocate_audio_without_feedback_ ||
+       new_config.include_in_congestion_control_allocation)) {
     rtp_transport_->AccountForAudioPacketsInPacedSender(true);
     rtp_transport_->IncludeOverheadInPacedSender();
     // We may get a callback immediately as the observer is registered, so

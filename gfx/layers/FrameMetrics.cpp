@@ -7,8 +7,8 @@
 #include <ostream>
 
 #include "gfxUtils.h"
-#include "nsStyleConsts.h"
 #include "mozilla/gfx/Types.h"
+#include "nsStyleConsts.h"
 
 namespace mozilla {
 namespace layers {
@@ -19,7 +19,7 @@ std::ostream& operator<<(std::ostream& aStream, const FrameMetrics& aMetrics) {
   aStream << "{ [cb=" << aMetrics.GetCompositionBounds()
           << "] [sr=" << aMetrics.GetScrollableRect()
           << "] [s=" << aMetrics.GetVisualScrollOffset();
-  if (aMetrics.GetVisualScrollUpdateType() != FrameMetrics::eNone) {
+  if (aMetrics.GetVisualScrollUpdateType() != ScrollOffsetUpdateType::None) {
     aStream << "] [vd=" << aMetrics.GetVisualDestination();
   }
   if (aMetrics.IsScrollInfoLayer()) {
@@ -241,21 +241,40 @@ void FrameMetrics::UpdatePendingScrollInfo(const ScrollPositionUpdate& aInfo) {
 
   SetLayoutScrollOffset(aInfo.GetDestination());
   ClampAndSetVisualScrollOffset(aInfo.GetDestination() + relativeOffset);
+  // The layout offset was set to the raw destination while the visual offset
+  // was clamped independently, so the two are no longer guaranteed to be in
+  // their proper relationship: equal for non-root content, the layout viewport
+  // enclosing the visual viewport for root content. (The independent clamps can
+  // also disagree at sub-pixel precision, since the main thread clamps the
+  // destination in app units while this clamps in CSS pixels.) Re-establish
+  // that relationship the same way every other visual-offset mutator does, e.g.
+  // AsyncPanZoomController::SetVisualScrollOffset.
+  RecalculateLayoutViewportOffset();
   mScrollGeneration = aInfo.GetGeneration();
+
+  // This mutates metadata retained from an earlier paint; a visual scroll
+  // update baked in by that paint is still set here. The scroll update we just
+  // applied supersedes it, so clear it.
+  SetVisualScrollUpdateType(ScrollOffsetUpdateType::None);
+  SetVisualDestination(GetVisualScrollOffset());
 }
 
 std::ostream& operator<<(std::ostream& aStream,
-                         const OverscrollBehavior& aBehavior) {
+                         const StyleOverscrollBehavior& aBehavior) {
   switch (aBehavior) {
-    case OverscrollBehavior::Auto: {
+    case StyleOverscrollBehavior::Auto: {
       aStream << "auto";
       break;
     }
-    case OverscrollBehavior::Contain: {
+    case StyleOverscrollBehavior::Contain: {
       aStream << "contain";
       break;
     }
-    case OverscrollBehavior::None: {
+    case StyleOverscrollBehavior::Chain: {
+      aStream << "chain";
+      break;
+    }
+    case StyleOverscrollBehavior::None: {
       aStream << "none";
       break;
     }
@@ -264,35 +283,19 @@ std::ostream& operator<<(std::ostream& aStream,
 }
 
 OverscrollBehaviorInfo::OverscrollBehaviorInfo()
-    : mBehaviorX(OverscrollBehavior::Auto),
-      mBehaviorY(OverscrollBehavior::Auto) {}
-
-static OverscrollBehavior ToOverscrollBehavior(
-    StyleOverscrollBehavior aBehavior) {
-  switch (aBehavior) {
-    case StyleOverscrollBehavior::Auto:
-      return OverscrollBehavior::Auto;
-    case StyleOverscrollBehavior::Contain:
-      return OverscrollBehavior::Contain;
-    case StyleOverscrollBehavior::None:
-      return OverscrollBehavior::None;
-  }
-  MOZ_ASSERT_UNREACHABLE("Invalid overscroll behavior");
-  return OverscrollBehavior::Auto;
-}
+    : mBehaviorX(StyleOverscrollBehavior::Auto),
+      mBehaviorY(StyleOverscrollBehavior::Auto) {}
 
 OverscrollBehaviorInfo OverscrollBehaviorInfo::FromStyleConstants(
     StyleOverscrollBehavior aBehaviorX, StyleOverscrollBehavior aBehaviorY) {
   OverscrollBehaviorInfo result;
-  result.mBehaviorX = ToOverscrollBehavior(aBehaviorX);
-  result.mBehaviorY = ToOverscrollBehavior(aBehaviorY);
+  result.mBehaviorX = aBehaviorX;
+  result.mBehaviorY = aBehaviorY;
   return result;
 }
 
 bool OverscrollBehaviorInfo::operator==(
-    const OverscrollBehaviorInfo& aOther) const {
-  return mBehaviorX == aOther.mBehaviorX && mBehaviorY == aOther.mBehaviorY;
-}
+    const OverscrollBehaviorInfo& aOther) const = default;
 
 std::ostream& operator<<(std::ostream& aStream,
                          const OverscrollBehaviorInfo& aInfo) {
@@ -304,9 +307,7 @@ std::ostream& operator<<(std::ostream& aStream,
   return aStream;
 }
 
-bool OverflowInfo::operator==(const OverflowInfo& aOther) const {
-  return mOverflowX == aOther.mOverflowX && mOverflowY == aOther.mOverflowY;
-}
+bool OverflowInfo::operator==(const OverflowInfo& aOther) const = default;
 
 std::ostream& operator<<(std::ostream& aStream,
                          const ScrollMetadata& aMetadata) {

@@ -66,11 +66,9 @@ static int nr_ice_candidate_initialize2(nr_ice_candidate *cand);
 static int nr_ice_get_foundation(nr_ice_ctx *ctx,nr_ice_candidate *cand);
 static int nr_ice_srvrflx_start_stun(nr_ice_candidate *cand);
 static void nr_ice_srvrflx_stun_finished_cb(NR_SOCKET sock, int how, void *cb_arg);
-#ifdef USE_TURN
 static int nr_ice_start_relay_turn(nr_ice_candidate *cand);
 static void nr_ice_turn_allocated_cb(NR_SOCKET sock, int how, void *cb_arg);
 static int nr_ice_candidate_resolved_cb(void *cb_arg, nr_transport_addr *addr);
-#endif /* USE_TURN */
 
 void nr_ice_candidate_compute_codeword(nr_ice_candidate *cand)
   {
@@ -241,8 +239,10 @@ int nr_ice_peer_peer_rflx_candidate_create(nr_ice_ctx *ctx, const char *label, n
       ABORT(r);
     if(r=nr_transport_addr_copy(&cand->addr,addr))
       ABORT(r);
-    /* Bogus foundation */
-    if(!(cand->foundation=strdup(cand->addr.as_string)))
+    /* It is impossible to determine the foundation of a remote prflx unless
+     * there happens to be another trickle candidate that matches exactly. So,
+     * put a placeholder here so the result is parseable. */
+    if(!(cand->foundation=strdup("prflx")))
       ABORT(R_NO_MEMORY);
 
     nr_ice_candidate_compute_codeword(cand);
@@ -319,7 +319,6 @@ int nr_ice_candidate_destroy(nr_ice_candidate **candp)
     switch(cand->type){
       case HOST:
         break;
-#ifdef USE_TURN
       case RELAYED:
         // record stats back to the ice ctx on destruction
         if (cand->u.relayed.turn) {
@@ -342,7 +341,6 @@ int nr_ice_candidate_destroy(nr_ice_candidate **candp)
         nr_turn_client_ctx_destroy(&cand->u.relayed.turn);
         nr_socket_destroy(&cand->u.relayed.turn_sock);
         break;
-#endif /* USE_TURN */
       case SERVER_REFLEXIVE:
         if (cand->u.srvrflx.stun_handle)
           nr_ice_socket_deregister(cand->isock, cand->u.srvrflx.stun_handle);
@@ -354,8 +352,9 @@ int nr_ice_candidate_destroy(nr_ice_candidate **candp)
         break;
     }
 
-    free(cand->mdns_addr);
     free(cand->foundation);
+    free(cand->raw_addr);
+    free(cand->raw_raddr);
     free(cand->label);
     free(cand);
 
@@ -658,11 +657,9 @@ int nr_ice_candidate_initialize(nr_ice_candidate *cand, NR_async_cb ready_cb, vo
         cand->ready_cb_arg = cb_arg;
         NR_ASYNC_TIMER_SET(0, nr_ice_candidate_fire_ready_cb, (void *)cand, &cand->ready_cb_timer);
         break;
-#ifdef USE_TURN
       case RELAYED:
         protocol=NR_RESOLVE_PROTOCOL_TURN;
         [[fallthrough]];
-#endif
       case SERVER_REFLEXIVE:
         if (nr_transport_addr_cmp(&cand->base, &cand->stun_server->addr,
                                   NR_TRANSPORT_ADDR_CMP_MODE_PROTOCOL)) {
@@ -687,12 +684,12 @@ int nr_ice_candidate_initialize(nr_ice_candidate *cand, NR_async_cb ready_cb, vo
               cand->stun_server->addr.ip_version,
               cand->stun_server->addr.protocol == IPPROTO_UDP ? "UDP" : "TCP");
           nr_resolver_resource resource;
-          int port;
+          uint16_t port;
           resource.domain_name = cand->stun_server->addr.fqdn;
           if (r = nr_transport_addr_get_port(&cand->stun_server->addr, &port)) {
             ABORT(r);
           }
-          resource.port = (uint16_t)port;
+          resource.port = port;
           resource.stun_turn=protocol;
           resource.transport_protocol = cand->stun_server->addr.protocol;
 
@@ -804,13 +801,11 @@ static int nr_ice_candidate_initialize2(nr_ice_candidate *cand)
         assert(0); /* Can't happen */
         ABORT(R_INTERNAL);
         break;
-#ifdef USE_TURN
       case RELAYED:
         if(r=nr_ice_start_relay_turn(cand))
           ABORT(r);
         ABORT(R_WOULDBLOCK);
         break;
-#endif /* USE_TURN */
       case SERVER_REFLEXIVE:
         /* Need to start stun */
         if(r=nr_ice_srvrflx_start_stun(cand))
@@ -879,7 +874,6 @@ static int nr_ice_srvrflx_start_stun(nr_ice_candidate *cand)
     return(_status);
   }
 
-#ifdef USE_TURN
 static void nr_ice_start_relay_turn_timer_cb(NR_SOCKET s, int how, void *cb_arg)
   {
     nr_ice_candidate *cand=(nr_ice_candidate*)cb_arg;
@@ -924,7 +918,6 @@ static int nr_ice_start_relay_turn(nr_ice_candidate *cand)
   abort:
     return(_status);
   }
-#endif /* USE_TURN */
 
 static void nr_ice_srvrflx_stun_finished_cb(NR_SOCKET sock, int how, void *cb_arg)
   {
@@ -966,7 +959,6 @@ static void nr_ice_srvrflx_stun_finished_cb(NR_SOCKET sock, int how, void *cb_ar
     }
   }
 
-#ifdef USE_TURN
 static void nr_ice_turn_allocated_cb(NR_SOCKET s, int how, void *cb_arg)
   {
     int r,_status;
@@ -1030,79 +1022,48 @@ static void nr_ice_turn_allocated_cb(NR_SOCKET s, int how, void *cb_arg)
       }
     }
   }
-#endif /* USE_TURN */
 
 /* Format the candidate attribute as per ICE S 15.1 */
-int nr_ice_format_candidate_attribute(nr_ice_candidate *cand, char *attr, int maxlen, int obfuscate_srflx_addr)
+int nr_ice_format_candidate_attribute(nr_ice_candidate *cand, char *attr, int maxlen, int obfuscate_raddr)
   {
     int r,_status;
-    char addr[64];
-    int port;
+    char addr[256];
+    uint16_t port;
     int len;
     nr_transport_addr *raddr;
 
     assert(!strcmp(nr_ice_candidate_type_names[HOST], "host"));
     assert(!strcmp(nr_ice_candidate_type_names[RELAYED], "relay"));
 
-    if (cand->mdns_addr) {
-      /* mdns_addr is NSID_LENGTH which is 39, - 2 for removing the "{" and "}"
-         + 6 for ".local" for a total of 43. */
-      strncpy(addr, cand->mdns_addr, sizeof(addr) - 1);
-    } else {
-      if(r=nr_transport_addr_get_addrstring(&cand->addr,addr,sizeof(addr)))
-        ABORT(r);
-    }
+    if(r=nr_transport_addr_get_addrstring(&cand->addr,addr,sizeof(addr)))
+      ABORT(r);
+
     if(r=nr_transport_addr_get_port(&cand->addr,&port))
       ABORT(r);
     /* https://tools.ietf.org/html/rfc6544#section-4.5 */
     if (cand->base.protocol==IPPROTO_TCP && cand->tcp_type==TCP_TYPE_ACTIVE)
       port=9;
-    snprintf(attr,maxlen,"candidate:%s %d %s %u %s %d typ %s",
+    snprintf(attr,maxlen,"candidate:%s %d %s %u %s %u typ %s",
       cand->foundation, cand->component_id, cand->addr.protocol==IPPROTO_UDP?"UDP":"TCP",cand->priority, addr, port,
       nr_ctype_name(cand->type));
 
     len=strlen(attr); attr+=len; maxlen-=len;
 
-    /* raddr, rport */
-    raddr = (cand->stream->flags &
-             (NR_ICE_CTX_FLAGS_RELAY_ONLY |
-              NR_ICE_CTX_FLAGS_DISABLE_HOST_CANDIDATES)) ?
-      &cand->addr : &cand->base;
-
-    switch(cand->type){
-      case HOST:
-        break;
-      case SERVER_REFLEXIVE:
-        if (obfuscate_srflx_addr) {
-          snprintf(attr,maxlen," raddr 0.0.0.0 rport 0");
-        } else {
-          if(r=nr_transport_addr_get_addrstring(raddr,addr,sizeof(addr)))
-            ABORT(r);
-          if(r=nr_transport_addr_get_port(raddr,&port))
-            ABORT(r);
-          snprintf(attr,maxlen," raddr %s rport %d",addr,port);
-        }
-        break;
-      case PEER_REFLEXIVE:
+    /* raddr, rport are determined in the same way for prflx/srflx/relay. */
+    if (cand->type != HOST) {
+      if (obfuscate_raddr) {
+        snprintf(attr,maxlen," raddr 0.0.0.0 rport 0");
+      } else {
+        raddr = (cand->stream->flags &
+                 (NR_ICE_CTX_FLAGS_RELAY_ONLY |
+                  NR_ICE_CTX_FLAGS_DISABLE_HOST_CANDIDATES)) ?
+          &cand->addr : &cand->base;
         if(r=nr_transport_addr_get_addrstring(raddr,addr,sizeof(addr)))
           ABORT(r);
         if(r=nr_transport_addr_get_port(raddr,&port))
           ABORT(r);
-        snprintf(attr,maxlen," raddr %s rport %d",addr,port);
-        break;
-      case RELAYED:
-        // comes from XorMappedAddress via AllocateResponse
-        if(r=nr_transport_addr_get_addrstring(raddr,addr,sizeof(addr)))
-          ABORT(r);
-        if(r=nr_transport_addr_get_port(raddr,&port))
-          ABORT(r);
-
-        snprintf(attr,maxlen," raddr %s rport %d",addr,port);
-        break;
-      default:
-        assert(0);
-        ABORT(R_INTERNAL);
-        break;
+        snprintf(attr,maxlen," raddr %s rport %u",addr,port);
+      }
     }
 
     if (cand->base.protocol==IPPROTO_TCP && cand->tcp_type){

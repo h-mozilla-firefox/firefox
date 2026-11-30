@@ -5,18 +5,18 @@
 #include "gfxDWriteFonts.h"
 
 #include <algorithm>
-#include "gfxDWriteFontList.h"
+
 #include "gfxContext.h"
+#include "gfxDWriteFontList.h"
 #include "gfxHarfBuzzShaper.h"
 #include "gfxTextRun.h"
+#include "harfbuzz/hb.h"
+#include "mozilla/FontPropertyTypes.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/DWriteSettings.h"
 #include "mozilla/gfx/Logging.h"
 #include "mozilla/gfx/gfxVars.h"
-#include "mozilla/Preferences.h"
-
-#include "harfbuzz/hb.h"
-#include "mozilla/FontPropertyTypes.h"
 
 using namespace mozilla;
 using namespace mozilla::gfx;
@@ -82,8 +82,7 @@ gfxDWriteFont::gfxDWriteFont(const RefPtr<UnscaledFontDWrite>& aUnscaledFont,
     : gfxFont(aUnscaledFont, aFontEntry, aFontStyle, anAAOption),
       mFontFace(aFontFace ? aFontFace : aUnscaledFont->GetFontFace()),
       mUseSubpixelPositions(false),
-      mAllowManualShowGlyphs(true),
-      mAzureScaledFontUsedClearType(false) {
+      mAllowManualShowGlyphs(true) {
   // If the IDWriteFontFace1 interface is available, we can use that for
   // faster glyph width retrieval.
   mFontFace->QueryInterface(__uuidof(IDWriteFontFace1),
@@ -107,11 +106,16 @@ gfxDWriteFont::gfxDWriteFont(const RefPtr<UnscaledFontDWrite>& aUnscaledFont,
         break;
     }
   }
-  ComputeMetrics(anAAOption);
 }
 
 gfxDWriteFont::~gfxDWriteFont() {
   if (auto* scaledFont = mAzureScaledFontGDI.exchange(nullptr)) {
+    scaledFont->Release();
+  }
+  if (auto* scaledFont = mAzureScaledFontClearType.exchange(nullptr)) {
+    scaledFont->Release();
+  }
+  if (auto* scaledFont = mAzureScaledFontGDIClearType.exchange(nullptr)) {
     scaledFont->Release();
   }
 }
@@ -290,7 +294,10 @@ gfxFont* gfxDWriteFont::CopyWithAntialiasOption(
   auto entry = static_cast<gfxDWriteFontEntry*>(mFontEntry.get());
   RefPtr<UnscaledFontDWrite> unscaledFont =
       static_cast<UnscaledFontDWrite*>(mUnscaledFont.get());
-  return new gfxDWriteFont(unscaledFont, entry, &mStyle, mFontFace, anAAOption);
+  gfxFont* newFont =
+      new gfxDWriteFont(unscaledFont, entry, &mStyle, mFontFace, anAAOption);
+  newFont->InitMetrics();
+  return newFont->Valid() ? newFont : nullptr;
 }
 
 bool gfxDWriteFont::GetFakeMetricsForArialBlack(
@@ -311,8 +318,10 @@ bool gfxDWriteFont::GetFakeMetricsForArialBlack(
   return true;
 }
 
-void gfxDWriteFont::ComputeMetrics(AntialiasOption anAAOption) {
-  ::memset(&mMetrics, 0, sizeof(mMetrics));
+bool gfxDWriteFont::InitMetricsFromPlatform() {
+  // Ensure we don't have any stale cached widths, as this may be re-run
+  // from InitMetrics during font-size-adjust processing.
+  mGlyphWidths.reset(nullptr);
 
   DWRITE_FONT_METRICS fontMetrics;
   if (!(mFontEntry->Weight().Min() == FontWeight::FromInt(900) &&
@@ -323,54 +332,10 @@ void gfxDWriteFont::ComputeMetrics(AntialiasOption anAAOption) {
     mFontFace->GetMetrics(&fontMetrics);
   }
 
-  if (GetAdjustedSize() > 0.0 && mStyle.sizeAdjust >= 0.0 &&
-      FontSizeAdjust::Tag(mStyle.sizeAdjustBasis) !=
-          FontSizeAdjust::Tag::None) {
-    // For accurate measurement during the font-size-adjust computations;
-    // these may be reset later according to the adjusted size.
-    mUseSubpixelPositions = true;
-    mFUnitsConvFactor = float(mAdjustedSize / fontMetrics.designUnitsPerEm);
-    gfxFloat aspect;
-    switch (FontSizeAdjust::Tag(mStyle.sizeAdjustBasis)) {
-      default:
-        MOZ_ASSERT_UNREACHABLE("unhandled sizeAdjustBasis?");
-        aspect = 0.0;
-        break;
-      case FontSizeAdjust::Tag::ExHeight:
-        aspect = (gfxFloat)fontMetrics.xHeight / fontMetrics.designUnitsPerEm;
-        break;
-      case FontSizeAdjust::Tag::CapHeight:
-        aspect = (gfxFloat)fontMetrics.capHeight / fontMetrics.designUnitsPerEm;
-        break;
-      case FontSizeAdjust::Tag::ChWidth: {
-        gfxFloat advance = GetCharAdvance('0');
-        aspect = advance > 0.0 ? advance / mAdjustedSize : 0.5;
-        break;
-      }
-      case FontSizeAdjust::Tag::IcWidth:
-      case FontSizeAdjust::Tag::IcHeight: {
-        bool vertical = FontSizeAdjust::Tag(mStyle.sizeAdjustBasis) ==
-                        FontSizeAdjust::Tag::IcHeight;
-        gfxFloat advance = GetCharAdvance(kWaterIdeograph, vertical);
-        aspect = advance > 0.0 ? advance / mAdjustedSize : 1.0;
-        break;
-      }
-    }
-    if (aspect > 0.0) {
-      // If we created a shaper above (to measure glyphs), discard it so we
-      // get a new one for the adjusted scaling.
-      delete mHarfBuzzShaper.exchange(nullptr);
-      mAdjustedSize = mStyle.GetAdjustedSize(aspect);
-    }
-  }
-
-  // Update now that we've adjusted the size if necessary.
-  mFUnitsConvFactor = float(mAdjustedSize / fontMetrics.designUnitsPerEm);
-
   // Note that GetMeasuringMode depends on mAdjustedSize
-  if ((anAAOption == gfxFont::kAntialiasDefault && UsingClearType() &&
+  if ((mAntialiasOption == gfxFont::kAntialiasDefault && UsingClearType() &&
        GetMeasuringMode() == DWRITE_MEASURING_MODE_NATURAL) ||
-      anAAOption == gfxFont::kAntialiasSubpixel) {
+      mAntialiasOption == gfxFont::kAntialiasSubpixel) {
     mUseSubpixelPositions = true;
     // note that this may be reset to FALSE if we determine that a bitmap
     // strike is going to be used
@@ -467,32 +432,29 @@ void gfxDWriteFont::ComputeMetrics(AntialiasOption anAAOption) {
   mMetrics.strikeoutSize =
       fontMetrics.strikethroughThickness * mFUnitsConvFactor;
 
-  SanitizeMetrics(&mMetrics, GetFontEntry()->mIsBadUnderlineFont);
+  return true;
+}
 
-  if (ApplySyntheticBold()) {
-    auto delta = GetSyntheticBoldOffset();
-    mMetrics.spaceWidth += delta;
-    mMetrics.aveCharWidth += delta;
-    mMetrics.maxAdvance += delta;
-    if (mMetrics.zeroWidth > 0) {
-      mMetrics.zeroWidth += delta;
+void gfxDWriteFont::FinishInitFontMetrics() {
+#if MOZ_FONTATIONS
+  if (mFontEntry->GetSkrifaFont()) {
+    // If we're using Skrifa, these won't have been set up by
+    // InitMetricsFromPlatform (see above).
+    if ((mAntialiasOption == gfxFont::kAntialiasDefault && UsingClearType() &&
+         GetMeasuringMode() == DWRITE_MEASURING_MODE_NATURAL) ||
+        mAntialiasOption == gfxFont::kAntialiasSubpixel) {
+      mUseSubpixelPositions = true;
+    } else {
+      mUseSubpixelPositions = false;
     }
-    if (mMetrics.ideographicWidth > 0) {
-      mMetrics.ideographicWidth += delta;
+
+    gfxDWriteFontEntry* fe = static_cast<gfxDWriteFontEntry*>(mFontEntry.get());
+    if (fe->IsCJKFont() && HasBitmapStrikeForSize(NS_lround(mAdjustedSize))) {
+      mAdjustedSize = NS_lround(mAdjustedSize);
+      mUseSubpixelPositions = false;
+      mAllowManualShowGlyphs = false;
     }
   }
-
-#if 0
-    printf("Font: %p (%s) size: %f\n", this,
-           NS_ConvertUTF16toUTF8(GetName()).get(), mStyle.size);
-    printf("    emHeight: %f emAscent: %f emDescent: %f\n", mMetrics.emHeight, mMetrics.emAscent, mMetrics.emDescent);
-    printf("    maxAscent: %f maxDescent: %f maxAdvance: %f\n", mMetrics.maxAscent, mMetrics.maxDescent, mMetrics.maxAdvance);
-    printf("    internalLeading: %f externalLeading: %f\n", mMetrics.internalLeading, mMetrics.externalLeading);
-    printf("    spaceWidth: %f aveCharWidth: %f zeroWidth: %f\n",
-           mMetrics.spaceWidth, mMetrics.aveCharWidth, mMetrics.zeroWidth);
-    printf("    xHeight: %f capHeight: %f\n", mMetrics.xHeight, mMetrics.capHeight);
-    printf("    uOff: %f uSize: %f stOff: %f stSize: %f\n",
-           mMetrics.underlineOffset, mMetrics.underlineSize, mMetrics.strikeoutOffset, mMetrics.strikeoutSize);
 #endif
 }
 
@@ -646,10 +608,11 @@ gfxFont::RunMetrics gfxDWriteFont::Measure(const gfxTextRun* aTextRun,
                                            BoundingBoxType aBoundingBoxType,
                                            DrawTarget* aRefDrawTarget,
                                            Spacing* aSpacing,
+                                           nscoord aLetterSpacing,
                                            gfx::ShapedTextFlags aOrientation) {
   gfxFont::RunMetrics metrics =
       gfxFont::Measure(aTextRun, aStart, aEnd, aBoundingBoxType, aRefDrawTarget,
-                       aSpacing, aOrientation);
+                       aSpacing, aLetterSpacing, aOrientation);
 
   // if aBoundingBoxType is LOOSE_INK_EXTENTS
   // and the underlying cairo font may be antialiased,
@@ -676,7 +639,7 @@ bool gfxDWriteFont::ProvidesGlyphWidths() const {
 
 int32_t gfxDWriteFont::GetGlyphWidth(uint16_t aGID) {
   if (!mGlyphWidths) {
-    mGlyphWidths = MakeUnique<nsTHashMap<nsUint32HashKey, int32_t>>(128);
+    mGlyphWidths = std::make_unique<nsTHashMap<nsUint32HashKey, int32_t>>(128);
   }
 
   return mGlyphWidths->LookupOrInsertWith(
@@ -800,16 +763,12 @@ void gfxDWriteFont::AddSizeOfIncludingThis(MallocSizeOf aMallocSizeOf,
 already_AddRefed<ScaledFont> gfxDWriteFont::GetScaledFont(
     const TextRunDrawParams& aRunParams) {
   bool useClearType = UsingClearType();
-  if (mAzureScaledFontUsedClearType != useClearType) {
-    if (auto* oldScaledFont = mAzureScaledFont.exchange(nullptr)) {
-      oldScaledFont->Release();
-    }
-    if (auto* oldScaledFont = mAzureScaledFontGDI.exchange(nullptr)) {
-      oldScaledFont->Release();
-    }
-  }
   bool forceGDI = aRunParams.allowGDI && GetForceGDIClassic();
-  ScaledFont* scaledFont = forceGDI ? mAzureScaledFontGDI : mAzureScaledFont;
+  auto& scaledFontCacheRef =
+      useClearType ? (forceGDI ? mAzureScaledFontGDIClearType
+                               : mAzureScaledFontClearType)
+                   : (forceGDI ? mAzureScaledFontGDI : mAzureScaledFont);
+  ScaledFont* scaledFont = scaledFontCacheRef;
   if (scaledFont) {
     return do_AddRef(scaledFont);
   }
@@ -829,19 +788,10 @@ already_AddRefed<ScaledFont> gfxDWriteFont::GetScaledFont(
   }
   InitializeScaledFont(newScaledFont);
 
-  if (forceGDI) {
-    if (mAzureScaledFontGDI.compareExchange(nullptr, newScaledFont.get())) {
-      newScaledFont.forget().leak();
-      mAzureScaledFontUsedClearType = useClearType;
-    }
-    scaledFont = mAzureScaledFontGDI;
-  } else {
-    if (mAzureScaledFont.compareExchange(nullptr, newScaledFont.get())) {
-      newScaledFont.forget().leak();
-      mAzureScaledFontUsedClearType = useClearType;
-    }
-    scaledFont = mAzureScaledFont;
+  if (scaledFontCacheRef.compareExchange(nullptr, newScaledFont.get())) {
+    newScaledFont.forget().leak();
   }
+  scaledFont = scaledFontCacheRef;
   return do_AddRef(scaledFont);
 }
 

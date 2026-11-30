@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+/// <reference path="./moz-page-header.tagmap.d.ts" />
+
 import { html } from "../vendor/lit.all.mjs";
 import { MozLitElement } from "../lit-utils.mjs";
 
@@ -56,7 +58,7 @@ export class MozPageHeader extends MozLitElement {
     }
     return html`<moz-button
       type="ghost"
-      data-l10n-id="back-nav-button-title"
+      data-l10n-id="back-nav-button-title2"
       iconsrc="chrome://global/skin/icons/arrow-left.svg"
       class="back-button"
       @click=${this.handleBack}

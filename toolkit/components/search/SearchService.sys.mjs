@@ -62,7 +62,9 @@ const lazy = XPCOMUtils.declareLazy({
  * @import {SearchEngineSelector} from "./SearchEngineSelector.sys.mjs"
  * @import {
  *   RefinedSearchConfig,
+ *   RefinedSearchConfigV3,
  *   SearchEngineDefinition,
+ *   SearchEngineDefinitionV3,
  * } from "../uniffi-bindgen-gecko-js/components/generated/RustSearch.sys.mjs";
  * @import {UserSearchEngine, FormInfo} from "./UserSearchEngine.sys.mjs"
  */
@@ -94,6 +96,9 @@ const ENGINES_SEEN_FOR_PROMPT = 1;
  */
 export const SearchService = new (class SearchService {
   constructor() {
+    if (Services.appinfo.processType != Services.appinfo.PROCESS_TYPE_DEFAULT) {
+      throw new Error("Search Service should only run in the main process.");
+    }
     this._settings = new lazy.SearchSettings(this);
   }
 
@@ -218,7 +223,7 @@ export const SearchService = new (class SearchService {
     await this.init();
     if (!this.#lazyPrefs.separatePrivateDefaultPrefValue) {
       Services.prefs.setBoolPref(
-        lazy.SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault",
+        "browser.search.separatePrivateDefault.enabled",
         true
       );
     }
@@ -449,6 +454,18 @@ export const SearchService = new (class SearchService {
   }
 
   /**
+   * An array of all installed search engines whose hidden attribute is false.
+   * The array is sorted either to the user requirements or the default order.
+   *
+   * @type {SearchEngine[]}
+   */
+  get visibleEngines() {
+    this.#ensureInitialized();
+    lazy.logConsole.debug("get visibleEngines: getting all visible engines");
+    return this.#sortedVisibleEngines;
+  }
+
+  /**
    * Returns the current list of application provided engines.
    */
   async getAppProvidedEngines() {
@@ -492,23 +509,23 @@ export const SearchService = new (class SearchService {
    *   Whether or not to show the prompt.
    */
   async shouldShowInstallPrompt(engine) {
-    let identifer = engine._loadPath;
+    let identifier = engine._loadPath;
     let seenEngines =
       this._settings.getMetaDataAttribute(ENGINES_SEEN_KEY) ?? {};
 
-    if (!(identifer in seenEngines)) {
-      seenEngines[identifer] = 1;
+    if (!(identifier in seenEngines)) {
+      seenEngines[identifier] = 1;
       this._settings.setMetaDataAttribute(ENGINES_SEEN_KEY, seenEngines);
       return false;
     }
 
-    let value = seenEngines[identifer];
+    let value = seenEngines[identifier];
     if (value == DONT_SHOW_PROMPT) {
       return false;
     }
 
     if (value == ENGINES_SEEN_FOR_PROMPT) {
-      seenEngines[identifer] = DONT_SHOW_PROMPT;
+      seenEngines[identifier] = DONT_SHOW_PROMPT;
       this._settings.setMetaDataAttribute(ENGINES_SEEN_KEY, seenEngines);
       return true;
     }
@@ -639,7 +656,11 @@ export const SearchService = new (class SearchService {
     let searchProvider =
       extension.manifest.chrome_settings_overrides.search_provider;
     let engine = this.getEngineByName(searchProvider.name);
-    if (!engine || !engine.isConfigEngine || engine.hidden) {
+    if (
+      !engine ||
+      !(engine instanceof lazy.ConfigSearchEngine) ||
+      engine.hidden
+    ) {
       // We should only default to config engines.
       // If the engine is a hidden config engine, then we don't
       // switch to it, nor do we try to install it.
@@ -955,6 +976,10 @@ export const SearchService = new (class SearchService {
    *   The engine to move.
    * @param {number} newIndex
    *   The engine's new index in the set of visible engines.
+   * @param {?Set<string>} [skipEngines]
+   *   A set of engine names to exclude when calculating the move. This is used
+   *   for engines removed by enterprise policy, which are hidden from the UI
+   *   but still present in the full engine list.
    * @param {boolean} [skipHidden]
    *   If set, this skips moving hidden engines. This is for the case of the old
    *   preferences UI which hides engines from the user's view, and so we need
@@ -967,13 +992,16 @@ export const SearchService = new (class SearchService {
    * @throws {Error}
    *   If the engine is hidden or can't be found.
    */
-  async moveEngine(engine, newIndex, skipHidden = false) {
+  async moveEngine(engine, newIndex, skipEngines = null, skipHidden = false) {
     await this.init();
     if (newIndex >= this.#sortedEngines.length || newIndex < 0) {
       throw new RangeError("newIndex out of bounds");
     }
     if (!(engine instanceof lazy.SearchEngine)) {
       throw new TypeError("engine is not a SearchEngine instance");
+    }
+    if (skipEngines && skipEngines.has(engine.name)) {
+      throw new Error("Unable to move a skipped engine");
     }
     if (skipHidden && engine.hidden) {
       throw new Error("Unable to move a hidden engine");
@@ -984,19 +1012,30 @@ export const SearchService = new (class SearchService {
       throw new Error("Unable to find engine to move");
     }
 
-    if (skipHidden) {
-      // These callers only take into account non-hidden engines when calculating
-      // newIndex, but we need to move it in the array of all engines, so we
-      // need to adjust newIndex accordingly. To do this, we count the number
-      // of hidden engines in the list before the engine that we're taking the
-      // place of. We do this by first finding newIndexEngine (the engine that
-      // we were supposed to replace) and then iterating through the complete
-      // engine list until we reach it, increasing newIndex for each hidden
-      // engine we find on our way there.
+    if (skipHidden || skipEngines?.size) {
+      // These callers only take into account non-excluded engines when
+      // calculating newIndex, but we need to move it in the array of all
+      // engines, so we need to adjust newIndex accordingly. To do this, we
+      // count the number of excluded engines in the list before the engine
+      // that we're taking the place of. We do this by first finding
+      // newIndexEngine (the engine that we were supposed to replace) and then
+      // iterating through the complete engine list until we reach it,
+      // increasing newIndex for each excluded engine we find on our way there.
       //
       // This could be further simplified by having our caller pass in
       // newIndexEngine directly instead of newIndex.
-      var newIndexEngine = this.#sortedVisibleEngines[newIndex];
+      //
+      // The exclusion predicate must match exactly what the caller uses to
+      // build its displayed list. skipHidden excludes all hidden engines;
+      // skipEngines excludes only the named engines (which may be a subset of
+      // hidden engines). The two flags are independent so that a
+      // user-hidden engine is never incorrectly counted as excluded when only
+      // skipEngines is in use.
+      let isExcluded = e =>
+        (skipHidden && e.hidden) || (skipEngines?.has(e.name) ?? false);
+
+      let filteredEngines = this.#sortedEngines.filter(e => !isExcluded(e));
+      var newIndexEngine = filteredEngines[newIndex];
       if (!newIndexEngine) {
         throw new Error("Unable to find engine to replace");
       }
@@ -1005,7 +1044,7 @@ export const SearchService = new (class SearchService {
         if (newIndexEngine == this.#sortedEngines[i]) {
           break;
         }
-        if (this.#sortedEngines[i].hidden) {
+        if (isExcluded(this.#sortedEngines[i])) {
           newIndex++;
         }
       }
@@ -1035,7 +1074,7 @@ export const SearchService = new (class SearchService {
     this.#ensureInitialized();
     for (let e of this._engines.values()) {
       // Unhide all default engines
-      if (e.hidden && e.isAppProvided) {
+      if (e.hidden && e instanceof lazy.AppProvidedConfigEngine) {
         e.hidden = false;
       }
     }
@@ -1452,7 +1491,7 @@ export const SearchService = new (class SearchService {
       engine &&
       this._settings.getVerifiedMetaDataAttribute(
         attributeName,
-        engine.isConfigEngine
+        engine instanceof lazy.ConfigSearchEngine
       )
     ) {
       if (privateMode) {
@@ -1507,12 +1546,12 @@ export const SearchService = new (class SearchService {
 
   #lazyPrefs = XPCOMUtils.declareLazy({
     separatePrivateDefaultPrefValue: {
-      pref: "browser.search.separatePrivateDefault",
+      pref: "browser.search.separatePrivateDefault.enabled",
       default: false,
       onUpdate: this.#onSeparateDefaultPrefChanged.bind(this),
     },
     separatePrivateDefaultEnabledPrefValue: {
-      pref: "browser.search.separatePrivateDefault.ui.enabled",
+      pref: "browser.search.separatePrivateDefault.featureGate",
       default: false,
       onUpdate: this.#onSeparateDefaultPrefChanged.bind(this),
     },
@@ -1632,6 +1671,7 @@ export const SearchService = new (class SearchService {
     Glean.searchService.startupTime.stopAndAccumulate(timerId);
 
     this.#recordDefaultEngineTelemetryData();
+    this.#setPreviousUpdateTelemetry();
 
     Services.obs.notifyObservers(
       null,
@@ -1757,9 +1797,15 @@ export const SearchService = new (class SearchService {
     let logIgnored = (name, url, type) => {
       lazy.logConsole.warn("Search engine", name, `matches ${type}`, url);
       Services.prefs.setCharPref(
-        lazy.SearchUtils.BROWSER_SEARCH_PREF + "lastEngineIgnored",
+        "browser.search.lastEngineIgnored",
         // Limit length of url to avoid storing too much in prefs.
-        `${Math.trunc(Date.now() / 1000)} Search engine '${name}' matches ${type} ignore list ${url.substring(0, 200)}`
+        `${Math.trunc(Date.now() / 1000)} Search engine matches ${type} ignore list ${url.substring(0, 200)}`
+      );
+      // Kept separate from lastEngineIgnored so the engine name isn't
+      // included if that preference is displayed, e.g. on about:support.
+      Services.prefs.setStringPref(
+        "browser.search.lastEngineIgnored.name",
+        name
       );
     };
 
@@ -1855,7 +1901,7 @@ export const SearchService = new (class SearchService {
    *
    * @param {object} settings
    *   An object representing the search engine settings.
-   * @param {RefinedSearchConfig} refinedConfig
+   * @param {RefinedSearchConfig|RefinedSearchConfigV3} refinedConfig
    *   The refined search configuration for this user.
    */
   async #loadEngines(settings, refinedConfig) {
@@ -1868,7 +1914,8 @@ export const SearchService = new (class SearchService {
     lazy.logConsole.debug("#loadEngines: start");
     this.#setDefaultFromSelector(refinedConfig);
 
-    this.#loadEnginesFromConfig(refinedConfig.engines, settings);
+    let configEngines = this.#filterDeprecatedEngines(refinedConfig.engines);
+    this.#loadEnginesFromConfig(configEngines, settings);
 
     await this.#loadStartupEngines(settings);
 
@@ -1879,7 +1926,7 @@ export const SearchService = new (class SearchService {
     // override, then we don't want to show the notification box.
     let skipDefaultChangedNotification = await this.#loadEnginesFromSettings(
       settings,
-      refinedConfig.engines
+      configEngines
     );
 
     // If #loadEnginesFromSettings changed the default engine, then we don't
@@ -2007,10 +2054,23 @@ export const SearchService = new (class SearchService {
   }
 
   /**
+   * Returns the engine configurations that are not deprecated.
+   *
+   * @param {(SearchEngineDefinition|SearchEngineDefinitionV3)[]} engineConfigs
+   *   An array of engines configurations based on the schema.
+   * @returns {(SearchEngineDefinition|SearchEngineDefinitionV3)[]}
+   */
+  #filterDeprecatedEngines(engineConfigs) {
+    return engineConfigs.filter(
+      config => !("deprecated" in config && config.deprecated)
+    );
+  }
+
+  /**
    * Loads engines as specified by the configuration. We only expect
    * configured engines here, user engines should not be listed.
    *
-   * @param {SearchEngineDefinition[]} engineConfigs
+   * @param {(SearchEngineDefinition|SearchEngineDefinitionV3)[]} engineConfigs
    *   An array of engines configurations based on the schema.
    * @param {object} [settings]
    *   The saved settings for the user.
@@ -2117,7 +2177,7 @@ export const SearchService = new (class SearchService {
     // overridden by an OpenSearch engine, and we need to re-apply the override.
     for (let engine of this._engines.values()) {
       if (
-        engine.isConfigEngine &&
+        engine instanceof lazy.ConfigSearchEngine &&
         engine.getAttr("overriddenByOpenSearch") &&
         engine.id == savedDefaultEngineId
       ) {
@@ -2219,7 +2279,9 @@ export const SearchService = new (class SearchService {
 
     let refinedConfig = await this._fetchEngineSelectorEngines();
 
-    let availableConfigEngines = [...refinedConfig.engines];
+    let availableConfigEngines = this.#filterDeprecatedEngines(
+      refinedConfig.engines
+    );
     let oldEngineList = [...this._engines.values()];
 
     for (let engine of oldEngineList) {
@@ -2612,7 +2674,7 @@ export const SearchService = new (class SearchService {
    *
    * @param {object} [settings]
    *   The saved settings for the user.
-   * @param {SearchEngineDefinition[]} [engines]
+   * @param {(SearchEngineDefinition|SearchEngineDefinitionV3)[]} [engines]
    *   The saved settings for the user.
    * @returns {Promise<boolean>}
    *   Returns true if the default engine was changed.
@@ -2755,7 +2817,7 @@ export const SearchService = new (class SearchService {
     // override the application provided engine.
     let existingEngine = this.#getEngineByName(engine.name);
     if (
-      existingEngine?.isConfigEngine &&
+      existingEngine instanceof lazy.ConfigSearchEngine &&
       (await lazy.defaultOverrideAllowlist.canEngineOverride(
         engine,
         existingEngine?.id
@@ -3190,28 +3252,19 @@ export const SearchService = new (class SearchService {
     let extensionEngines = this.#getEnginesByExtensionID(extension.id);
 
     for (let engine of extensionEngines) {
-      let isDefault = engine == this.defaultEngine;
-      let isDefaultPrivate = engine == this.defaultPrivateEngine;
-
       let originalName = engine.name;
 
       await engine.update({
         extension,
       });
 
-      if (engine.name != originalName) {
-        if (isDefault) {
-          this._settings.setVerifiedMetaDataAttribute(
-            "defaultEngineId",
-            engine.id
-          );
-        }
-        if (isDefaultPrivate) {
-          this._settings.setVerifiedMetaDataAttribute(
-            "privateDefaultEngineId",
-            engine.id
-          );
-        }
+      // If the name has changed, and we aren't using the pre-saved orders,
+      // clear the sorted engines cache so that we'll update the orders next
+      // time it is accessed.
+      if (
+        engine.name != originalName &&
+        !this._settings.getMetaDataAttribute("useSavedOrder")
+      ) {
         this._cachedSortedEngines = null;
       }
     }
@@ -3348,7 +3401,7 @@ export const SearchService = new (class SearchService {
       throw new Error("Unable to find the new engine in the engine store");
     }
 
-    if (!newCurrentEngine.isConfigEngine) {
+    if (!(newCurrentEngine instanceof lazy.ConfigSearchEngine)) {
       // If a non config engine is being set as the current engine,
       // ensure its loadPath has a verification hash.
       if (!newCurrentEngine._loadPath) {
@@ -3439,6 +3492,31 @@ export const SearchService = new (class SearchService {
   #onSeparateDefaultPrefChanged(prefName, previousValue, currentValue) {
     // Clear out the sorted engines settings, so that we re-sort it if necessary.
     this._cachedSortedEngines = null;
+
+    if (
+      prefName === "browser.search.separatePrivateDefault.enabled" &&
+      !previousValue &&
+      currentValue
+    ) {
+      if (this.#appDefaultEngine(true) != this.#appDefaultEngine(false)) {
+        // The app has a distinct private default, which allows it to specify a
+        // different engine (e.g., for active experiments, user choice, or partner
+        // routing). Prioritize that app default when enabling this option.
+        this._settings.setMetaDataAttribute(
+          "privateDefaultEngineId",
+          this.#appDefaultEngine(true).id
+        );
+      } else {
+        // If the app defaults don't differ but the user has customized their
+        // normal engine, we shouldn't force them back to a generic default.
+        // Start them off with the engine they are already comfortable using.
+        this._settings.setMetaDataAttribute(
+          "privateDefaultEngineId",
+          this.defaultEngine.id
+        );
+      }
+    }
+
     // We should notify if the normal default, and the currently saved private
     // default are different. Otherwise, save the energy.
     if (this.defaultEngine != this._getEngineDefault(true)) {
@@ -3450,7 +3528,7 @@ export const SearchService = new (class SearchService {
       );
     }
 
-    let eventReason = prefName.endsWith("separatePrivateDefault.ui.enabled")
+    let eventReason = prefName.endsWith("separatePrivateDefault.featureGate")
       ? this.CHANGE_REASON.USER_PRIVATE_PREF_ENABLED
       : this.CHANGE_REASON.USER_PRIVATE_SPLIT;
     if (!previousValue && currentValue) {
@@ -3467,6 +3545,8 @@ export const SearchService = new (class SearchService {
         null,
         eventReason
       );
+      this._settings.setMetaDataAttribute("privateDefaultEngineId", "");
+      this.#currentPrivateEngine = null;
     }
   }
 
@@ -3498,7 +3578,8 @@ export const SearchService = new (class SearchService {
     let isOverridden = !!engine.overriddenById;
 
     let engineInfo = {
-      providerId: engine.isConfigEngine ? engine.id : "other",
+      providerId:
+        engine instanceof lazy.ConfigSearchEngine ? engine.id : "other",
       partnerCode: isOverridden ? "" : engine.partnerCode,
       overriddenByThirdParty: isOverridden,
       telemetryId: engine.telemetryId,
@@ -3509,13 +3590,13 @@ export const SearchService = new (class SearchService {
     };
 
     // For privacy, we only collect the submission URL for config engines...
-    let sendSubmissionURL = engine.isConfigEngine;
+    let sendSubmissionURL = engine instanceof lazy.ConfigSearchEngine;
 
     if (!sendSubmissionURL) {
       // ... or engines that are the same domain as a config engine.
       let engineHost = engine.searchUrlDomain;
       for (let innerEngine of this._engines.values()) {
-        if (!innerEngine.isConfigEngine) {
+        if (!(innerEngine instanceof lazy.ConfigSearchEngine)) {
           continue;
         }
 
@@ -3550,20 +3631,61 @@ export const SearchService = new (class SearchService {
   }
 
   /**
-   * Records the telemetry event when the default engine has changed, and
-   * also updates the related non-event probes.
+   * Records the previous changed event details that were sent on telemetry.
    *
-   * @param {boolean} isPrivate
-   *   True if this is a event about a private engine.
+   * @type { Record<"private"|"normal", ?Parameters<typeof Glean.searchEngineDefault.changed.record>[0]>}
+   */
+  #previousEngineChangedEvent = { private: null, normal: null };
+
+  /**
+   * Intended to be called after init is complete, to save a copy of the current
+   * default search engine data, for comparison when an ENGINE_UPDATE is next
+   * received.
+   */
+  #setPreviousUpdateTelemetry() {
+    this.#previousEngineChangedEvent.normal = this.#getUpdateTelemetryExtraArgs(
+      null,
+      this.defaultEngine,
+      null
+    );
+    // If the private mode default search engine is not enabled, then this will
+    // get the details of the normal engine. That is not an issue, as when the
+    // private mode is turned on, a CHANGE_REASON.USER reason will be sent out
+    // that will update this ahead of any ENGINE_UPDATE reasons.
+    this.#previousEngineChangedEvent.private =
+      this.#getUpdateTelemetryExtraArgs(null, this.defaultPrivateEngine, null);
+  }
+
+  /**
+   * Determines if the current event record has the same details as the previous
+   * one or not. This only matches against the `new_` fields because the
+   * `previous_engine_id` may indeed have changed from an earlier event.
+   *
+   * @param {Parameters<typeof Glean.searchEngineDefault.changed.record>[0]} previous
+   * @param {Parameters<typeof Glean.searchEngineDefault.changed.record>[0]} current
+   */
+  #changedEventIsSame(previous, current) {
+    return (
+      previous.new_engine_id == current.new_engine_id &&
+      previous.new_display_name == current.new_display_name &&
+      previous.new_load_path == current.new_load_path &&
+      previous.new_submission_url == current.new_submission_url
+    );
+  }
+
+  /**
+   * Gets the relevant details for the Glean event probe for when the
+   * default engine is changed.
+   *
    * @param {SearchEngine} [previousEngine]
    *   The previously default search engine.
    * @param {SearchEngine} [newEngine]
    *   The new default search engine.
-   * @param {Values<typeof this.CHANGE_REASON>} changeReason
-   *   The reason for the default search engine change
+   * @param {Values<typeof this.CHANGE_REASON>} [changeReason]
+   *   The reason for the default search engine change.
+   * @returns {Parameters<typeof Glean.searchEngineDefault.changed.record>[0]}
    */
-  #updateTelemetryDueToDefaultEngineChange(
-    isPrivate,
+  #getUpdateTelemetryExtraArgs(
     previousEngine,
     newEngine,
     changeReason = this.CHANGE_REASON.UNKNOWN
@@ -3576,8 +3698,7 @@ export const SearchService = new (class SearchService {
     }
 
     let submissionURL = engineInfo?.submissionURL ?? "";
-    /** @type {Parameters<typeof Glean.searchEngineDefault.changed.record>[0]} */
-    let extraArgs = {
+    return {
       // In docshell tests, the previous engine does not exist, so we allow
       // for the previousEngine to be undefined.
       previous_engine_id: previousEngine?.telemetryId ?? "",
@@ -3588,11 +3709,51 @@ export const SearchService = new (class SearchService {
       new_submission_url: submissionURL.slice(0, 100),
       change_reason: changeReason,
     };
-    if (isPrivate) {
-      Glean.searchEnginePrivate.changed.record(extraArgs);
-    } else {
-      Glean.searchEngineDefault.changed.record(extraArgs);
+  }
+
+  /**
+   * Records the telemetry event when the default engine has changed, and
+   * also updates the related non-event probes.
+   *
+   * @param {boolean} isPrivate
+   *   True if this is an event about a private engine.
+   * @param {SearchEngine} [previousEngine]
+   *   The previously default search engine.
+   * @param {SearchEngine} [newEngine]
+   *   The new default search engine.
+   * @param {Values<typeof this.CHANGE_REASON>} [changeReason]
+   *   The reason for the default search engine change.
+   */
+  #updateTelemetryDueToDefaultEngineChange(
+    isPrivate,
+    previousEngine,
+    newEngine,
+    changeReason = this.CHANGE_REASON.UNKNOWN
+  ) {
+    let extraArgs = this.#getUpdateTelemetryExtraArgs(
+      previousEngine,
+      newEngine,
+      changeReason
+    );
+
+    let previousEventType = isPrivate ? "private" : "normal";
+    let previousEvent = this.#previousEngineChangedEvent[previousEventType];
+
+    if (
+      changeReason != this.CHANGE_REASON.ENGINE_UPDATE ||
+      !previousEvent ||
+      // For engine updates, we don't send the event unless the details are
+      // different.
+      !this.#changedEventIsSame(previousEvent, extraArgs)
+    ) {
+      if (isPrivate) {
+        Glean.searchEnginePrivate.changed.record(extraArgs);
+      } else {
+        Glean.searchEngineDefault.changed.record(extraArgs);
+      }
     }
+    this.#previousEngineChangedEvent[previousEventType] = extraArgs;
+
     this.#recordDefaultEngineTelemetryData();
   }
 
@@ -3932,10 +4093,7 @@ export const SearchService = new (class SearchService {
   #maybeStartOpenSearchUpdateTimer() {
     if (
       this.#openSearchUpdateTimerStarted ||
-      !Services.prefs.getBoolPref(
-        lazy.SearchUtils.BROWSER_SEARCH_PREF + "update",
-        true
-      )
+      !Services.prefs.getBoolPref("browser.search.update", true)
     ) {
       return;
     }

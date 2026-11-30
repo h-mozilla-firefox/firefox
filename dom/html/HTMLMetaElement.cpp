@@ -26,7 +26,7 @@ NS_IMPL_NS_NEW_HTML_ELEMENT(Meta)
 namespace mozilla::dom {
 
 HTMLMetaElement::HTMLMetaElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : nsGenericHTMLElement(std::move(aNodeInfo)) {}
 
 HTMLMetaElement::~HTMLMetaElement() = default;
@@ -146,7 +146,7 @@ void HTMLMetaElement::MetaAddedOrChanged(Document& aDoc,
   const bool hasContent = GetAttr(nsGkAtoms::content, content);
   if (aName.Equals(nsGkAtoms::viewport, eIgnoreCase)) {
     if (hasContent) {
-      aDoc.SetMetaViewportData(MakeUnique<ViewportMetaData>(content));
+      aDoc.SetMetaViewportData(std::make_unique<ViewportMetaData>(content));
     }
     return;
   }

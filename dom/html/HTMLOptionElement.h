@@ -10,12 +10,13 @@
 
 namespace mozilla::dom {
 
+class HTMLOptGroupElement;
 class HTMLSelectElement;
 
 class HTMLOptionElement final : public nsGenericHTMLElement {
  public:
-  explicit HTMLOptionElement(
-      already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
+  explicit HTMLOptionElement(already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo,
+                             FromParser = NOT_FROM_PARSER);
 
   static already_AddRefed<HTMLOptionElement> Option(
       const GlobalObject& aGlobal, const nsAString& aText,
@@ -114,12 +115,26 @@ class HTMLOptionElement final : public nsGenericHTMLElement {
    */
   HTMLSelectElement* GetSelect() const;
 
+  // https://html.spec.whatwg.org/#update-an-options-nearest-ancestor-select
+  // NOTE: PR https://github.com/whatwg/html/pull/12263 modifies this algorithm
+  // to also update descendant selectedcontent elements.
+  void UpdateNearestAncestorSelect();
+
+  void DoneAddingChildren(bool) override;
+  bool IsDoneAddingChildren() const { return mIsDoneAddingChildren; }
+
  protected:
   virtual ~HTMLOptionElement();
 
   JSObject* WrapNode(JSContext*, JS::Handle<JSObject*> aGivenProto) override;
 
   bool mSelectedChanged = false;
+  bool mIsDoneAddingChildren = false;
+
+  // https://html.spec.whatwg.org/#concept-option-cached-nearest-ancestor-select
+  // Safe as a raw pointer: the option is always unbound from the tree before
+  // its ancestor select is destroyed, and UnbindFromTree clears this to null.
+  HTMLSelectElement* mCachedNearestAncestorSelect = nullptr;
 };
 
 }  // namespace mozilla::dom

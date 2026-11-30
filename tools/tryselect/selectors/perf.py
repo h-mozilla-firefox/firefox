@@ -17,6 +17,7 @@ from mach.util import get_state_dir
 from mozbuild.base import MozbuildObject
 from mozversioncontrol import get_repository_object
 
+from ..lando import get_lando_instance_id
 from ..push import generate_try_task_config, push_to_try
 from ..util.fzf import (
     FZF_NOT_FOUND,
@@ -39,6 +40,8 @@ from .perfselector.utils import LogProcessor
 
 here = os.path.abspath(os.path.dirname(__file__))
 build = MozbuildObject.from_environment(cwd=here)
+vcs = get_repository_object(build.topsrcdir)
+
 cache_file = pathlib.Path(get_state_dir(), "try_perf_revision_cache.json")
 PREVIEW_SCRIPT = pathlib.Path(
     build.topsrcdir, "tools/tryselect/selectors/perf_preview.py"
@@ -50,11 +53,11 @@ PERFCOMPARE_BASE_URL = (
 )
 PERFCOMPARE_BASE_URL_LANDO = (
     "https://perf.compare/compare-lando-results?"
-    "baseLando=%s&newLando=%s&baseRepo=try&newRepo=try&framework=%s"
+    "landoInstance=%s&baseLando=%s&newLando=%s&baseRepo=try&newRepo=try&framework=%s"
 )
 TREEHERDER_TRY_BASE_URL = "https://treeherder.mozilla.org/jobs?repo=try&revision=%s"
 TREEHERDER_TRY_LANDO_BASE_URL = (
-    "https://treeherder.mozilla.org/jobs?repo=try&landoCommitID=%s"
+    "https://treeherder.mozilla.org/jobs?repo=try&landoInstance=%s&landoCommitID=%s"
 )
 TREEHERDER_ALERT_TASKS_URL = (
     "https://treeherder.mozilla.org/api/performance/alertsummary-tasks/?id=%s"
@@ -98,15 +101,17 @@ class InvalidRegressionDetectorQuery(Exception):
 
 class PerfParser(CompareParser):
     name = "perf"
-    common_groups = ["push"]
+    common_groups = ["push", "preset"]
     task_configs = [
         "artifact",
         "browsertime",
         "build-car",
         "disable-pgo",
         "env",
+        "extensions",
         "gecko-profile",
         "path",
+        "pushdate",
         "rebuild",
     ]
 
@@ -190,10 +195,11 @@ class PerfParser(CompareParser):
         [
             ["-q", "--query"],
             {
-                "type": str,
-                "default": None,
+                "action": "append",
+                "default": [],
                 "help": "Query to run in either the perf-category selector, "
-                "or the fuzzy selector if --show-all/--full is provided.",
+                "or the fuzzy selector if --show-all/--full is provided. "
+                "Specifying multiple times schedules the union of computed tasks.",
             },
         ],
         [
@@ -351,13 +357,18 @@ class PerfParser(CompareParser):
     ]
 
     def get_tasks(base_cmd, queries, query_arg=None, candidate_tasks=None):
-        cmd = base_cmd[:]
-        if query_arg:
-            cmd.extend(["-f", query_arg])
+        query_args = query_arg if isinstance(query_arg, list) else [query_arg]
 
-        query_str, tasks = run_fzf(cmd, sorted(candidate_tasks))
-        queries.append(query_str)
-        return set(tasks)
+        selected_tasks = set()
+        for query in query_args or [None]:
+            cmd = base_cmd[:]
+            if query:
+                cmd.extend(["-f", query])
+
+            query_str, tasks = run_fzf(cmd, sorted(candidate_tasks))
+            queries.append(query_str)
+            selected_tasks |= set(tasks)
+        return selected_tasks
 
     def get_perf_tasks(base_cmd, all_tg_tasks, perf_categories, query=None):
         # Convert the categories to tasks
@@ -984,14 +995,14 @@ class PerfParser(CompareParser):
 
         return max(set.intersection(*map(__substrings, tasks)), key=len)
 
-    def set_categories_for_test(full_task_graph_path, tests):
-        """Parses the full task-graph to find all tasks that run this test.
+    def set_categories_for_test(full_task_set_path, tests):
+        """Parses the full task set to find all tasks that run this test.
 
         Returns a new category for the test to replace our existing ones.
         """
         print("Searching for requested tests in the generated tasks...")
-        with full_task_graph_path.open() as f:
-            full_task_graph = json.load(f)
+        with full_task_set_path.open() as f:
+            full_task_set = json.load(f)
 
         all_tasks = set()
         categories = {}
@@ -999,7 +1010,7 @@ class PerfParser(CompareParser):
             tasks = set()
             found_suite = ""
 
-            for task_label, task_info in full_task_graph.items():
+            for task_label, task_info in full_task_set.items():
                 cmds = task_info.get("task", {}).get("payload", {}).get("command", [])
                 for suite, suite_info in PerfParser.suites.items():
                     if suite_info["task-specifier"] not in task_label:
@@ -1039,6 +1050,10 @@ class PerfParser(CompareParser):
             )
 
         selected_tasks |= set(mwu_task)
+
+    def determine_lando_instance(push_to_vcs=False):
+        """Determine the lando instance id that a push will use."""
+        return "" if push_to_vcs else get_lando_instance_id(vcs)
 
     def check_cached_revision(selected_tasks, base_commit=None, push_to_vcs=True):
         """
@@ -1103,9 +1118,12 @@ class PerfParser(CompareParser):
             for push in cached_base_commit:
                 # Check to make sure that the cache entry uses the same push
                 # mechanism to avoid mixing them up
-                if push.get("lando", False) == (not push_to_vcs) and set(
-                    selected_tasks
-                ) <= set(push["tasks"]):
+                if (
+                    push.get("lando", False) == (not push_to_vcs)
+                    and set(selected_tasks) <= set(push["tasks"])
+                    and push.get("lando_instance", "")
+                    == PerfParser.determine_lando_instance(push_to_vcs)
+                ):
                     return push["base_revision_treeherder"]
 
     def save_revision_treeherder(selected_tasks, base_commit, push_to_vcs):
@@ -1128,6 +1146,9 @@ class PerfParser(CompareParser):
                 else PerfParser.push_info.base_revision
             ),
             "lando": not push_to_vcs,
+            "lando_instance": (
+                PerfParser.push_info.lando_instance if not push_to_vcs else ""
+            ),
         }
 
         cache_data = {}
@@ -1169,7 +1190,9 @@ class PerfParser(CompareParser):
         env = try_config.setdefault("env", {})
         if extra_args:
             args = " ".join(extra_args)
-            env["PERF_FLAGS"] = args
+            env["PERF_FLAGS"] = (
+                f"{env['PERF_FLAGS']} {args}" if env.get("PERF_FLAGS") else args
+            )
         if (
             PerfParser.push_info.base_revision
             or PerfParser.push_info.base_lando_commit_id
@@ -1271,7 +1294,9 @@ class PerfParser(CompareParser):
                 if not push_to_vcs:
                     PerfParser.push_info.base_lando_commit_id = (
                         PerfParser.check_cached_revision(
-                            selected_tasks, compare_commit, push_to_vcs
+                            selected_tasks,
+                            compare_commit,
+                            push_to_vcs,
                         )
                     )
                     base_run_flag = PerfParser.push_info.base_lando_commit_id
@@ -1308,18 +1333,22 @@ class PerfParser(CompareParser):
                         ),
                         stage_changes=False,
                         dry_run=dry_run,
+                        write_task_config=False,
                         closed_tree=False,
                         allow_log_capture=True,
                         push_to_vcs=False,
-                        force_old_lando=True,
                     )
 
                     if not push_data or "lando_job_id" not in push_data:
                         return
 
-                    PerfParser.push_info.base_lando_commit_id = push_data[
-                        "lando_job_id"
-                    ]
+                    lando_instance = push_data["lando_instance"]
+                    lando_commit_id = push_data["lando_job_id"]
+                    if not lando_instance or not lando_commit_id:
+                        return
+
+                    PerfParser.push_info.lando_instance = lando_instance
+                    PerfParser.push_info.base_lando_commit_id = lando_commit_id
                 else:
                     with redirect_stdout(log_processor):
                         push_to_try(
@@ -1331,6 +1360,7 @@ class PerfParser(CompareParser):
                             ),
                             stage_changes=False,
                             dry_run=dry_run,
+                            write_task_config=False,
                             closed_tree=False,
                             allow_log_capture=True,
                             push_to_vcs=True,
@@ -1364,15 +1394,21 @@ class PerfParser(CompareParser):
                     ),
                     stage_changes=False,
                     dry_run=dry_run,
+                    write_task_config=False,
                     closed_tree=False,
                     allow_log_capture=True,
                     push_to_vcs=False,
-                    force_old_lando=True,
                 )
                 if not push_data or "lando_job_id" not in push_data:
                     return
 
-                PerfParser.push_info.new_lando_commit_id = push_data["lando_job_id"]
+                lando_instance = push_data["lando_instance"]
+                lando_commit_id = push_data["lando_job_id"]
+                if not lando_instance and not lando_commit_id:
+                    return
+
+                PerfParser.push_info.lando_instance = lando_instance
+                PerfParser.push_info.new_lando_commit_id = lando_commit_id
             else:
                 with redirect_stdout(log_processor):
                     push_to_try(
@@ -1385,6 +1421,7 @@ class PerfParser(CompareParser):
                         ),
                         stage_changes=False,
                         dry_run=dry_run,
+                        write_task_config=False,
                         closed_tree=False,
                         allow_log_capture=True,
                         push_to_vcs=True,
@@ -1395,29 +1432,63 @@ class PerfParser(CompareParser):
         finally:
             comparator_obj.teardown()
 
-    def _apply_category_defaults(selected_categories, categories, try_config_params):
-        """Apply per-category try-config-defaults if the user hasn't set them explicitly.
+    def _apply_category_defaults(
+        selected_categories, categories, try_config_params, selected_tasks=None
+    ):
+        """Apply category rebuild defaults unless the user already passed --rebuild.
 
-        If multiple categories with conflicting defaults are selected, warn and skip.
+        Categories can define per-task-rebuild to give different retrigger counts
+        to different tests within the same push (e.g. more runs for SP3 than for
+        jetstream). If no per-task counts are defined, falls back to a single scalar
+        from try-config-defaults. If the user selected multiple categories with
+        conflicting scalar defaults we warn and leave rebuild at 1.
         """
-        if (
-            try_config_params is None
-            or try_config_params.get("try_task_config", {}).get("rebuild") is None
+        if try_config_params is not None and (
+            try_config_params.get("try_task_config", {}).get("rebuild") is not None
         ):
-            default_rebuilds = {
-                categories.get(cat, {}).get("try-config-defaults", {}).get("rebuild", 1)
-                for cat in selected_categories
-            }
-            if len(default_rebuilds) > 1:
-                print(
-                    "\nMultiple categories with different rebuild defaults were selected. "
-                    "Defaulting to 1 rebuild. Use --rebuild to set an explicit count.\n"
-                )
-            elif default_rebuilds != {1}:
-                rebuild = default_rebuilds.pop()
+            return try_config_params
+
+        # Per-task rebuild takes priority over scalar defaults. Collect all
+        # patterns from every selected category and map each task to its count.
+        per_task_patterns = {}
+        for cat in selected_categories:
+            per_task_patterns.update(
+                categories
+                .get(cat, {})
+                .get("try-config-defaults", {})
+                .get("per-task-rebuild", {})
+            )
+
+        if per_task_patterns and selected_tasks:
+            per_task_rebuild = {}
+            for task in selected_tasks:
+                for pattern, count in per_task_patterns.items():
+                    if pattern in task:
+                        per_task_rebuild[task] = count
+                        break
+            if any(v > 1 for v in per_task_rebuild.values()):
                 if try_config_params is None:
                     try_config_params = {}
-                try_config_params.setdefault("try_task_config", {})["rebuild"] = rebuild
+                try_config_params.setdefault("try_task_config", {})["rebuild"] = (
+                    per_task_rebuild
+                )
+            return try_config_params
+
+        # No per-task patterns, fall back to a single rebuild count for all tasks.
+        default_rebuilds = {
+            categories.get(cat, {}).get("try-config-defaults", {}).get("rebuild", 1)
+            for cat in selected_categories
+        }
+        if len(default_rebuilds) > 1:
+            print(
+                "\nMultiple categories with different rebuild defaults were selected. "
+                "Defaulting to 1 rebuild. Use --rebuild to set an explicit count.\n"
+            )
+        elif default_rebuilds != {1}:
+            rebuild = default_rebuilds.pop()
+            if try_config_params is None:
+                try_config_params = {}
+            try_config_params.setdefault("try_task_config", {})["rebuild"] = rebuild
         return try_config_params
 
     def run(
@@ -1432,6 +1503,7 @@ class PerfParser(CompareParser):
         rebuild=1,
         clear_cache=False,
         push_to_vcs=False,
+        full_task_graph=True,
         **kwargs,
     ):
         # Setup fzf
@@ -1448,18 +1520,18 @@ class PerfParser(CompareParser):
         all_tasks, cache_dir = setup_tasks_for_fzf(
             not dry_run,
             parameters,
-            full=True,
+            full=full_task_graph,
             disable_target_task_filter=False,
         )
         base_cmd = build_base_cmd(
             fzf,
             preview_script=PREVIEW_SCRIPT,
         )
-        full_task_graph = pathlib.Path(cache_dir, "full_task_graph")
+        full_task_set = pathlib.Path(cache_dir, "full_task_set")
 
         if kwargs.get("tests"):
             all_tasks = PerfParser.set_categories_for_test(
-                full_task_graph, kwargs.get("tests")
+                full_task_set, kwargs.get("tests")
             )
             if not all_tasks:
                 print("Could not find any tasks for the requested tests")
@@ -1508,7 +1580,7 @@ class PerfParser(CompareParser):
 
         if selected_categories:
             try_config_params = PerfParser._apply_category_defaults(
-                selected_categories, categories, try_config_params
+                selected_categories, categories, try_config_params, selected_tasks
             )
 
         total_task_count = len(selected_tasks) * rebuild
@@ -1724,12 +1796,13 @@ def run(**kwargs):
             TREEHERDER_TRY_BASE_URL % PerfParser.push_info.new_revision
         )
         if not kwargs.get("push_to_vcs"):
-            original_try_url = (
-                TREEHERDER_TRY_LANDO_BASE_URL
-                % PerfParser.push_info.base_lando_commit_id
+            original_try_url = TREEHERDER_TRY_LANDO_BASE_URL % (
+                PerfParser.push_info.lando_instance,
+                PerfParser.push_info.base_lando_commit_id,
             )
-            local_change_try_url = (
-                TREEHERDER_TRY_LANDO_BASE_URL % PerfParser.push_info.new_lando_commit_id
+            local_change_try_url = TREEHERDER_TRY_LANDO_BASE_URL % (
+                PerfParser.push_info.lando_instance,
+                PerfParser.push_info.new_lando_commit_id,
             )
         print(f"Base revision's try run: {original_try_url}")
         print(f"Local revision's try run: {local_change_try_url}\n")

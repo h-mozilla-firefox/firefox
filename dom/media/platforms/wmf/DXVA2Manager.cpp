@@ -26,7 +26,7 @@
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/gfx/DeviceManagerDx.h"
 #include "mozilla/glean/DomMediaPlatformsWmfMetrics.h"
-#include "mozilla/layers/CompositeProcessD3D11FencesHolderMap.h"
+#include "mozilla/layers/CompositeProcessFencesHolderMap.h"
 #include "mozilla/layers/D3D11ShareHandleImage.h"
 #include "mozilla/layers/D3D11ZeroCopyTextureImage.h"
 #include "mozilla/layers/FenceD3D11.h"
@@ -114,8 +114,8 @@ static const DWORD sNVIDIABrokenNV12[] = {
 };
 
 extern mozilla::LazyLogModule sPDMLog;
-#define LOG(...) MOZ_LOG(sPDMLog, mozilla::LogLevel::Debug, (__VA_ARGS__))
-#define LOGV(...) MOZ_LOG(sPDMLog, mozilla::LogLevel::Debug, (__VA_ARGS__))
+#define LOG(...) MOZ_LOG_FMT(sPDMLog, mozilla::LogLevel::Debug, __VA_ARGS__)
+#define LOGV(...) MOZ_LOG_FMT(sPDMLog, mozilla::LogLevel::Debug, __VA_ARGS__)
 
 namespace mozilla {
 
@@ -326,7 +326,7 @@ static Atomic<uint32_t> sDXVAVideosCount(0);
 class D3D11DXVA2Manager : public DXVA2Manager {
  public:
   D3D11DXVA2Manager();
-  virtual ~D3D11DXVA2Manager();
+  virtual ~D3D11DXVA2Manager() = default;
 
   HRESULT Init(layers::KnowsCompositor* aKnowsCompositor,
                nsACString& aFailureReason, ID3D11Device* aDevice);
@@ -582,7 +582,7 @@ bool D3D11DXVA2Manager::SupportsConfig(const VideoInfo& aInfo,
       }
     }
   }
-  LOG("Select %s GUID", DecoderGUIDToStr(desc.Guid));
+  LOG("Select {} GUID", DecoderGUIDToStr(desc.Guid));
 
   hr = aOutputType->GetGUID(MF_MT_SUBTYPE, &subtype);
   if (SUCCEEDED(hr)) {
@@ -608,8 +608,6 @@ bool D3D11DXVA2Manager::SupportsConfig(const VideoInfo& aInfo,
 
 D3D11DXVA2Manager::D3D11DXVA2Manager()
     : mZeroCopyUsageInfo(new layers::ZeroCopyUsageInfo) {}
-
-D3D11DXVA2Manager::~D3D11DXVA2Manager() {}
 
 IUnknown* D3D11DXVA2Manager::GetDXVADeviceManager() {
   MutexAutoLock lock(mLock);
@@ -691,7 +689,7 @@ D3D11DXVA2Manager::InitInternal(layers::KnowsCompositor* aKnowsCompositor,
     }
   }
 
-  auto* fencesHolderMap = layers::CompositeProcessD3D11FencesHolderMap::Get();
+  auto* fencesHolderMap = layers::CompositeProcessFencesHolderMap::Get();
   const bool useFence =
       fencesHolderMap && layers::FenceD3D11::IsSupported(mDevice);
   if (useFence) {
@@ -963,25 +961,41 @@ void D3D11DXVA2Manager::BeforeShutdownVideoMFTDecoder() {
 // Format pairings for SDR colorspaces:
 // {DXGI_FORMAT_NV12, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709}
 // {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709}
+// {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709}
+// {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709}
 //
-// Format pairings for HDR colorspaces:
+// Format pairings for HDR colorspaces in BT2100PQ:
+// {DXGI_FORMAT_NV12, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020}
+// {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020}
 // {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020}
 // {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709}
 //
+// No pairings exist for BT2100HLG (because DXGI lacks that transfer function),
+// but we convert it to DXGI_FORMAT_R10G10B10A2_UNORM with
+// DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 for display because DXGI lacks
+// support for directly displaying P010 with anything other than BT709 for some
+// reason.
+//
 // A few notes:
-// * NV12 can be directly displayed as an overlay, whereas all other
-//   formats need to be converted to RGB for display.
+// * NV12 can be directly displayed as an overlay, whereas all other formats
+//   need to be converted to RGB for display, as an overlay we still need to
+//   correctly set the colorspace (BT601, BT709, BT2020, BT2100HLG, BT2100PQ),
+//   and some real-world testing would be needed to see if those color spaces
+//   are honored for NV12 format.
 // * YV12 is only used for SW decode (and we have no SurfaceFormat to represent
 //   it, gfx::SurfaceFormat::YUV420 has a different plane order).
-// * P010 and P016 are for HDR video, testing these as an overlay showed that
-//   they do not seem to honor the HDR G2084 transfer function so we can
-//   consider them simply not displayable.
+// * NV12 and P010 and P016 can be used for HDR video, testing P010 and P016 as
+//   an overlay showed that they do not seem to honor the HDR G2084 transfer
+//   function so we can consider them simply not displayable.
 // * If a video has alpha channel the decoder would have to output RGBA because
 //   Windows has no enums for YUV with alpha, we don't currently support RGBA
 //   output from decoders so alpha is not currently relevant.
 // * Windows seems to do some magic HDR tonemapping on SDR displays without even
 //   telling it to do anything, it's not clear what we can rely on about this,
-//   but testing in the wild is probably the best answer for now.
+//   but testing in the wild is probably the best answer, and given that we send
+//   all HDR YUV data to a shader for conversion to
+//   DXGI_FORMAT_R10G10B10A2_UNORM, we will have to do our own tonemapping if we
+//   decide to.
 
 // Convert a Media Foundation subtype GUID to a gfx::SurfaceFormat.
 static gfx::SurfaceFormat SurfaceFormatFromSubType(const GUID& aSubType) {
@@ -1066,10 +1080,13 @@ D3D11DXVA2Manager::ConfigureForSize(IMFMediaType* aInputType,
   NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
 
   // Pick an RGB format based on the required color depth.
-  if (aColorDepth > gfx::ColorDepth::COLOR_10) {
+  if (aColorDepth > gfx::ColorDepth::COLOR_10 ||
+      aTransferFunction == gfx::TransferFunction::LINEAR) {
     hr = outputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_A16B16G16R16F);
     NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-  } else if (aColorDepth > gfx::ColorDepth::COLOR_8) {
+  } else if (aColorDepth > gfx::ColorDepth::COLOR_8 ||
+             aTransferFunction == gfx::TransferFunction::PQ ||
+             aTransferFunction == gfx::TransferFunction::HLG) {
     hr = outputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_A2R10G10B10);
     NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
   } else {
@@ -1115,8 +1132,8 @@ D3D11DXVA2Manager::ConfigureForSize(IMFMediaType* aInputType,
     hr = mProcessor->Init(gfx::IntSize(mWidth, mHeight));
     NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
   }
-  LOG("Configured D3D11DXVA2Manager, size=[%u,%u], colorSpace=%hhu, "
-      "colorRange=%hhu, colorDepth=%hhu, transferFunction=%hhu",
+  LOG("Configured D3D11DXVA2Manager, size=[{},{}], colorSpace={}, "
+      "colorRange={}, colorDepth={}, transferFunction={}",
       mWidth, mHeight, static_cast<uint8_t>(mYUVColorSpace),
       static_cast<uint8_t>(mColorRange), static_cast<uint8_t>(mColorDepth),
       static_cast<uint8_t>(mTransferFunction));
@@ -1160,9 +1177,9 @@ D3D11DXVA2Manager::ConfigureForSize(gfx::SurfaceFormat aSurfaceFormat,
   if (isSizeChanged && mProcessor) {
     mProcessor->Init(gfx::IntSize(mWidth, mHeight));
   }
-  LOG("Configured D3D11DXVA2Manager, size=[%u,%u], colorSpace=%hhu, "
-      "colorRange=%hhu, colorDepth=%hhu, transferFunction=%hhu, "
-      "surfaceFormat=%hhd",
+  LOG("Configured D3D11DXVA2Manager, size=[{},{}], colorSpace={}, "
+      "colorRange={}, colorDepth={}, transferFunction={}, "
+      "surfaceFormat={}",
       mWidth, mHeight, static_cast<uint8_t>(mYUVColorSpace),
       static_cast<uint8_t>(mColorRange), static_cast<uint8_t>(mColorDepth),
       static_cast<uint8_t>(mTransferFunction),
@@ -1270,9 +1287,9 @@ HRESULT D3D11DXVA2Manager::CopyTextureToImage(
   D3D11_TEXTURE2D_DESC inDesc;
   aInTexture.mTexture->GetDesc(&inDesc);
 
-  LOG("CopyTextureToImage, inDesc.Format=%d, mYUVColorSpace=%d, "
-      "mColorRange=%d, mColorDepth=%d",
-      inDesc.Format, static_cast<int>(mYUVColorSpace),
+  LOG("CopyTextureToImage, inDesc.Format={}, mYUVColorSpace={}, "
+      "mColorRange={}, mColorDepth={}",
+      static_cast<int>(inDesc.Format), static_cast<int>(mYUVColorSpace),
       static_cast<int>(mColorRange), static_cast<int>(mColorDepth));
 
   RefPtr<D3D11ShareHandleImage> image = new D3D11ShareHandleImage(
@@ -1296,8 +1313,8 @@ HRESULT D3D11DXVA2Manager::CopyTextureToImage(
   D3D11_TEXTURE2D_DESC outDesc;
   texture->GetDesc(&outDesc);
 
-  LOGV("CopyTexture, inTextureFormat=%d, outTextureFormat=%d", inDesc.Format,
-       outDesc.Format);
+  LOGV("CopyTexture, inTextureFormat={}, outTextureFormat={}",
+       static_cast<int>(inDesc.Format), static_cast<int>(outDesc.Format));
 
   RefPtr<IDXGIKeyedMutex> mutex;
   texture->QueryInterface((IDXGIKeyedMutex**)getter_AddRefs(mutex));
@@ -1349,7 +1366,7 @@ HRESULT D3D11DXVA2Manager::CopyTextureToImage(
   }
 
   auto* textureData = client->GetInternalData()->AsD3D11TextureData();
-  auto* fencesHolderMap = CompositeProcessD3D11FencesHolderMap::Get();
+  auto* fencesHolderMap = CompositeProcessFencesHolderMap::Get();
   MOZ_ASSERT(textureData);
   const bool useFence =
       textureData && textureData->mFencesHolderId.isSome() && fencesHolderMap;
@@ -1387,7 +1404,7 @@ VideoProcessorD3D11* D3D11DXVA2Manager::GetOrCreateVideoProcessor() {
   HRESULT hr = mProcessor->Init(gfx::IntSize(mWidth, mHeight));
   if (FAILED(hr)) {
     mProcessor = nullptr;
-    LOG("Failed to init video processor D3D11, hr=%lx", hr);
+    LOG("Failed to init video processor D3D11, hr={:x}", hr);
   }
   return mProcessor;
 }

@@ -127,7 +127,12 @@ class IHistory : public nsISupports {
      * caused by HSTS or HTTPS-Only/First upgrading to the HTTPS version of the
      * URI.
      */
-    REDIRECT_SOURCE_UPGRADED = 1 << 6
+    REDIRECT_SOURCE_UPGRADED = 1 << 6,
+    /**
+     * Indicates the URI was reached via a POST navigation. History
+     * implementations may choose to handle these differently (e.g. omit them).
+     */
+    SOURCE_IS_POST_RESPONSE = 1 << 7
   };
 
   /**
@@ -145,9 +150,16 @@ class IHistory : public nsISupports {
    *        The VisitFlags describing this visit.
    * @param aBrowserId
    *        The id of browser used for this visit.
+   * @param aUserContextId
+   *        The user context id (container) of this visit. Only used when the
+   *        visit is recorded in the same process as the docshell. Content
+   *        processes forward the visit to the parent through
+   *        PBrowser::VisitURI without this value, and the parent takes it
+   *        from the BrowserParent's browsing context.
    */
   NS_IMETHOD VisitURI(nsIWidget* aWidget, nsIURI* aURI, nsIURI* aLastVisitedURI,
-                      uint32_t aFlags, uint64_t aBrowserId) = 0;
+                      uint32_t aFlags, uint64_t aBrowserId,
+                      uint32_t aUserContextId) = 0;
 
   /**
    * Set the title of the URI.

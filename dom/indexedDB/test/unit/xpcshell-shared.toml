@@ -3,9 +3,6 @@
 ["test_abort_deleted_index.js"]
 
 ["test_abort_deleted_objectStore.js"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && arch == 'x86_64' && debug && socketprocess_networking",
-]
 
 ["test_add_put.js"]
 
@@ -62,21 +59,16 @@ skip-if = [
 
 ["test_getAll.js"]
 
+["test_getAllRecords.js"]
+
 ["test_globalObjects_other.js"]
 skip-if = [
   "os == 'android'", # bug 1079278
-  "os == 'mac' && os_version == '10.15' && arch == 'x86_64' && debug && socketprocess_networking",
 ]
 
 ["test_globalObjects_xpc.js"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && arch == 'x86_64' && debug && socketprocess_networking",
-]
 
 ["test_global_data.js"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && arch == 'x86_64' && debug && socketprocess_networking",
-]
 
 ["test_index_empty_keyPath.js"]
 
@@ -103,11 +95,9 @@ skip-if = [
 ["test_key_requirements.js"]
 
 ["test_keys.js"]
+# Bug 1996558: incompatible with SQLite at-rest encryption; runs with encryption off.
+prefs = ["security.storage.encryption.sqlite.enabled=false"]
 requesttimeoutfactor = 2  # Slow on Linux TSan
-
-["test_locale_aware_index_getAll.js"]
-
-["test_locale_aware_index_getAllObjects.js"]
 
 ["test_multientry.js"]
 

@@ -5,28 +5,27 @@
 /**
  * This module exports a tokenizer to be used by the urlbar model.
  * Emitted tokens are objects in the shape { type, value }, where type is one
- * of UrlbarTokenizer.TYPE.
+ * of UrlbarShared.TOKEN_TYPE.
  */
 
-const lazy = {};
-ChromeUtils.defineESModuleGetters(lazy, {
-  UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
-  UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
+import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+
+/**
+ * @import { SearchMode } from "chrome://browser/content/urlbar/UrlbarInputBase.mjs"
+ */
+
+const lazy = XPCOMUtils.declareLazy({
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+  UrlbarPrefs: "moz-src:///browser/components/urlbar/UrlbarPrefs.sys.mjs",
   UrlUtils: "resource://gre/modules/UrlUtils.sys.mjs",
-});
-
-ChromeUtils.defineLazyGetter(lazy, "logger", () =>
-  lazy.UrlbarUtils.getLogger({ prefix: "Tokenizer" })
-);
-
-ChromeUtils.defineLazyGetter(lazy, "gFluentStrings", function () {
-  return new Localization(["browser/browser.ftl"]);
+  logger: () => UrlbarShared.getLogger({ prefix: "Tokenizer" }),
+  gFluentStrings: () => new Localization(["browser/browser.ftl"]),
 });
 
 /**
  * @typedef UrlbarSearchStringTokenData
- * @property {Values<typeof lazy.UrlbarTokenizer.TYPE>} type
+ * @property {Values<typeof UrlbarShared.TOKEN_TYPE>} type
  *   The type of the token.
  * @property {string} value
  *   The value of the token.
@@ -48,62 +47,10 @@ ChromeUtils.defineLazyGetter(lazy, "gFluentStrings", function () {
 let tokenToKeywords = new Map();
 
 export var UrlbarTokenizer = {
-  TYPE: Object.freeze({
-    TEXT: 1,
-    // `looksLikeOrigin()` returned a value for this token that was neither
-    // `LOOKS_LIKE_ORIGIN.NONE` nor `LOOKS_LIKE_ORIGIN.OTHER`. It sure looks
-    // like an origin.
-    POSSIBLE_ORIGIN: 2,
-    POSSIBLE_URL: 3, // Consumers should still check this with a fixup.
-    RESTRICT_HISTORY: 4,
-    RESTRICT_BOOKMARK: 5,
-    RESTRICT_TAG: 6,
-    RESTRICT_OPENPAGE: 7,
-    RESTRICT_SEARCH: 8,
-    RESTRICT_TITLE: 9,
-    RESTRICT_URL: 10,
-    RESTRICT_ACTION: 11,
-    // `looksLikeOrigin()` returned `LOOKS_LIKE_ORIGIN.OTHER` for this token. It
-    // may or may not be an origin.
-    POSSIBLE_ORIGIN_BUT_SEARCH_ALLOWED: 12,
-  }),
-
-  // The special characters below can be typed into the urlbar to restrict
-  // the search to a certain category, like history, bookmarks or open pages; or
-  // to force a match on just the title or url.
-  // These restriction characters can be typed alone, or at word boundaries,
-  // provided their meaning cannot be confused, for example # could be present
-  // in a valid url, and thus it should not be interpreted as a restriction.
-  RESTRICT: Object.freeze({
-    HISTORY: "^",
-    BOOKMARK: "*",
-    TAG: "+",
-    OPENPAGE: "%",
-    SEARCH: "?",
-    TITLE: "#",
-    URL: "$",
-    ACTION: ">",
-  }),
-
-  // The keys of characters in RESTRICT that will enter search mode.
-  get SEARCH_MODE_RESTRICT() {
-    /** @type {Values<typeof this.RESTRICT>[]} */
-    const keys = [
-      this.RESTRICT.HISTORY,
-      this.RESTRICT.BOOKMARK,
-      this.RESTRICT.OPENPAGE,
-      this.RESTRICT.SEARCH,
-    ];
-    if (lazy.UrlbarPrefs.get("scotchBonnet.enableOverride")) {
-      keys.push(this.RESTRICT.ACTION);
-    }
-    return new Set(keys);
-  },
-
   async loadL10nRestrictKeywords() {
     let l10nKeywords = await lazy.gFluentStrings.formatValues(
-      lazy.UrlbarUtils.LOCAL_SEARCH_MODES.map(mode => {
-        let name = lazy.UrlbarUtils.getResultSourceName(mode.source);
+      UrlbarShared.LOCAL_SEARCH_MODES.map(mode => {
+        let name = UrlbarShared.getResultSourceName(mode.source);
         return { id: `urlbar-search-mode-${name}` };
       })
     );
@@ -113,13 +60,13 @@ export var UrlbarTokenizer = {
     ]);
 
     let englishKeywords = await englishSearchStrings.formatValues(
-      lazy.UrlbarUtils.LOCAL_SEARCH_MODES.map(mode => {
-        let name = lazy.UrlbarUtils.getResultSourceName(mode.source);
+      UrlbarShared.LOCAL_SEARCH_MODES.map(mode => {
+        let name = UrlbarShared.getResultSourceName(mode.source);
         return { id: `urlbar-search-mode-${name}-en` };
       })
     );
 
-    for (let { restrict } of lazy.UrlbarUtils.LOCAL_SEARCH_MODES) {
+    for (let { restrict } of UrlbarShared.LOCAL_SEARCH_MODES) {
       let uniqueKeywords = [
         ...new Set([l10nKeywords.shift(), englishKeywords.shift()]),
       ];
@@ -145,7 +92,7 @@ export var UrlbarTokenizer = {
    *
    * @param {object} context
    * @param {string} context.searchString
-   * @param {string} [context.searchMode]
+   * @param {SearchMode} [context.searchMode]
    * @param {string} context.trimmedSearchString
    * @returns {UrlbarSearchStringTokenData[]}
    *  The tokens associated with the query.
@@ -171,17 +118,59 @@ export var UrlbarTokenizer = {
   isRestrictionToken(token) {
     return (
       token &&
-      token.type >= this.TYPE.RESTRICT_HISTORY &&
-      token.type <= this.TYPE.RESTRICT_URL
+      token.type >= UrlbarShared.TOKEN_TYPE.RESTRICT_HISTORY &&
+      token.type <= UrlbarShared.TOKEN_TYPE.RESTRICT_URL
     );
+  },
+
+  /**
+   * Returns the host and path of a token that looks like an http(s) origin or
+   * URL, like "example.com" or "https://example.com/foo".
+   *
+   * @param {UrlbarSearchStringTokenData} token
+   * @returns {{host: string, path: string}|null}
+   *   `host` is the lower case hostname, without any leading "www." or trailing
+   *   dot, and `path` the unparsed text from the first "/" after the host, or an
+   *   empty string. Null if the token is not an http(s) origin or URL, or has
+   *   user info.
+   */
+  getOriginInfo(token) {
+    if (
+      token.type != UrlbarShared.TOKEN_TYPE.POSSIBLE_ORIGIN &&
+      token.type !=
+        UrlbarShared.TOKEN_TYPE.POSSIBLE_ORIGIN_BUT_SEARCH_ALLOWED &&
+      token.type != UrlbarShared.TOKEN_TYPE.POSSIBLE_URL
+    ) {
+      return null;
+    }
+    let prefix = lazy.UrlUtils.REGEXP_PREFIX.exec(token.value)?.[0] ?? "";
+    let url = URL.parse(prefix ? token.value : `http://${token.value}`);
+    if (
+      !url ||
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      !url.hostname
+    ) {
+      return null;
+    }
+    let rest = token.value.slice(prefix.length);
+    let slashIndex = rest.indexOf("/");
+    return {
+      host: UrlbarShared.stripPrefixAndTrim(url.hostname, {
+        stripWww: true,
+        trimTrailingDot: true,
+      })[0],
+      path: slashIndex == -1 ? "" : rest.slice(slashIndex),
+    };
   },
 };
 
-/** @type {Map<string, Values<typeof UrlbarTokenizer.RESTRICT>>} */
+/** @type {Map<string, Values<typeof UrlbarShared.RESTRICT_TOKENS>>} */
 const CHAR_TO_TYPE_MAP = new Map(
-  Object.entries(UrlbarTokenizer.RESTRICT).map(([type, char]) => [
+  Object.entries(UrlbarShared.RESTRICT_TOKENS).map(([type, char]) => [
     char,
-    UrlbarTokenizer.TYPE[`RESTRICT_${type}`],
+    UrlbarShared.TOKEN_TYPE[`RESTRICT_${type}`],
   ])
 );
 
@@ -190,7 +179,7 @@ const CHAR_TO_TYPE_MAP = new Map(
  *
  * @param {object} context
  * @param {string} context.searchString
- * @param {string} [context.searchMode]
+ * @param {SearchMode} [context.searchMode]
  * @returns {string[]} An array of string tokens.
  */
 function splitString({ searchString, searchMode }) {
@@ -225,8 +214,8 @@ function splitString({ searchString, searchMode }) {
 
   const firstToken = tokens[0];
   const isFirstTokenAKeyword =
-    !Object.values(UrlbarTokenizer.RESTRICT).includes(
-      /** @type {Values<typeof UrlbarTokenizer.RESTRICT>} */ (firstToken)
+    !Object.values(UrlbarShared.RESTRICT_TOKENS).includes(
+      /** @type {Values<typeof UrlbarShared.RESTRICT_TOKENS>} */ (firstToken)
     ) && lazy.PlacesUtils.keywords.isKeywordFromCache(firstToken);
 
   if (hasRestrictionToken || isFirstTokenAKeyword) {
@@ -264,7 +253,7 @@ function filterTokens(tokens) {
   let filtered = [];
   let restrictions = [];
   const isFirstTokenAKeyword =
-    !Object.values(UrlbarTokenizer.RESTRICT).includes(tokens[0]) &&
+    !Object.values(UrlbarShared.RESTRICT_TOKENS).includes(tokens[0]) &&
     lazy.PlacesUtils.keywords.isKeywordFromCache(tokens[0]);
 
   for (let i = 0; i < tokens.length; ++i) {
@@ -272,8 +261,8 @@ function filterTokens(tokens) {
     let tokenObj = {
       value: token,
       lowerCaseValue: token.toLocaleLowerCase(),
-      /** @type {Values<typeof UrlbarTokenizer.TYPE>} */
-      type: UrlbarTokenizer.TYPE.TEXT,
+      /** @type {Values<typeof UrlbarShared.TOKEN_TYPE>} */
+      type: UrlbarShared.TOKEN_TYPE.TEXT,
     };
     // For privacy reasons, we don't want to send a data (or other kind of) URI
     // to a search engine. So we want to parse any single long token below.
@@ -296,11 +285,12 @@ function filterTokens(tokens) {
         looksLikeOrigin == lazy.UrlUtils.LOOKS_LIKE_ORIGIN.OTHER &&
         lazy.UrlbarPrefs.get("allowSearchSuggestionsForSimpleOrigins")
       ) {
-        tokenObj.type = UrlbarTokenizer.TYPE.POSSIBLE_ORIGIN_BUT_SEARCH_ALLOWED;
+        tokenObj.type =
+          UrlbarShared.TOKEN_TYPE.POSSIBLE_ORIGIN_BUT_SEARCH_ALLOWED;
       } else if (looksLikeOrigin != lazy.UrlUtils.LOOKS_LIKE_ORIGIN.NONE) {
-        tokenObj.type = UrlbarTokenizer.TYPE.POSSIBLE_ORIGIN;
+        tokenObj.type = UrlbarShared.TOKEN_TYPE.POSSIBLE_ORIGIN;
       } else if (lazy.UrlUtils.looksLikeUrl(token, { requirePath: true })) {
-        tokenObj.type = UrlbarTokenizer.TYPE.POSSIBLE_URL;
+        tokenObj.type = UrlbarShared.TOKEN_TYPE.POSSIBLE_URL;
       }
     }
     filtered.push(tokenObj);
@@ -317,8 +307,8 @@ function filterTokens(tokens) {
       if (r && !(matchingRestrictionFound && typeRestrictionFound)) {
         if (
           [
-            UrlbarTokenizer.TYPE.RESTRICT_TITLE,
-            UrlbarTokenizer.TYPE.RESTRICT_URL,
+            UrlbarShared.TOKEN_TYPE.RESTRICT_TITLE,
+            UrlbarShared.TOKEN_TYPE.RESTRICT_URL,
           ].includes(r.type)
         ) {
           if (!matchingRestrictionFound) {

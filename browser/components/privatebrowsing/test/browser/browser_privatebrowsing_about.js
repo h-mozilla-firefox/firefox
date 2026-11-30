@@ -4,7 +4,7 @@
 
 ChromeUtils.defineESModuleGetters(this, {
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
-  UrlbarUtils: "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs",
+  UrlbarShared: "chrome://browser/content/urlbar/UrlbarShared.mjs",
 });
 
 ChromeUtils.defineLazyGetter(this, "UrlbarTestUtils", () => {
@@ -41,7 +41,7 @@ let expectedIconURL;
 add_setup(async function () {
   await SpecialPowers.pushPrefEnv({
     set: [
-      ["browser.search.separatePrivateDefault", true],
+      ["browser.search.separatePrivateDefault.enabled", true],
       // Enable suggestions in this test. Otherwise, the behaviour of the
       // content search box changes.
       ["browser.search.suggest.enabled", true],
@@ -135,13 +135,10 @@ add_task(async function test_search_icon_legacy() {
 });
 
 /**
- * Tests that we have the correct icon (the searchglass icon) displayed with the
- * browser.privatebrowsing.felt-privacy-v1 pref set to `true`.
+ * Tests that the search handoff button in about:privatebrowsing shows the
+ * current engine's icon (via --newtab-search-icon) rather than the searchglass.
  */
 add_task(async function test_search_icon() {
-  await SpecialPowers.pushPrefEnv({
-    set: [["browser.privatebrowsing.felt-privacy-v1", true]],
-  });
   let { win, tab } = await openAboutPrivateBrowsing();
 
   await SpecialPowers.spawn(tab, [], async function () {
@@ -149,16 +146,22 @@ add_task(async function test_search_icon() {
     let btn = handoffUI.shadowRoot.querySelector(".search-handoff-button");
     await handoffUI.updateComplete;
 
-    let computedStyle = content.window.getComputedStyle(btn);
-    is(
-      computedStyle.backgroundImage,
-      `url("chrome://global/skin/icons/search-glass.svg")`,
-      "Got the searchglass icon"
+    const searchGlass = `url("chrome://global/skin/icons/search-glass.svg")`;
+
+    await ContentTaskUtils.waitForCondition(
+      () =>
+        content.window.getComputedStyle(btn).backgroundImage.startsWith("url("),
+      "Search icon should get set."
+    );
+    let bg = content.window.getComputedStyle(btn).backgroundImage;
+    isnot(bg, searchGlass, "The searchglass icon is not pinned");
+    ok(
+      /^url\("(blob:|chrome:)/.test(bg),
+      "Handoff button shows the engine icon"
     );
   });
 
   await BrowserTestUtils.closeWindow(win);
-  await SpecialPowers.popPrefEnv();
 });
 
 /**
@@ -306,7 +309,7 @@ add_task(async function test_search_handoff_search_mode() {
   ok(urlBarHasNormalFocus(win), "Urlbar has normal focus");
   await UrlbarTestUtils.assertSearchMode(win, {
     engineName: "DuckDuckGo",
-    source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     entry: "handoff",
   });
   is(win.gURLBar.value, "f", "url bar has search text");

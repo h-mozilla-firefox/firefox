@@ -10,13 +10,63 @@
 const TEST_ENGINE_NAME = "Test";
 
 add_setup(async function () {
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.urlbar.unifiedSearchButton.always", false],
+      ["browser.urlbar.unifiedSearchButton.historyInSearchMode", false],
+    ],
+  });
+  // The topSites task needs a search shortcut Top Site, so set up the
+  // configuration to make Baidu available as a search engine.
+  await SearchTestUtils.updateRemoteSettingsConfig([
+    {
+      identifier: "google",
+      base: {
+        name: "Google",
+        aliases: ["google"],
+        urls: {
+          search: {
+            base: "https://www.google.com/search",
+            searchTermParamName: "q",
+          },
+        },
+      },
+    },
+    {
+      identifier: "baidu",
+      base: {
+        name: "百度",
+        aliases: ["百度", "baidu"],
+        urls: {
+          search: {
+            base: "https://www.baidu.com/baidu",
+            searchTermParamName: "wd",
+          },
+        },
+      },
+    },
+  ]);
+
   await SearchTestUtils.installSearchExtension({
     name: TEST_ENGINE_NAME,
     keyword: "@test",
   });
 
   await SpecialPowers.pushPrefEnv({
-    set: [["browser.urlbar.scotchBonnet.enableOverride", false]],
+    set: [
+      ["browser.urlbar.scotchBonnet.enableOverride", false],
+      // baidu.com dedupes with the Baidu search shortcut that TopSites pins.
+      [
+        "browser.newtabpage.activity-stream.default.sites",
+        "https://www.baidu.com/",
+      ],
+      // The shortcuts to pin are region-derived, and Baidu is only listed for
+      // CN, so ask for it explicitly.
+      [
+        "browser.newtabpage.activity-stream.improvesearch.topSiteSearchShortcuts.searchEngines",
+        "baidu",
+      ],
+    ],
   });
   if (UrlbarPrefs.getScotchBonnetPref("searchRestrictKeywords.featureGate")) {
     await SpecialPowers.pushPrefEnv({
@@ -52,7 +102,7 @@ function getExpectedSearchMode(button, isPreview = true) {
     expectedSearchMode.engineName = button.engine.name;
     let engine = SearchService.getEngineByName(button.engine.name);
     if (engine.isGeneralPurposeEngine) {
-      expectedSearchMode.source = UrlbarUtils.RESULT_SOURCE.SEARCH;
+      expectedSearchMode.source = UrlbarShared.RESULT_SOURCE.SEARCH;
     }
   } else {
     expectedSearchMode.source = button.source;
@@ -75,7 +125,7 @@ add_task(async function tokenAlias() {
     details = await UrlbarTestUtils.getDetailsOfResultAt(window, index);
 
     let expectedSearchMode =
-      details.type === UrlbarUtils.RESULT_TYPE.RESTRICT
+      details.type === UrlbarShared.RESULT_TYPE.RESTRICT
         ? gURLBar.searchModeForToken(details.result.payload.keyword)
         : {
             engineName: details.searchParams.engine,
@@ -86,10 +136,10 @@ add_task(async function tokenAlias() {
     expectedSearchMode.isPreview = true;
     expectedSearchMode.entry = "keywordoffer";
 
-    if (details.type !== UrlbarUtils.RESULT_TYPE.RESTRICT) {
+    if (details.type !== UrlbarShared.RESULT_TYPE.RESTRICT) {
       let engine = SearchService.getEngineByName(details.searchParams.engine);
       if (engine.isGeneralPurposeEngine) {
-        expectedSearchMode.source = UrlbarUtils.RESULT_SOURCE.SEARCH;
+        expectedSearchMode.source = UrlbarShared.RESULT_SOURCE.SEARCH;
       }
     }
     await UrlbarTestUtils.assertSearchMode(window, expectedSearchMode);
@@ -101,7 +151,7 @@ add_task(async function tokenAlias() {
 
   // Test that we are in confirmed search mode.
   let searchMode;
-  if (details.type === UrlbarUtils.RESULT_TYPE.RESTRICT) {
+  if (details.type === UrlbarShared.RESULT_TYPE.RESTRICT) {
     searchMode = gURLBar.searchModeForToken(details.result.payload.keyword);
   } else {
     searchMode = {
@@ -162,6 +212,8 @@ add_task(async function topSites() {
   let searchTopSite = await UrlbarTestUtils.getDetailsOfResultAt(window, 0);
   await UrlbarTestUtils.assertSearchMode(window, {
     engineName: searchTopSite.searchParams.engine,
+    // Baidu is a general purpose engine, so history results are hidden.
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     isPreview: true,
     entry: "topsites_urlbar",
   });
@@ -301,6 +353,8 @@ add_task(async function oneOff_alt_downArrow() {
   let searchTopSite = await UrlbarTestUtils.getDetailsOfResultAt(window, 0);
   await UrlbarTestUtils.assertSearchMode(window, {
     engineName: searchTopSite.searchParams.engine,
+    // Baidu is a general purpose engine, so history results are hidden.
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     isPreview: true,
     entry: "topsites_urlbar",
   });
@@ -330,6 +384,8 @@ add_task(async function oneOff_alt_downArrow() {
   EventUtils.synthesizeKey("KEY_ArrowUp");
   await UrlbarTestUtils.assertSearchMode(window, {
     engineName: searchTopSite.searchParams.engine,
+    // Baidu is a general purpose engine, so history results are hidden.
+    source: UrlbarShared.RESULT_SOURCE.SEARCH,
     isPreview: true,
     entry: "topsites_urlbar",
   });
@@ -470,10 +526,10 @@ add_task(async function fullSearchMode_oneOff_restore_on_down() {
   );
 
   await UrlbarTestUtils.enterSearchMode(window, {
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
   });
   let expectedSearchMode = getExpectedSearchMode(
-    oneOffButtons.find(b => b.source == UrlbarUtils.RESULT_SOURCE.HISTORY),
+    oneOffButtons.find(b => b.source == UrlbarShared.RESULT_SOURCE.HISTORY),
     false
   );
   await UrlbarTestUtils.assertSearchMode(window, expectedSearchMode);

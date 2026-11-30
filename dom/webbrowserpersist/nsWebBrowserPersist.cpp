@@ -52,7 +52,12 @@
 #include "nsNetCID.h"
 #include "nsNetUtil.h"
 #include "nsStreamUtils.h"
+#include "nsUTF8Utils.h"
 #include "nspr.h"
+
+#ifdef XP_WIN
+#  include "WinUtils.h"
+#endif  // XP_WIN
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -306,6 +311,27 @@ nsCString GenerateRandomSeed() {
   // 4 so the seed is distinguishable from the 3-digit uniqueness counter.
   seed.Insert('_', 0);
   return seed;
+}
+
+// Returns the largest length <= aLength that doesn't split a UTF-8 sequence.
+uint32_t LengthAtCharBoundary(const nsACString& aStr, uint32_t aLength) {
+  MOZ_ASSERT(aLength <= aStr.Length());
+  while (aLength > 0 && aLength < aStr.Length() &&
+         UTF8traits::isInSeq(aStr[aLength])) {
+    --aLength;
+  }
+  return aLength;
+}
+
+uint32_t FirstCharLength(const nsACString& aStr) {
+  if (aStr.IsEmpty()) {
+    return 0;
+  }
+  uint32_t length = 1;
+  while (length < aStr.Length() && UTF8traits::isInSeq(aStr[length])) {
+    ++length;
+  }
+  return length;
 }
 
 }  // namespace
@@ -584,7 +610,8 @@ nsresult nsWebBrowserPersist::StartUpload(nsIInputStream* aInputStream,
 
   // add this to the upload list
   nsCOMPtr<nsISupports> keyPtr = do_QueryInterface(destChannel);
-  mUploadList.InsertOrUpdate(keyPtr, MakeUnique<UploadData>(aDestinationURI));
+  mUploadList.InsertOrUpdate(keyPtr,
+                             std::make_unique<UploadData>(aDestinationURI));
 
   return NS_OK;
 }
@@ -728,8 +755,13 @@ void nsWebBrowserPersist::SerializeNextFile() {
       return;
     }
   }
+  nsAutoCString docURISpec;
+  nsCOMPtr<nsIURI> docURI;
+  if (NS_SUCCEEDED(docData->mDocument->GetDocumentURI(docURISpec))) {
+    NS_NewURI(getter_AddRefs(docURI), docURISpec);
+  }
   nsCOMPtr<nsIOutputStream> outputStream;
-  rv = MakeOutputStream(docData->mFile, getter_AddRefs(outputStream));
+  rv = MakeOutputStream(docData->mFile, docURI, getter_AddRefs(outputStream));
   if (NS_SUCCEEDED(rv) && !outputStream) {
     rv = NS_ERROR_FAILURE;
   }
@@ -998,7 +1030,8 @@ nsWebBrowserPersist::OnDataAvailable(nsIRequest* request,
     MutexAutoLock streamLock(data->mStreamMutex);
     // Make the output stream
     if (!data->mStream) {
-      rv = MakeOutputStream(data->mFile, getter_AddRefs(data->mStream));
+      rv = MakeOutputStream(data->mFile, data->mOriginalLocation,
+                            getter_AddRefs(data->mStream));
       if (NS_FAILED(rv)) {
         readError = false;
         cancel = true;
@@ -1346,6 +1379,7 @@ nsresult nsWebBrowserPersist::SaveURIInternal(
   nsresult rv = NS_OK;
 
   mURI = aURI;
+  mReferrerInfo = aReferrerInfo;
 
   nsLoadFlags loadFlags = nsIRequest::LOAD_NORMAL;
   if (mPersistFlags & PERSIST_FLAGS_BYPASS_CACHE) {
@@ -1507,8 +1541,8 @@ nsresult nsWebBrowserPersist::SaveChannelInternal(nsIChannel* aChannel,
   MutexAutoLock lock(mOutputMapMutex);
   // Add the output transport to the output map with the channel as the key
   nsCOMPtr<nsISupports> keyPtr = do_QueryInterface(aChannel);
-  mOutputMap.InsertOrUpdate(keyPtr,
-                            MakeUnique<OutputData>(aFile, mURI, aCalcFileExt));
+  mOutputMap.InsertOrUpdate(
+      keyPtr, std::make_unique<OutputData>(aFile, mURI, aCalcFileExt));
 
   return NS_OK;
 }
@@ -1553,6 +1587,7 @@ nsresult nsWebBrowserPersist::SaveDocumentDeferred(
 nsresult nsWebBrowserPersist::SaveDocumentInternal(
     nsIWebBrowserPersistDocument* aDocument, nsIURI* aFile, nsIURI* aDataPath) {
   mURI = nullptr;
+  mReferrerInfo = nullptr;
   NS_ENSURE_ARG_POINTER(aDocument);
   NS_ENSURE_ARG_POINTER(aFile);
 
@@ -1560,6 +1595,9 @@ nsresult nsWebBrowserPersist::SaveDocumentInternal(
   NS_ENSURE_SUCCESS(rv, rv);
 
   rv = aDocument->GetIsPrivate(&mIsPrivate);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  rv = aDocument->GetReferrerInfo(getter_AddRefs(mReferrerInfo));
   NS_ENSURE_SUCCESS(rv, rv);
 
   // See if we can get the local file representation of this URI
@@ -2011,14 +2049,17 @@ nsresult nsWebBrowserPersist::CalculateUniqueFilename(
   // Test if the filename is longer than allowed by the OS
   int32_t needToChop = filename.Length() - kDefaultMaxFilenameLength;
   if (needToChop > 0) {
-    // Truncate the base first and then the ext if necessary
+    // Truncate the base first, keeping at least its first character, and then
+    // the ext if necessary.
+    uint32_t newBaseLength = 0;
     if (base.Length() > (uint32_t)needToChop) {
-      base.Truncate(base.Length() - needToChop);
-    } else {
-      needToChop -= base.Length() - 1;
-      base.Truncate(1);
+      newBaseLength = LengthAtCharBoundary(base, base.Length() - needToChop);
+    }
+    if (newBaseLength == 0) {
+      newBaseLength = FirstCharLength(base);
+      needToChop -= base.Length() - newBaseLength;
       if (ext.Length() > (uint32_t)needToChop) {
-        ext.Truncate(ext.Length() - needToChop);
+        ext.Truncate(LengthAtCharBoundary(ext, ext.Length() - needToChop));
       } else {
         ext.Truncate(0);
       }
@@ -2026,6 +2067,7 @@ nsresult nsWebBrowserPersist::CalculateUniqueFilename(
       // but that won't happen because it will be set to a sensible
       // value.
     }
+    base.Truncate(newBaseLength);
 
     filename.Assign(base);
     filename.Append(mFilenameRandomSeed);
@@ -2054,7 +2096,10 @@ nsresult nsWebBrowserPersist::CalculateUniqueFilename(
         if (filename.Length() < kDefaultMaxFilenameLength - 4) {
           tmpBase = base;
         } else {
-          base.Mid(tmpBase, 0, base.Length() - 4);
+          base.Mid(tmpBase, 0,
+                   base.Length() >= 4
+                       ? LengthAtCharBoundary(base, base.Length() - 4)
+                       : base.Length());
         }
         tmpBase.Append(tmp.get());
       } else {
@@ -2082,7 +2127,7 @@ nsresult nsWebBrowserPersist::CalculateUniqueFilename(
   // Add name to list of those already used
   nsAutoCString newFilepath(directory);
   newFilepath.Append(filename);
-  mFilenameList.AppendElement(newFilepath);
+  mFilenameList.AppendElement(std::move(newFilepath));
 
   // Update the uri accordingly since the filename changed.
   // Final sanity test
@@ -2160,7 +2205,7 @@ nsresult nsWebBrowserPersist::MakeFilenameFromURI(nsIURI* aURI,
     fileName.Append(char16_t('a'));  // 'a' is for arbitrary
   }
 
-  aFilename = fileName;
+  aFilename = std::move(fileName);
   return NS_OK;
 }
 
@@ -2216,13 +2261,13 @@ nsresult nsWebBrowserPersist::CalculateAndAppendFileExt(
 
 // Note: the MakeOutputStream helpers can be called from a background thread.
 nsresult nsWebBrowserPersist::MakeOutputStream(
-    nsIURI* aURI, nsIOutputStream** aOutputStream) {
+    nsIURI* aURI, nsIURI* aSourceURI, nsIOutputStream** aOutputStream) {
   nsresult rv;
 
   nsCOMPtr<nsIFile> localFile;
   GetLocalFileFromURI(aURI, getter_AddRefs(localFile));
   if (localFile)
-    rv = MakeOutputStreamFromFile(localFile, aOutputStream);
+    rv = MakeOutputStreamFromFile(localFile, aSourceURI, aOutputStream);
   else
     rv = MakeOutputStreamFromURI(aURI, aOutputStream);
 
@@ -2230,7 +2275,7 @@ nsresult nsWebBrowserPersist::MakeOutputStream(
 }
 
 nsresult nsWebBrowserPersist::MakeOutputStreamFromFile(
-    nsIFile* aFile, nsIOutputStream** aOutputStream) {
+    nsIFile* aFile, nsIURI* aSourceURI, nsIOutputStream** aOutputStream) {
   nsresult rv = NS_OK;
 
   nsCOMPtr<nsIFileOutputStream> fileOutputStream =
@@ -2243,6 +2288,13 @@ nsresult nsWebBrowserPersist::MakeOutputStreamFromFile(
     ioFlags = PR_APPEND | PR_CREATE_FILE | PR_WRONLY;
   rv = fileOutputStream->Init(aFile, ioFlags, -1, 0);
   NS_ENSURE_SUCCESS(rv, rv);
+
+#ifdef XP_WIN
+  // Mark the file as coming from the correct zone for the URL, so the Windows
+  // UAC prompt shows for untrusted origins when the user opens it.
+  (void)mozilla::widget::WinUtils::MaybeWriteFileZoneIdSync(
+      aFile, aSourceURI, mReferrerInfo, !mIsPrivate);
+#endif
 
   rv = NS_NewBufferedOutputStream(aOutputStream, fileOutputStream.forget(),
                                   BUFFERED_OUTPUT_SIZE);
@@ -2690,7 +2742,7 @@ nsresult nsWebBrowserPersist::SaveSubframeContent(
   // We shouldn't use SaveDocumentInternal for the contents
   // of frames that are not documents, e.g. images.
   if (DocumentEncoderExists(contentType.get())) {
-    auto toWalk = mozilla::MakeUnique<WalkData>();
+    auto toWalk = std::make_unique<WalkData>();
     toWalk->mDocument = aFrameContent;
     toWalk->mFile = frameURI;
     toWalk->mDataPath = frameDataURI;
@@ -2766,7 +2818,7 @@ nsresult nsWebBrowserPersist::MakeAndStoreLocalFilenameInURIMap(
   data->mContentPolicyType = aContentPolicyType;
   data->mNeedsPersisting = aNeedsPersisting;
   data->mNeedsFixup = true;
-  data->mFilename = filename;
+  data->mFilename = std::move(filename);
   data->mSaved = false;
   data->mIsSubFrame = false;
   data->mDataPath = mCurrentDataPath;

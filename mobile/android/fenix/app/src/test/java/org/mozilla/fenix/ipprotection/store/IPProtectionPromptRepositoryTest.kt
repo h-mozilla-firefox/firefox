@@ -7,14 +7,14 @@ package org.mozilla.fenix.ipprotection.store
 import junit.framework.TestCase.assertFalse
 import junit.framework.TestCase.assertTrue
 import mozilla.components.support.test.robolectric.testContext
+import org.json.JSONObject
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mozilla.experiments.nimbus.HardcodedNimbusFeatures
+import org.mozilla.fenix.nimbus.FxNimbus
 import org.mozilla.fenix.utils.Settings
-import org.mozilla.fenix.utils.Settings.Companion.ONE_WEEK_MS
 import org.robolectric.RobolectricTestRunner
-
-private const val CURRENT_TIME_MILLIS = 1759926358L
 
 @RunWith(RobolectricTestRunner::class)
 class IPProtectionPromptRepositoryTest {
@@ -25,10 +25,7 @@ class IPProtectionPromptRepositoryTest {
     @Before
     fun setup() {
         settings = Settings(testContext)
-        repository = DefaultIPProtectionPromptRepository(
-            settings = settings,
-            installedTimeMillis = { CURRENT_TIME_MILLIS - ONE_WEEK_MS },
-        )
+        repository = DefaultIPProtectionPromptRepository(settings)
     }
 
     @Test
@@ -37,8 +34,7 @@ class IPProtectionPromptRepositoryTest {
         repository.isShowingPrompt = false
 
         assertTrue(settings.isIPProtectionAvailable)
-
-        assertTrue(repository.canShowIPProtectionPrompt(CURRENT_TIME_MILLIS))
+        assertTrue(repository.canShowIPProtectionPrompt())
     }
 
     @Test
@@ -47,59 +43,30 @@ class IPProtectionPromptRepositoryTest {
         repository.isShowingPrompt = true
 
         assertTrue(settings.isIPProtectionAvailable)
-
-        assertFalse(repository.canShowIPProtectionPrompt(CURRENT_TIME_MILLIS))
+        assertFalse(repository.canShowIPProtectionPrompt())
     }
 
     @Test
     fun `WHEN the IP Protection feature is not available THEN do not show the prompt`() {
+        val hardcodedNimbus =
+            HardcodedNimbusFeatures(
+                testContext,
+                "ip-protection" to
+                    JSONObject(
+                        """
+                        {
+                            "enabled": false
+                        }
+                        """
+                            .trimIndent()
+                    ),
+            )
+        hardcodedNimbus.connectWith(FxNimbus)
         settings.isIPProtectionEnabled = false
         repository.isShowingPrompt = false
 
         assertFalse(settings.isIPProtectionAvailable)
 
-        assertFalse(repository.canShowIPProtectionPrompt(CURRENT_TIME_MILLIS))
-    }
-
-    @Test
-    fun `WHEN the application was installed less than a week ago THEN do not show the prompt`() {
-        repository = DefaultIPProtectionPromptRepository(
-            settings = settings,
-            installedTimeMillis = { CURRENT_TIME_MILLIS - (ONE_WEEK_MS - 1) },
-        )
-        settings.isIPProtectionEnabled = true
-        repository.isShowingPrompt = false
-
-        assertTrue(settings.isIPProtectionAvailable)
-
-        assertFalse(repository.canShowIPProtectionPrompt(CURRENT_TIME_MILLIS))
-    }
-
-    @Test
-    fun `WHEN the application was installed exactly a week ago THEN show the prompt`() {
-        repository = DefaultIPProtectionPromptRepository(
-            settings = settings,
-            installedTimeMillis = { CURRENT_TIME_MILLIS - ONE_WEEK_MS },
-        )
-        settings.isIPProtectionEnabled = true
-        repository.isShowingPrompt = false
-
-        assertTrue(settings.isIPProtectionAvailable)
-
-        assertTrue(repository.canShowIPProtectionPrompt(CURRENT_TIME_MILLIS))
-    }
-
-    @Test
-    fun `WHEN the application was installed over a week ago THEN show the prompt`() {
-        repository = DefaultIPProtectionPromptRepository(
-            settings = settings,
-            installedTimeMillis = { CURRENT_TIME_MILLIS - (ONE_WEEK_MS + 1) },
-        )
-        settings.isIPProtectionEnabled = true
-        repository.isShowingPrompt = false
-
-        assertTrue(settings.isIPProtectionAvailable)
-
-        assertTrue(repository.canShowIPProtectionPrompt(CURRENT_TIME_MILLIS))
+        assertFalse(repository.canShowIPProtectionPrompt())
     }
 }

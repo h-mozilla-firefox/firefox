@@ -31,7 +31,7 @@ static const uint32_t kMaxConsoleOutputDelayMs = 100;
 
 namespace {
 
-void RunConsoleReportingRunnable(already_AddRefed<nsIRunnable>&& aRunnable) {
+void RunConsoleReportingRunnable(already_AddRefed<nsIRunnable> aRunnable) {
   if (StaticPrefs::privacy_restrict3rdpartystorage_console_lazy()) {
     nsresult rv = NS_DispatchToCurrentThreadQueue(std::move(aRunnable),
                                                   kMaxConsoleOutputDelayMs,
@@ -297,27 +297,28 @@ void NotifyBlockingDecision(nsIChannel* aTrackingChannel,
     return;
   }
 
-  if (aRejectedReason ==
-      nsIWebProgressListener::STATE_COOKIES_PARTITIONED_TRACKER) {
-    ContentBlockingNotifier::OnEvent(
-        aTrackingChannel, true,
-        nsIWebProgressListener::STATE_COOKIES_PARTITIONED_TRACKER,
-        trackingOrigin);
-    // Stop notifying the tracker cookie loaded events if they are partitioned.
+  const bool partitionedTracker =
+      aRejectedReason ==
+      nsIWebProgressListener::STATE_COOKIES_PARTITIONED_TRACKER;
+  // A block decision for partitioned tracker cookies already sent its
+  // STATE_COOKIES_PARTITIONED_TRACKER event above.
+  if (partitionedTracker &&
+      aDecision == ContentBlockingNotifier::BlockingDecision::eBlock) {
     return;
   }
 
   uint32_t classificationFlags =
       classifiedChannel->GetThirdPartyClassificationFlags();
-  if (classificationFlags &
-      nsIClassifiedChannel::ClassificationFlags::CLASSIFIED_TRACKING) {
+  // Partitioned tracker cookies are not allowed tracker cookies.
+  if (!partitionedTracker &&
+      (classificationFlags & nsIClassifiedChannel::ClassificationFlags::
+                                 CLASSIFIED_ANY_BASIC_TRACKING)) {
     ContentBlockingNotifier::OnEvent(
         aTrackingChannel, false,
         nsIWebProgressListener::STATE_COOKIES_LOADED_TRACKER, trackingOrigin);
   }
 
-  if (classificationFlags &
-      nsIClassifiedChannel::ClassificationFlags::CLASSIFIED_SOCIALTRACKING) {
+  if (classifiedChannel->IsThirdPartySocialTrackingResource()) {
     ContentBlockingNotifier::OnEvent(
         aTrackingChannel, false,
         nsIWebProgressListener::STATE_COOKIES_LOADED_SOCIALTRACKER,

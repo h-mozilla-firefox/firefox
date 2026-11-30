@@ -14,6 +14,7 @@
 #include <memory>
 #include <span>
 #include <utility>
+#include <variant>
 
 #include "api/frame_transformer_factory.h"
 #include "api/frame_transformer_interface.h"
@@ -24,6 +25,7 @@
 #include "api/test/mock_transformable_audio_frame.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "rtc_base/task_queue_for_test.h"
 #include "rtc_base/thread.h"
 #include "system_wrappers/include/ntp_time.h"
 #include "test/gmock.h"
@@ -60,12 +62,12 @@ class MockChannelReceive {
 // Test that the delegate registers itself with the frame transformer on Init().
 TEST(ChannelReceiveFrameTransformerDelegateTest,
      RegisterTransformedFrameCallbackOnInit) {
+  test::RunLoop main_thread;
   scoped_refptr<MockFrameTransformer> mock_frame_transformer =
       make_ref_counted<MockFrameTransformer>();
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          ChannelReceiveFrameTransformerDelegate::ReceiveFrameCallback(),
-          mock_frame_transformer, nullptr);
+          [](auto...) {}, mock_frame_transformer, main_thread.task_queue());
   EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback);
   delegate->Init();
 }
@@ -74,12 +76,12 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
 // Reset().
 TEST(ChannelReceiveFrameTransformerDelegateTest,
      UnregisterTransformedFrameCallbackOnReset) {
+  test::RunLoop main_thread;
   scoped_refptr<MockFrameTransformer> mock_frame_transformer =
       make_ref_counted<MockFrameTransformer>();
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          ChannelReceiveFrameTransformerDelegate::ReceiveFrameCallback(),
-          mock_frame_transformer, nullptr);
+          [](auto...) {}, mock_frame_transformer, main_thread.task_queue());
   EXPECT_CALL(*mock_frame_transformer, UnregisterTransformedFrameCallback);
   delegate->Reset();
 }
@@ -94,7 +96,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
   MockChannelReceive mock_channel;
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          mock_channel.callback(), mock_frame_transformer, Thread::Current());
+          mock_channel.callback(), mock_frame_transformer,
+          main_thread.task_queue());
   scoped_refptr<TransformedFrameCallback> callback;
   EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback)
       .WillOnce(SaveArg<0>(&callback));
@@ -125,7 +128,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
   MockChannelReceive mock_channel;
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          mock_channel.callback(), mock_frame_transformer, Thread::Current());
+          mock_channel.callback(), mock_frame_transformer,
+          main_thread.task_queue());
   scoped_refptr<TransformedFrameCallback> callback;
   EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback)
       .WillOnce(SaveArg<0>(&callback));
@@ -160,7 +164,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
   MockChannelReceive mock_channel;
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          mock_channel.callback(), mock_frame_transformer, Thread::Current());
+          mock_channel.callback(), mock_frame_transformer,
+          main_thread.task_queue());
 
   delegate->Reset();
   EXPECT_CALL(mock_channel, ReceiveFrame).Times(0);
@@ -176,7 +181,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
   MockChannelReceive mock_channel;
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          mock_channel.callback(), mock_frame_transformer, Thread::Current());
+          mock_channel.callback(), mock_frame_transformer,
+          main_thread.task_queue());
   const uint8_t data[] = {1, 2, 3, 4};
   std::span<const uint8_t> packet(data, sizeof(data));
   RTPHeader header;
@@ -199,8 +205,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
       make_ref_counted<NiceMock<MockFrameTransformer>>();
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          /*receive_frame_callback=*/nullptr, mock_frame_transformer,
-          Thread::Current());
+          /*receive_frame_callback=*/[](auto...) {}, mock_frame_transformer,
+          main_thread.task_queue());
   scoped_refptr<TransformedFrameCallback> callback;
   EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback)
       .WillOnce(SaveArg<0>(&callback));
@@ -236,8 +242,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
       make_ref_counted<NiceMock<MockFrameTransformer>>();
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          /*receive_frame_callback=*/nullptr, mock_frame_transformer,
-          Thread::Current());
+          /*receive_frame_callback=*/[](auto...) {}, mock_frame_transformer,
+          main_thread.task_queue());
   scoped_refptr<TransformedFrameCallback> callback;
   EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback)
       .WillOnce(SaveArg<0>(&callback));
@@ -274,8 +280,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
       make_ref_counted<NiceMock<MockFrameTransformer>>();
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          /*receive_frame_callback=*/nullptr, mock_frame_transformer,
-          Thread::Current());
+          /*receive_frame_callback=*/[](auto...) {}, mock_frame_transformer,
+          main_thread.task_queue());
   scoped_refptr<TransformedFrameCallback> callback;
   EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback)
       .WillOnce(SaveArg<0>(&callback));
@@ -317,8 +323,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest, SetAudioLevel) {
       make_ref_counted<NiceMock<MockFrameTransformer>>();
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          /*receive_frame_callback=*/nullptr, mock_frame_transformer,
-          Thread::Current());
+          /*receive_frame_callback=*/[](auto...) {}, mock_frame_transformer,
+          main_thread.task_queue());
   delegate->Init();
   const uint8_t data[] = {1, 2, 3, 4};
   std::span<const uint8_t> packet(data, sizeof(data));
@@ -345,6 +351,49 @@ TEST(ChannelReceiveFrameTransformerDelegateTest, SetAudioLevel) {
   EXPECT_EQ(audio_frame->AudioLevel(), 127u);
 }
 
+TEST(ChannelReceiveFrameTransformerDelegateTest, GetAndSetRtpTimestampInfo) {
+  test::RunLoop main_thread;
+  scoped_refptr<MockFrameTransformer> mock_frame_transformer =
+      make_ref_counted<NiceMock<MockFrameTransformer>>();
+  scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
+      make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
+          /*receive_frame_callback=*/[](auto...) {}, mock_frame_transformer,
+          main_thread.task_queue());
+  delegate->Init();
+
+  const uint8_t data[] = {1, 2, 3, 4};
+  std::span<const uint8_t> packet(data, sizeof(data));
+  RTPHeader header;
+  header.timestamp = 987654u;
+
+  std::unique_ptr<TransformableFrameInterface> frame;
+  ON_CALL(*mock_frame_transformer, Transform)
+      .WillByDefault(
+          [&](std::unique_ptr<TransformableFrameInterface> transform_frame) {
+            frame = std::move(transform_frame);
+          });
+  delegate->Transform(packet, header, /*ssrc=*/1111, /*mimeType=*/"audio/opus",
+                      kFakeReceiveTimestamp);
+
+  ASSERT_TRUE(frame);
+  auto* audio_frame =
+      static_cast<TransformableAudioFrameInterface*>(frame.get());
+  EXPECT_TRUE(std::holds_alternative<RtpTimestampWithOffset>(
+      audio_frame->GetRtpTimestampInfo()));
+  EXPECT_EQ(
+      std::get<RtpTimestampWithOffset>(audio_frame->GetRtpTimestampInfo()),
+      987654u);
+
+  // Test the SetRTPTimestamp setter
+  uint32_t new_timestamp = 112233u;
+  audio_frame->SetRTPTimestamp(new_timestamp);
+  EXPECT_TRUE(std::holds_alternative<RtpTimestampWithOffset>(
+      audio_frame->GetRtpTimestampInfo()));
+  EXPECT_EQ(
+      std::get<RtpTimestampWithOffset>(audio_frame->GetRtpTimestampInfo()),
+      new_timestamp);
+}
+
 TEST(ChannelReceiveFrameTransformerDelegateTest,
      ReceivingSenderFrameWithAudioValueSetsAudioLevelInHeader) {
   test::RunLoop main_thread;
@@ -353,7 +402,8 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
   MockChannelReceive mock_channel;
   scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
-          mock_channel.callback(), mock_frame_transformer, Thread::Current());
+          mock_channel.callback(), mock_frame_transformer,
+          main_thread.task_queue());
   delegate->Init();
 
   std::unique_ptr<MockTransformableAudioFrame> audio_frame =
@@ -369,6 +419,48 @@ TEST(ChannelReceiveFrameTransformerDelegateTest,
 
   ASSERT_TRUE(header.extension.audio_level().has_value());
   EXPECT_EQ(header.extension.audio_level()->level(), 111);
+}
+
+TEST(ChannelReceiveFrameTransformerDelegateTest,
+     StartShortCircuitingFromAnotherThreadPostsToReceiveThread) {
+  test::RunLoop main_thread;
+  scoped_refptr<MockFrameTransformer> mock_frame_transformer =
+      make_ref_counted<NiceMock<MockFrameTransformer>>();
+  MockChannelReceive mock_channel;
+  scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
+      make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
+          mock_channel.callback(), mock_frame_transformer,
+          main_thread.task_queue());
+  const uint8_t data[] = {1, 2, 3, 4};
+  std::span<const uint8_t> packet(data, sizeof(data));
+  RTPHeader header;
+
+  TaskQueueForTest off_thread("ShortCircuitQueue");
+  off_thread.SendTask([&]() { delegate->StartShortCircuiting(); });
+  main_thread.Flush();
+
+  EXPECT_CALL(*mock_frame_transformer, Transform).Times(0);
+  EXPECT_CALL(mock_channel, ReceiveFrame);
+  delegate->Transform(packet, header, /*ssrc=*/1111,
+                      /*codec_mime_type=*/"audio/opus", kFakeReceiveTimestamp);
+}
+
+TEST(ChannelReceiveFrameTransformerDelegateTest,
+     ResetSafelyClearsCallbackOnReceiveThread) {
+  test::RunLoop main_thread;
+  scoped_refptr<MockFrameTransformer> mock_frame_transformer =
+      make_ref_counted<NiceMock<MockFrameTransformer>>();
+  MockChannelReceive mock_channel;
+  scoped_refptr<ChannelReceiveFrameTransformerDelegate> delegate =
+      make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
+          mock_channel.callback(), mock_frame_transformer,
+          main_thread.task_queue());
+
+  delegate->Reset();
+
+  EXPECT_CALL(mock_channel, ReceiveFrame).Times(0);
+  delegate->OnTransformedFrame(std::make_unique<MockTransformableAudioFrame>());
+  main_thread.Flush();
 }
 
 }  // namespace

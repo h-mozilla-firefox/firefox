@@ -22,6 +22,7 @@
 #include "OrientedImage.h"
 #include "SourceBuffer.h"
 #include "SurfaceCache.h"
+#include "WindowRenderer.h"
 #include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "gfxPlatform.h"
@@ -29,10 +30,9 @@
 #include "mozilla/RefPtr.h"
 #include "mozilla/SizeOfState.h"
 #include "mozilla/StaticPrefs_image.h"
-#include "mozilla/glean/ImageDecodersMetrics.h"
 #include "mozilla/TimeStamp.h"
-
 #include "mozilla/gfx/2D.h"
+#include "mozilla/glean/ImageDecodersMetrics.h"
 #include "nsComponentManagerUtils.h"
 #include "nsError.h"
 #include "nsIConsoleService.h"
@@ -44,7 +44,6 @@
 #include "nsProperties.h"
 #include "prenv.h"
 #include "prsystem.h"
-#include "WindowRenderer.h"
 
 namespace mozilla {
 
@@ -77,8 +76,6 @@ RasterImage::RasterImage(nsIURI* aURI /* = nullptr */)
 
 //******************************************************************************
 RasterImage::~RasterImage() {
-  mIsBeingDestroyed = true;
-
   // Make sure our SourceBuffer is marked as complete. This will ensure that any
   // outstanding decoders terminate.
   if (!mSourceBuffer->IsComplete()) {
@@ -487,19 +484,21 @@ RasterImage::WillDrawOpaqueNow() {
 void RasterImage::OnSurfaceDiscarded(const SurfaceKey& aSurfaceKey) {
   MOZ_ASSERT(mProgressTracker);
 
-  if (mIsBeingDestroyed) {
-    return;
-  }
-
   bool animatedFramesDiscarded =
       aSurfaceKey.Playback() == PlaybackType::eAnimated;
 
   nsCOMPtr<nsIEventTarget> eventTarget = do_GetMainThread();
 
-  RefPtr<RasterImage> image = this;
-  nsCOMPtr<nsIRunnable> ev =
-      NS_NewRunnableFunction("RasterImage::OnSurfaceDiscarded", [=]() -> void {
-        image->OnSurfaceDiscardedInternal(animatedFramesDiscarded);
+  RefPtr<ProgressTracker> progressTracker = mProgressTracker;
+  nsCOMPtr<nsIRunnable> ev = NS_NewRunnableFunction(
+      "RasterImage::OnSurfaceDiscarded",
+      [progressTracker, animatedFramesDiscarded]() -> void {
+        RefPtr<Image> image = progressTracker->GetImage();
+        if (!image) {
+          return;
+        }
+        static_cast<RasterImage*>(image.get())
+            ->OnSurfaceDiscardedInternal(animatedFramesDiscarded);
       });
   eventTarget->Dispatch(ev.forget(), NS_DISPATCH_NORMAL);
 }
@@ -602,16 +601,16 @@ RasterImage::GetFrameAtSize(const IntSize& aSize, uint32_t aWhichFrame,
 }
 
 NS_IMETHODIMP_(bool)
-RasterImage::IsImageContainerAvailable(WindowRenderer* aRenderer,
-                                       uint32_t aFlags) {
+RasterImage::IsImageContainerAvailable(WindowRenderer* /*aRenderer*/,
+                                       uint32_t /*aFlags*/) {
   return LoadHasSize();
 }
 
 NS_IMETHODIMP_(ImgDrawResult)
 RasterImage::GetImageProvider(WindowRenderer* aRenderer,
                               const gfx::IntSize& aSize,
-                              const SVGImageContext& aSVGContext,
-                              const Maybe<ImageIntRegion>& aRegion,
+                              const SVGImageContext& /*aSVGContext*/,
+                              const Maybe<ImageIntRegion>& /*aRegion*/,
                               uint32_t aFlags,
                               WebRenderImageProvider** aProvider) {
   MOZ_ASSERT(NS_IsMainThread());
@@ -723,7 +722,8 @@ bool RasterImage::SetMetadata(const ImageMetadata& aMetadata,
   if (LoadHasSize() && aMetadata.HasAnimation() && !mAnimationState) {
     // We're becoming animated, so initialize animation stuff.
     mAnimationState.emplace(mAnimationMode);
-    mFrameAnimator = MakeUnique<FrameAnimator>(this, mSize.ToUnknownSize());
+    mFrameAnimator =
+        std::make_unique<FrameAnimator>(this, mSize.ToUnknownSize());
 
     if (!StaticPrefs::image_mem_animated_discardable_AtStartup()) {
       // We don't support discarding animated images (See bug 414259).
@@ -1145,16 +1145,15 @@ LookupResult RasterImage::RequestDecodeForSizeInternal(
 static bool LaunchDecodingTask(IDecodingTask* aTask, RasterImage* aImage,
                                uint32_t aFlags, bool aHaveSourceData) {
   if (aHaveSourceData) {
-    nsCString uri(aImage->GetURIString());
-
     // If we have all the data, we can sync decode if requested.
     if (aFlags & imgIContainer::FLAG_SYNC_DECODE) {
-      DecodePool::Singleton()->SyncRunIfPossible(aTask, uri);
+      DecodePool::Singleton()->SyncRunIfPossible(aTask, aImage->GetURI());
       return true;
     }
 
     if (aFlags & imgIContainer::FLAG_SYNC_DECODE_IF_FAST) {
-      return DecodePool::Singleton()->SyncRunIfPreferred(aTask, uri);
+      return DecodePool::Singleton()->SyncRunIfPreferred(aTask,
+                                                         aImage->GetURI());
     }
   }
 
@@ -1599,7 +1598,7 @@ void RasterImage::NotifyProgress(
     const OrientedIntRect& aInvalidRect /* = OrientedIntRect() */,
     const Maybe<uint32_t>& aFrameCount /* = Nothing() */,
     DecoderFlags aDecoderFlags /* = DefaultDecoderFlags() */,
-    SurfaceFlags aSurfaceFlags /* = DefaultSurfaceFlags() */) {
+    SurfaceFlags /*aSurfaceFlags*/ /* = DefaultSurfaceFlags() */) {
   MOZ_ASSERT(NS_IsMainThread());
 
   // Ensure that we stay alive long enough to finish notifying.
@@ -1681,10 +1680,12 @@ void RasterImage::NotifyDecodeComplete(
     }
 
     if (mAnimationState && LoadHasBeenDecoded()) {
-      // We've finished a full decode of all animation frames and our
-      // AnimationState has been notified about them all, so let it know not to
-      // expect anymore.
-      mAnimationState->NotifyDecodeComplete();
+      // If we've successfully finished a full decode of all animation frames
+      // then let our animation state know it is complete and to not expect
+      // anymore frames.
+      if (aStatus.mFinished && !aStatus.mHadError) {
+        mAnimationState->NotifyDecodeComplete();
+      }
 
       IntRect rect = mAnimationState->UpdateState(this, mSize.ToUnknownSize());
 
@@ -1771,7 +1772,7 @@ void RasterImage::PropagateUseCounters(dom::Document*) {
 }
 
 IntSize RasterImage::OptimalImageSizeForDest(const gfxSize& aDest,
-                                             uint32_t aWhichFrame,
+                                             uint32_t /*aWhichFrame*/,
                                              SamplingFilter aSamplingFilter,
                                              uint32_t aFlags) {
   MOZ_ASSERT(aDest.width >= 0 || ceil(aDest.width) <= INT32_MAX ||

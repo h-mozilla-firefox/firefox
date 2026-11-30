@@ -15,6 +15,7 @@ class nsIGlobalObject;
 
 namespace mozilla::dom {
 
+class NavigationDestination;
 class NavigationHistoryEntry;
 enum class NavigationType : uint8_t;
 class Promise;
@@ -22,16 +23,18 @@ class Promise;
 // https://html.spec.whatwg.org/#navigationtransition
 class NavigationTransition final : public nsISupports, public nsWrapperCache {
  public:
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(NavigationTransition)
 
   NavigationTransition(nsIGlobalObject* aGlobalObject,
                        NavigationType aNavigationType,
-                       NavigationHistoryEntry* aFrom, Promise* aCommitted,
+                       NavigationHistoryEntry* aFrom,
+                       NavigationDestination* aDestination, Promise* aCommitted,
                        Promise* aFinished);
 
   enum NavigationType NavigationType() const;
   NavigationHistoryEntry* From() const;
+  NavigationDestination* To() const;
 
   Promise* Committed() const;
 
@@ -51,6 +54,9 @@ class NavigationTransition final : public nsISupports, public nsWrapperCache {
 
   // https://html.spec.whatwg.org/#concept-navigationtransition-from
   RefPtr<NavigationHistoryEntry> mFrom;
+
+  // https://html.spec.whatwg.org/#concept-navigationtransition-destination
+  RefPtr<NavigationDestination> mDestination;
 
   // https://html.spec.whatwg.org/#concept-navigationtransition-committed
   RefPtr<Promise> mCommitted;

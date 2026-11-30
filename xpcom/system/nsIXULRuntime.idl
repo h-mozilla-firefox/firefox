@@ -203,7 +203,6 @@ interface nsIXULRuntime : nsISupports
   const unsigned long PROCESS_TYPE_GPU = 5;
   const unsigned long PROCESS_TYPE_VR = 6;
   const unsigned long PROCESS_TYPE_RDD = 7;
-  const unsigned long PROCESS_TYPE_SOCKET = 8;
   const unsigned long PROCESS_TYPE_FORKSERVER = 10;
   const unsigned long PROCESS_TYPE_UTILITY = 11;
 
@@ -277,6 +276,15 @@ interface nsIXULRuntime : nsISupports
    * fastload data to be re-created.
    */
   void invalidateCachesOnRestart();
+
+  /**
+   * Record in the profile's compatibility.ini that this profile's SQLite
+   * databases are encrypted (security.storage.encryption.sqlite.enabled).
+   * Read back on the next startup so the apprunner can refuse to launch a
+   * build whose pref would open the now-encrypted databases as plaintext.
+   * Append-only and idempotent.
+   */
+  void markProfileEncryptedDatabases();
 
   /**
    * Modification time of the profile lock before the profile was locked on

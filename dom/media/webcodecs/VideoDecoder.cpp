@@ -20,7 +20,6 @@
 #include "mozilla/Try.h"
 #include "mozilla/dom/EncodedVideoChunk.h"
 #include "mozilla/dom/EncodedVideoChunkBinding.h"
-#include "mozilla/dom/ImageUtils.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/VideoColorSpaceBinding.h"
 #include "mozilla/dom/VideoDecoderBinding.h"
@@ -43,7 +42,7 @@ namespace mozilla::dom {
 #  undef LOG_INTERNAL
 #endif  // LOG_INTERNAL
 #define LOG_INTERNAL(level, msg, ...) \
-  MOZ_LOG(gWebCodecsLog, LogLevel::level, (msg, ##__VA_ARGS__))
+  MOZ_LOG_FMT(gWebCodecsLog, LogLevel::level, msg, ##__VA_ARGS__)
 
 #ifdef LOG
 #  undef LOG
@@ -99,7 +98,7 @@ RefPtr<VideoDecoderConfigInternal> VideoDecoderConfigInternal::Create(
     const VideoDecoderConfig& aConfig) {
   nsCString errorMessage;
   if (!VideoDecoderTraits::Validate(aConfig, errorMessage)) {
-    LOGE("Failed to create VideoDecoderConfigInternal: %s", errorMessage.get());
+    LOGE("Failed to create VideoDecoderConfigInternal: {}", errorMessage.get());
     return nullptr;
   }
 
@@ -109,7 +108,7 @@ RefPtr<VideoDecoderConfigInternal> VideoDecoderConfigInternal::Create(
     if (rv.isErr()) {  // Invalid description data.
       LOGE(
           "Failed to create VideoDecoderConfigInternal due to invalid "
-          "description data. Error: 0x%08" PRIx32,
+          "description data. Error: 0x{:08x}",
           static_cast<uint32_t>(rv.unwrapErr()));
       return nullptr;
     }
@@ -131,21 +130,22 @@ nsCString VideoDecoderConfigInternal::ToString() const {
 
   rv.Append(NS_ConvertUTF16toUTF8(mCodec));
   if (mCodedWidth.isSome()) {
-    rv.AppendPrintf("coded: %dx%d", mCodedWidth.value(), mCodedHeight.value());
+    rv.AppendPrintf(", coded: %dx%d", mCodedWidth.value(),
+                    mCodedHeight.value());
   }
   if (mDisplayAspectWidth.isSome()) {
-    rv.AppendPrintf("display %dx%d", mDisplayAspectWidth.value(),
+    rv.AppendPrintf(", display %dx%d", mDisplayAspectWidth.value(),
                     mDisplayAspectHeight.value());
   }
   if (mColorSpace.isSome()) {
-    rv.AppendPrintf("colorspace %s", "todo");
+    rv.AppendPrintf(", %s", mColorSpace->ToString().get());
   }
   if (mDescription) {
-    rv.AppendPrintf("extradata: %zu bytes", mDescription->Length());
+    rv.AppendPrintf(", extradata: %zu bytes", mDescription->Length());
   }
-  rv.AppendPrintf("hw accel: %s", GetEnumString(mHardwareAcceleration).get());
+  rv.AppendPrintf(", hw accel: %s", GetEnumString(mHardwareAcceleration).get());
   if (mOptimizeForLatency.isSome()) {
-    rv.AppendPrintf("optimize for latency: %s",
+    rv.AppendPrintf(", optimize for latency: %s",
                     mOptimizeForLatency.value() ? "true" : "false");
   }
 
@@ -279,52 +279,6 @@ static Result<Ok, nsresult> CloneConfiguration(
   }
 
   return Ok();
-}
-
-static Maybe<VideoPixelFormat> GuessPixelFormat(layers::Image* aImage) {
-  if (aImage) {
-    // TODO: Implement ImageUtils::Impl for MacIOSurfaceImage and
-    // DMABUFSurfaceImage?
-    if (aImage->AsPlanarYCbCrImage() || aImage->AsNVImage()) {
-      const ImageUtils imageUtils(aImage);
-      Maybe<dom::ImageBitmapFormat> format = imageUtils.GetFormat();
-      Maybe<VideoPixelFormat> f =
-          format.isSome() ? ImageBitmapFormatToVideoPixelFormat(format.value())
-                          : Nothing();
-
-      // ImageBitmapFormat cannot distinguish YUV420 or YUV420A.
-      bool hasAlpha = aImage->AsPlanarYCbCrImage() &&
-                      aImage->AsPlanarYCbCrImage()->GetData() &&
-                      aImage->AsPlanarYCbCrImage()->GetData()->mAlpha;
-      if (f && *f == VideoPixelFormat::I420 && hasAlpha) {
-        return Some(VideoPixelFormat::I420A);
-      }
-      return f;
-    }
-    if (layers::GPUVideoImage* image = aImage->AsGPUVideoImage()) {
-      RefPtr<layers::ImageBridgeChild> imageBridge =
-          layers::ImageBridgeChild::GetSingleton();
-      layers::TextureClient* texture = image->GetTextureClient(imageBridge);
-      if (NS_WARN_IF(!texture)) {
-        return Nothing();
-      }
-      return SurfaceFormatToVideoPixelFormat(texture->GetFormat());
-    }
-#ifdef XP_MACOSX
-    if (layers::MacIOSurfaceImage* image = aImage->AsMacIOSurfaceImage()) {
-      MOZ_ASSERT(image->GetSurface());
-      return SurfaceFormatToVideoPixelFormat(image->GetSurface()->GetFormat());
-    }
-#endif
-#ifdef MOZ_WAYLAND
-    if (layers::DMABUFSurfaceImage* image = aImage->AsDMABUFSurfaceImage()) {
-      MOZ_ASSERT(image->GetSurface());
-      return SurfaceFormatToVideoPixelFormat(image->GetSurface()->GetFormat());
-    }
-#endif
-  }
-  LOGW("Failed to get pixel format from layers::Image");
-  return Nothing();
 }
 
 static VideoColorSpaceInternal GuessColorSpace(
@@ -539,7 +493,7 @@ static Result<gfx::IntSize, nsresult> AdjustDisplaySize(
 }
 
 // https://w3c.github.io/webcodecs/#create-a-videoframe
-static RefPtr<VideoFrame> CreateVideoFrame(
+static Result<RefPtr<VideoFrame>, MediaResult> CreateVideoFrame(
     nsIGlobalObject* aGlobalObject, const VideoData* aData, int64_t aTimestamp,
     uint64_t aDuration, const Maybe<uint32_t> aDisplayAspectWidth,
     const Maybe<uint32_t> aDisplayAspectHeight,
@@ -548,7 +502,10 @@ static RefPtr<VideoFrame> CreateVideoFrame(
   MOZ_ASSERT(aData);
   MOZ_ASSERT((!!aDisplayAspectWidth) == (!!aDisplayAspectHeight));
 
-  Maybe<VideoPixelFormat> format = GuessPixelFormat(aData->mImage.get());
+  Maybe<VideoPixelFormat> format = GuessVideoPixelFormat(aData->mImage.get());
+  if (!format) {
+    LOGW("Failed to get pixel format from layers::Image");
+  }
   gfx::IntSize displaySize = aData->mDisplay;
   if (aDisplayAspectWidth && aDisplayAspectHeight) {
     auto r = AdjustDisplaySize(*aDisplayAspectWidth, *aDisplayAspectHeight,
@@ -558,10 +515,9 @@ static RefPtr<VideoFrame> CreateVideoFrame(
     }
   }
 
-  return MakeRefPtr<VideoFrame>(aGlobalObject, aData->mImage, format,
-                                aData->mImage->GetSize(),
-                                aData->mImage->GetPictureRect(), displaySize,
-                                Some(aDuration), aTimestamp, aColorSpace);
+  return VideoFrame::CreateFromImage(
+      aGlobalObject, aData->mImage, format, aData->mImage->GetPictureRect(),
+      displaySize, Some(aDuration), aTimestamp, aColorSpace);
 }
 
 /* static */
@@ -573,8 +529,6 @@ bool VideoDecoderTraits::IsSupported(
 /* static */
 Result<UniquePtr<TrackInfo>, nsresult> VideoDecoderTraits::CreateTrackInfo(
     const VideoDecoderConfigInternal& aConfig) {
-  LOG("Create a VideoInfo from %s config", aConfig.ToString().get());
-
   nsTArray<UniquePtr<TrackInfo>> tracks = GetTracksInfo(aConfig);
   if (tracks.Length() != 1 || tracks[0]->GetType() != TrackInfo::kVideoTrack) {
     LOGE("Failed to get TrackInfo");
@@ -639,7 +593,7 @@ Result<UniquePtr<TrackInfo>, nsresult> VideoDecoderTraits::CreateTrackInfo(
       if (vi->mColorPrimaries.isSome()) {
         if (vi->mColorPrimaries.value() != primaries) {
           LOG("Conflict between decoder config and codec string, keeping codec "
-              "string primaries of %d",
+              "string primaries of {}",
               static_cast<int>(primaries));
         }
       } else {
@@ -651,7 +605,7 @@ Result<UniquePtr<TrackInfo>, nsresult> VideoDecoderTraits::CreateTrackInfo(
       if (vi->mTransferFunction.isSome()) {
         if (vi->mTransferFunction.value() != transferFunction) {
           LOG("Conflict between decoder config and codec string, keeping codec "
-              "string transfer function of %d",
+              "string transfer function of {}",
               static_cast<int>(vi->mTransferFunction.value()));
         }
       } else {
@@ -663,7 +617,7 @@ Result<UniquePtr<TrackInfo>, nsresult> VideoDecoderTraits::CreateTrackInfo(
 
   if (aConfig.mDescription) {
     if (!aConfig.mDescription->IsEmpty()) {
-      LOG("The given config has %zu bytes of description data",
+      LOG("The given config has {} bytes of description data",
           aConfig.mDescription->Length());
       if (vi->mExtraData) {
         LOGW("The default extra data is overwritten");
@@ -678,7 +632,7 @@ Result<UniquePtr<TrackInfo>, nsresult> VideoDecoderTraits::CreateTrackInfo(
       if (H264::DecodeSPSFromExtraData(vi->mExtraData.get(), spsdata) &&
           spsdata.pic_width > 0 && spsdata.pic_height > 0 &&
           H264::EnsureSPSIsSane(spsdata)) {
-        LOG("H264 sps data - pic size: %d x %d, display size: %d x %d",
+        LOG("H264 sps data - pic size: {} x {}, display size: {} x {}",
             spsdata.pic_width, spsdata.pic_height, spsdata.display_width,
             spsdata.display_height);
 
@@ -702,7 +656,7 @@ Result<UniquePtr<TrackInfo>, nsresult> VideoDecoderTraits::CreateTrackInfo(
     vi->mExtraData = new MediaByteBuffer();
   }
 
-  LOG("Created a VideoInfo for decoder - %s", vi->ToString().get());
+  LOG("Created a VideoInfo for decoder - {}", vi->ToString().get());
 
   return track;
 }
@@ -714,7 +668,7 @@ bool VideoDecoderTraits::Validate(const VideoDecoderConfig& aConfig,
   Maybe<nsString> codec = ParseCodecString(aConfig.mCodec);
   if (!codec || codec->IsEmpty()) {
     aErrorMessage.AssignLiteral("Invalid codec string");
-    LOGE("%s", aErrorMessage.get());
+    LOGE("{}", aErrorMessage.get());
     return false;
   }
 
@@ -722,13 +676,13 @@ bool VideoDecoderTraits::Validate(const VideoDecoderConfig& aConfig,
     aErrorMessage.AppendPrintf(
         "Missing coded %s",
         aConfig.mCodedWidth.WasPassed() ? "height" : "width");
-    LOGE("%s", aErrorMessage.get());
+    LOGE("{}", aErrorMessage.get());
     return false;
   }
   if (aConfig.mCodedWidth.WasPassed() &&
       (aConfig.mCodedWidth.Value() == 0 || aConfig.mCodedHeight.Value() == 0)) {
     aErrorMessage.AssignLiteral("codedWidth and/or codedHeight can't be zero");
-    LOGE("%s", aErrorMessage.get());
+    LOGE("{}", aErrorMessage.get());
     return false;
   }
 
@@ -737,7 +691,7 @@ bool VideoDecoderTraits::Validate(const VideoDecoderConfig& aConfig,
     aErrorMessage.AppendPrintf(
         "Missing display aspect %s",
         aConfig.mDisplayAspectWidth.WasPassed() ? "height" : "width");
-    LOGE("%s", aErrorMessage.get());
+    LOGE("{}", aErrorMessage.get());
     return false;
   }
   if (aConfig.mDisplayAspectWidth.WasPassed() &&
@@ -745,7 +699,7 @@ bool VideoDecoderTraits::Validate(const VideoDecoderConfig& aConfig,
        aConfig.mDisplayAspectHeight.Value() == 0)) {
     aErrorMessage.AssignLiteral(
         "display aspect width and height cannot be zero");
-    LOGE("%s", aErrorMessage.get());
+    LOGE("{}", aErrorMessage.get());
     return false;
   }
 
@@ -761,7 +715,7 @@ bool VideoDecoderTraits::Validate(const VideoDecoderConfig& aConfig,
 
   if (detached) {
     aErrorMessage.AssignLiteral("description is detached.");
-    LOGE("%s", aErrorMessage.get());
+    LOGE("{}", aErrorMessage.get());
     return false;
   }
 
@@ -796,10 +750,10 @@ VideoDecoder::VideoDecoder(nsIGlobalObject* aParent,
                       std::move(aOutputCallback)) {
   MOZ_ASSERT(mErrorCallback);
   MOZ_ASSERT(mOutputCallback);
-  LOG("VideoDecoder %p ctor", this);
+  LOG("VideoDecoder {} ctor", fmt::ptr(this));
 }
 
-VideoDecoder::~VideoDecoder() { LOG("VideoDecoder %p dtor", this); }
+VideoDecoder::~VideoDecoder() { LOG("VideoDecoder {} dtor", fmt::ptr(this)); }
 
 JSObject* VideoDecoder::WrapObject(JSContext* aCx,
                                    JS::Handle<JSObject*> aGivenProto) {
@@ -829,7 +783,7 @@ already_AddRefed<VideoDecoder> VideoDecoder::Constructor(
 already_AddRefed<Promise> VideoDecoder::IsConfigSupported(
     const GlobalObject& aGlobal, const VideoDecoderConfig& aConfig,
     ErrorResult& aRv) {
-  LOG("VideoDecoder::IsConfigSupported, config: %s",
+  LOG("VideoDecoder::IsConfigSupported, config: {}",
       NS_ConvertUTF16toUTF8(aConfig.mCodec).get());
 
   nsCOMPtr<nsIGlobalObject> global = do_QueryInterface(aGlobal.GetAsSupports());
@@ -898,10 +852,9 @@ already_AddRefed<MediaRawData> VideoDecoder::InputDataToMediaRawData(
   }
 
   LOGV(
-      "EncodedVideoChunkData %p converted to %zu-byte MediaRawData - time: "
-      "%" PRIi64 "us, timecode: %" PRIi64 "us, duration: %" PRIi64
-      "us, key-frame: %s, has extra data: %s",
-      aData.get(), sample->Size(), sample->mTime.ToMicroseconds(),
+      "EncodedVideoChunkData {} converted to {}-byte MediaRawData - time: "
+      "{}us, timecode: {}us, duration: {}us, key-frame: {}, has extra data: {}",
+      fmt::ptr(aData.get()), sample->Size(), sample->mTime.ToMicroseconds(),
       sample->mTimecode.ToMicroseconds(), sample->mDuration.ToMicroseconds(),
       sample->mKeyframe ? "yes" : "no", sample->mExtraData ? "yes" : "no");
 
@@ -918,6 +871,7 @@ nsTArray<RefPtr<VideoFrame>> VideoDecoder::DecodedDataToOutputType(
     MOZ_RELEASE_ASSERT(data->mType == MediaData::Type::VIDEO_DATA);
     RefPtr<const VideoData> d(data->As<const VideoData>());
     VideoColorSpaceInternal colorSpace;
+    bool useConfigColorSpace = false;
     // Determine which color space to use: prefer the color space as configured
     // at the decoder level, if it has one, otherwise look at the underlying
     // image and make a guess.
@@ -926,13 +880,23 @@ nsTArray<RefPtr<VideoFrame>> VideoDecoder::DecodedDataToOutputType(
         aConfig.mColorSpace->mTransfer.isSome() &&
         aConfig.mColorSpace->mMatrix.isSome()) {
       colorSpace = aConfig.mColorSpace.value();
+      useConfigColorSpace = true;
     } else {
       colorSpace = GuessColorSpace(d->mImage.get());
     }
-    frames.AppendElement(CreateVideoFrame(
+    LOGV("Resolved decoded frame color space from {}: {}",
+         useConfigColorSpace ? "decoder configuration" : "decoded image",
+         colorSpace.ToString().get());
+    auto frame = CreateVideoFrame(
         aGlobalObject, d.get(), d->mTime.ToMicroseconds(),
         static_cast<uint64_t>(d->mDuration.ToMicroseconds()),
-        aConfig.mDisplayAspectWidth, aConfig.mDisplayAspectHeight, colorSpace));
+        aConfig.mDisplayAspectWidth, aConfig.mDisplayAspectHeight, colorSpace);
+    if (frame.isErr()) {
+      LOGW("Failed to create VideoFrame for {}: {}. Skipped",
+           d->ToString().get(), frame.inspectErr().Description().get());
+      continue;
+    }
+    frames.AppendElement(frame.unwrap());
   }
   return frames;
 }

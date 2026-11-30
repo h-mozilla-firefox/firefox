@@ -4,26 +4,59 @@
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-// Get the theme variables from the app resource directory.
-// This allows per-app variables.
-ChromeUtils.defineESModuleGetters(lazy, {
+const lwtConsumers = new WeakMap();
+
+const lazy = XPCOMUtils.declareLazy({
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   ThemeContentPropertyList: "resource:///modules/ThemeVariableMap.sys.mjs",
   ThemeVariableMap: "resource:///modules/ThemeVariableMap.sys.mjs",
   BuiltInThemeConfig: "resource:///modules/BuiltInThemeConfig.sys.mjs",
   LightweightThemeManager:
     "resource://gre/modules/LightweightThemeManager.sys.mjs",
+  BROWSER_THEME_UNIFIED_COLOR_SCHEME: {
+    pref: "browser.theme.unified-color-scheme",
+    default: false,
+  },
+  FORCED_COLORS_OVERRIDE_ENABLED: {
+    pref: "browser.theme.forced-colors-override.enabled",
+    default: true,
+    onUpdate: () => updateAllConsumers(),
+  },
+  BROWSER_NOVA_ENABLED: {
+    pref: "browser.nova.enabled",
+    default: false,
+    onUpdate: () => updateAllConsumers(),
+  },
+  BROWSER_THEME_DARK_PRIVATE_WINDOWS: {
+    pref: "browser.theme.dark-private-windows",
+    default: true,
+    onUpdate: () => updateAllConsumers(),
+  },
 });
 
-// Whether the content and chrome areas should always use the same color
-// scheme (unless user-overridden). Thunderbird uses this.
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "BROWSER_THEME_UNIFIED_COLOR_SCHEME",
-  "browser.theme.unified-color-scheme",
-  false
+Services.obs.addObserver(
+  {
+    observe(aSubject) {
+      let data = aSubject.wrappedJSObject;
+      let win = Services.wm.getOuterWindowWithId(data?.window);
+      if (win) {
+        let consumer = lwtConsumers.get(win);
+        consumer?._update(data);
+      } else {
+        updateAllConsumers(data);
+      }
+    },
+  },
+  "lightweight-theme-styling-update"
 );
+
+function updateAllConsumers(data) {
+  for (let win of ChromeUtils.nondeterministicGetWeakMapKeys(lwtConsumers)) {
+    let consumer = lwtConsumers.get(win);
+    let themeData = data ?? consumer._lastData;
+    consumer?._update(themeData);
+  }
+}
 
 const DEFAULT_THEME_ID = "default-theme@mozilla.org";
 
@@ -228,28 +261,9 @@ export function LightweightThemeConsumer(aDocument) {
   this._win = aDocument.defaultView;
   this._winId = this._win.docShell.outerWindowID;
   this._isAIWindow = this._doc.documentElement.hasAttribute("ai-window");
+  this._isPrivateWindow = lazy.PrivateBrowsingUtils.isWindowPrivate(this._win);
 
-  XPCOMUtils.defineLazyPreferenceGetter(
-    this,
-    "FORCED_COLORS_OVERRIDE_ENABLED",
-    "browser.theme.forced-colors-override.enabled",
-    true,
-    () => this._update(this._lastData)
-  );
-
-  XPCOMUtils.defineLazyPreferenceGetter(
-    this,
-    "_toolbarTheme",
-    "browser.theme.toolbar-theme",
-    2,
-    () => {
-      if (this._isAIWindow) {
-        this._update(this._lastData);
-      }
-    }
-  );
-
-  Services.obs.addObserver(this, "lightweight-theme-styling-update");
+  lwtConsumers.set(this._win, this);
 
   this.darkThemeMediaQuery = this._win.matchMedia("(-moz-system-dark-theme)");
   this.darkThemeMediaQuery.addListener(this);
@@ -272,19 +286,6 @@ export function LightweightThemeConsumer(aDocument) {
 LightweightThemeConsumer.prototype = {
   _lastData: null,
 
-  observe(aSubject, aTopic) {
-    if (aTopic != "lightweight-theme-styling-update") {
-      return;
-    }
-
-    let data = aSubject.wrappedJSObject;
-    if (data.window && data.window !== this._winId) {
-      return;
-    }
-
-    this._update(data);
-  },
-
   handleEvent(aEvent) {
     if (
       aEvent.target == this.darkThemeMediaQuery ||
@@ -296,7 +297,7 @@ LightweightThemeConsumer.prototype = {
 
     switch (aEvent.type) {
       case "unload":
-        Services.obs.removeObserver(this, "lightweight-theme-styling-update");
+        lwtConsumers.delete(this._win);
         Services.ppmm.sharedData.delete(`theme/${this._winId}`);
         this._aiWindowObserver?.disconnect();
         this._aiWindowObserver = null;
@@ -310,17 +311,58 @@ LightweightThemeConsumer.prototype = {
   },
 
   _update(themeData) {
+    // The pref observers can still call this after the window unloaded.
+    if (!this._doc) {
+      return;
+    }
     const manager = lazy.LightweightThemeManager;
 
-    // Store user's theme before replacing with aiThemeData.
+    // Store user's theme before replacing with aiThemeData or privateThemeData.
     this._lastData = themeData;
+    let isPrivateThemeActive = false;
+
+    const shouldMakePrivateWindowDark =
+      this._isPrivateWindow &&
+      !lazy.PrivateBrowsingUtils.permanentPrivateBrowsing &&
+      lazy.BROWSER_THEME_DARK_PRIVATE_WINDOWS;
+    const themeId = themeData.theme?.id ?? DEFAULT_THEME_ID;
+    // Used to set a `theme-in-app` attribute to allow rules to apply to default/in-app themes only
+    let isDefaultOrInApp =
+      DEFAULT_THEME_ID === themeId ||
+      !!lazy.BuiltInThemeConfig.get(themeId)?.inApp;
 
     if (this._isAIWindow) {
-      if (manager.aiThemeData) {
-        themeData = manager.aiThemeData;
+      const useNova = lazy.BROWSER_NOVA_ENABLED;
+      const cachedData = useNova
+        ? manager.aiNovaThemeData
+        : manager.aiThemeData;
+      if (cachedData) {
+        themeData = cachedData;
+        isDefaultOrInApp = true;
       } else {
-        manager.promiseAIThemeData().then(() => {
+        const promise = useNova
+          ? manager.promiseAINovathemeData()
+          : manager.promiseAIThemeData();
+        promise.then(() => {
           if (this._isAIWindow && this._win && !this._win.closed) {
+            this._update(this._lastData);
+          }
+        });
+        return;
+      }
+    } else if (
+      shouldMakePrivateWindowDark &&
+      lazy.BROWSER_NOVA_ENABLED &&
+      isDefaultOrInApp
+    ) {
+      // When in a private window, with nova enabled and any of the in-app themes active,
+      // substitute the built-in private-window theme. Other themes are unchanged.
+      if (manager.privateThemeData) {
+        themeData = manager.privateThemeData;
+        isPrivateThemeActive = true;
+      } else {
+        manager.promisePrivateThemeData().then(() => {
+          if (this._win && !this._win.closed) {
             this._update(this._lastData);
           }
         });
@@ -344,11 +386,7 @@ LightweightThemeConsumer.prototype = {
       }
 
       // If enabled, apply the dark theme variant to private browsing windows.
-      if (
-        !Services.prefs.getBoolPref("browser.theme.dark-private-windows") ||
-        !lazy.PrivateBrowsingUtils.isWindowPrivate(this._win) ||
-        lazy.PrivateBrowsingUtils.permanentPrivateBrowsing
-      ) {
+      if (!shouldMakePrivateWindowDark) {
         return false;
       }
       // When applying the dark theme for a PBM window we need to skip setting
@@ -358,35 +396,56 @@ LightweightThemeConsumer.prototype = {
       return true;
     })();
 
-    if (this._isAIWindow) {
+    if (this._isAIWindow || isPrivateThemeActive) {
       updateGlobalThemeData = false;
     }
 
     let theme = useDarkTheme ? themeData.darkTheme : themeData.theme;
     let forcedColorsThemeOverride =
-      this.FORCED_COLORS_OVERRIDE_ENABLED &&
+      lazy.FORCED_COLORS_OVERRIDE_ENABLED &&
       this.forcedColorsMediaQuery?.matches;
     if (!theme || forcedColorsThemeOverride) {
       theme = { id: DEFAULT_THEME_ID };
     }
     let builtinThemeConfig = lazy.BuiltInThemeConfig.get(theme.id);
     let hasTheme = theme.id != DEFAULT_THEME_ID && !builtinThemeConfig?.inApp;
-    this._doc.forceNonNativeTheme = !!builtinThemeConfig?.nonNative;
+    this._doc.forceNonNativeTheme = theme.id != DEFAULT_THEME_ID;
+
     let root = this._doc.documentElement;
-    root.toggleAttribute("lwtheme-image", !!(hasTheme && theme.headerURL));
+    root.toggleAttribute("lwtheme-image", !!(hasTheme && theme.headerImage));
+    root.toggleAttribute("theme-in-app", isDefaultOrInApp);
+    // Expose the effective (post-substitution) theme id.
+    root.setAttribute("theme-effective-id", theme.id);
+    // Toolbox background images go either on the `<body>` or on the toolbox
+    // itself. For most themes and pre-nova default theme, it goes on the
+    // `<body>`. For themes that align the image in the y axis, and the nova
+    // default theme, they go on the toolbox.
     root.toggleAttribute(
-      "lwtheme-image-y-align",
-      hasTheme &&
-        !!theme.backgroundsAlignment?.split(",").some(alignment => {
-          if (alignment == "center" || alignment == "bottom") {
-            return true;
-          }
-          let [, y] = alignment.split(" ");
-          return y == "center" || y == "bottom";
-        })
+      "theme-image-in-toolbox",
+      (() => {
+        if (theme.backgroundsArea && theme.backgroundsArea != "auto") {
+          return theme.backgroundsArea == "top_toolbars";
+        }
+        return (
+          hasTheme &&
+          !!theme.backgroundsAlignment?.split(",").some(alignment => {
+            if (alignment == "center" || alignment == "bottom") {
+              return true;
+            }
+            let [, y] = alignment.split(" ");
+            return y == "center" || y == "bottom";
+          })
+        );
+      })()
     );
     this._setExperiment(hasTheme, themeData.experiment, theme.experimental);
-    _setImage(this._win, root, hasTheme, "--lwt-header-image", theme.headerURL);
+    _setImage(
+      this._win,
+      root,
+      hasTheme,
+      "--lwt-header-image",
+      theme.headerImage
+    );
     _setImage(
       this._win,
       root,
@@ -436,13 +495,8 @@ LightweightThemeConsumer.prototype = {
       return null;
     })();
 
-    // NOTE(emilio): The !parent check shouldn't be needed ideally, but
-    // apparently Thunderbird uses this code on child frames?
-    // See bug 1752815.
-    if (!this._win.browsingContext.parent) {
-      this._win.browsingContext.prefersColorSchemeOverride =
-        toolbarColorScheme || "none";
-    }
+    this._ensureColorSchemeMetaTag().content =
+      toolbarColorScheme || "light dark";
     if (updateGlobalThemeData) {
       function colorSchemeToThemePref(scheme) {
         switch (scheme) {
@@ -475,6 +529,20 @@ LightweightThemeConsumer.prototype = {
     Services.ppmm.sharedData.flush();
 
     this._win.dispatchEvent(new CustomEvent("windowlwthemeupdate"));
+  },
+
+  _ensureColorSchemeMetaTag() {
+    let doc = this._doc;
+    let existing = doc.getElementById("color-scheme-meta");
+    if (existing) {
+      return existing;
+    }
+    let meta = doc.createElement("meta");
+    meta.id = "color-scheme-meta";
+    meta.name = "color-scheme";
+    meta.content = "light dark";
+    (doc.head || doc.documentElement).appendChild(meta);
+    return meta;
   },
 
   _setExperiment(hasTheme, experiment, properties) {
@@ -577,15 +645,26 @@ function _getContentProperties(doc, hasTheme, data) {
   return properties;
 }
 
-function _setImage(aWin, aRoot, aActive, aVariableName, aURLs) {
-  if (aURLs && !Array.isArray(aURLs)) {
-    aURLs = [aURLs];
+function _imageToCss(aWin, aImage) {
+  if (typeof aImage == "object") {
+    // Note that the theme manifest post-processor (validCSSGradient) has
+    // already validated this was a single valid gradient, or returned an
+    // image(transparent) otherwise.
+    const [gradient, args] = Object.entries(aImage)[0];
+    return `${gradient}(${args})`;
+  }
+  return `url(${aWin.CSS.escape(aImage)})`;
+}
+
+function _setImage(aWin, aRoot, aActive, aVariableName, aImages) {
+  if (aImages && !Array.isArray(aImages)) {
+    aImages = [aImages];
   }
   _setProperty(
     aRoot,
     aActive,
     aVariableName,
-    aURLs && aURLs.map(v => `url(${aWin.CSS.escape(v)})`).join(", ")
+    aImages && aImages.map(v => _imageToCss(aWin, v)).join(", ")
   );
 }
 
@@ -622,7 +701,7 @@ function _hasDarkFrame(doc, theme, colors, hasTheme) {
   // background image on top) because some text colors can be dark enough for
   // our heuristics, but still contrast well enough with a dark background,
   // see bug 1743010.
-  if (!theme.headerURL && colors.accentcolor) {
+  if (!theme.headerImage && colors.accentcolor) {
     let color = _cssColorToRGBA(doc, colors.accentcolor);
     if (color.a == 1) {
       return _isColorDark(color.r, color.g, color.b);

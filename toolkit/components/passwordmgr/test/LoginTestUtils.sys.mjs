@@ -16,7 +16,6 @@ import { Assert as AssertCls } from "resource://testing-common/Assert.sys.mjs";
 let Assert = AssertCls;
 
 import { TestUtils } from "resource://testing-common/TestUtils.sys.mjs";
-import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { FileTestUtils } from "resource://testing-common/FileTestUtils.sys.mjs";
 
 const LoginInfo = Components.Constructor(
@@ -506,7 +505,7 @@ LoginTestUtils.recipes = {
 LoginTestUtils.primaryPassword = {
   primaryPassword: "omgsecret!",
 
-  _set(enable, stayLoggedIn) {
+  async _set(enable, stayLoggedIn) {
     let oldPW, newPW;
     if (enable) {
       oldPW = "";
@@ -519,16 +518,10 @@ LoginTestUtils.primaryPassword = {
       let token = Cc["@mozilla.org/security/internalkeytoken;1"].createInstance(
         Ci.nsIPKCS11Token
       );
-      if (token.needsUserInit) {
-        dump("MP initialized to " + newPW + "\n");
-        token.initPassword(newPW);
-      } else {
-        token.checkPassword(oldPW);
-        dump("MP change from " + oldPW + " to " + newPW + "\n");
-        token.changePassword(oldPW, newPW);
-        if (!stayLoggedIn) {
-          token.logoutSimple();
-        }
+      dump("MP change from " + oldPW + " to " + newPW + "\n");
+      await token.changePassword(oldPW, newPW);
+      if (!stayLoggedIn) {
+        await token.logout();
       }
     } catch (e) {
       dump(
@@ -537,12 +530,12 @@ LoginTestUtils.primaryPassword = {
     }
   },
 
-  enable(stayLoggedIn = false) {
-    this._set(true, stayLoggedIn);
+  async enable(stayLoggedIn = false) {
+    await this._set(true, stayLoggedIn);
   },
 
-  disable() {
-    this._set(false);
+  async disable() {
+    await this._set(false);
   },
 };
 
@@ -574,37 +567,6 @@ LoginTestUtils.loginField = {
 LoginTestUtils.generation = {
   LENGTH: 15,
   REGEX: /^[a-km-np-zA-HJ-NP-Z2-9-~!@#$%^&*_+=)}:;"'>,.?\]]{15}$/,
-};
-
-LoginTestUtils.telemetry = {
-  async waitForEventCount(
-    count,
-    process = "content",
-    category = "pwmgr",
-    method = undefined
-  ) {
-    // The test is already unreliable (see bug 1627419 and 1605494) and relied on
-    // the implicit 100ms initial timer of waitForCondition that bug 1596165 removed.
-    await new Promise(resolve => setTimeout(resolve, 100));
-    let events = await TestUtils.waitForCondition(() => {
-      let events = Services.telemetry.snapshotEvents(
-        Ci.nsITelemetry.DATASET_PRERELEASE_CHANNELS,
-        false
-      )[process];
-
-      if (!events) {
-        return null;
-      }
-
-      events = events.filter(
-        e => e[1] == category && (!method || e[2] == method)
-      );
-      dump(`Waiting for ${count} events, got ${events.length}\n`);
-      return events.length == count ? events : null;
-    }, "waiting for telemetry event count of: " + count);
-    Assert.equal(events.length, count, "waiting for telemetry event count");
-    return events;
-  },
 };
 
 LoginTestUtils.file = {

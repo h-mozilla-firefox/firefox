@@ -13,6 +13,7 @@
 #define XSIMD_SSE3_HPP
 
 #include "../types/xsimd_sse3_register.hpp"
+
 #include <type_traits>
 
 namespace xsimd
@@ -36,7 +37,7 @@ namespace xsimd
         }
 
         // load_unaligned
-        template <class A, class T, class = std::enable_if_t<std::is_integral<T>::value>>
+        template <class A, class T, class = std::enable_if_t<std::is_integral_v<T>>>
         XSIMD_INLINE batch<T, A> load_unaligned(T const* mem, convert<T>, requires_arch<sse3>) noexcept
         {
             return _mm_lddqu_si128((__m128i const*)mem);

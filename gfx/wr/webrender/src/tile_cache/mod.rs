@@ -15,35 +15,36 @@ pub mod slice_builder;
 use api::{AlphaType, BorderRadius, ClipMode, ColorF, ColorU, ColorDepth, DebugFlags, ImageKey, ImageRendering};
 use api::{PropertyBinding, PropertyBindingId, PrimitiveFlags, YuvFormat, YuvRangedColorSpace};
 use api::units::*;
-use crate::clip::{clamped_radius, ClipNodeId, ClipLeafId, ClipItemKind, ClipSpaceConversion, ClipChainInstance, ClipStore, intersect_rounded_rects};
+use crate::clip::{clamped_radius, ClipNodeId, ClipItemKind, ClipSpaceConversion, ClipChainInstance, ClipStore, intersect_rounded_rects};
 use crate::composite::{CompositorKind, CompositeState, CompositorSurfaceKind, ExternalSurfaceDescriptor};
 use crate::composite::{ExternalSurfaceDependency, NativeSurfaceId, NativeTileId};
 use crate::composite::{CompositorClipIndex, CompositorTransformIndex};
 use crate::composite::{CompositeTileDescriptor, CompositeTile};
 use crate::gpu_types::ZBufferId;
-use crate::internal_types::{FastHashMap, FrameId, Filter};
+use crate::internal_types::{FastHashMap, FastHashSet, FrameId, Filter};
 use crate::invalidation::{InvalidationReason, DirtyRegion, PrimitiveCompareResult};
 use crate::invalidation::cached_surface::{CachedSurface, TileUpdateDirtyContext, TileUpdateDirtyState, PrimitiveDependencyInfo};
 use crate::invalidation::vert_buffer::{CornersCache, VertRange};
 use crate::invalidation::compare::{PrimitiveDependency, ImageDependency};
 use crate::invalidation::compare::PrimitiveComparisonKey;
 use crate::invalidation::compare::{OpacityBindingInfo, ColorBindingInfo};
-use crate::picture::{SurfaceTextureDescriptor, PictureCompositeMode, SurfaceIndex, clamp};
+use crate::picture::{SurfaceTextureDescriptor, clamp};
+use crate::picture_composite_mode::PictureCompositeMode;
 use crate::picture::{get_relative_scale_offset, PictureInstance};
 use crate::picture::MAX_COMPOSITOR_SURFACES_SIZE;
-use crate::prim_store::{PrimitiveInstance, PrimitiveKind, PrimitiveScratchBuffer, PictureIndex};
-use crate::prim_store::PrimitiveInstanceIndex;
+use crate::prim_store::{ClipSnap, PrimitiveInstance, PrimitiveKind, PrimitiveScratchBuffer, PictureIndex};
 use crate::print_tree::{PrintTreePrinter, PrintTree};
-use crate::{profiler, render_backend::DataStores};
+use crate::{profiler, render_backend::{DataStores, DlStores}};
 use crate::profiler::TransactionProfile;
 use crate::renderer::GpuBufferBuilderF;
 use crate::resource_cache::{ResourceCache, ImageRequest};
 use crate::scene_building::SliceFlags;
-use crate::space::SpaceMapper;
+use crate::space::{SpaceMapper, SpaceSnapper};
+use crate::render_task_graph::RenderTaskId;
 use crate::spatial_tree::{SpatialNodeIndex, SpatialTree};
-use crate::surface::{SubpixelMode, SurfaceInfo};
+use crate::surface::{SubpixelMode, SurfaceIndex, SurfaceInfo};
 use crate::util::{ScaleOffset, MatrixHelpers, MaxRect};
-use crate::visibility::{FrameVisibilityContext, FrameVisibilityState, DrawState, PrimitiveVisibilityFlags};
+use crate::visibility::{BackdropCaptureIndex, BackdropCaptures, FrameVisibilityContext, FrameVisibilityState, DrawState, PrimitiveDrawIndex, PrimitiveVisibilityFlags};
 use euclid::approxeq::ApproxEq;
 use euclid::Box2D;
 use peek_poke::{PeekPoke, ensure_red_zone};
@@ -64,6 +65,15 @@ pub use api::units::TileRange as TileRect;
 /// is an arbitrary number that should be enough for common cases, but low enough to
 /// prevent performance and memory usage drastically degrading in pathological cases.
 pub const MAX_COMPOSITOR_SURFACES: usize = 4;
+
+/// The maximum number of compositor underlay surfaces that are allowed per picture cache.
+/// This is an arbitrary number that should be enough for most cases.
+pub const MAX_COMPOSITOR_UNDERLAY_SURFACES: usize = 5;
+
+/// Number of consecutive frames that a YUV primitive must remain at the same
+/// picture-space coverage rect before it may be promoted to an OS compositor
+/// overlay or underlay.
+const YUV_SURFACE_STABLE_FRAMES: u32 = 15;
 
 /// The size in device pixels of a normal cached tile.
 pub const TILE_SIZE_DEFAULT: DeviceIntSize = DeviceIntSize {
@@ -86,10 +96,42 @@ pub const TILE_SIZE_SCROLLBAR_VERTICAL: DeviceIntSize = DeviceIntSize {
     _unit: marker::PhantomData,
 };
 
-/// The maximum size per axis of a surface, in DevicePixel coordinates.
-/// Render tasks larger than this size are scaled down to fit, which may cause
-/// some blurriness.
+/// The smallest value `max_surface_size_for_screen` will return, in DevicePixel
+/// coordinates. Render tasks larger than the limit are scaled down to fit,
+/// which may cause some blurriness.
 pub const MAX_SURFACE_SIZE: usize = 4096;
+
+/// The maximum size per axis of a surface, in DevicePixel coordinates, for a
+/// screen of the given device pixel size.
+///
+/// The limit tracks the screen because a surface that covers the screen is the
+/// largest one that screen-space content can legitimately need, and scaling it
+/// down to a fixed limit blurs the whole surface. Note that on a HiDPI screen
+/// the device pixel size already includes the backing scale, which is where
+/// the fixed limit used to be exceeded most often.
+///
+/// The value is rounded up to a power of two so that resizing a window does not
+/// change the limit - and so reallocate every surface sitting at it - on each
+/// pixel of a drag.
+///
+/// It is never below `MAX_SURFACE_SIZE`, since a surface can legitimately be
+/// larger than the screen when raster scale is above one, and lowering the
+/// limit on a small screen would newly scale down surfaces that render at full
+/// resolution today. It is never above what the device can allocate.
+pub fn max_surface_size_for_screen(
+    screen_size: DeviceIntSize,
+    max_target_size: i32,
+) -> usize {
+    let longest_edge = screen_size.width.max(screen_size.height).max(0) as u32;
+
+    let rounded = longest_edge
+        .checked_next_power_of_two()
+        .map_or(usize::MAX, |size| size as usize);
+
+    rounded
+        .max(MAX_SURFACE_SIZE)
+        .min(max_target_size.max(0) as usize)
+}
 
 /// Used to get unique tile IDs, even when the tile cache is
 /// destroyed between display lists / scenes.
@@ -175,17 +217,13 @@ pub struct TileCacheParams {
     pub slice_flags: SliceFlags,
     // The anchoring spatial node / scroll root
     pub spatial_node_index: SpatialNodeIndex,
-    // The space in which visibility/invalidation/clipping computations are done.
-    pub visibility_node_index: SpatialNodeIndex,
     // Optional background color of this tilecache. If present, can be used as an optimization
     // to enable opaque blending and/or subpixel AA in more places.
     pub background_color: Option<ColorF>,
     // Node in the clip-tree that defines where we exclude clips from child prims
     pub shared_clip_node_id: ClipNodeId,
     // Clip leaf that is used to build the clip-chain for this tile cache.
-    pub shared_clip_leaf_id: Option<ClipLeafId>,
-    // Virtual surface sizes are always square, so this represents both the width and height
-    pub virtual_surface_size: i32,
+    pub tile_clip_node_id: Option<ClipNodeId>,
     // The number of Image surfaces that are being requested for this tile cache.
     // This is only a suggestion - the tile cache will clamp this as a reasonable number
     // and only promote a limited number of surfaces.
@@ -217,18 +255,26 @@ impl TileSurface {
     }
 }
 
+/// Why a tile the visibility pass found visible isn't drawn when its slice is
+/// prepared.
+#[derive(Debug, Copy, Clone, PartialEq)]
+enum TileCull {
+    /// Off-screen, or empty in device space.
+    Culled,
+    /// Hidden by opaque tiles in front of it.
+    Occluded,
+}
+
 /// Information about a cached tile.
 pub struct Tile {
     /// The grid position of this tile within the picture cache
     pub tile_offset: TileOffset,
-    /// The current world rect of this tile.
-    pub world_tile_rect: WorldRect,
+    /// The current device space rect of this tile.
+    pub device_tile_rect: DeviceRect,
     /// The device space dirty rect for this tile.
     /// TODO(gw): We have multiple dirty rects available due to the quadtree above. In future,
     ///           expose these as multiple dirty rects, which will help in some cases.
     pub device_dirty_rect: DeviceRect,
-    /// World space rect that contains valid pixels region of this tile.
-    pub world_valid_rect: WorldRect,
     /// Device space rect that contains valid pixels region of this tile.
     pub device_valid_rect: DeviceRect,
     /// Handle to the backing surface for this tile.
@@ -236,6 +282,8 @@ pub struct Tile {
     /// If true, this tile intersects with the currently visible screen
     /// rect, and will be drawn.
     pub is_visible: bool,
+    /// If true, this tile is hidden by opaque tiles in front of it this frame.
+    pub is_occluded: bool,
     /// The tile id is stable between display lists and / or frames,
     /// if the tile is retained. Useful for debugging tile evictions.
     pub id: TileId,
@@ -257,18 +305,68 @@ impl Tile {
 
         Tile {
             tile_offset,
-            world_tile_rect: WorldRect::zero(),
-            world_valid_rect: WorldRect::zero(),
+            device_tile_rect: DeviceRect::zero(),
             device_valid_rect: DeviceRect::zero(),
             device_dirty_rect: DeviceRect::zero(),
             surface: None,
             is_visible: false,
+            is_occluded: false,
             id,
             is_opaque: false,
             z_id: ZBufferId::invalid(),
             cached_surface: CachedSurface::new(),
             local_raster_rect: RasterRect::zero(),
         }
+    }
+
+    /// Whether this tile, if visible, is culled when its slice is prepared.
+    /// `device_pic_rect` is the slice's clip rect in device space, and
+    /// `check_occlusion` whether the slice's tiles can be occluded.
+    fn cull(
+        &self,
+        device_pic_rect: &DeviceRect,
+        check_occlusion: bool,
+        transform_index: CompositorTransformIndex,
+        composite_state: &mut CompositeState,
+    ) -> Option<TileCull> {
+        // If the rect the tile occupies on screen is occluded by some set of
+        // tiles in front of it, it isn't drawn.
+        match device_pic_rect.intersection(&self.device_valid_rect) {
+            Some(device_draw_rect) => {
+                if check_occlusion && composite_state.occluders.is_tile_occluded(self.z_id, device_draw_rect) {
+                    return Some(TileCull::Occluded);
+                }
+            }
+            None => return Some(TileCull::Culled),
+        }
+
+        // In extreme zoom/offset cases, we may end up with a local scissor/valid rect
+        // that becomes empty after transformation to device space (e.g. if the local
+        // rect height is 0.00001 and the compositor transform has large scale + offset).
+        // DirectComposition panics if we try to BeginDraw with an empty rect, so catch
+        // that here and mark the tile non-visible. This is a bit of a hack - we should
+        // ideally handle these in a more accurate way so we don't end up with an empty
+        // rect here.
+        let local_valid_rect = &self.cached_surface.current_descriptor.local_valid_rect;
+        let local_dirty_rect = match self.cached_surface.local_dirty_rect.intersection(local_valid_rect) {
+            Some(rect) if !self.cached_surface.is_valid => rect,
+            _ => return None,
+        };
+        let valid_rect = composite_state.get_surface_rect(
+            local_valid_rect,
+            &self.cached_surface.local_rect,
+            transform_index,
+        ).to_i32();
+        let scissor_rect = composite_state.get_surface_rect(
+            &local_dirty_rect,
+            &self.cached_surface.local_rect,
+            transform_index,
+        ).to_i32().intersection(&valid_rect).unwrap_or_else(|| { Box2D::zero() });
+        if scissor_rect.is_empty() || valid_rect.is_empty() {
+            return Some(TileCull::Culled);
+        }
+
+        None
     }
 
     /// Print debug information about this tile to a tree printer.
@@ -325,12 +423,12 @@ impl Tile {
 
         self.local_raster_rect = ctx.local_to_raster.map_rect(&self.cached_surface.local_rect);
 
-        self.world_tile_rect = ctx.pic_to_world_mapper
+        self.device_tile_rect = ctx.pic_to_device_mapper
             .map(&self.cached_surface.local_rect)
             .expect("bug: map local tile rect");
 
         // Check if this tile is currently on screen.
-        self.is_visible = self.world_tile_rect.intersects(&ctx.global_screen_world_rect);
+        self.is_visible = self.device_tile_rect.intersects(&ctx.global_screen_device_rect);
 
         // Delegate to CachedSurface for content tracking setup
         self.cached_surface.pre_update(
@@ -400,18 +498,18 @@ impl Tile {
             .and_then(|r| r.intersection(&self.cached_surface.current_descriptor.local_valid_rect))
             .unwrap_or_else(PictureRect::zero);
 
-        // The device_valid_rect is referenced during `update_content_validity` so it
-        // must be updated here first.
-        self.world_valid_rect = ctx.pic_to_world_mapper
-            .map(&self.cached_surface.current_descriptor.local_valid_rect)
-            .expect("bug: map local valid rect");
 
         // The device rect is guaranteed to be aligned on a device pixel - the round
         // is just to deal with float accuracy. However, the valid rect is not
         // always aligned to a device pixel. To handle this, round out to get all
         // required pixels, and intersect with the tile device rect.
-        let device_rect = (self.world_tile_rect * ctx.global_device_pixel_scale).round();
-        self.device_valid_rect = (self.world_valid_rect * ctx.global_device_pixel_scale)
+        let device_rect = self.device_tile_rect.round();
+
+        // The device_valid_rect is referenced during `update_content_validity` so it
+        // must be updated here first.
+        self.device_valid_rect = ctx.pic_to_device_mapper
+            .map(&self.cached_surface.current_descriptor.local_valid_rect)
+            .expect("bug: map local valid rect")
             .round_out()
             .intersection(&device_rect)
             .unwrap_or_else(DeviceRect::zero);
@@ -499,14 +597,11 @@ impl Tile {
         // mode, we can always update the content with smaller dirty rects, unless there is a
         // driver bug to workaround. For native composite mode, we can only use dirty rects if
         // the compositor supports partial surface updates.
-        let (supports_dirty_rects, supports_simple_prims) = match state.composite_state.compositor_kind {
-            CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
-                (frame_context.config.gpu_supports_render_target_partial_update, true)
-            }
-            CompositorKind::Native { capabilities, .. } => {
-                (capabilities.max_update_rects > 0, false)
-            }
-        };
+        let supports_dirty_rects = supports_dirty_rects(
+            &state.composite_state.compositor_kind,
+            frame_context.config.gpu_supports_render_target_partial_update,
+        );
+        let supports_simple_prims = !state.composite_state.compositor_kind.uses_native_tiles();
 
         // TODO(gw): Consider using smaller tiles and/or tile splits for
         //           native compositors that don't support dirty rects.
@@ -575,21 +670,18 @@ impl Tile {
                     // involves drawing to a texture. Create the correct surface
                     // descriptor depending on the compositing mode that will read
                     // the output.
-                    let descriptor = match state.composite_state.compositor_kind {
-                        CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
-                            // For a texture cache entry, create an invalid handle that
-                            // will be allocated when update_picture_cache is called.
-                            SurfaceTextureDescriptor::TextureCache {
-                                handle: None,
-                            }
+                    let descriptor = if state.composite_state.compositor_kind.uses_native_tiles() {
+                        // Create a native surface surface descriptor, but don't allocate
+                        // a surface yet. The surface is allocated *after* occlusion
+                        // culling occurs, so that only visible tiles allocate GPU memory.
+                        SurfaceTextureDescriptor::Native {
+                            id: None,
                         }
-                        CompositorKind::Native { .. } => {
-                            // Create a native surface surface descriptor, but don't allocate
-                            // a surface yet. The surface is allocated *after* occlusion
-                            // culling occurs, so that only visible tiles allocate GPU memory.
-                            SurfaceTextureDescriptor::Native {
-                                id: None,
-                            }
+                    } else {
+                        // For a texture cache entry, create an invalid handle that
+                        // will be allocated when update_picture_cache is called.
+                        SurfaceTextureDescriptor::TextureCache {
+                            handle: None,
                         }
                     };
 
@@ -711,6 +803,12 @@ pub struct DeferredDirtyTest {
     pub prim_rect: PictureRect,
 }
 
+struct YuvSurfaceStability {
+    pic_coverage_rect: PictureRect,
+    stable_frames: u32,
+    seen_this_frame: bool,
+}
+
 /// Represents a cache of tiles that make up a picture primitives.
 pub struct TileCacheInstance {
     // The current debug flags for the system.
@@ -730,7 +828,9 @@ pub struct TileCacheInstance {
     pub sub_slices: Vec<SubSlice>,
     /// The positioning node for this tile cache.
     pub spatial_node_index: SpatialNodeIndex,
-    /// The coordinate space to do visibility/clipping/invalidation in.
+    /// The coordinate space to do visibility/clipping/invalidation in, resolved
+    /// each frame in `pre_update` from the tile cache's surface. `INVALID`
+    /// before the first `pre_update` of a frame.
     pub visibility_node_index: SpatialNodeIndex,
     /// List of opacity bindings, with some extra information
     /// about whether they changed since last frame.
@@ -758,6 +858,10 @@ pub struct TileCacheInstance {
     pub local_clip_rect: PictureRect,
     /// Registered clip in CompositeState for this picture cache
     pub compositor_clip: Option<CompositorClipIndex>,
+    /// The rounded-rect clips `compositor_clip` was built from, in their own
+    /// spatial node's space, for drawing this slice's content elsewhere with
+    /// the clip it is composited with.
+    pub compositor_clip_shapes: Vec<CompositorClipShape>,
     /// The screen rect, transformed to local picture space.
     pub screen_rect_in_pic_space: PictureRect,
     /// The surface index that this tile cache will be drawn into.
@@ -773,19 +877,12 @@ pub struct TileCacheInstance {
     // Node in the clip-tree that defines where we exclude clips from child prims
     pub shared_clip_node_id: ClipNodeId,
     // Clip leaf that is used to build the clip-chain for this tile cache.
-    pub shared_clip_leaf_id: Option<ClipLeafId>,
+    pub tile_clip_node_id: Option<ClipNodeId>,
     /// The number of frames until this cache next evaluates what tile size to use.
     /// If a picture rect size is regularly changing just around a size threshold,
     /// we don't want to constantly invalidate and reallocate different tile size
     /// configuration each frame.
     frames_until_size_eval: usize,
-    /// For DirectComposition, virtual surfaces don't support negative coordinates. However,
-    /// picture cache tile coordinates can be negative. To handle this, we apply an offset
-    /// to each tile in DirectComposition. We want to change this as little as possible,
-    /// to avoid invalidating tiles. However, if we have a picture cache tile coordinate
-    /// which is outside the virtual surface bounds, we must change this to allow
-    /// correct remapping of the coordinates passed to BeginDraw in DC.
-    pub virtual_offset: DeviceIntPoint,
     /// keep around the hash map used as compare_cache to avoid reallocating it each
     /// frame.
     compare_cache: FastHashMap<PrimitiveComparisonKey, PrimitiveCompareResult>,
@@ -811,6 +908,8 @@ pub struct TileCacheInstance {
     /// A list of extra dirty invalidation tests that can only be checked once we
     /// know the dirty rect of all tiles
     deferred_dirty_tests: Vec<DeferredDirtyTest>,
+    /// A list of pic_coverage_rect of Picture with mix blend that could affect to underlays.
+    pub mix_blend_pic_rects: Vec<PictureRect>,
     /// Is there a backdrop associated with this cache
     pub found_prims_after_backdrop: bool,
     pub backdrop_surface: Option<BackdropSurface>,
@@ -823,8 +922,67 @@ pub struct TileCacheInstance {
     /// The remaining number of YuvImage prims we will see this frame. We prioritize
     /// promoting these before promoting any Image prims.
     pub yuv_images_remaining: usize,
+    /// Per-YUV-primitive stability state retained across frames.
+    yuv_surface_stability: FastHashMap<crate::intern::ItemUid, YuvSurfaceStability>,
     /// Persistent cache for computing and storing raster-space primitive corners.
     corners_cache: CornersCache,
+    /// What each backdrop-filter capture this slice is the backdrop root of
+    /// read from the slices below it last frame, by its chain.
+    backdrop_capture_keys: FastHashMap<PictureIndex, BackdropCaptureKey>,
+    /// The areas of this slice that backdrop-filters in it, and drawn ones in
+    /// slices above it, sample this frame, in increasing capture order, known
+    /// before visibility. Compositor surfaces aren't drawn into a backdrop, so
+    /// nothing is promoted to one in these areas.
+    pub backdrop_samples: Vec<BackdropSample>,
+}
+
+/// A rounded-rect clip a slice is composited with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompositorClipShape {
+    pub rect: LayoutRect,
+    pub radius: BorderRadius,
+    pub spatial_node_index: SpatialNodeIndex,
+    pub uid: u64,
+}
+
+/// What a backdrop-filter capture reads from the slices below its own. When it
+/// changes, so does the backdrop, even if none of those slices' tiles do.
+#[derive(Debug, Default, PartialEq)]
+pub struct BackdropCaptureKey {
+    region: PictureRect,
+    sources: Vec<BackdropSourceKey>,
+}
+
+/// What a backdrop-filter capture reads from one slice below its own.
+#[derive(Debug, PartialEq)]
+struct BackdropSourceKey {
+    slice_id: SliceId,
+    /// Maps the slice's picture space to the capture's.
+    slice_to_capture: ScaleOffset,
+    /// The sampled part of the slice, in its picture space.
+    rect: PictureRect,
+    compositor_clip_shapes: Vec<CompositorClipShape>,
+    background_color: Option<ColorF>,
+}
+
+/// An area of a slice that a backdrop-filter in it or in a slice above samples.
+pub struct BackdropSample {
+    /// The capture that samples it.
+    pub capture_index: BackdropCaptureIndex,
+    /// The sampled area, in this slice's picture space.
+    pub rect: PictureRect,
+    /// What this slice draws for the capture this frame, set once visibility
+    /// is done if the capture is in a slice above and its backdrop is redrawn.
+    pub source: Option<BackdropSource>,
+}
+
+/// The part of a slice drawn for a backdrop-filter in a slice above it.
+pub struct BackdropSource {
+    /// The sampled area clipped to the slice, in its picture space.
+    pub rect: PictureRect,
+    /// The task this slice's primitives in `rect` are drawn into, and the
+    /// task's rect in this slice's picture space, once this slice is prepared.
+    pub task: Option<(RenderTaskId, PictureRect)>,
 }
 
 impl TileCacheInstance {
@@ -843,13 +1001,14 @@ impl TileCacheInstance {
             slice: params.slice,
             slice_flags: params.slice_flags,
             spatial_node_index: params.spatial_node_index,
-            visibility_node_index: params.visibility_node_index,
+            visibility_node_index: SpatialNodeIndex::INVALID,
             sub_slices,
             opacity_bindings: FastHashMap::default(),
             old_opacity_bindings: FastHashMap::default(),
             color_bindings: FastHashMap::default(),
             old_color_bindings: FastHashMap::default(),
-            dirty_region: DirtyRegion::new(params.visibility_node_index, params.spatial_node_index),
+            // Re-targeted every frame by `post_update` before anything reads it.
+            dirty_region: DirtyRegion::new(SpatialNodeIndex::INVALID, params.spatial_node_index),
             tile_size: PictureSize::zero(),
             tile_rect: TileRect::zero(),
             tile_bounds_p0: TileOffset::zero(),
@@ -857,20 +1016,16 @@ impl TileCacheInstance {
             local_rect: PictureRect::zero(),
             local_clip_rect: PictureRect::zero(),
             compositor_clip: None,
+            compositor_clip_shapes: Vec::new(),
             screen_rect_in_pic_space: PictureRect::zero(),
             surface_index: SurfaceIndex(0),
             background_color: params.background_color,
             backdrop: BackdropInfo::empty(),
             subpixel_mode: SubpixelMode::Allow,
             shared_clip_node_id: params.shared_clip_node_id,
-            shared_clip_leaf_id: params.shared_clip_leaf_id,
+            tile_clip_node_id: params.tile_clip_node_id,
             current_tile_size: DeviceIntSize::zero(),
             frames_until_size_eval: 0,
-            // Default to centering the virtual offset in the middle of the DC virtual surface
-            virtual_offset: DeviceIntPoint::new(
-                params.virtual_surface_size / 2,
-                params.virtual_surface_size / 2,
-            ),
             compare_cache: FastHashMap::default(),
             tile_size_override: None,
             external_native_surface_cache: FastHashMap::default(),
@@ -882,13 +1037,181 @@ impl TileCacheInstance {
             current_raster_scale: 1.0,
             current_surface_traversal_depth: 0,
             deferred_dirty_tests: Vec::new(),
+            mix_blend_pic_rects: Vec::new(),
             found_prims_after_backdrop: false,
             backdrop_surface: None,
             underlays: Vec::new(),
             overlay_region: PictureRect::zero(),
             yuv_images_count: params.yuv_image_surface_count,
             yuv_images_remaining: 0,
+            yuv_surface_stability: FastHashMap::default(),
             corners_cache: CornersCache::new(),
+            backdrop_capture_keys: FastHashMap::default(),
+            backdrop_samples: Vec::new(),
+        }
+    }
+
+    /// The position in `backdrop_samples` of the area of this slice the
+    /// capture at `capture_index` samples, if it is in this slice, or drawn and
+    /// in a slice above.
+    fn backdrop_sample_position(&self, capture_index: BackdropCaptureIndex) -> Option<usize> {
+        self.backdrop_samples
+            .binary_search_by_key(&capture_index, |sample| sample.capture_index)
+            .ok()
+    }
+
+    /// The part of this slice drawn for the capture at `capture_index`, if any.
+    pub fn backdrop_source(&self, capture_index: BackdropCaptureIndex) -> Option<&BackdropSource> {
+        let position = self.backdrop_sample_position(capture_index)?;
+        self.backdrop_samples[position].source.as_ref()
+    }
+
+    /// The slice's clip rect in device space, which its tiles are drawn within.
+    fn device_pic_rect(
+        &self,
+        root_spatial_node_index: SpatialNodeIndex,
+        global_screen_device_rect: DeviceRect,
+        spatial_tree: &SpatialTree,
+    ) -> DeviceRect {
+        let map_pic_to_device: SpaceMapper<PicturePixel, DevicePixel> = SpaceMapper::new_with_target(
+            root_spatial_node_index,
+            self.spatial_node_index,
+            global_screen_device_rect,
+            spatial_tree,
+        );
+        map_pic_to_device
+            .map(&self.local_clip_rect)
+            .expect("bug: unable to map clip rect")
+            .round()
+    }
+
+    /// Hide the visible tiles that are off-screen, empty in device space, or
+    /// occluded, and invalidate the ones left that have lost their backing
+    /// surface: a texture evicted on a previous frame, or a native tile not
+    /// allocated yet or freed while occluded. Runs once every slice's tiles
+    /// and occluders are known, before which backdrop-filters are drawn is
+    /// decided from the tiles that are drawn and dirty.
+    pub fn cull_tiles(
+        &mut self,
+        resource_cache: &mut ResourceCache,
+        composite_state: &mut CompositeState,
+        root_spatial_node_index: SpatialNodeIndex,
+        global_screen_device_rect: DeviceRect,
+        spatial_tree: &SpatialTree,
+    ) {
+        let device_pic_rect = self.device_pic_rect(
+            root_spatial_node_index,
+            global_screen_device_rect,
+            spatial_tree,
+        );
+        let check_occluded_tiles = self.check_occluded_tiles(
+            &composite_state.compositor_kind,
+            root_spatial_node_index,
+        );
+        let transform_index = self.transform_index;
+        for sub_slice in &mut self.sub_slices {
+            for tile in sub_slice.tiles.values_mut() {
+                tile.is_occluded = false;
+                if !tile.is_visible {
+                    continue;
+                }
+                match tile.cull(&device_pic_rect, check_occluded_tiles, transform_index, composite_state) {
+                    Some(TileCull::Occluded) => {
+                        // If this tile has an allocated native surface, free it, since it's completely
+                        // occluded. We will need to re-allocate this surface if it becomes visible,
+                        // but that's likely to be rare (e.g. when there is no content display list
+                        // for a frame or two during a tab switch).
+                        if let Some(TileSurface::Texture { descriptor: SurfaceTextureDescriptor::Native { id } }) = tile.surface.as_mut() {
+                            if let Some(id) = id.take() {
+                                resource_cache.destroy_compositor_tile(id);
+                            }
+                        }
+                        tile.is_visible = false;
+                        tile.is_occluded = true;
+                        continue;
+                    }
+                    Some(TileCull::Culled) => {
+                        tile.is_visible = false;
+                        continue;
+                    }
+                    None => {}
+                }
+                let reason = match tile.surface {
+                    Some(TileSurface::Texture { descriptor: SurfaceTextureDescriptor::TextureCache { ref handle } }) => {
+                        let exists = handle.as_ref().map_or(false, |handle| {
+                            resource_cache.picture_textures.entry_exists(handle)
+                        });
+                        (!exists).then_some(InvalidationReason::NoTexture)
+                    }
+                    Some(TileSurface::Texture { descriptor: SurfaceTextureDescriptor::Native { id } }) => {
+                        id.is_none().then_some(InvalidationReason::NoSurface)
+                    }
+                    Some(TileSurface::Color { .. }) | None => None,
+                };
+                if let Some(reason) = reason {
+                    tile.invalidate(None, reason);
+                }
+            }
+        }
+    }
+
+    /// Whether the slice's tiles can be occluded by the slices in front of it.
+    fn check_occluded_tiles(
+        &self,
+        compositor_kind: &CompositorKind,
+        root_spatial_node_index: SpatialNodeIndex,
+    ) -> bool {
+        compositor_kind.culls_all_tiles() ||
+            // Only check for occlusion on visible tiles that are fixed position.
+            self.spatial_node_index == root_spatial_node_index
+    }
+
+    /// Whether a backdrop-filter in this slice or a slice above may sample `rect`.
+    fn is_sampled_by_backdrop(&self, rect: &PictureRect) -> bool {
+        self.backdrop_samples.iter().any(|sample| sample.rect.intersects(rect))
+    }
+
+    /// Record the areas of this slice, at `position` in the slice order, that
+    /// the backdrop-filters in it and the drawn ones in the slices above it
+    /// sample. The slices above have already found which backdrop-filter chains
+    /// are drawn. This slice's own are only found as it is visited, after the
+    /// primitives behind them, so those count whether drawn or not.
+    pub fn update_backdrop_sample_rects(
+        &mut self,
+        position: usize,
+        root_regions: &[Option<(usize, LayoutRect)>],
+        captures: &BackdropCaptures,
+        required_backdrop_chains: &FastHashSet<PictureIndex>,
+        spatial_tree: &SpatialTree,
+    ) {
+        self.backdrop_samples.clear();
+        if captures.is_empty() {
+            return;
+        }
+        let pic_to_root = get_relative_scale_offset(
+            self.spatial_node_index,
+            spatial_tree.root_reference_frame_index(),
+            spatial_tree,
+        );
+        for ((capture_index, capture), root_region) in captures.iter().zip(root_regions) {
+            match root_region {
+                Some((top, _)) if *top == position => {
+                    self.backdrop_samples.push(BackdropSample {
+                        capture_index,
+                        rect: capture.region,
+                        source: None,
+                    });
+                }
+                Some((top, root_region)) if *top > position &&
+                    required_backdrop_chains.contains(&capture.chain_pic_index) => {
+                    self.backdrop_samples.push(BackdropSample {
+                        capture_index,
+                        rect: pic_to_root.unmap_rect(root_region),
+                        source: None,
+                    });
+                }
+                _ => {}
+            }
         }
     }
 
@@ -964,7 +1287,7 @@ impl TileCacheInstance {
         self.slice_flags = params.slice_flags;
         self.spatial_node_index = params.spatial_node_index;
         self.background_color = params.background_color;
-        self.shared_clip_leaf_id = params.shared_clip_leaf_id;
+        self.tile_clip_node_id = params.tile_clip_node_id;
         self.shared_clip_node_id = params.shared_clip_node_id;
 
         // Since the slice flags may have changed, ensure we re-evaluate the
@@ -1028,17 +1351,22 @@ impl TileCacheInstance {
         surface_index: SurfaceIndex,
         frame_context: &FrameVisibilityContext,
         frame_state: &mut FrameVisibilityState,
-    ) -> WorldRect {
+    ) {
         let surface = &frame_state.surfaces[surface_index.0];
         let pic_rect = surface.unclipped_local_rect;
 
         self.surface_index = surface_index;
+        self.visibility_node_index = surface.raster_spatial_node_index;
         self.local_rect = pic_rect;
         self.local_clip_rect = PictureRect::max_rect();
         self.deferred_dirty_tests.clear();
+        self.mix_blend_pic_rects.clear();
         self.underlays.clear();
         self.overlay_region = PictureRect::zero();
         self.yuv_images_remaining = self.yuv_images_count;
+        for stability in self.yuv_surface_stability.values_mut() {
+            stability.seen_this_frame = false;
+        }
 
         for sub_slice in &mut self.sub_slices {
             sub_slice.reset();
@@ -1050,19 +1378,18 @@ impl TileCacheInstance {
 
         // Calculate the screen rect in picture space, for later comparison against
         // backdrops, and prims potentially covering backdrops.
-        let pic_to_world_mapper = SpaceMapper::new_with_target(
+        let pic_to_root_mapper = SpaceMapper::new_with_target(
             frame_context.root_spatial_node_index,
             self.spatial_node_index,
-            frame_context.global_screen_world_rect,
+            frame_context.global_screen_device_rect,
             frame_context.spatial_tree,
         );
-        self.screen_rect_in_pic_space = pic_to_world_mapper
-            .unmap(&frame_context.global_screen_world_rect)
+        self.screen_rect_in_pic_space = pic_to_root_mapper
+            .unmap(&frame_context.global_screen_device_rect)
             .expect("unable to unmap screen rect");
 
-        let pic_to_vis_mapper = SpaceMapper::new_with_target(
-            // TODO: use the raster node instead of the root node.
-            frame_context.root_spatial_node_index,
+        let pic_to_raster_mapper = SpaceMapper::new_with_target(
+            surface.raster_spatial_node_index,
             self.spatial_node_index,
             surface.culling_rect,
             frame_context.spatial_tree,
@@ -1071,31 +1398,43 @@ impl TileCacheInstance {
         // If there is a valid set of shared clips, build a clip chain instance for this,
         // which will provide a local clip rect. This is useful for establishing things
         // like whether the backdrop rect supplied by Gecko can be considered opaque.
-        if let Some(shared_clip_leaf_id) = self.shared_clip_leaf_id {
+        if let Some(tile_clip_node_id) = self.tile_clip_node_id {
             let map_local_to_picture = SpaceMapper::new(
                 self.spatial_node_index,
                 pic_rect,
             );
 
+            let mut clip_snapper = SpaceSnapper::new(surface, frame_context.spatial_tree);
+
+            // A tile cache leaves its shared clip chain exact, like any other
+            // device-space content.
+            let clip_snap = ClipSnap::Exact;
+
+            let clip_root = frame_state.current_clip_root();
+
             frame_state.clip_store.set_active_clips(
                 self.spatial_node_index,
                 map_local_to_picture.ref_spatial_node_index,
-                surface.visibility_spatial_node_index,
-                shared_clip_leaf_id,
+                surface.raster_spatial_node_index,
+                &mut clip_snapper,
+                clip_snap,
+                tile_clip_node_id,
+                clip_root,
+                // A tile cache has no local clip rect of its own.
+                LayoutRect::max_rect(),
                 frame_context.spatial_tree,
-                &mut frame_state.data_stores.clip,
+                &frame_state.data_stores.clip,
                 &frame_state.clip_tree,
             );
 
             let clip_chain_instance = frame_state.clip_store.build_clip_chain_instance(
                 pic_rect.cast_unit(),
                 &map_local_to_picture,
-                &pic_to_vis_mapper,
-                frame_context.spatial_tree,
+                &pic_to_raster_mapper,
                 &mut frame_state.frame_gpu_data.f32,
                 frame_state.resource_cache,
                 &surface.culling_rect,
-                &mut frame_state.data_stores.clip,
+                &frame_state.data_stores.clip,
                 frame_state.rg_builder,
                 true,
             );
@@ -1105,6 +1444,7 @@ impl TileCacheInstance {
             // that are actually off-screen.
             self.local_clip_rect = PictureRect::zero();
             self.compositor_clip = None;
+            self.compositor_clip_shapes.clear();
 
             if let Some(clip_chain) = clip_chain_instance {
                 self.local_clip_rect = clip_chain.pic_coverage_rect;
@@ -1119,7 +1459,7 @@ impl TileCacheInstance {
                             .get_instance_from_range(&clip_chain.clips_range, i);
                         let clip_node = &frame_state.data_stores.clip[clip_instance.handle];
 
-                        if let ClipItemKind::RoundedRectangle { radius, mode } = clip_node.item.kind {
+                        if let ClipItemKind::RoundedRectangle { radius, inset: _, mode } = clip_node.item.kind {
                             assert_eq!(mode, ClipMode::Clip);
 
                             let radius = clamped_radius(&radius, clip_instance.clip_rect.size());
@@ -1143,22 +1483,37 @@ impl TileCacheInstance {
                                         top_right: so.map_size(&radius.top_right),
                                         bottom_left: so.map_size(&radius.bottom_left),
                                         bottom_right: so.map_size(&radius.bottom_right),
+                                        shape_top_left: radius.shape_top_left,
+                                        shape_top_right: radius.shape_top_right,
+                                        shape_bottom_left: radius.shape_bottom_left,
+                                        shape_bottom_right: radius.shape_bottom_right,
                                     },
                                 ),
-                                ClipSpaceConversion::Transform(..) => unreachable!(),
+                                ClipSpaceConversion::Transform(..) |
+                                ClipSpaceConversion::Indeterminate => unreachable!(),
                             };
 
-                            combined = Some(match combined {
-                                None => (device_rect, device_radius),
+                            // A clip that can't be intersected with the previous ones
+                            // is left out of the compositor clip, and of its shapes.
+                            let next = match combined {
+                                None => Some((device_rect, device_radius)),
                                 Some((prev_rect, prev_radius)) => {
                                     intersect_rounded_rects(
                                         prev_rect.cast_unit(), prev_radius,
                                         device_rect.cast_unit(), device_radius,
                                     )
                                     .map(|(r, rad)| (r.cast_unit(), rad))
-                                    .unwrap_or((prev_rect, prev_radius))
                                 }
-                            });
+                            };
+                            if let Some(next) = next {
+                                combined = Some(next);
+                                self.compositor_clip_shapes.push(CompositorClipShape {
+                                    rect: clip_instance.clip_rect,
+                                    radius,
+                                    spatial_node_index: clip_instance.spatial_node_index,
+                                    uid: clip_instance.handle.uid().get_uid(),
+                                });
+                            }
                         }
                     }
 
@@ -1308,14 +1663,9 @@ impl TileCacheInstance {
             });
         }
 
-        let world_tile_size = WorldSize::new(
-            self.current_tile_size.width as f32 / frame_context.global_device_pixel_scale.0,
-            self.current_tile_size.height as f32 / frame_context.global_device_pixel_scale.0,
-        );
-
         self.tile_size = PictureSize::new(
-            world_tile_size.width / self.local_to_raster.scale.x,
-            world_tile_size.height / self.local_to_raster.scale.y,
+            self.current_tile_size.width as f32 / self.local_to_raster.scale.x,
+            self.current_tile_size.height as f32 / self.local_to_raster.scale.y,
         );
 
         // Inflate the needed rect a bit, so that we retain tiles that we have drawn
@@ -1343,60 +1693,6 @@ impl TileCacheInstance {
             max: TileOffset::new(x1, y1),
         };
 
-        // Determine whether the current bounds of the tile grid will exceed the
-        // bounds of the DC virtual surface, taking into account the current
-        // virtual offset. If so, we need to invalidate all tiles, and set up
-        // a new virtual offset, centered around the current tile grid.
-
-        let virtual_surface_size = frame_context.config.compositor_kind.get_virtual_surface_size();
-        // We only need to invalidate in this case if the underlying platform
-        // uses virtual surfaces.
-        if virtual_surface_size > 0 {
-            // Get the extremities of the tile grid after virtual offset is applied
-            let tx0 = self.virtual_offset.x + x0 * self.current_tile_size.width;
-            let ty0 = self.virtual_offset.y + y0 * self.current_tile_size.height;
-            let tx1 = self.virtual_offset.x + (x1+1) * self.current_tile_size.width;
-            let ty1 = self.virtual_offset.y + (y1+1) * self.current_tile_size.height;
-
-            let need_new_virtual_offset = tx0 < 0 ||
-                                          ty0 < 0 ||
-                                          tx1 >= virtual_surface_size ||
-                                          ty1 >= virtual_surface_size;
-
-            if need_new_virtual_offset {
-                // Calculate a new virtual offset, centered around the middle of the
-                // current tile grid. This means we won't need to invalidate and get
-                // a new offset for a long time!
-                self.virtual_offset = DeviceIntPoint::new(
-                    (virtual_surface_size/2) - ((x0 + x1) / 2) * self.current_tile_size.width,
-                    (virtual_surface_size/2) - ((y0 + y1) / 2) * self.current_tile_size.height,
-                );
-
-                // Invalidate all native tile surfaces. They will be re-allocated next time
-                // they are scheduled to be rasterized.
-                for sub_slice in &mut self.sub_slices {
-                    for tile in sub_slice.tiles.values_mut() {
-                        if let Some(TileSurface::Texture { descriptor: SurfaceTextureDescriptor::Native { ref mut id, .. }, .. }) = tile.surface {
-                            if let Some(id) = id.take() {
-                                frame_state.resource_cache.destroy_compositor_tile(id);
-                                tile.surface = None;
-                                // Invalidate the entire tile to force a redraw.
-                                // TODO(gw): Add a new invalidation reason for virtual offset changing
-                                tile.invalidate(None, InvalidationReason::CompositorKindChanged);
-                            }
-                        }
-                    }
-
-                    // Destroy the native virtual surfaces. They will be re-allocated next time a tile
-                    // that references them is scheduled to draw.
-                    if let Some(native_surface) = sub_slice.native_surface.take() {
-                        frame_state.resource_cache.destroy_compositor_surface(native_surface.opaque);
-                        frame_state.resource_cache.destroy_compositor_surface(native_surface.alpha);
-                    }
-                }
-            }
-        }
-
         // Rebuild the tile grid if the picture cache rect has changed.
         if new_tile_rect != self.tile_rect {
             for sub_slice in &mut self.sub_slices {
@@ -1411,7 +1707,7 @@ impl TileCacheInstance {
                 // simple composite mode, the texture cache handle will expire and be collected
                 // by the texture cache. For native compositor mode, we need to explicitly
                 // invoke a callback to the client to destroy that surface.
-                if let CompositorKind::Native { .. } = frame_state.composite_state.compositor_kind {
+                if frame_state.composite_state.compositor_kind.uses_native_tiles() {
                     for tile in old_tiles.values_mut() {
                         // Only destroy native surfaces that have been allocated. It's
                         // possible for display port tiles to be created that never
@@ -1432,12 +1728,10 @@ impl TileCacheInstance {
         self.tile_bounds_p1 = TileOffset::new(x1, y1);
         self.tile_rect = new_tile_rect;
 
-        let mut world_culling_rect = WorldRect::zero();
-
         let mut ctx = TilePreUpdateContext {
-            pic_to_world_mapper,
+            pic_to_device_mapper: pic_to_root_mapper,
             background_color: self.background_color,
-            global_screen_world_rect: frame_context.global_screen_world_rect,
+            global_screen_device_rect: frame_context.global_screen_device_rect,
             tile_size: self.tile_size,
             frame_id: self.frame_id,
             local_to_raster: self.local_to_raster,
@@ -1449,69 +1743,11 @@ impl TileCacheInstance {
         for sub_slice in &mut self.sub_slices {
             for tile in sub_slice.tiles.values_mut() {
                 tile.pre_update(&ctx);
-
-                // Only include the tiles that are currently in view into the world culling
-                // rect. This is a very important optimization for a couple of reasons:
-                // (1) Primitives that intersect with tiles in the grid that are not currently
-                //     visible can be skipped from primitive preparation, clip chain building
-                //     and tile dependency updates.
-                // (2) When we need to allocate an off-screen surface for a child picture (for
-                //     example a CSS filter) we clip the size of the GPU surface to the world
-                //     culling rect below (to ensure we draw enough of it to be sampled by any
-                //     tiles that reference it). Making the world culling rect only affected
-                //     by visible tiles (rather than the entire virtual tile display port) can
-                //     result in allocating _much_ smaller GPU surfaces for cases where the
-                //     true off-screen surface size is very large.
-                if tile.is_visible {
-                    world_culling_rect = world_culling_rect.union(&tile.world_tile_rect);
-                }
             }
 
             // The background color can only be applied to the first sub-slice.
             ctx.background_color = None;
         }
-
-        // If compositor mode is changed, need to drop all incompatible tiles.
-        match frame_context.config.compositor_kind {
-            CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
-                for sub_slice in &mut self.sub_slices {
-                    for tile in sub_slice.tiles.values_mut() {
-                        if let Some(TileSurface::Texture { descriptor: SurfaceTextureDescriptor::Native { ref mut id, .. }, .. }) = tile.surface {
-                            if let Some(id) = id.take() {
-                                frame_state.resource_cache.destroy_compositor_tile(id);
-                            }
-                            tile.surface = None;
-                            // Invalidate the entire tile to force a redraw.
-                            tile.invalidate(None, InvalidationReason::CompositorKindChanged);
-                        }
-                    }
-
-                    if let Some(native_surface) = sub_slice.native_surface.take() {
-                        frame_state.resource_cache.destroy_compositor_surface(native_surface.opaque);
-                        frame_state.resource_cache.destroy_compositor_surface(native_surface.alpha);
-                    }
-                }
-
-                for (_, external_surface) in self.external_native_surface_cache.drain() {
-                    frame_state.resource_cache.destroy_compositor_surface(external_surface.native_surface_id)
-                }
-            }
-            CompositorKind::Native { .. } => {
-                // This could hit even when compositor mode is not changed,
-                // then we need to check if there are incompatible tiles.
-                for sub_slice in &mut self.sub_slices {
-                    for tile in sub_slice.tiles.values_mut() {
-                        if let Some(TileSurface::Texture { descriptor: SurfaceTextureDescriptor::TextureCache { .. }, .. }) = tile.surface {
-                            tile.surface = None;
-                            // Invalidate the entire tile to force a redraw.
-                            tile.invalidate(None, InvalidationReason::CompositorKindChanged);
-                        }
-                    }
-                }
-            }
-        }
-
-        world_culling_rect
     }
 
     fn can_promote_to_surface(
@@ -1526,7 +1762,7 @@ impl TileCacheInstance {
         data_stores: &DataStores,
         clip_store: &ClipStore,
         composite_state: &CompositeState,
-        force: bool,
+        color_depth: Option<ColorDepth>,
     ) -> Result<CompositorSurfaceKind, SurfacePromotionFailure> {
         use SurfacePromotionFailure::*;
 
@@ -1544,12 +1780,31 @@ impl TileCacheInstance {
                 // promoted directly to a compositor surface.
                 if prim_clip_chain.needs_mask {
                     let mut is_supported_rounded_rect = false;
-                    if let CompositorKind::Layer { .. } = composite_state.compositor_kind {
+                    if composite_state.compositor_kind.supports_rounded_clip_promotion() {
                         if prim_clip_chain.clips_range.count == 1 && self.compositor_clip.is_none() {
                             let clip_instance = clip_store.get_instance_from_range(&prim_clip_chain.clips_range, 0);
                             let clip_node = &data_stores.clip[clip_instance.handle];
 
                             if let ClipItemKind::RoundedRectangle { ref radius, mode: ClipMode::Clip, .. } = clip_node.item.kind {
+                                // Compositor rounded clips only support the default round
+                                // corner shape. Other shapes require a WebRender clip mask.
+                                if !radius.shapes_all_round() {
+                                    return Err(OverlayNeedsMask);
+                                }
+
+                                // The compositor clip is mapped to device space with a 2d
+                                // scale and offset, which isn't possible if the clip is in
+                                // a different coordinate system than the root.
+                                let map = ClipSpaceConversion::new(
+                                    frame_context.root_spatial_node_index,
+                                    clip_instance.spatial_node_index,
+                                    frame_context.root_spatial_node_index,
+                                    frame_context.spatial_tree,
+                                );
+                                if !matches!(map, ClipSpaceConversion::Local | ClipSpaceConversion::ScaleOffset(..)) {
+                                    return Err(OverlayNeedsMask);
+                                }
+
                                 let size = clip_instance.clip_rect.size();
                                 let radius = clamped_radius(radius, size);
                                 let max_corner_width = radius.top_left.width
@@ -1575,6 +1830,14 @@ impl TileCacheInstance {
                 }
             }
             CompositorSurfaceKind::Underlay => {
+                // Should we force the promotion of this surface? We'll force it if promotion
+                // is necessary for correct color display of HDR.
+                let force_for_hdr = matches!(color_depth, Some(color_depth) if color_depth.bit_depth() > 8);
+
+                if !force_for_hdr && self.is_sampled_by_backdrop(&pic_coverage_rect) {
+                    return Err(UnderBackdropFilter);
+                }
+
                 // If a mask is needed, there are some restrictions.
                 if prim_clip_chain.needs_mask {
                     // Need an opaque region behind this prim. The opaque region doesn't
@@ -1583,7 +1846,7 @@ impl TileCacheInstance {
                     if !self.backdrop.opaque_rect.contains_box(&pic_coverage_rect) {
                         let result = Err(UnderlayAlphaBackdrop);
                         // If we aren't forcing, give up and return Err.
-                        if !force {
+                        if !force_for_hdr {
                             return result;
                         }
 
@@ -1591,9 +1854,14 @@ impl TileCacheInstance {
                         self.report_promotion_failure(result, pic_coverage_rect, true);
                     }
 
-                    // Only one masked underlay allowed.
                     if !self.underlays.is_empty() {
-                        return Err(UnderlaySurfaceLimit);
+                        // If we aren't forcing, we limit the number of masked underlays
+                        // Permit more underlays when forced.
+                        // XXX WebRender does not support full HDR yet.
+                        // HDR requires external composite to show correct colors.
+                        if !force_for_hdr || self.underlays.len() > MAX_COMPOSITOR_UNDERLAY_SURFACES {
+                            return Err(UnderlaySurfaceLimit);
+                        }
                     }
                 }
 
@@ -1602,7 +1870,7 @@ impl TileCacheInstance {
                 if self.overlay_region.intersects(&pic_coverage_rect) {
                     let result = Err(UnderlayIntersectsOverlay);
                     // If we aren't forcing, give up and return Err.
-                    if !force {
+                    if !force_for_hdr {
                         return result;
                     }
 
@@ -1628,10 +1896,10 @@ impl TileCacheInstance {
             return Err(NotRootTileCache);
         }
 
-        let mapper : SpaceMapper<PicturePixel, WorldPixel> = SpaceMapper::new_with_target(
+        let mapper : SpaceMapper<PicturePixel, DevicePixel> = SpaceMapper::new_with_target(
             frame_context.root_spatial_node_index,
             prim_spatial_node_index,
-            frame_context.global_screen_world_rect,
+            frame_context.global_screen_device_rect,
             &frame_context.spatial_tree);
         let transform = mapper.get_transform();
         if !transform.is_2d_scale_translation() {
@@ -1646,6 +1914,9 @@ impl TileCacheInstance {
             if self.slice_flags.contains(SliceFlags::IS_ATOMIC) {
                 return Err(SliceAtomic);
             }
+            if self.is_sampled_by_backdrop(&pic_coverage_rect) {
+                return Err(UnderBackdropFilter);
+            }
         }
 
         Ok(surface_kind)
@@ -1653,7 +1924,7 @@ impl TileCacheInstance {
 
     fn setup_compositor_surfaces_yuv(
         &mut self,
-        prim_instance_index: PrimitiveInstanceIndex,
+        draw_index: PrimitiveDrawIndex,
         sub_slice_index: usize,
         prim_info: &mut PrimitiveDependencyInfo,
         flags: PrimitiveFlags,
@@ -1689,7 +1960,7 @@ impl TileCacheInstance {
         }
 
         self.setup_compositor_surfaces_impl(
-            prim_instance_index,
+            draw_index,
             sub_slice_index,
             prim_info,
             flags,
@@ -1717,7 +1988,7 @@ impl TileCacheInstance {
 
     fn setup_compositor_surfaces_rgb(
         &mut self,
-        prim_instance_index: PrimitiveInstanceIndex,
+        draw_index: PrimitiveDrawIndex,
         sub_slice_index: usize,
         prim_info: &mut PrimitiveDependencyInfo,
         flags: PrimitiveFlags,
@@ -1755,7 +2026,7 @@ impl TileCacheInstance {
         );
 
         self.setup_compositor_surfaces_impl(
-            prim_instance_index,
+            draw_index,
             sub_slice_index,
             prim_info,
             flags,
@@ -1782,7 +2053,7 @@ impl TileCacheInstance {
     // and the non-compositor path should be used to draw it instead.
     fn setup_compositor_surfaces_impl(
         &mut self,
-        prim_instance_index: PrimitiveInstanceIndex,
+        draw_index: PrimitiveDrawIndex,
         sub_slice_index: usize,
         prim_info: &mut PrimitiveDependencyInfo,
         flags: PrimitiveFlags,
@@ -1821,18 +2092,18 @@ impl TileCacheInstance {
             return Ok(surface_kind);
         }
 
-        let pic_to_world_mapper = SpaceMapper::new_with_target(
+        let pic_to_root_mapper = SpaceMapper::new_with_target(
             frame_context.root_spatial_node_index,
             self.spatial_node_index,
-            frame_context.global_screen_world_rect,
+            frame_context.global_screen_device_rect,
             frame_context.spatial_tree,
         );
 
-        let world_clip_rect = pic_to_world_mapper
+        let device_clip_rect = pic_to_root_mapper
             .map(&prim_info.prim_clip_box)
-            .expect("bug: unable to map clip to world space");
+            .expect("bug: unable to map clip to device space");
 
-        let is_visible = world_clip_rect.intersects(&frame_context.global_screen_world_rect);
+        let is_visible = device_clip_rect.intersects(&frame_context.global_screen_device_rect);
         if !is_visible {
             return Ok(surface_kind);
         }
@@ -1853,7 +2124,7 @@ impl TileCacheInstance {
         // If this primitive is an external image, and supports being used
         // directly by a native compositor, then lookup the external image id
         // so we can pass that through.
-        let mut external_image_id = if flags.contains(PrimitiveFlags::SUPPORTS_EXTERNAL_COMPOSITOR_SURFACE)
+        let external_image_id = if flags.contains(PrimitiveFlags::SUPPORTS_EXTERNAL_COMPOSITOR_SURFACE)
             && image_rendering == ImageRendering::Auto {
             resource_cache.get_image_properties(api_keys[0])
                 .and_then(|properties| properties.external_image)
@@ -1861,17 +2132,6 @@ impl TileCacheInstance {
         } else {
             None
         };
-
-        match composite_state.compositor_kind {
-            CompositorKind::Native { capabilities, .. } => {
-                if external_image_id.is_some() &&
-                !capabilities.supports_external_compositor_surface_negative_scaling &&
-                (raster_to_device.scale.x < 0.0 || raster_to_device.scale.y < 0.0) {
-                    external_image_id = None;
-                }
-            }
-            CompositorKind::Layer { .. } | CompositorKind::Draw { .. } => {}
-        }
 
         let compositor_transform_index = composite_state.register_transform(
             local_to_raster,
@@ -1884,8 +2144,7 @@ impl TileCacheInstance {
             compositor_transform_index,
         ).size();
 
-        let clip_rect = (world_clip_rect * frame_context.global_device_pixel_scale).round();
-
+        let clip_rect = device_clip_rect.round();
 
         let mut compositor_clip_index = None;
 
@@ -1899,10 +2158,10 @@ impl TileCacheInstance {
             if let ClipItemKind::RoundedRectangle { radius, mode: ClipMode::Clip, .. } = clip_node.item.kind {
                 let radius = clamped_radius(&radius, clip_instance.clip_rect.size());
 
-                // Map the clip in to device space. We know from the shared
-                // clip creation logic it's in root coord system, so only a
-                // 2d axis-aligned transform can apply. For example, in the
-                // case of a pinch-zoom effect.
+                // Map the clip in to device space. can_promote_to_surface only
+                // accepts clips in the root coord system, so only a 2d
+                // axis-aligned transform can apply. For example, in the case
+                // of a pinch-zoom effect.
                 let map = ClipSpaceConversion::new(
                     frame_context.root_spatial_node_index,
                     clip_instance.spatial_node_index,
@@ -1922,10 +2181,15 @@ impl TileCacheInstance {
                                 top_right: scale_offset.map_size(&radius.top_right),
                                 bottom_left: scale_offset.map_size(&radius.bottom_left),
                                 bottom_right: scale_offset.map_size(&radius.bottom_right),
+                                shape_top_left: radius.shape_top_left,
+                                shape_top_right: radius.shape_top_right,
+                                shape_bottom_left: radius.shape_bottom_left,
+                                shape_bottom_right: radius.shape_bottom_right,
                             },
                         )
                     }
-                    ClipSpaceConversion::Transform(..) => {
+                    ClipSpaceConversion::Transform(..) |
+                    ClipSpaceConversion::Indeterminate => {
                         unreachable!();
                     }
                 };
@@ -1948,12 +2212,8 @@ impl TileCacheInstance {
         // handle to use, or allocate a new one. For existing native surfaces, we can
         // also determine whether this needs to be updated, depending on whether the
         // image generation(s) of the planes have changed since last composite.
-        let (native_surface_id, update_params) = match composite_state.compositor_kind {
-            CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
-                (None, None)
-            }
-            CompositorKind::Native { .. } => {
-                let native_surface_size = surface_size.to_i32();
+        let (native_surface_id, update_params) = if composite_state.compositor_kind.uses_native_tiles() {
+            let native_surface_size = surface_size.to_i32();
 
                 let key = ExternalNativeSurfaceKey {
                     image_keys: *api_keys,
@@ -1975,7 +2235,6 @@ impl TileCacheInstance {
                                 // compositor tile that covers the entire surface.
                                 let native_surface_id =
                                 resource_cache.create_compositor_surface(
-                                    DeviceIntPoint::zero(),
                                     native_surface_size,
                                     is_opaque,
                                 );
@@ -2036,7 +2295,8 @@ impl TileCacheInstance {
                 };
 
                 (Some(native_surface.native_surface_id), update_params)
-            }
+        } else {
+            (None, None)
         };
 
         let descriptor = ExternalSurfaceDescriptor {
@@ -2052,7 +2312,7 @@ impl TileCacheInstance {
             native_surface_id,
             update_params,
             external_image_id,
-            prim_instance_index,
+            draw_index,
         };
 
         // If the surface is opaque, we can draw it an an underlay (which avoids
@@ -2151,12 +2411,13 @@ impl TileCacheInstance {
     /// Update the dependencies for each tile for a given primitive instance.
     pub fn update_prim_dependencies(
         &mut self,
-        prim_instance_index: PrimitiveInstanceIndex,
+        draw_index: PrimitiveDrawIndex,
         prim_instance: &mut PrimitiveInstance,
         prim_spatial_node_index: SpatialNodeIndex,
         local_prim_rect: LayoutRect,
         frame_context: &FrameVisibilityContext,
         data_stores: &DataStores,
+        dl_stores: &DlStores,
         clip_store: &ClipStore,
         pictures: &[PictureInstance],
         resource_cache: &mut ResourceCache,
@@ -2171,9 +2432,9 @@ impl TileCacheInstance {
         use SurfacePromotionFailure::*;
 
         // This primitive exists on the last element on the current surface stack.
-        profile_scope!("update_prim_dependencies");
+        tracy_rs::profile_scope!("update_prim_dependencies");
         let prim_surface_index = surface_stack.last().unwrap().1;
-        let prim_clip_chain = scratch.frame.draws[prim_instance_index.0 as usize].clip_chain;
+        let prim_clip_chain = scratch.frame.draw(draw_index).clip_chain;
         let prim_clip_chain = &prim_clip_chain;
 
         // If the primitive is directly drawn onto this picture cache surface, then
@@ -2196,7 +2457,7 @@ impl TileCacheInstance {
 
             for (pic_index, surface_index) in surface_stack.iter().rev() {
                 let surface = &surfaces[surface_index.0];
-                let pic = &pictures[pic_index.0];
+                let pic = &pictures[pic_index.0 as usize];
 
                 let map_local_to_parent = SpaceMapper::new_with_target(
                     surface.surface_spatial_node_index,
@@ -2241,7 +2502,7 @@ impl TileCacheInstance {
         }
 
         // Build the list of resources that this primitive has dependencies on.
-        let mut prim_info = PrimitiveDependencyInfo::new(prim_instance.uid(), pic_coverage_rect);
+        let mut prim_info = PrimitiveDependencyInfo::new(prim_instance.uid(dl_stores), pic_coverage_rect);
         // Compute once here so it's available for both prim_info and the tile loop.
         let prim_clamp_to_tile = matches!(
             prim_instance.kind,
@@ -2297,16 +2558,16 @@ impl TileCacheInstance {
         match prim_instance.kind {
             PrimitiveKind::Picture { pic_index,.. } => {
                 // Pictures can depend on animated opacity bindings.
-                let pic = &pictures[pic_index.0];
+                let pic = &pictures[pic_index.0 as usize];
                 if let Some(PictureCompositeMode::Filter(Filter::Opacity(binding, _))) = pic.composite_mode {
                     prim_info.opacity_bindings.push(binding.into());
                 }
             }
-            PrimitiveKind::Rectangle { data_handle, .. } => {
+            PrimitiveKind::Rectangle { handle } => {
                 // Rectangles can only form a backdrop candidate if they are known opaque.
                 // TODO(gw): We could resolve the opacity binding here, but the common
                 //           case for background rects is that they don't have animated opacity.
-                let prim_color = data_stores.prim[data_handle].kind.color;
+                let prim_color = dl_stores.rectangles[handle].kind.color;
                 let resolved = frame_context.scene_properties.resolve_color(&prim_color);
                 if resolved.a >= 1.0 {
                     backdrop_candidate = Some(BackdropInfo {
@@ -2322,8 +2583,8 @@ impl TileCacheInstance {
                     prim_info.color_binding = Some(color_u.into());
                 }
             }
-            PrimitiveKind::Image { data_handle, .. } => {
-                let image_key = &data_stores.image[data_handle];
+            PrimitiveKind::Image { handle } => {
+                let image_key = &dl_stores.images[handle];
                 let image_data = &image_key.kind;
 
                 // For now, assume that for compositor surface purposes, any RGBA image may be
@@ -2370,7 +2631,7 @@ impl TileCacheInstance {
                                                           data_stores,
                                                           clip_store,
                                                           composite_state,
-                                                          false);
+                                                          None);
                     }
 
                     // Native OS compositors (DC and CA, at least) support premultiplied alpha
@@ -2381,7 +2642,7 @@ impl TileCacheInstance {
 
                     if let Ok(kind) = promotion_result {
                         promotion_result = self.setup_compositor_surfaces_rgb(
-                            prim_instance_index,
+                            draw_index,
                             sub_slice_index,
                             &mut prim_info,
                             image_key.common.flags,
@@ -2407,9 +2668,8 @@ impl TileCacheInstance {
                     }
                 }
 
-                let draw_idx = prim_instance_index.0 as usize;
-                if let Ok(kind) = promotion_result {
-                    scratch.frame.draws[draw_idx].compositor_surface_kind = kind;
+                    if let Ok(kind) = promotion_result {
+                    scratch.frame.draw_mut(draw_index).compositor_surface_kind = kind;
 
                     if kind == CompositorSurfaceKind::Overlay {
                         profile.inc(profiler::COMPOSITOR_SURFACE_OVERLAYS);
@@ -2420,7 +2680,7 @@ impl TileCacheInstance {
                 } else {
                     // In Err case, we handle as a blit, and proceed.
                     self.report_promotion_failure(promotion_result, pic_coverage_rect, false);
-                    scratch.frame.draws[draw_idx].compositor_surface_kind = CompositorSurfaceKind::Blit;
+                    scratch.frame.draw_mut(draw_index).compositor_surface_kind = CompositorSurfaceKind::Blit;
                 }
 
                 if image_key.common.flags.contains(PrimitiveFlags::PREFER_COMPOSITOR_SURFACE) {
@@ -2432,8 +2692,9 @@ impl TileCacheInstance {
                     generation: resource_cache.get_image_generation(image_data.key),
                 });
             }
-            PrimitiveKind::YuvImage { data_handle, .. } => {
-                let prim_data = &data_stores.yuv_image[data_handle];
+            PrimitiveKind::YuvImage { handle } => {
+                let prim_uid = prim_instance.uid(dl_stores);
+                let prim_data = &dl_stores.yuv_images[handle];
 
                 let mut promotion_result: Result<CompositorSurfaceKind, SurfacePromotionFailure> = Ok(CompositorSurfaceKind::Blit);
                 if prim_data.common.flags.contains(PrimitiveFlags::PREFER_COMPOSITOR_SURFACE) {
@@ -2446,44 +2707,68 @@ impl TileCacheInstance {
                         self.yuv_images_remaining -= 1;
                     }
 
-                    // Should we force the promotion of this surface? We'll force it if promotion
-                    // is necessary for correct color display.
-                    let force = prim_data.kind.color_depth.bit_depth() > 8;
+                    // Wide-color / HDR YUV images must keep the existing immediate
+                    // promotion behavior. WebRender cannot faithfully flatten these
+                    // into 8-bit content, so only apply the stability delay to Color8.
+                    let apply_stability_delay =
+                        frame_context.config.enable_yuv_overlay_stability &&
+                        prim_data.kind.color_depth == ColorDepth::Color8;
+                    let allow_promotion = !apply_stability_delay || {
+                        let stability = self.yuv_surface_stability
+                            .entry(prim_uid)
+                            .or_insert(YuvSurfaceStability {
+                                pic_coverage_rect,
+                                stable_frames: 0,
+                                seen_this_frame: true,
+                            });
 
-                    let promotion_attempts =
-                        [CompositorSurfaceKind::Overlay, CompositorSurfaceKind::Underlay];
-
-                    for kind in promotion_attempts {
-                        // Since this might be an attempt after an earlier error, clear the flag
-                        // so that we are allowed to report another error.
-                        promotion_result = self.can_promote_to_surface(
-                                                    prim_clip_chain,
-                                                    prim_spatial_node_index,
-                                                    is_root_tile_cache,
-                                                    sub_slice_index,
-                                                    kind,
-                                                    pic_coverage_rect,
-                                                    frame_context,
-                                                    data_stores,
-                                                    clip_store,
-                                                    composite_state,
-                                                    force);
-                        if promotion_result.is_ok() {
-                            break;
+                        stability.seen_this_frame = true;
+                        if stability.pic_coverage_rect == pic_coverage_rect {
+                            stability.stable_frames = stability.stable_frames.saturating_add(1);
+                        } else {
+                            stability.pic_coverage_rect = pic_coverage_rect;
+                            stability.stable_frames = 1;
                         }
 
-                        // We couldn't promote, but did we give up because the slice is marked
-                        // atomic? If that was the reason, and the YuvImage is wide color,
-                        // failing to promote will flatten the colors and look terrible. Let's
-                        // ignore the atomic slice restriction in such a case.
-                        if let Err(SliceAtomic) = promotion_result {
-                            if prim_data.kind. color_depth != ColorDepth::Color8 {
-                                // Let's promote with the attempted kind.
-                                promotion_result = Ok(kind);
+                        stability.stable_frames >= YUV_SURFACE_STABLE_FRAMES
+                    };
+
+                    if !allow_promotion {
+                        promotion_result = Err(YuvImageNotStable);
+                    } else {
+                        let promotion_attempts =
+                            [CompositorSurfaceKind::Overlay, CompositorSurfaceKind::Underlay];
+                        for kind in promotion_attempts {
+                            // Since this might be an attempt after an earlier error, clear the flag
+                            // so that we are allowed to report another error.
+                            promotion_result = self.can_promote_to_surface(
+                                                        prim_clip_chain,
+                                                        prim_spatial_node_index,
+                                                        is_root_tile_cache,
+                                                        sub_slice_index,
+                                                        kind,
+                                                        pic_coverage_rect,
+                                                        frame_context,
+                                                        data_stores,
+                                                        clip_store,
+                                                        composite_state,
+                                                        Some(prim_data.kind.color_depth));
+                            if promotion_result.is_ok() {
                                 break;
                             }
+                            // We couldn't promote, but did we give up because the slice is marked
+                            // atomic? If that was the reason, and the YuvImage is wide color,
+                            // failing to promote will flatten the colors and look terrible. Let's
+                            // ignore the atomic slice restriction in such a case.
+                            if let Err(SliceAtomic) = promotion_result {
+                                if prim_data.kind. color_depth != ColorDepth::Color8 {
+                                    // Let's promote with the attempted kind.
+                                    promotion_result = Ok(kind);
+                                    break;
+                                }
+                            }
                         }
-                   }
+                    }
 
                     // TODO(gw): When we support RGBA images for external surfaces, we also
                     //           need to check if opaque (YUV images are implicitly opaque).
@@ -2505,7 +2790,7 @@ impl TileCacheInstance {
                         }
 
                         promotion_result = self.setup_compositor_surfaces_yuv(
-                            prim_instance_index,
+                            draw_index,
                             sub_slice_index,
                             &mut prim_info,
                             prim_data.common.flags,
@@ -2533,9 +2818,8 @@ impl TileCacheInstance {
                 // Store on the YUV primitive instance whether this is a promoted surface.
                 // This is used by the batching code to determine whether to draw the
                 // image to the content tiles, or just a transparent z-write.
-                let draw_idx = prim_instance_index.0 as usize;
-                if let Ok(kind) = promotion_result {
-                    scratch.frame.draws[draw_idx].compositor_surface_kind = kind;
+                    if let Ok(kind) = promotion_result {
+                    scratch.frame.draw_mut(draw_index).compositor_surface_kind = kind;
                     if kind == CompositorSurfaceKind::Overlay {
                         profile.inc(profiler::COMPOSITOR_SURFACE_OVERLAYS);
                         return DrawState::Culled;
@@ -2545,7 +2829,7 @@ impl TileCacheInstance {
                 } else {
                     // In Err case, we handle as a blit, and proceed.
                     self.report_promotion_failure(promotion_result, pic_coverage_rect, false);
-                    scratch.frame.draws[draw_idx].compositor_surface_kind = CompositorSurfaceKind::Blit;
+                    scratch.frame.draw_mut(draw_index).compositor_surface_kind = CompositorSurfaceKind::Blit;
                     if prim_data.common.flags.contains(PrimitiveFlags::PREFER_COMPOSITOR_SURFACE) {
                         profile.inc(profiler::COMPOSITOR_SURFACE_BLITS);
                     }
@@ -2553,7 +2837,7 @@ impl TileCacheInstance {
 
                 // Underlay with SliceFlags::IS_ATOMIC adds extra invalidation.
                 // It is for handling cases where underlay is disabled later.
-                let kind = scratch.frame.draws[draw_idx].compositor_surface_kind;
+                let kind = scratch.frame.draw(draw_index).compositor_surface_kind;
                 if kind == CompositorSurfaceKind::Blit ||
                     kind == CompositorSurfaceKind::Underlay &&
                     self.slice_flags.contains(SliceFlags::IS_ATOMIC) {
@@ -2567,15 +2851,15 @@ impl TileCacheInstance {
                     );
                 }
             }
-            PrimitiveKind::ImageBorder { data_handle, .. } => {
-                let border_data = &data_stores.image_border[data_handle].kind;
+            PrimitiveKind::ImageBorder { handle } => {
+                let border_data = &dl_stores.image_borders[handle].kind;
                 prim_info.images.push(ImageDependency {
                     key: border_data.request.key,
                     generation: resource_cache.get_image_generation(border_data.request.key),
                 });
             }
-            PrimitiveKind::LinearGradient { data_handle, .. } => {
-                let gradient_data = &data_stores.linear_grad[data_handle];
+            PrimitiveKind::LinearGradient { handle } => {
+                let gradient_data = &dl_stores.linear_gradients[handle];
                 if gradient_data.stops_opacity.is_opaque
                     && gradient_data.tile_spacing == LayoutSize::zero()
                 {
@@ -2587,8 +2871,8 @@ impl TileCacheInstance {
                     });
                 }
             }
-            PrimitiveKind::ConicGradient { data_handle, .. } => {
-                let gradient_data = &data_stores.conic_grad[data_handle];
+            PrimitiveKind::ConicGradient { handle } => {
+                let gradient_data = &dl_stores.conic_gradients[handle];
                 if gradient_data.stops_opacity.is_opaque
                     && gradient_data.tile_spacing == LayoutSize::zero()
                 {
@@ -2600,8 +2884,8 @@ impl TileCacheInstance {
                     });
                 }
             }
-            PrimitiveKind::RadialGradient { data_handle, .. } => {
-                let gradient_data = &data_stores.radial_grad[data_handle];
+            PrimitiveKind::RadialGradient { handle } => {
+                let gradient_data = &dl_stores.radial_gradients[handle];
                 if gradient_data.stops_opacity.is_opaque
                     && gradient_data.tile_spacing == LayoutSize::zero()
                 {
@@ -2616,46 +2900,61 @@ impl TileCacheInstance {
             PrimitiveKind::BackdropCapture { .. } => {}
             PrimitiveKind::BackdropRender { pic_index, .. } => {
                 // If the area that the backdrop covers in the space of the surface it draws on
-                // is empty, skip any sub-graph processing. This is not just a performance win,
+                // is empty, skip any backdrop-filter chain processing. This is not just a performance win,
                 // it also ensures that we don't do a deferred dirty test that invalidates a tile
                 // even if the tile isn't actually dirty, which can cause panics later in the
                 // WR pipeline.
                 if !pic_coverage_rect.is_empty() {
-                    // Mark that we need the sub-graph this render depends on so that
-                    // we don't skip it during the prepare pass
-                    scratch.frame.required_sub_graphs.insert(pic_index);
+                    // Mark that we need the backdrop-filter chain this render depends on so
+                    // that we don't skip it during the prepare pass
+                    scratch.frame.required_backdrop_chains.insert(pic_index);
 
-                    // If this is a sub-graph, register the bounds on any affected tiles
-                    // so we know how much to expand the content tile by.
-                    let sub_slice = &mut self.sub_slices[sub_slice_index];
+                    // A backdrop drawn by its own primitives depends on everything
+                    // in the region its filters sample, not just what's under the
+                    // element. Those primitives are recorded in their own tiles,
+                    // so only this test can make a change to them redraw the
+                    // backdrop. Invalidating that whole region also keeps any
+                    // surface behind the element from being clipped to a part of
+                    // it. Only a tiled surface is drawn within dirty rects, and the
+                    // region is in the backdrop root's space, so this is only done
+                    // when the root is this slice.
+                    let collected_region = scratch.frame.backdrop_captures.for_chain(pic_index)
+                        .filter(|capture| capture.root_surface_index == self.surface_index)
+                        .map(|capture| capture.region);
 
-                    let mut surface_info = Vec::new();
-                    for (pic_index, surface_index) in surface_stack.iter().rev() {
-                        let pic = &pictures[pic_index.0];
-                        surface_info.push((pic.composite_mode.as_ref().unwrap().clone(), *surface_index));
-                    }
-
-                    for y in p0.y .. p1.y {
-                        for x in p0.x .. p1.x {
-                            let key = TileOffset::new(x, y);
-                            let tile = sub_slice.tiles.get_mut(&key).expect("bug: no tile");
-                            tile.cached_surface.sub_graphs.push((pic_coverage_rect, surface_info.clone()));
+                    let (dirty_test_rect, dirty_test_p0, dirty_test_p1) = match collected_region {
+                        Some(region) => {
+                            let rect = region.union(&pic_coverage_rect);
+                            let (p0, p1) = self.get_tile_coords_for_rect(&rect);
+                            (rect, p0, p1)
                         }
-                    }
+                        None => (pic_coverage_rect, p0, p1),
+                    };
 
                     // For backdrop-filter, we need to check if any of the dirty rects
                     // in tiles that are affected by the filter primitive are dirty.
                     self.deferred_dirty_tests.push(DeferredDirtyTest {
-                        tile_rect: TileRect::new(p0, p1),
-                        prim_rect: pic_coverage_rect,
+                        tile_rect: TileRect::new(dirty_test_p0, dirty_test_p1),
+                        prim_rect: dirty_test_rect,
                     });
                 }
             }
             PrimitiveKind::LineDecoration { .. } |
             PrimitiveKind::NormalBorder { .. } |
-            PrimitiveKind::BoxShadow { .. } |
-            PrimitiveKind::TextRun { .. } => {
+            PrimitiveKind::BoxShadow { .. } => {
                 // These don't contribute dependencies
+            }
+            PrimitiveKind::TextRun { .. } => {
+                // A text run under an animated transform is rasterized in local
+                // space (see TextRun::get_raster_space_for_prim, bug
+                // 2053638). Record that as a dependency so the tile invalidates
+                // when the animation ends and the text returns to the crisp
+                // device path - the raster-space flip alone changes neither
+                // prim_uid nor the vert corners, so nothing else would catch it
+                // (bug 2056306).
+                prim_info.raster_space_animating = frame_context.spatial_tree
+                    .get_spatial_node(prim_spatial_node_index)
+                    .is_ancestor_or_self_animating;
             }
         };
 
@@ -2794,7 +3093,9 @@ impl TileCacheInstance {
             let clip_local_rect = match clip.item.kind {
                 ClipItemKind::Rectangle { .. }
                 | ClipItemKind::RoundedRectangle { .. }
-                | ClipItemKind::Image { .. } => Some(clip_instance.clip_rect),
+                | ClipItemKind::Border { .. }
+                | ClipItemKind::Image { .. }
+                | ClipItemKind::Path { .. } => Some(clip_instance.clip_rect),
             };
             let clip_scratch = match clip_local_rect {
                 Some(rect) => self.corners_cache.compute_to_scratch(
@@ -2955,10 +3256,9 @@ impl TileCacheInstance {
     ) {
         assert!(self.current_surface_traversal_depth == 0);
 
-        // TODO: Switch from the root node ot raster space.
-        let visibility_node = frame_context.spatial_tree.root_reference_frame_index();
-
-        self.dirty_region.reset(visibility_node, self.spatial_node_index);
+        self.yuv_surface_stability
+            .retain(|_, stability| stability.seen_this_frame);
+        self.dirty_region.reset(self.visibility_node_index, self.spatial_node_index);
         self.subpixel_mode = self.calculate_subpixel_mode();
 
         self.transform_index = composite_state.register_transform(
@@ -2968,10 +3268,10 @@ impl TileCacheInstance {
             self.raster_to_device,
         );
 
-        let map_pic_to_world = SpaceMapper::new_with_target(
+        let map_pic_to_root = SpaceMapper::new_with_target(
             frame_context.root_spatial_node_index,
             self.spatial_node_index,
-            frame_context.global_screen_world_rect,
+            frame_context.global_screen_device_rect,
             frame_context.spatial_tree,
         );
 
@@ -2989,23 +3289,69 @@ impl TileCacheInstance {
             surface.used_this_frame
         });
 
-        if !self.underlays.is_empty() && !self.deferred_dirty_tests.is_empty() {
-            // Cancel underlay if underlay intersects with backdrop filter.
-            let (underlays, cancel_underlays): (Vec<_>, Vec<_>) = self.underlays
-                .iter()
-                .partition(|desc| self.deferred_dirty_tests
+        if !self.underlays.is_empty() && (!self.deferred_dirty_tests.is_empty() || !self.mix_blend_pic_rects.is_empty()) {
+            let is_yuv_8bit = |desc: &ExternalSurfaceDescriptor| {
+                matches!(
+                    desc.dependency,
+                    ExternalSurfaceDependency::Yuv {
+                        channel_bit_depth: 8,
+                        ..
+                    }
+                )
+            };
+
+            let intersects_with_dirty_tests = |desc: &ExternalSurfaceDescriptor| {
+                self.deferred_dirty_tests
                     .iter()
-                    .any(|dirty_test| !desc.local_rect.intersects(&dirty_test.prim_rect)));
+                    .any(|dirty_test| dirty_test.prim_rect.intersects(&desc.local_rect))
+            };
+
+            let intersects_with_mix_blend = |desc: &ExternalSurfaceDescriptor| {
+                self.mix_blend_pic_rects
+                    .iter()
+                    .any(|rect| rect.intersects(&desc.local_rect))
+            };
+
+            // Cancel underlay if underlay intersects with backdrop filter or mix-blend-mode and bit depth is 8 bits
+            // XXX WebRender does not support full HDR yet. HDR requires external composite to show correct colors.
+            let (underlays, cancel_underlays): (Vec<_>, Vec<_>) =
+                self.underlays
+                    .iter()
+                    .partition(|desc| {
+                        !is_yuv_8bit(desc) ||
+                        (!intersects_with_dirty_tests(desc) && !intersects_with_mix_blend(desc))
+                    });
 
             if !cancel_underlays.is_empty() {
                 for desc in cancel_underlays {
                     // Change underlay to blit.
+                    let draw = scratch.frame.draw_mut(desc.draw_index);
                     debug_assert!(matches!(
-                        prim_instances[desc.prim_instance_index.0 as usize].kind,
+                        prim_instances[draw.prim_instance_index.0 as usize].kind,
                         PrimitiveKind::YuvImage { .. }
                     ));
-                    scratch.frame.draws[desc.prim_instance_index.0 as usize].compositor_surface_kind =
-                        CompositorSurfaceKind::Blit;
+                    draw.compositor_surface_kind = CompositorSurfaceKind::Blit;
+
+                    let (p0, p1) = self.get_tile_coords_for_rect(&desc.local_rect);
+
+                    for sub_slice in &mut self.sub_slices {
+                        for y in p0.y .. p1.y {
+                            for x in p0.x .. p1.x {
+                                let key = TileOffset::new(x, y);
+
+                                let tile = sub_slice
+                                    .tiles
+                                    .get_mut(&key)
+                                    .expect("bug: no tile for cancelled underlay");
+
+                                tile.invalidate(
+                                    Some(desc.local_rect),
+                                    InvalidationReason::CancelUnderlay,
+                                );
+
+                            }
+                        }
+                    }
                 }
 
                 let mut underlays: Vec<ExternalSurfaceDescriptor> = underlays
@@ -3018,16 +3364,15 @@ impl TileCacheInstance {
             }
         }
 
-        let pic_to_world_mapper = SpaceMapper::new_with_target(
+        let pic_to_root_mapper = SpaceMapper::new_with_target(
             frame_context.root_spatial_node_index,
             self.spatial_node_index,
-            frame_context.global_screen_world_rect,
+            frame_context.global_screen_device_rect,
             frame_context.spatial_tree,
         );
 
         let ctx = TileUpdateDirtyContext {
-            pic_to_world_mapper,
-            global_device_pixel_scale: frame_context.global_device_pixel_scale,
+            pic_to_device_mapper: pic_to_root_mapper,
             opacity_bindings: &self.opacity_bindings,
             color_bindings: &self.color_bindings,
             local_rect: self.local_rect,
@@ -3048,28 +3393,37 @@ impl TileCacheInstance {
             }
         }
 
-        // Process any deferred dirty checks
-        for sub_slice in &mut self.sub_slices {
-            for dirty_test in self.deferred_dirty_tests.drain(..) {
-                // Calculate the total dirty rect from all tiles that this primitive affects
-                let mut total_dirty_rect = PictureRect::zero();
+        // Process any deferred dirty checks. The primitive being checked
+        // depends on content in every sub-slice, so a change in any of them
+        // invalidates the affected tiles of all of them.
+        for dirty_test in self.deferred_dirty_tests.drain(..) {
+            // Calculate the total dirty rect from all tiles that this primitive affects
+            let mut total_dirty_rect = PictureRect::zero();
 
+            for sub_slice in &self.sub_slices {
                 for y in dirty_test.tile_rect.min.y .. dirty_test.tile_rect.max.y {
                     for x in dirty_test.tile_rect.min.x .. dirty_test.tile_rect.max.x {
                         let key = TileOffset::new(x, y);
-                        let tile = sub_slice.tiles.get_mut(&key).expect("bug: no tile");
-                        total_dirty_rect = total_dirty_rect.union(&tile.cached_surface.local_dirty_rect);
+                        let tile = sub_slice.tiles.get(&key).expect("bug: no tile");
+                        // A tile that isn't drawn, such as one outside the clip,
+                        // keeps its dirty rect from an earlier frame, which was
+                        // already tested then. Only changes this frame count.
+                        if tile.cached_surface.invalidation_reason.is_some() {
+                            total_dirty_rect = total_dirty_rect.union(&tile.cached_surface.local_dirty_rect);
+                        }
                     }
                 }
+            }
 
-                // If that dirty rect intersects with the local rect of the primitive
-                // being checked, invalidate that region in all of the affected tiles.
-                // TODO(gw): This is somewhat conservative, we could be more clever
-                //           here and avoid invalidating every tile when this changes.
-                //           We could also store the dirty rect only when the prim
-                //           is encountered, so that we don't invalidate if something
-                //           *after* the query in the rendering order affects invalidation.
-                if total_dirty_rect.intersects(&dirty_test.prim_rect) {
+            // If that dirty rect intersects with the local rect of the primitive
+            // being checked, invalidate that region in all of the affected tiles.
+            // TODO(gw): This is somewhat conservative, we could be more clever
+            //           here and avoid invalidating every tile when this changes.
+            //           We could also store the dirty rect only when the prim
+            //           is encountered, so that we don't invalidate if something
+            //           *after* the query in the rendering order affects invalidation.
+            if total_dirty_rect.intersects(&dirty_test.prim_rect) {
+                for sub_slice in &mut self.sub_slices {
                     for y in dirty_test.tile_rect.min.y .. dirty_test.tile_rect.max.y {
                         for x in dirty_test.tile_rect.min.x .. dirty_test.tile_rect.max.x {
                             let key = TileOffset::new(x, y);
@@ -3126,13 +3480,13 @@ impl TileCacheInstance {
 
         // Register any underlays as occluders where possible
         for underlay in &self.underlays {
-            if let Some(world_surface_rect) = underlay.get_occluder_rect(
+            if let Some(occluder_rect) = underlay.get_occluder_rect(
                 &self.local_clip_rect,
-                &map_pic_to_world,
+                &map_pic_to_root,
             ) {
                 composite_state.register_occluder(
                     underlay.z_id,
-                    world_surface_rect,
+                    occluder_rect,
                     self.compositor_clip,
                 );
             }
@@ -3141,13 +3495,13 @@ impl TileCacheInstance {
         for sub_slice in &self.sub_slices {
             for compositor_surface in &sub_slice.compositor_surfaces {
                 if compositor_surface.is_opaque {
-                    if let Some(world_surface_rect) = compositor_surface.descriptor.get_occluder_rect(
+                    if let Some(occluder_rect) = compositor_surface.descriptor.get_occluder_rect(
                         &self.local_clip_rect,
-                        &map_pic_to_world,
+                        &map_pic_to_root,
                     ) {
                         composite_state.register_occluder(
                             compositor_surface.descriptor.z_id,
-                            world_surface_rect,
+                            occluder_rect,
                             self.compositor_clip,
                         );
                     }
@@ -3167,15 +3521,15 @@ impl TileCacheInstance {
                 });
 
             if let Some(backdrop_rect) = backdrop_rect {
-                let world_backdrop_rect = map_pic_to_world
+                let device_backdrop_rect = map_pic_to_root
                     .map(&backdrop_rect)
-                    .expect("bug: unable to map backdrop to world space");
+                    .expect("bug: unable to map backdrop to device space");
 
                 // Since we register the entire backdrop rect, use the opaque z-id for the
                 // picture cache slice.
                 composite_state.register_occluder(
                     z_id_backdrop,
-                    world_backdrop_rect,
+                    device_backdrop_rect,
                     self.compositor_clip,
                 );
             }
@@ -3252,6 +3606,7 @@ impl SubSlice {
 #[derive(Clone, Copy, Debug)]
 enum SurfacePromotionFailure {
     ImageWaitingOnYuvImage,
+    YuvImageNotStable,
     NotPremultipliedAlpha,
     OverlaySurfaceLimit,
     OverlayNeedsMask,
@@ -3262,6 +3617,7 @@ enum SurfacePromotionFailure {
     NotRootTileCache,
     ComplexTransform,
     SliceAtomic,
+    UnderBackdropFilter,
     SizeTooLarge,
 }
 
@@ -3272,6 +3628,7 @@ impl Display for SurfacePromotionFailure {
             "{}",
             match *self {
                 SurfacePromotionFailure::ImageWaitingOnYuvImage => "Image prim waiting for all YuvImage prims to be considered for promotion",
+                SurfacePromotionFailure::YuvImageNotStable => "YuvImage has not remained spatially stable long enough for surface promotion",
                 SurfacePromotionFailure::NotPremultipliedAlpha => "does not use premultiplied alpha",
                 SurfacePromotionFailure::OverlaySurfaceLimit => "hit the overlay surface limit",
                 SurfacePromotionFailure::OverlayNeedsMask => "overlay not allowed for prim with mask",
@@ -3282,6 +3639,7 @@ impl Display for SurfacePromotionFailure {
                 SurfacePromotionFailure::NotRootTileCache => "is not on a root tile cache",
                 SurfacePromotionFailure::ComplexTransform => "has a complex transform",
                 SurfacePromotionFailure::SliceAtomic => "slice is atomic",
+                SurfacePromotionFailure::UnderBackdropFilter => "sampled by a backdrop-filter",
                 SurfacePromotionFailure::SizeTooLarge => "surface is too large for compositor",
             }.to_owned()
         )
@@ -3290,14 +3648,14 @@ impl Display for SurfacePromotionFailure {
 
 // Immutable context passed to picture cache tiles during pre_update
 struct TilePreUpdateContext {
-    /// Maps from picture cache coords -> world space coords.
-    pic_to_world_mapper: SpaceMapper<PicturePixel, WorldPixel>,
+    /// Maps from picture cache coords -> device space coords.
+    pic_to_device_mapper: SpaceMapper<PicturePixel, DevicePixel>,
 
     /// The optional background color of the picture cache instance
     background_color: Option<ColorF>,
 
-    /// The visible part of the screen in world coords.
-    global_screen_world_rect: WorldRect,
+    /// The visible part of the screen in device coords.
+    global_screen_device_rect: DeviceRect,
 
     /// Current size of tiles in picture units.
     tile_size: PictureSize,
@@ -3334,4 +3692,201 @@ struct TilePostUpdateState<'a> {
 
     /// Current configuration and setup for compositing all the picture cache tiles in renderer.
     composite_state: &'a mut CompositeState,
+}
+
+#[test]
+fn test_max_surface_size_for_screen() {
+    const DEVICE_LIMIT: i32 = 16384;
+    let for_screen = |w, h| max_surface_size_for_screen(DeviceIntSize::new(w, h), DEVICE_LIMIT);
+
+    // Screens at or below the floor leave the limit exactly where it was, so
+    // the common case sees no change at all. 4k at 1x is included: 3840 rounds
+    // up to 4096, which is already the floor.
+    assert_eq!(for_screen(1065, 665), MAX_SURFACE_SIZE);
+    assert_eq!(for_screen(1920, 1080), MAX_SURFACE_SIZE);
+    assert_eq!(for_screen(3840, 2160), MAX_SURFACE_SIZE);
+
+    // Rounding up to a power of two keeps the limit stable across a resize, so
+    // surfaces sitting at it are not reallocated on every pixel of a drag.
+    assert_eq!(for_screen(1265, 665), for_screen(1268, 666));
+    assert_eq!(for_screen(4865, 765), for_screen(5865, 1665));
+
+    // Above the floor the limit grows to cover the screen, including a HiDPI
+    // screen whose device size already has the backing scale applied.
+    assert_eq!(for_screen(4865, 765), 8192);
+    assert_eq!(for_screen(5865, 1665), 8192);
+    assert_eq!(for_screen(6016, 3384), 8192);
+
+    // The longest edge decides, in either orientation.
+    assert_eq!(for_screen(1080, 5000), 8192);
+
+    // Never above what the device can allocate, even when that is below the
+    // floor.
+    assert_eq!(max_surface_size_for_screen(DeviceIntSize::new(6016, 3384), 4096), 4096);
+    assert_eq!(max_surface_size_for_screen(DeviceIntSize::new(1920, 1080), 2048), 2048);
+
+    // Degenerate sizes fall back to the floor rather than underflowing.
+    assert_eq!(for_screen(0, 0), MAX_SURFACE_SIZE);
+    assert_eq!(for_screen(-1, -1), MAX_SURFACE_SIZE);
+}
+
+/// Whether an invalid tile can be redrawn in part, rather than in full.
+pub fn supports_dirty_rects(
+    compositor_kind: &CompositorKind,
+    gpu_supports_render_target_partial_update: bool,
+) -> bool {
+    match compositor_kind {
+        CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => gpu_supports_render_target_partial_update,
+        CompositorKind::Native { capabilities, .. } => capabilities.max_update_rects > 0,
+    }
+}
+
+/// Find the parts of lower slices that each backdrop-filter in a slice samples,
+/// and redraw the backdrop when what it reads from them changed. Runs once every
+/// tile cache's dirty rects are known, before prepare.
+pub fn update_cross_slice_backdrops(
+    slice_ids: &[SliceId],
+    tile_caches: &mut FastHashMap<SliceId, Box<TileCacheInstance>>,
+    captures: &mut BackdropCaptures,
+    required_backdrop_chains: &FastHashSet<PictureIndex>,
+    supports_dirty_rects: bool,
+    spatial_tree: &SpatialTree,
+) {
+    let root = spatial_tree.root_reference_frame_index();
+    let mut pic_to_root = Vec::with_capacity(slice_ids.len());
+    let mut prev_keys = Vec::with_capacity(slice_ids.len());
+
+    for slice_id in slice_ids {
+        let tile_cache = tile_caches.get_mut(slice_id).expect("bug: no tile cache");
+        prev_keys.push(mem::take(&mut tile_cache.backdrop_capture_keys));
+
+        // The same transform the slice's tiles are composited with.
+        pic_to_root.push(get_relative_scale_offset(tile_cache.spatial_node_index, root, spatial_tree));
+    }
+
+    for index in 0 .. captures.len() {
+        let capture_index = BackdropCaptureIndex(index as u32);
+        let capture = &captures[capture_index];
+        let Some(top) = capture.root_slice.and_then(|id| slice_ids.iter().position(|s| *s == id)) else {
+            continue;
+        };
+        // A chain that isn't drawn, such as one under an invisible picture,
+        // samples nothing.
+        if !required_backdrop_chains.contains(&capture.chain_pic_index) {
+            continue;
+        }
+        // The slices below took what drawn backdrop-filters sample before their
+        // visibility pass, so each chain has to be found to be drawn by then.
+        assert!(
+            slice_ids[.. top].iter().all(|slice_id| {
+                tile_caches[slice_id].backdrop_sample_position(capture_index).is_some()
+            }),
+            "bug: backdrop-filter chain found to be drawn after the slices below it",
+        );
+        let root_to_capture = pic_to_root[top].inverse();
+        let mut sources = Vec::new();
+        let mut key = BackdropCaptureKey { region: capture.region, sources: Vec::new() };
+        let mut changed = false;
+
+        for lower in 0 .. top {
+            let tile_cache = &tile_caches[&slice_ids[lower]];
+            let position = tile_cache.backdrop_sample_position(capture_index).unwrap();
+            let Some(rect) = tile_cache.backdrop_samples[position].rect
+                .intersection(&tile_cache.local_clip_rect)
+                .and_then(|rect| rect.intersection(&tile_cache.local_rect)) else {
+                continue;
+            };
+
+            changed |= tile_cache.sub_slices.iter().any(|sub_slice| {
+                sub_slice.tiles.values().any(|tile| {
+                    tile.is_visible &&
+                        !tile.cached_surface.is_valid &&
+                        tile.cached_surface.local_dirty_rect.intersects(&rect)
+                })
+            });
+            key.sources.push(BackdropSourceKey {
+                slice_id: slice_ids[lower],
+                slice_to_capture: pic_to_root[lower].then(&root_to_capture),
+                rect,
+                compositor_clip_shapes: tile_cache.compositor_clip_shapes.clone(),
+                background_color: tile_cache.background_color,
+            });
+            sources.push((lower, position, rect));
+        }
+
+        changed |= prev_keys[top].get(&capture.chain_pic_index).map_or(true, |prev| *prev != key);
+        tile_caches.get_mut(&slice_ids[top]).unwrap()
+            .backdrop_capture_keys
+            .insert(capture.chain_pic_index, key);
+        // Nothing below to read, now or last frame.
+        if sources.is_empty() && !changed {
+            continue;
+        }
+
+        let top_cache = tile_caches.get_mut(&slice_ids[top]).unwrap();
+        // Tiles outside the slice's clip aren't drawn, and would keep any
+        // invalidation until they are.
+        let Some(visible_region) = capture.region.intersection(&top_cache.local_clip_rect) else {
+            continue;
+        };
+        if changed {
+            for sub_slice in &mut top_cache.sub_slices {
+                for tile in sub_slice.tiles.values_mut() {
+                    if tile.is_visible && tile.cached_surface.local_rect.intersects(&visible_region) {
+                        // This runs after the tiles' own post-update, which makes
+                        // an invalid tile dirty in full where it can't be redrawn
+                        // in part.
+                        let dirty_rect = supports_dirty_rects.then_some(visible_region);
+                        tile.invalidate(dirty_rect, InvalidationReason::SurfaceContentChanged);
+                    }
+                }
+            }
+        }
+
+        // The backdrop is only drawn with tiles that are, which leaves out any
+        // that are dirty but outside the slice's clip or valid rect, culled or
+        // occluded, or drawn as a color. The parts of the slices below drawn
+        // for it are only used by those tiles.
+        let drawn = top_cache.sub_slices.iter().any(|sub_slice| {
+            sub_slice.tiles.values().any(|tile| {
+                tile.is_visible &&
+                    !tile.cached_surface.is_valid &&
+                    matches!(tile.surface, Some(TileSurface::Texture { .. })) &&
+                    tile.cached_surface.local_dirty_rect
+                        .intersection(&tile.cached_surface.current_descriptor.local_valid_rect)
+                        .is_some_and(|rect| rect.intersects(&visible_region))
+            })
+        });
+        if !drawn {
+            continue;
+        }
+
+        for &(lower, position, rect) in &sources {
+            tile_caches.get_mut(&slice_ids[lower]).unwrap().backdrop_samples[position].source = Some(BackdropSource {
+                rect,
+                task: None,
+            });
+        }
+        captures[capture_index].source_slices = sources.iter().map(|(lower, _, _)| slice_ids[*lower]).collect();
+    }
+}
+
+/// Each backdrop-filter capture's region in the root space, with the position
+/// of its backdrop root's slice in `slice_ids`.
+pub fn backdrop_root_regions(
+    slice_ids: &[SliceId],
+    tile_caches: &FastHashMap<SliceId, Box<TileCacheInstance>>,
+    captures: &BackdropCaptures,
+    spatial_tree: &SpatialTree,
+) -> Vec<Option<(usize, LayoutRect)>> {
+    let root = spatial_tree.root_reference_frame_index();
+    captures
+        .iter()
+        .map(|(_, capture)| {
+            let slice_id = capture.root_slice?;
+            let top = slice_ids.iter().position(|s| *s == slice_id)?;
+            let pic_to_root = get_relative_scale_offset(tile_caches[&slice_id].spatial_node_index, root, spatial_tree);
+            Some((top, pic_to_root.map_rect(&capture.region)))
+        })
+        .collect()
 }

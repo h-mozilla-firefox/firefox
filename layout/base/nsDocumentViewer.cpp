@@ -24,6 +24,7 @@
 #include "nsFrameSelection.h"
 #include "nsGenericHTMLElement.h"
 #include "nsIContent.h"
+#include "nsIContentInlines.h"
 #include "nsIDocumentViewer.h"
 #include "nsIDocumentViewerPrint.h"
 #include "nsIFrame.h"
@@ -87,18 +88,15 @@
 //--------------------------
 // Printing Include
 //---------------------------
-#ifdef NS_PRINTING
 
-#  include "nsDeviceContextSpecProxy.h"
-#  include "nsIWebBrowserPrint.h"
-#  include "nsPrintJob.h"
+#include "nsDeviceContextSpecProxy.h"
+#include "nsIWebBrowserPrint.h"
+#include "nsPrintJob.h"
 
 // Print Options
-#  include "nsIPrintSettings.h"
-#  include "nsIPrintSettingsService.h"
-#  include "nsISimpleEnumerator.h"
-
-#endif  // NS_PRINTING
+#include "nsIPrintSettings.h"
+#include "nsIPrintSettingsService.h"
+#include "nsISimpleEnumerator.h"
 
 // focus
 #include "mozilla/EventDispatcher.h"
@@ -137,11 +135,9 @@ using PrintPreviewResolver =
 
 extern mozilla::LazyLogModule gPageCacheLog;
 
-#ifdef NS_PRINTING
 mozilla::LazyLogModule gPrintingLog("printing");
 
-#  define PR_PL(_p1) MOZ_LOG(gPrintingLog, mozilla::LogLevel::Debug, _p1);
-#endif  // NS_PRINTING
+#define PR_PL(_p1) MOZ_LOG(gPrintingLog, mozilla::LogLevel::Debug, _p1);
 
 #define PRT_YESNO(_p) ((_p) ? "YES" : "NO")
 //-----------------------------------------------------
@@ -168,23 +164,6 @@ class nsDocViewerSelectionListener final : public nsISelectionListener {
 
   nsDocumentViewer* mDocViewer;
   bool mSelectionWasCollapsed;
-};
-
-/** editor Implementation of the FocusListener interface */
-class nsDocViewerFocusListener final : public nsIDOMEventListener {
- public:
-  explicit nsDocViewerFocusListener(nsDocumentViewer* aDocViewer)
-      : mDocViewer(aDocViewer) {}
-
-  NS_DECL_ISUPPORTS
-  NS_DECL_NSIDOMEVENTLISTENER
-
-  void Disconnect() { mDocViewer = nullptr; }
-
- protected:
-  virtual ~nsDocViewerFocusListener() = default;
-
-  nsDocumentViewer* mDocViewer;
 };
 
 namespace viewer_detail {
@@ -291,11 +270,8 @@ using viewer_detail::BFCachePreventionObserver;
 //-------------------------------------------------------------
 class nsDocumentViewer final : public nsIDocumentViewer,
                                public nsIDocumentViewerEdit,
-                               public nsIDocumentViewerPrint
-#ifdef NS_PRINTING
-    ,
+                               public nsIDocumentViewerPrint,
                                public nsIWebBrowserPrint
-#endif
 
 {
   friend class nsDocViewerSelectionListener;
@@ -314,10 +290,8 @@ class nsDocumentViewer final : public nsIDocumentViewer,
   // nsIDocumentViewerEdit
   NS_DECL_NSIDOCUMENTVIEWEREDIT
 
-#ifdef NS_PRINTING
   // nsIWebBrowserPrint
   NS_DECL_NSIWEBBROWSERPRINT
-#endif
 
   // nsIDocumentViewerPrint Printing Methods
   NS_DECL_NSIDOCUMENTVIEWERPRINT
@@ -339,11 +313,10 @@ class nsDocumentViewer final : public nsIDocumentViewer,
    * FIXME(emilio): aNeedMakeCX makes no sense, it only influences whether
    * aDoInitialReflow is true.
    */
-  nsresult InitInternal(nsIWidget* aParentWidget,
-                        mozilla::dom::WindowGlobalChild* aActor,
-                        const LayoutDeviceIntRect& aBounds, bool aDoCreation,
-                        bool aNeedMakeCX = true,
-                        bool aForceSetNewDocument = true);
+  MOZ_CAN_RUN_SCRIPT nsresult InitInternal(
+      nsIWidget* aParentWidget, mozilla::dom::WindowGlobalChild* aActor,
+      const LayoutDeviceIntRect& aBounds, bool aDoCreation,
+      bool aNeedMakeCX = true, bool aForceSetNewDocument = true);
   /**
    * @param aDoInitialReflow set to true if you want to kick off the initial
    * reflow
@@ -359,9 +332,6 @@ class nsDocumentViewer final : public nsIDocumentViewer,
   bool ShouldHaveGalleyPresentation() const;
 
   nsresult SyncParentSubDocMap();
-
-  void RemoveFocusListener();
-  void ReinitializeFocusListener();
 
   mozilla::dom::Selection* GetDocumentSelection();
 
@@ -398,7 +368,6 @@ class nsDocumentViewer final : public nsIDocumentViewer,
   RefPtr<PresShell> mPresShell;
 
   RefPtr<nsDocViewerSelectionListener> mSelectionListener;
-  RefPtr<nsDocViewerFocusListener> mFocusListener;
 
   nsCOMPtr<nsIDocumentViewer> mPreviousViewer;
   // Observer that will prevent bfcaching if it gets notified.  This
@@ -422,12 +391,10 @@ class nsDocumentViewer final : public nsIDocumentViewer,
   unsigned mInPermitUnload : 1;
   unsigned mInPermitUnloadPrompt : 1;
 
-#ifdef NS_PRINTING
   unsigned mClosingWhilePrinting : 1;
   unsigned mCloseWindowAfterPrint : 1;
 
   RefPtr<nsPrintJob> mPrintJob;
-#endif  // NS_PRINTING
 
   /* character set member data */
   int32_t mReloadEncodingSource;
@@ -465,28 +432,23 @@ void nsDocumentViewer::PrepareToStartLoad() {
   mLoaded = false;
   mDeferredWindowClose = false;
 
-#ifdef NS_PRINTING
   mClosingWhilePrinting = false;
 
   // Make sure we have destroyed it and cleared the data member
   if (RefPtr job = std::move(mPrintJob)) {
     job->Destroy();
   }
-
-#endif  // NS_PRINTING
 }
 
 bool nsDocumentViewer::ShouldHaveGalleyPresentation() const {
   if (!mDocument) {
     return false;
   }
-#ifdef NS_PRINTING
   if (mPrintJob) {
     // When getting printed, either for print or print preview, the print job
     // takes care of setting up the presentation of the document.
     return false;
   }
-#endif
   return true;
 }
 
@@ -500,10 +462,8 @@ nsDocumentViewer::nsDocumentViewer()
       mIsSticky(true),
       mInPermitUnload(false),
       mInPermitUnloadPrompt(false),
-#ifdef NS_PRINTING
       mClosingWhilePrinting(false),
       mCloseWindowAfterPrint(false),
-#endif  // NS_PRINTING
       mReloadEncodingSource(kCharsetUninitialized),
       mReloadEncoding(nullptr),
       mInitializedForPrintPreview(false),
@@ -519,9 +479,7 @@ NS_INTERFACE_MAP_BEGIN(nsDocumentViewer)
   NS_INTERFACE_MAP_ENTRY(nsIDocumentViewerEdit)
   NS_INTERFACE_MAP_ENTRY(nsIDocumentViewerPrint)
   NS_INTERFACE_MAP_ENTRY_AMBIGUOUS(nsISupports, nsIDocumentViewer)
-#ifdef NS_PRINTING
   NS_INTERFACE_MAP_ENTRY(nsIWebBrowserPrint)
-#endif
 NS_INTERFACE_MAP_END
 
 nsDocumentViewer::~nsDocumentViewer() {
@@ -531,11 +489,9 @@ nsDocumentViewer::~nsDocumentViewer() {
     doc->Destroy();
   }
 
-#ifdef NS_PRINTING
   if (RefPtr job = std::move(mPrintJob)) {
     job->Destroy();
   }
-#endif
 
   MOZ_RELEASE_ASSERT(mDestroyBlockedCount == 0);
   NS_ASSERTION(!mPresShell && !mPresContext,
@@ -547,8 +503,6 @@ nsDocumentViewer::~nsDocumentViewer() {
   if (mSelectionListener) {
     mSelectionListener->Disconnect();
   }
-
-  RemoveFocusListener();
 
   // XXX(?) Revoke pending invalidate events
 }
@@ -567,26 +521,6 @@ void nsDocumentViewer::LoadStart(Document* aDocument) {
 
   if (!mDocument) {
     mDocument = aDocument;
-  }
-}
-
-void nsDocumentViewer::RemoveFocusListener() {
-  if (RefPtr<nsDocViewerFocusListener> oldListener =
-          std::move(mFocusListener)) {
-    oldListener->Disconnect();
-    if (mDocument) {
-      mDocument->RemoveEventListener(u"focus"_ns, oldListener, false);
-      mDocument->RemoveEventListener(u"blur"_ns, oldListener, false);
-    }
-  }
-}
-
-void nsDocumentViewer::ReinitializeFocusListener() {
-  RemoveFocusListener();
-  mFocusListener = new nsDocViewerFocusListener(this);
-  if (mDocument) {
-    mDocument->AddEventListener(u"focus"_ns, mFocusListener, false, false);
-    mDocument->AddEventListener(u"blur"_ns, mFocusListener, false, false);
   }
 }
 
@@ -664,10 +598,8 @@ nsresult nsDocumentViewer::InitPresentationStuff(bool aDoInitialReflow) {
              "InitPresentationStuff must only be called when scripts are "
              "blocked");
   NS_ASSERTION(!mPresShell, "Someone should have destroyed the presshell!");
-#ifdef NS_PRINTING
   MOZ_ASSERT(!mPrintJob,
              "Shouldn't be creating a presentation for a print job");
-#endif
 
   // Now make the shell for the document
   nsCOMPtr<Document> doc = mDocument;
@@ -678,18 +610,6 @@ nsresult nsDocumentViewer::InitPresentationStuff(bool aDoInitialReflow) {
   }
 
   AttachToTopLevelWidget();
-
-  if (aDoInitialReflow) {
-    // Since Initialize() will create frames for *all* items
-    // that are currently in the document tree, we need to flush
-    // any pending notifications to prevent the content sink from
-    // duplicating layout frames for content it has added to the tree
-    // but hasn't notified the document about. (Bug 154018)
-    //
-    // Note that we are flushing before we add mPresShell as an observer
-    // to avoid bogus notifications.
-    mDocument->FlushPendingNotifications(FlushType::ContentAndNotify);
-  }
 
   mPresShell->BeginObservingDocument();
 
@@ -733,8 +653,6 @@ nsresult nsDocumentViewer::InitPresentationStuff(bool aDoInitialReflow) {
   if (RefPtr<mozilla::dom::Selection> selection = GetDocumentSelection()) {
     selection->AddSelectionListener(mSelectionListener);
   }
-
-  ReinitializeFocusListener();
 
   if (aDoInitialReflow && mDocument) {
     nsCOMPtr<Document> document = mDocument;
@@ -794,13 +712,9 @@ nsresult nsDocumentViewer::InitInternal(nsIWidget* aParentWidget,
           mDocument, nsPresContext::eContext_Galley, containerFrame);
       mPresContext->Init(mDeviceContext);
 
-#ifdef NS_PRINTING
       makeCX = !GetIsPrintPreview() &&
                aNeedMakeCX;  // needs to be true except when we are already in
                              // PP or we are enabling/disabling paginated mode.
-#else
-      makeCX = true;
-#endif
     }
 
     if (mPresContext) {
@@ -826,7 +740,8 @@ nsresult nsDocumentViewer::InitInternal(nsIWidget* aParentWidget,
     if (window) {
       nsCOMPtr<Document> curDoc = window->GetExtantDoc();
       if (aForceSetNewDocument || curDoc != mDocument) {
-        nsresult rv = window->SetNewDocument(mDocument, nullptr, false, aActor);
+        const RefPtr<Document> doc = mDocument.get();
+        nsresult rv = window->SetNewDocument(doc, nullptr, false, aActor);
         if (NS_FAILED(rv)) {
           Destroy();
           return rv;
@@ -878,7 +793,8 @@ nsDocumentViewer::LoadComplete(nsresult aStatus) {
   NS_ENSURE_TRUE(mDocument, NS_ERROR_NOT_AVAILABLE);
 
   // First, get the window from the document...
-  nsCOMPtr<nsPIDOMWindowOuter> window = mDocument->GetWindow();
+  RefPtr<nsGlobalWindowOuter> window =
+      nsGlobalWindowOuter::Cast(mDocument->GetWindow());
   RefPtr<nsDocShell> docShell = nsDocShell::Cast(window->GetDocShell());
 
   mLoaded = true;
@@ -994,13 +910,14 @@ nsDocumentViewer::LoadComplete(nsresult aStatus) {
   if (mDocument && mDocument->IsCurrentActiveDocument() &&
       aStatus != NS_BINDING_ABORTED) {
     // Re-get window, since it might have changed during above firing of onload
-    window = mDocument->GetWindow();
+    window = nsGlobalWindowOuter::Cast(mDocument->GetWindow());
     if (window) {
       docShell = nsDocShell::Cast(window->GetDocShell());
       bool isInUnload;
       if (docShell && NS_SUCCEEDED(docShell->GetIsInUnload(&isInUnload)) &&
           !isInUnload) {
-        mDocument->OnPageShow(restoring, nullptr);
+        const RefPtr<Document> doc = mDocument.get();
+        doc->OnPageShow(restoring, nullptr);
       }
     }
   }
@@ -1065,12 +982,10 @@ nsDocumentViewer::LoadComplete(nsresult aStatus) {
       JS::GCReason::LOAD_END,
       mDocument ? mDocument->GetWrapperPreserveColor() : nullptr);
 
-#ifdef NS_PRINTING
   // Check to see if someone tried to print during the load
   if (window) {
-    auto* outerWin = nsGlobalWindowOuter::Cast(window);
-    outerWin->StopDelayingPrintingUntilAfterLoad();
-    if (outerWin->DelayedPrintUntilAfterLoad()) {
+    window->StopDelayingPrintingUntilAfterLoad();
+    if (window->DelayedPrintUntilAfterLoad()) {
       // We call into the inner because it ensures there's an active document
       // and such, and it also waits until the whole thing completes, which is
       // nice because it allows us to close if needed right here.
@@ -1078,14 +993,13 @@ nsDocumentViewer::LoadComplete(nsresult aStatus) {
               nsGlobalWindowInner::Cast(window->GetCurrentInnerWindow())) {
         inner->Print(IgnoreErrors());
       }
-      if (outerWin->DelayedCloseForPrinting()) {
-        outerWin->Close();
+      if (window->DelayedCloseForPrinting()) {
+        window->Close();
       }
     } else {
-      MOZ_ASSERT(!outerWin->DelayedCloseForPrinting());
+      MOZ_ASSERT(!window->DelayedCloseForPrinting());
     }
   }
-#endif
 
   return NS_OK;
 }
@@ -1260,7 +1174,8 @@ nsDocumentViewer::DispatchBeforeUnload() {
   if (window->AreDialogsEnabled() && mDocument &&
       !(mDocument->GetSandboxFlags() & SANDBOXED_MODALS) &&
       (!StaticPrefs::dom_require_user_interaction_for_beforeunload() ||
-       mDocument->ChromeRulesEnabled() || mDocument->UserHasInteracted()) &&
+       mDocument->ChromeRulesEnabled() ||
+       mDocument->HasBeenUserGestureActivated()) &&
       (event->WidgetEventPtr()->DefaultPrevented() || !text.IsEmpty())) {
     return eCanceledByBeforeUnload;
   }
@@ -1303,7 +1218,7 @@ nsDocumentViewer::PageHide(bool aIsUnload) {
   // and decrement it again when it goes out of scope.
   IgnoreOpensDuringUnload ignoreOpens(mDocument);
 
-  mDocument->OnPageHide(!aIsUnload, nullptr);
+  MOZ_KnownLive(mDocument)->OnPageHide(!aIsUnload, nullptr);
 
   // inform the window so that the focus state is reset.
   NS_ENSURE_STATE(mDocument);
@@ -1359,7 +1274,10 @@ nsDocumentViewer::Open() {
     mDocument->SetContainer(mContainer);
   }
 
-  MOZ_TRY(InitInternal(mParentWidget, nullptr, mBounds, false));
+  {
+    const nsCOMPtr<nsIWidget> parentWidget = mParentWidget;
+    MOZ_TRY(InitInternal(parentWidget, nullptr, mBounds, false));
+  }
 
   mHidden = false;
 
@@ -1371,8 +1289,6 @@ nsDocumentViewer::Open() {
   // session history, so get them from there.
 
   SyncParentSubDocMap();
-
-  ReinitializeFocusListener();
 
   // XXX re-enable image animations once that works correctly
 
@@ -1408,15 +1324,12 @@ nsDocumentViewer::Close() {
     return NS_OK;
   }
 
-#ifdef NS_PRINTING
   // A Close was called while we were printing
   // so don't clear the ScriptGlobalObject
   // or clear the mDocument below
   if (mPrintJob && !mClosingWhilePrinting) {
     mClosingWhilePrinting = true;
-  } else
-#endif
-  {
+  } else {
     // out of band cleanup of docshell
     mDocument->SetScriptGlobalObject(nullptr);
 
@@ -1425,7 +1338,6 @@ nsDocumentViewer::Close() {
     }
   }
 
-  RemoveFocusListener();
   return NS_OK;
 }
 
@@ -1439,7 +1351,6 @@ nsDocumentViewer::Destroy() {
     return NS_OK;
   }
 
-#ifdef NS_PRINTING
   // Here is where we check to see if the document was still being prepared
   // for printing when it was asked to be destroy from someone externally
   // This usually happens if the document is unloaded while the user is in the
@@ -1450,7 +1361,6 @@ nsDocumentViewer::Destroy() {
   if (mPrintJob && mPrintJob->CheckBeforeDestroy()) {
     return NS_OK;
   }
-#endif
 
   // We want to make sure to disconnect mBFCachePreventionObserver before we
   // Sanitize() below.
@@ -1477,7 +1387,6 @@ nsDocumentViewer::Destroy() {
   // destructor might never be called (especially if we're being
   // used from JS.
 
-#ifdef NS_PRINTING
   if (RefPtr printJob = std::move(mPrintJob)) {
     if (printJob->CreatedForPrintPreview()) {
       printJob->FinishPrintPreview();
@@ -1486,7 +1395,6 @@ nsDocumentViewer::Destroy() {
     MOZ_ASSERT(!mPrintJob,
                "mPrintJob shouldn't be recreated while destroying it");
   }
-#endif
 
   // Avoid leaking the old viewer.
   if (mPreviousViewer) {
@@ -1624,7 +1532,8 @@ nsDocumentViewer::SetDocumentInternal(Document* aDocument,
     DestroyPresContext();
 
     mWindow = nullptr;
-    MOZ_TRY(InitInternal(mParentWidget, nullptr, mBounds, true, true, false));
+    const nsCOMPtr<nsIWidget> parentWidget = mParentWidget;
+    MOZ_TRY(InitInternal(parentWidget, nullptr, mBounds, true, true, false));
   }
 
   return NS_OK;
@@ -2019,6 +1928,10 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP nsDocumentViewer::SelectAll() {
     return NS_ERROR_FAILURE;
   }
 
+  // XXX Chrome and Safari select all in the shadow, but we do it in the <body>
+  // or the document element. Shouldn't we consider the root element from the
+  // selection range or the focused element if there is no selection range and
+  // use the shadow root?
   nsCOMPtr<nsINode> bodyNode;
   if (mDocument->IsHTMLOrXHTML()) {
     // XXXbz why not just do GetBody() for all documents, then GetRootElement()
@@ -2229,10 +2142,8 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP nsDocumentViewer::GetContentSize(
   nsIFrame* root = presShell->GetRootFrame();
   NS_ENSURE_TRUE(root, NS_ERROR_FAILURE);
 
-  WritingMode wm = root->GetWritingMode();
-
-  nscoord prefISize;
-  {
+  const WritingMode wm = root->GetWritingMode();
+  const nscoord prefISize = [&] {
     const auto& constraints = presShell->GetWindowSizeConstraints();
     aMaxHeight = std::min(aMaxHeight, constraints.mMaxSize.height);
     aMaxWidth = std::min(aMaxWidth, constraints.mMaxSize.width);
@@ -2242,14 +2153,14 @@ MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHODIMP nsDocumentViewer::GetContentSize(
                                              : constraints.mMinSize.width;
     const nscoord maxISize = wm.IsVertical() ? aMaxHeight : aMaxWidth;
     const IntrinsicSizeInput input(rcx.get(), Nothing(), Nothing());
-    if (aPrefWidth) {
-      prefISize = std::max(root->GetMinISize(input), aPrefWidth);
-    } else {
-      prefISize = root->GetPrefISize(input);
-    }
-    prefISize = nsPresContext::RoundUpAppUnitsToCSSPixel(
-        CSSMinMax(prefISize, minISize, maxISize));
-  }
+
+    nsAutoScriptBlocker blocker;
+    const nscoord pref = aPrefWidth
+                             ? std::max(root->GetMinISize(input), aPrefWidth)
+                             : root->GetPrefISize(input);
+    return nsPresContext::RoundUpAppUnitsToCSSPixel(
+        CSSMinMax(pref, minISize, maxISize));
+  }();
 
   // We should never intentionally get here with this sentinel value, but it's
   // possible that a document with huge sizes might inadvertently have a
@@ -2433,60 +2344,9 @@ NS_IMETHODIMP nsDocViewerSelectionListener::NotifySelectionChanged(
   return NS_OK;
 }
 
-// nsDocViewerFocusListener
-NS_IMPL_ISUPPORTS(nsDocViewerFocusListener, nsIDOMEventListener)
-
-nsresult nsDocViewerFocusListener::HandleEvent(Event* aEvent) {
-  NS_ENSURE_STATE(mDocViewer);
-
-  RefPtr<PresShell> presShell = mDocViewer->GetPresShell();
-  NS_ENSURE_TRUE(presShell, NS_ERROR_FAILURE);
-
-  RefPtr<nsFrameSelection> selection =
-      presShell->GetLastFocusedFrameSelection();
-  NS_ENSURE_TRUE(selection, NS_ERROR_FAILURE);
-  auto selectionStatus = selection->GetDisplaySelection();
-  nsAutoString eventType;
-  aEvent->GetType(eventType);
-  if (eventType.EqualsLiteral("focus")) {
-    // If selection was disabled, re-enable it.
-    if (selectionStatus == nsISelectionController::SELECTION_DISABLED ||
-        selectionStatus == nsISelectionController::SELECTION_HIDDEN) {
-      selection->SetDisplaySelection(nsISelectionController::SELECTION_ON);
-      selection->RepaintSelection(SelectionType::eNormal);
-    }
-    // See EditorBase::FinalizeSelection. This fixes up the case where focus
-    // left the editor's selection but returned to something else.
-    if (selection != presShell->ConstFrameSelection()) {
-      RefPtr<Document> doc = presShell->GetDocument();
-      const bool selectionMatchesFocus =
-          selection->IsIndependentSelection() &&
-          selection->GetIndependentSelectionRootParentElement() ==
-              doc->GetUnretargetedFocusedContent();
-      if (NS_WARN_IF(!selectionMatchesFocus)) {
-        presShell->FrameSelectionWillLoseFocus(*selection);
-        presShell->SelectionWillTakeFocus();
-      }
-    }
-  } else {
-    MOZ_ASSERT(eventType.EqualsLiteral("blur"), "Unexpected event type");
-    // If selection was on, disable it.
-    if (selectionStatus == nsISelectionController::SELECTION_ON ||
-        selectionStatus == nsISelectionController::SELECTION_ATTENTION) {
-      selection->SetDisplaySelection(
-          nsISelectionController::SELECTION_DISABLED);
-      selection->RepaintSelection(SelectionType::eNormal);
-    }
-  }
-
-  return NS_OK;
-}
-
 /** ---------------------------------------------------
  *  From nsIWebBrowserPrint
  */
-
-#ifdef NS_PRINTING
 
 NS_IMETHODIMP
 nsDocumentViewer::Print(nsIPrintSettings* aPrintSettings,
@@ -2843,16 +2703,13 @@ nsDocumentViewer::GetPrintPreviewNumPages(int32_t* aPrintPreviewNumPages) {
 //----------------------------------------------------------------------------------
 // Walks the document tree and tells each DocShell whether Printing/PP is
 // happening
-#endif  // NS_PRINTING
 
 //------------------------------------------------------------
 // XXX this always returns false for subdocuments
 bool nsDocumentViewer::GetIsPrinting() const {
-#ifdef NS_PRINTING
   if (mPrintJob) {
     return mPrintJob->GetIsPrinting();
   }
-#endif
   return false;
 }
 
@@ -2861,11 +2718,7 @@ bool nsDocumentViewer::GetIsPrinting() const {
 // this called from inside the DocViewer.
 // XXX it always returns false for subdocuments
 bool nsDocumentViewer::GetIsPrintPreview() const {
-#ifdef NS_PRINTING
   return mPrintJob && mPrintJob->CreatedForPrintPreview();
-#else
-  return false;
-#endif
 }
 
 //------------------------------------------------------------
@@ -2911,7 +2764,6 @@ void nsDocumentViewer::DecrementDestroyBlockedCount() {
 //   and print preview
 //
 void nsDocumentViewer::OnDonePrinting() {
-#ifdef NS_PRINTING
   RefPtr printJob = std::move(mPrintJob);
   if (!printJob) {
     // If Destroy() has been called during calling nsPrintJob::Print() or
@@ -2935,13 +2787,13 @@ void nsDocumentViewer::OnDonePrinting() {
 // will take care of this.
 //
 // Otherwise the front-end code is responsible for cleaning the UI.
-#  ifdef ANDROID
+#ifdef ANDROID
   // Android doesn't support Content Analysis and prints in a different way,
   // so use different logic to clean up.
   bool closeWindowAfterPrint = !printJob->CreatedForPrintPreview();
-#  else
+#else
   bool closeWindowAfterPrint = GetCloseWindowAfterPrint();
-#  endif
+#endif
   if (closeWindowAfterPrint) {
     if (mContainer) {
       if (nsCOMPtr<nsPIDOMWindowOuter> win = mContainer->GetWindow()) {
@@ -2954,12 +2806,10 @@ void nsDocumentViewer::OnDonePrinting() {
     }
     mClosingWhilePrinting = false;
   }
-#endif  // NS_PRINTING
 }
 
 NS_IMETHODIMP nsDocumentViewer::SetPrintSettingsForSubdocument(
     nsIPrintSettings* aPrintSettings, RemotePrintJobChild* aRemotePrintJob) {
-#ifdef NS_PRINTING
   {
     nsAutoScriptBlocker scriptBlocker;
 
@@ -2991,7 +2841,6 @@ NS_IMETHODIMP nsDocumentViewer::SetPrintSettingsForSubdocument(
 
   RefPtr<PresShell> shell = mPresShell;
   shell->FlushPendingNotifications(FlushType::Layout);
-#endif
   return NS_OK;
 }
 
@@ -3030,7 +2879,8 @@ NS_IMETHODIMP nsDocumentViewer::SetPageModeForTesting(
     mPresContext->SetPageScale(1.0f);
   }
 
-  MOZ_TRY(InitInternal(mParentWidget, nullptr, mBounds, true, false, false));
+  const nsCOMPtr<nsIWidget> parentWidget = mParentWidget;
+  MOZ_TRY(InitInternal(parentWidget, nullptr, mBounds, true, false, false));
 
   Show();
   return NS_OK;

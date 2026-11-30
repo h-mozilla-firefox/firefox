@@ -79,8 +79,12 @@ static constexpr FloatRegister ft9{FloatRegisters::f29};
 static constexpr FloatRegister ft10{FloatRegisters::f30};
 static constexpr FloatRegister ft11{FloatRegisters::f31};
 
+static constexpr Register InvalidReg{};
+static constexpr FloatRegister InvalidFloatReg{};
+
 static constexpr Register StackPointer{Registers::sp};
 static constexpr Register FramePointer{Registers::fp};
+static constexpr Register LinkRegister{Registers::ra};
 static constexpr Register ReturnReg{Registers::a0};
 // Scratch register used for runtime call patching.
 // See MacroAssembler::patchNopToCall and MacroAssembler::PatchWrite_NearCall.
@@ -90,11 +94,11 @@ static constexpr Register64 ReturnReg64(ReturnReg);
 static constexpr FloatRegister ReturnFloat32Reg{FloatRegisters::fa0,
                                                 FloatRegisters::Single};
 static constexpr FloatRegister ReturnDoubleReg{FloatRegisters::fa0};
-#ifdef ENABLE_WASM_SIMD
-static constexpr FloatRegister ReturnSimd128Reg{FloatRegisters::invalid_reg};
-static constexpr FloatRegister ScratchSimd128Reg{FloatRegisters::invalid_reg};
+
+#ifdef ENABLE_JIT_SIMD
+static constexpr FloatRegister ReturnSimd128Reg = InvalidFloatReg;
+static constexpr FloatRegister ScratchSimd128Reg = InvalidFloatReg;
 #endif
-static constexpr FloatRegister InvalidFloatReg{};
 
 static constexpr FloatRegister ScratchFloat32Reg{FloatRegisters::ft10,
                                                  FloatRegisters::Single};
@@ -113,7 +117,6 @@ static constexpr Register CallTempReg2{Registers::t2};
 static constexpr Register CallTempReg3{Registers::t3};
 static constexpr Register CallTempReg4{Registers::a6};
 static constexpr Register CallTempReg5{Registers::a7};
-static constexpr Register InvalidReg{Registers::invalid_reg};
 static constexpr Register CallTempNonArgRegs[] = {t0, t1, t2, t3};
 static const uint32_t NumCallTempNonArgRegs = std::size(CallTempNonArgRegs);
 
@@ -140,6 +143,10 @@ static constexpr Register RegExpExecTestStringReg = CallTempReg1;
 static constexpr Register RegExpSearcherRegExpReg = CallTempReg0;
 static constexpr Register RegExpSearcherStringReg = CallTempReg1;
 static constexpr Register RegExpSearcherLastIndexReg = CallTempReg2;
+
+// Register used by the bailout tail and bailout stubs during stack
+// reconstruction.
+static constexpr Register BailoutStubHandlerReg = CallTempReg0;
 
 static constexpr Register JSReturnReg_Type{Registers::a3};
 static constexpr Register JSReturnReg_Data{Registers::s2};

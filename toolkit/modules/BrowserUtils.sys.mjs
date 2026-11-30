@@ -6,18 +6,18 @@ import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   ReaderMode: "moz-src:///toolkit/components/reader/ReaderMode.sys.mjs",
   Region: "resource://gre/modules/Region.sys.mjs",
+  IDNService: {
+    service: "@mozilla.org/network/idn-service;1",
+    iid: Ci.nsIIDNService,
+  },
+  mathMLNonAnchorLinksDisabled: {
+    pref: "mathml.href_link_on_non_anchor_element.disabled",
+    default: false,
+  },
 });
-
-XPCOMUtils.defineLazyServiceGetter(
-  lazy,
-  "IDNService",
-  "@mozilla.org/network/idn-service;1",
-  Ci.nsIIDNService
-);
 
 ChromeUtils.defineLazyGetter(lazy, "CatManListenerManager", () => {
   const CatManListenerManager = {
@@ -38,8 +38,13 @@ ChromeUtils.defineLazyGetter(lazy, "CatManListenerManager", () => {
       }
       let rv = Array.from(
         Services.catMan.enumerateCategory(categoryName),
-        ({ data: module, value }) => {
+        ({ data: entry, value }) => {
           try {
+            // Entry names are unique keys per category, so a `#…` suffix lets
+            // multiple consumers in the same module register without colliding.
+            // TODO bug 2038950: remove this once all common JS is ported to
+            // ES modules.
+            let module = entry.replace(/#.*$/, "");
             let [objName, method] = value.split(".");
             let fn = (jsGlobal, ...args) => {
               let obj;
@@ -78,10 +83,11 @@ ChromeUtils.defineLazyGetter(lazy, "CatManListenerManager", () => {
               return obj[method](...args);
             };
             fn._descriptiveName = value;
+            fn._module = module;
             return fn;
           } catch (ex) {
             console.error(
-              `Error processing category manifest for ${module}: ${value}`,
+              `Error processing category manifest for ${entry}: ${value}`,
               ex
             );
             return null;
@@ -102,6 +108,86 @@ ChromeUtils.defineLazyGetter(lazy, "CatManListenerManager", () => {
   Services.obs.addObserver(CatManListenerManager, "xpcom-category-cleared");
   return CatManListenerManager;
 });
+
+// The module URI schemes that category entries declared in .manifest files
+// use, and the dotted identifier shape of their `object.method` consumers
+// and of error names. Entries registered at runtime, e.g. through the
+// experimental WebExtension API, can name an arbitrary URI or object, which
+// is reported as UNREPORTABLE_VALUE instead of being recorded as-is. The
+// file an error was created in is held to the same schemes: a local path
+// can contain the user's name and a moz-extension:// URI a per-profile UUID.
+// A URI must not contain whitespace, because script file names chain the
+// loading and loaded URIs, e.g. "resource://a.sys.mjs -> moz-extension://b"
+// (XPCJSRuntime.cpp) or "chrome://a.js line 7 > eval" (JSScript.cpp).
+const REPORTABLE_URI = /^(moz-src|resource|chrome):\/\/\S*$/;
+const REPORTABLE_IDENTIFIER = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/;
+const UNREPORTABLE_VALUE = "other";
+
+/**
+ * What the value a category consumer threw says about itself.
+ *
+ * @param {any} ex
+ *        The value the consumer threw.
+ * @returns {{name: string, fileName: string|undefined, lineNumber: number|undefined}}
+ *        `name` is a JS error or DOMException name such as "TypeError", the
+ *        `NS_ERROR_*` name if the consumer threw an XPCOM exception or a bare
+ *        nsresult, or "" for a thrown value that has neither. `fileName` and
+ *        `lineNumber` are where the error was created, from a JS error's
+ *        `fileName` or an XPCOM exception or DOMException's `filename`; each
+ *        is undefined if the thrown value does not carry it, and exceptions
+ *        report line 0 for an unknown line.
+ */
+function describeConsumerError(ex) {
+  let name;
+  if (DOMException.isInstance(ex)) {
+    name = ex.name;
+  } else if (ex instanceof Ci.nsIException) {
+    name = ChromeUtils.getXPCOMErrorName(ex.result);
+  } else if (typeof ex == "number") {
+    name = ChromeUtils.getXPCOMErrorName(ex);
+  } else {
+    name = typeof ex?.name == "string" ? ex.name : "";
+  }
+  let fileName = ex?.fileName ?? ex?.filename;
+  let lineNumber = ex?.lineNumber;
+  return {
+    name,
+    fileName: typeof fileName == "string" && fileName ? fileName : undefined,
+    lineNumber:
+      Number.isInteger(lineNumber) && lineNumber > 0 ? lineNumber : undefined,
+  };
+}
+
+/**
+ * Report a category consumer that threw to telemetry.
+ *
+ * @param {string} categoryName
+ *        The category the failing consumer is registered in.
+ * @param {Function} fn
+ *        The failing consumer's listener, as built by
+ *        CatManListenerManager.getListeners.
+ * @param {any} ex
+ *        The value the consumer threw.
+ */
+function reportCategoryConsumerError(categoryName, fn, ex) {
+  Glean.browserUtils.categoryConsumerResult.get(categoryName, "failure").add(1);
+  let reportableIdentifier = value =>
+    !value || REPORTABLE_IDENTIFIER.test(value) ? value : UNREPORTABLE_VALUE;
+  let { name, fileName, lineNumber } = describeConsumerError(ex);
+  if (!fileName || !REPORTABLE_URI.test(fileName)) {
+    fileName = fileName ? UNREPORTABLE_VALUE : undefined;
+    // A line is only meaningful alongside its file.
+    lineNumber = undefined;
+  }
+  Glean.browserUtils.categoryDispatchError.record({
+    category: categoryName,
+    module: REPORTABLE_URI.test(fn._module) ? fn._module : UNREPORTABLE_VALUE,
+    consumer: reportableIdentifier(fn._descriptiveName),
+    errorName: reportableIdentifier(name),
+    fileName,
+    lineNumber,
+  });
+}
 
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
@@ -189,6 +275,21 @@ export var BrowserUtils = {
   },
 
   /**
+   * Escapes a string for safe use in HTML text content or attribute values.
+   *
+   * @param {string} text
+   * @returns {string}
+   */
+  escapeHtmlEntities(text) {
+    return (text || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  },
+
+  /**
    * Copy multiple links to the clipboard. Writes three clipboard flavors:
    *   text/x-moz-url  — "url\ntitle" pairs separated by newlines
    *   text/html       — "<A HREF="url">title</A>" anchors separated by <BR>
@@ -197,19 +298,14 @@ export var BrowserUtils = {
    * @param {Array<{url: string, title: string}>} links
    */
   copyLinks(links) {
-    let htmlEscape = s =>
-      s
-        .replace(/&/g, "&amp;")
-        .replace(/>/g, "&gt;")
-        .replace(/</g, "&lt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&apos;");
-
     let mozURLData = links
       .map(({ url, title }) => `${url}\n${title}`)
       .join("\n");
     let htmlData = links
-      .map(({ url, title }) => `<A HREF="${url}">${htmlEscape(title)}</A>`)
+      .map(
+        ({ url, title }) =>
+          `<A HREF="${this.escapeHtmlEntities(url)}">${this.escapeHtmlEntities(title)}</A>`
+      )
       .join("<BR>\n");
     let textData = links.map(({ url }) => url).join("\n");
 
@@ -548,15 +644,18 @@ export var BrowserUtils = {
       if (
         aElement.localName == "a" ||
         (content.MathMLElement.isInstance(aElement) &&
-          !Services.prefs.getBoolPref(
-            "mathml.href_link_on_non_anchor_element.disabled"
-          ))
+          !lazy.mathMLNonAnchorLinksDisabled)
       ) {
         let href =
-          aElement.getAttribute("href") ||
+          aElement.getAttribute("href") ??
           aElement.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+        // Note that empty string hrefs are valid, and distinct from missing
+        // attributes (null). Passing null to `URL.parse` will be stringified
+        // to "null" and when a base URI is present this may form a valid yet
+        // unintentional URL. So we explicitly check that we got a string.
         href =
-          URL.parse(href, aElement.ownerDocument.baseURIObject.spec)?.href ??
+          (typeof href == "string" &&
+            URL.parse(href, aElement.ownerDocument.baseURI)?.href) ??
           null;
         if (href) {
           // Don't return the aElement we got href from since callers expect
@@ -655,6 +754,41 @@ export var BrowserUtils = {
     return "current";
   },
 
+  /**
+   * This function returns whether a link opened with the given `where` will load
+   * in the background.
+   *
+   * @param {string}  where
+   *   Where the link will open, as returned by whereToOpenLink().
+   * @param {object} params
+   *   The params that will be passed to openLinkIn() as param.
+   * @param {boolean} [params.inBackground=null]
+   *   If non-null it takes precedence.
+   * @param {boolean} [params.forceForeground=null]
+   *   When true, defaults to the foreground rather than the pref.
+   * @returns {boolean}
+   *   Whether the link will load in the background.
+   */
+  willLoadInBackground(
+    where,
+    { inBackground = null, forceForeground = null } = {}
+  ) {
+    switch (where) {
+      case "tab":
+      case "tabshifted": {
+        let loadInBackground = inBackground;
+        if (loadInBackground == null) {
+          loadInBackground = forceForeground
+            ? false
+            : Services.prefs.getBoolPref("browser.tabs.loadInBackground");
+        }
+        return where == "tabshifted" ? !loadInBackground : loadInBackground;
+      }
+    }
+
+    return false;
+  },
+
   // Utility function to check command events for potential middle-click events
   // from checkForMiddleClick and unwrap them.
   getRootEvent(aEvent) {
@@ -688,8 +822,12 @@ export var BrowserUtils = {
    * @param {object} options
    * @param {string} options.categoryName
    *        What category's consumers to call.
-   * @param {boolean} [options.idleDispatch=false]
-   *        If set to true, call each consumer in an idle task.
+   * @param {boolean|Window} [options.idleDispatch=false]
+   *        If set, call each consumer in an idle task. If set to a window, the
+   *        tasks are queued with that window's requestIdleCallback, so that
+   *        pending tasks are dropped with the window instead of keeping it
+   *        alive, and a consumer is skipped if the window has closed by the time
+   *        its task runs, so we don't initialize (and leak) a closing window.
    * @param {string} [options.profilerMarker=""]
    *        If specified, will create a profiler marker with the provided
    *        identifier for each consumer.
@@ -721,20 +859,28 @@ export var BrowserUtils = {
       let startTime = profilerMarker ? ChromeUtils.now() : 0;
       try {
         await fn(jsGlobal, ...args);
+        Glean.browserUtils.categoryConsumerResult
+          .get(categoryName, "success")
+          .add(1);
       } catch (ex) {
         console.error(
           `Error in processing ${categoryName} for ${fn._descriptiveName}`
         );
         console.error(ex);
+        reportCategoryConsumerError(categoryName, fn, ex);
         try {
           await failureHandler?.(ex);
         } catch (nestedEx) {
           console.error(`Error in handling failure: ${nestedEx}`);
-          // Crash in automation:
+          // Crash in automation.
+          // See bug 2034905 for filename / fileName shenanigans.
           if (BrowserUtils._inAutomation) {
             Cc["@mozilla.org/xpcom/debug;1"]
               .getService(Ci.nsIDebug2)
-              .abort(nestedEx.filename, nestedEx.lineNumber);
+              .abort(
+                nestedEx.filename || nestedEx.fileName,
+                nestedEx.lineNumber
+              );
           }
         }
       }
@@ -748,6 +894,7 @@ export var BrowserUtils = {
     };
 
     let allTasks = [];
+    let idleWindow = idleDispatch === true ? null : idleDispatch;
 
     for (let listener of lazy.CatManListenerManager.getListeners(
       categoryName
@@ -755,9 +902,20 @@ export var BrowserUtils = {
       if (idleDispatch) {
         allTasks.push(
           new Promise(resolve => {
-            ChromeUtils.idleDispatch(() => {
+            let task = () => {
+              // Drop the task if it targets a window that has closed in the
+              // meantime, to avoid initializing (and leaking) a closing window.
+              if (idleWindow?.closed) {
+                resolve();
+                return;
+              }
               resolve(callSingleListener(listener));
-            });
+            };
+            if (idleWindow) {
+              idleWindow.requestIdleCallback(task);
+            } else {
+              ChromeUtils.idleDispatch(task);
+            }
           })
         );
       } else {
@@ -769,29 +927,13 @@ export var BrowserUtils = {
   },
 
   /**
-   * Returns whether the build is a China repack.
-   *
-   * @returns {boolean} True if the distribution ID is 'MozillaOnline',
-   *                   otherwise false.
-   */
-  isChinaRepack() {
-    return (
-      Services.prefs
-        .getDefaultBranch("")
-        .getCharPref("distribution.id", "default") === "MozillaOnline"
-    );
-  },
-
-  /**
    * An enumeration of the promotion types that can be passed to shouldShowPromo
    */
   PromoType: {
     DEFAULT: 0, // invalid
     VPN: 1,
     RELAY: 2,
-    FOCUS: 3,
     PIN: 4,
-    COOKIE_BANNERS: 5,
   },
 
   /**
@@ -812,10 +954,8 @@ export var BrowserUtils = {
   shouldShowPromo(promoType) {
     switch (promoType) {
       case this.PromoType.VPN:
-      case this.PromoType.FOCUS:
       case this.PromoType.PIN:
       case this.PromoType.RELAY:
-      case this.PromoType.COOKIE_BANNERS:
         break;
       default:
         throw new Error("Unknown promo type: ", promoType);
@@ -911,24 +1051,13 @@ let PromoInfo = {
       "tr",
     ],
   },
-  [BrowserUtils.PromoType.FOCUS]: {
-    enabledPref: "browser.promo.focus.enabled",
-    lazyStringSetPrefs: {
-      // there are no particular limitions to where it is "supported",
-      // so we leave out the supported pref
-      disallowedRegions: {
-        name: "browser.promo.focus.disallowed_regions",
-        default: "cn",
-      },
-    },
-    illegalRegions: ["cn"],
-  },
   [BrowserUtils.PromoType.PIN]: {
     enabledPref: "browser.promo.pin.enabled",
     lazyStringSetPrefs: {},
     illegalRegions: [],
   },
   [BrowserUtils.PromoType.RELAY]: {
+    enabledPref: "browser.promo.relay.enabled",
     lazyStringSetPrefs: {},
     illegalRegions: [],
     // Returns true if user is using the FxA "production" instance, or returns
@@ -944,12 +1073,6 @@ let PromoInfo = {
         "identity.fxaccounts.remote.pairing.uri",
         "identity.sync.tokenserver.uri",
       ].every(pref => !Services.prefs.prefHasUserValue(pref)),
-  },
-  [BrowserUtils.PromoType.COOKIE_BANNERS]: {
-    enabledPref: "browser.promo.cookiebanners.enabled",
-    lazyStringSetPrefs: {},
-    illegalRegions: [],
-    showForEnterprise: true,
   },
 };
 

@@ -7,23 +7,21 @@
 
 #include <algorithm>
 
-#include "nsIChannel.h"
-#include "nsIFileChannel.h"
-#include "nsIObserverService.h"
-#include "nsIFile.h"
-#include "nsMimeTypes.h"
-#include "nsIRequest.h"
-
+#include "Image.h"
 #include "MultipartImage.h"
 #include "RasterImage.h"
 #include "VectorImage.h"
-#include "Image.h"
 #include "mozilla/MediaFragmentURIParser.h"
-#include "nsContentUtils.h"
-
+#include "mozilla/ProfilerMarkers.h"
 #include "mozilla/SchedulerGroup.h"
 #include "mozilla/StaticPrefs_image.h"
-#include "mozilla/ProfilerMarkers.h"
+#include "nsContentUtils.h"
+#include "nsIChannel.h"
+#include "nsIFile.h"
+#include "nsIFileChannel.h"
+#include "nsIObserverService.h"
+#include "nsIRequest.h"
+#include "nsMimeTypes.h"
 
 namespace mozilla {
 namespace image {
@@ -31,7 +29,7 @@ namespace image {
 /*static*/
 void ImageFactory::Initialize() {}
 
-static uint32_t ComputeImageFlags(nsIURI* uri, const nsCString& aMimeType,
+static uint32_t ComputeImageFlags(nsIURI* uri, const nsCString& /*aMimeType*/,
                                   bool isMultiPart) {
   // We default to the static globals.
   bool isDiscardable = StaticPrefs::image_mem_discardable();
@@ -130,7 +128,7 @@ already_AddRefed<Image> ImageFactory::CreateImage(
 
 // Marks an image as having an error before returning it.
 template <typename T>
-static already_AddRefed<Image> BadImage(const char* aMessage,
+static already_AddRefed<Image> BadImage(const char* /*aMessage*/,
                                         RefPtr<T>& aImage) {
   aImage->SetHasError();
   return aImage.forget();

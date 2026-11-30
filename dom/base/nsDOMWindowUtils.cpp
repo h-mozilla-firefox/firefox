@@ -34,7 +34,9 @@
 #include "mozilla/dom/BlobBinding.h"
 #include "mozilla/dom/ContentList.h"
 #include "mozilla/dom/DOMCollectedFramesBinding.h"
+#include "mozilla/dom/DOMMozPromiseRequestHolder.h"
 #include "mozilla/dom/DOMRect.h"
+#include "mozilla/dom/DirectionalityUtils.h"
 #include "mozilla/dom/DocumentInlines.h"
 #include "mozilla/dom/DocumentTimeline.h"
 #include "mozilla/dom/Event.h"
@@ -58,6 +60,7 @@
 #include "nsError.h"
 #include "nsFocusManager.h"
 #include "nsFrameManager.h"
+#include "nsGlobalWindowInner.h"
 #include "nsGlobalWindowOuter.h"
 #include "nsIDocShell.h"
 #include "nsIFrame.h"
@@ -67,6 +70,7 @@
 #include "nsJSUtils.h"
 #include "nsLayoutUtils.h"
 #include "nsMenuPopupFrame.h"
+#include "nsPIDOMWindowInlines.h"
 #include "nsPresContext.h"
 #include "nsQueryContentEventResult.h"
 #include "nsQueryObject.h"
@@ -129,6 +133,7 @@
 #include "nsIBaseWindow.h"
 #include "nsIDocShellTreeOwner.h"
 #include "nsIInterfaceRequestorUtils.h"
+#include "nsIMutableArray.h"
 #include "nsNetUtil.h"
 #include "nsROCSSPrimitiveValue.h"
 
@@ -198,21 +203,21 @@ class OldWindowSize : public LinkedListElement<OldWindowSize> {
 namespace {
 
 class NativeInputRunnable final : public PrioritizableRunnable {
-  explicit NativeInputRunnable(already_AddRefed<nsIRunnable>&& aEvent);
+  explicit NativeInputRunnable(already_AddRefed<nsIRunnable> aEvent);
   ~NativeInputRunnable() = default;
 
  public:
   static already_AddRefed<nsIRunnable> Create(
-      already_AddRefed<nsIRunnable>&& aEvent);
+      already_AddRefed<nsIRunnable> aEvent);
 };
 
-NativeInputRunnable::NativeInputRunnable(already_AddRefed<nsIRunnable>&& aEvent)
+NativeInputRunnable::NativeInputRunnable(already_AddRefed<nsIRunnable> aEvent)
     : PrioritizableRunnable(std::move(aEvent),
                             nsIRunnablePriority::PRIORITY_INPUT_HIGH) {}
 
 /* static */
 already_AddRefed<nsIRunnable> NativeInputRunnable::Create(
-    already_AddRefed<nsIRunnable>&& aEvent) {
+    already_AddRefed<nsIRunnable> aEvent) {
   MOZ_ASSERT(NS_IsMainThread());
   nsCOMPtr<nsIRunnable> event(new NativeInputRunnable(std::move(aEvent)));
   return event.forget();
@@ -753,6 +758,7 @@ nsDOMWindowUtils::SendWheelEvent(float aX, float aY, double aDeltaX,
   wheelEvent.mLineOrPageDeltaX = aLineOrPageDeltaX;
   wheelEvent.mLineOrPageDeltaY = aLineOrPageDeltaY;
   wheelEvent.mCallbackId = notifier.SaveCallback();
+  wheelEvent.mFlags.mIsSynthesizedForTests = true;
 
   nsPresContext* presContext = GetPresContext();
   NS_ENSURE_TRUE(presContext, NS_ERROR_FAILURE);
@@ -825,86 +831,82 @@ nsDOMWindowUtils::SendWheelEvent(float aX, float aY, double aDeltaX,
 }
 
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::CAPS_LOCK) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::CAPS_LOCK) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_CAPS_LOCK),
-    "Need to sync CapsLock value between nsIWidget::Modifiers and "
+    "Need to sync CapsLock value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::NUM_LOCK) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::NUM_LOCK) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_NUM_LOCK),
-    "Need to sync NumLock value between nsIWidget::Modifiers and "
+    "Need to sync NumLock value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::SHIFT_L) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::SHIFT_L) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_SHIFT_LEFT),
-    "Need to sync ShiftLeft value between nsIWidget::Modifiers and "
+    "Need to sync ShiftLeft value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::SHIFT_R) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::SHIFT_R) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_SHIFT_RIGHT),
-    "Need to sync ShiftRight value between nsIWidget::Modifiers and "
+    "Need to sync ShiftRight value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::CTRL_L) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::CTRL_L) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_CONTROL_LEFT),
-    "Need to sync ControlLeft value between nsIWidget::Modifiers and "
+    "Need to sync ControlLeft value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::CTRL_R) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::CTRL_R) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_CONTROL_RIGHT),
-    "Need to sync ControlRight value between nsIWidget::Modifiers "
+    "Need to sync ControlRight value between nsIWidget::NativeModifiers "
     "and nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::ALT_L) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::ALT_L) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_ALT_LEFT),
-    "Need to sync AltLeft value between nsIWidget::Modifiers and "
+    "Need to sync AltLeft value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::ALT_R) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::ALT_R) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_ALT_RIGHT),
-    "Need to sync AltRight value between nsIWidget::Modifiers and "
+    "Need to sync AltRight value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::COMMAND_L) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::COMMAND_L) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_COMMAND_LEFT),
-    "Need to sync CommandLeft value between nsIWidget::Modifiers and "
+    "Need to sync CommandLeft value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::COMMAND_R) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::COMMAND_R) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_COMMAND_RIGHT),
-    "Need to sync CommandRight value between nsIWidget::Modifiers "
+    "Need to sync CommandRight value between nsIWidget::NativeModifiers "
     "and nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::HELP) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::HELP) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_HELP),
-    "Need to sync Help value between nsIWidget::Modifiers and "
+    "Need to sync Help value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::ALTGRAPH) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::ALTGRAPH) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_ALT_GRAPH),
-    "Need to sync AltGraph value between nsIWidget::Modifiers and "
+    "Need to sync AltGraph value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
 static_assert(
-    static_cast<uint32_t>(nsIWidget::Modifiers::FUNCTION) ==
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::FUNCTION) ==
         static_cast<uint32_t>(nsIDOMWindowUtils::NATIVE_MODIFIER_FUNCTION),
-    "Need to sync Function value between nsIWidget::Modifiers and "
+    "Need to sync Function value between nsIWidget::NativeModifiers and "
     "nsIDOMWindowUtils");
-static_assert(static_cast<uint32_t>(nsIWidget::Modifiers::NUMERIC_KEY_PAD) ==
-                  static_cast<uint32_t>(
-                      nsIDOMWindowUtils::NATIVE_MODIFIER_NUMERIC_KEY_PAD),
-              "Need to sync NumericKeyPad value between nsIWidget::Modifiers "
-              "and nsIDOMWindowUtils");
+static_assert(
+    static_cast<uint32_t>(nsIWidget::NativeModifiers::NUMERIC_KEY_PAD) ==
+        static_cast<uint32_t>(
+            nsIDOMWindowUtils::NATIVE_MODIFIER_NUMERIC_KEY_PAD),
+    "Need to sync NumericKeyPad value between nsIWidget::NativeModifiers "
+    "and nsIDOMWindowUtils");
 
-static nsIWidget::Modifiers GetWidgetModifiers(uint32_t aNativeModifiers) {
-  nsIWidget::Modifiers widgetModifiers = static_cast<nsIWidget::Modifiers>(
-      aNativeModifiers &
-      (nsIWidget::Modifiers::CAPS_LOCK | nsIWidget::Modifiers::NUM_LOCK |
-       nsIWidget::Modifiers::SHIFT_L | nsIWidget::Modifiers::SHIFT_R |
-       nsIWidget::Modifiers::CTRL_L | nsIWidget::Modifiers::CTRL_R |
-       nsIWidget::Modifiers::ALT_L | nsIWidget::Modifiers::ALT_R |
-       nsIWidget::Modifiers::COMMAND_L | nsIWidget::Modifiers::COMMAND_R |
-       nsIWidget::Modifiers::HELP | nsIWidget::Modifiers::ALTGRAPH |
-       nsIWidget::Modifiers::FUNCTION | nsIWidget::Modifiers::NUMERIC_KEY_PAD));
+static nsIWidget::NativeModifiers GetWidgetModifiers(
+    uint32_t aNativeModifiers) {
+  nsIWidget::NativeModifiers widgetModifiers =
+      static_cast<nsIWidget::NativeModifiers>(aNativeModifiers) &
+      nsIWidget::NativeModifiers::ALL_BITS;
   NS_ASSERTION(static_cast<uint32_t>(widgetModifiers) == aNativeModifiers,
                "Invalid value is specified to the native modifiers");
   return widgetModifiers;
@@ -924,12 +926,12 @@ nsDOMWindowUtils::SendNativeKeyEvent(int32_t aNativeKeyboardLayout,
   }
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
-      NewRunnableMethod<int32_t, int32_t, uint32_t, nsString, nsString,
-                        nsISynthesizedEventCallback*>(
+      NewRunnableMethod<int32_t, int32_t, nsIWidget::NativeModifiers, nsString,
+                        nsString, nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeKeyEvent", widget,
           &nsIWidget::SynthesizeNativeKeyEvent, aNativeKeyboardLayout,
-          aNativeKeyCode, static_cast<uint32_t>(GetWidgetModifiers(aModifiers)),
-          aCharacters, aUnmodifiedCharacters, aCallback)));
+          aNativeKeyCode, GetWidgetModifiers(aModifiers), aCharacters,
+          aUnmodifiedCharacters, aCallback)));
   return NS_OK;
 }
 
@@ -968,7 +970,7 @@ nsDOMWindowUtils::SendNativeMouseEvent(int32_t aScreenX, int32_t aScreenY,
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<LayoutDeviceIntPoint, nsIWidget::NativeMouseMessage,
-                        MouseButton, nsIWidget::Modifiers,
+                        MouseButton, nsIWidget::NativeModifiers,
                         nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeMouseEvent", widget,
           &nsIWidget::SynthesizeNativeMouseEvent,
@@ -992,12 +994,13 @@ nsDOMWindowUtils::SendNativeMouseScrollEvent(
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<mozilla::LayoutDeviceIntPoint, uint32_t, double, double,
-                        double, uint32_t, uint32_t,
+                        double, nsIWidget::NativeModifiers, uint32_t,
                         nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeMouseScrollEvent", widget,
           &nsIWidget::SynthesizeNativeMouseScrollEvent,
           LayoutDeviceIntPoint(aScreenX, aScreenY), aNativeMessage, aDeltaX,
-          aDeltaY, aDeltaZ, aModifierFlags, aAdditionalFlags, aCallback)));
+          aDeltaY, aDeltaZ, GetWidgetModifiers(aModifierFlags),
+          aAdditionalFlags, aCallback)));
   return NS_OK;
 }
 
@@ -1179,6 +1182,26 @@ nsDOMWindowUtils::ForceUpdateNativeMenuAt(const nsAString& indexString) {
   if (!widget) return NS_ERROR_FAILURE;
 
   return widget->ForceUpdateNativeMenuAt(indexString);
+}
+
+NS_IMETHODIMP
+nsDOMWindowUtils::GetNativeMenuItemKeyEquivalent(const nsAString& aElementId,
+                                                 nsAString& aResult) {
+  nsCOMPtr<nsIWidget> widget = GetWidget();
+  if (!widget) return NS_ERROR_FAILURE;
+
+  return widget->GetNativeMenuItemKeyEquivalent(aElementId, aResult);
+}
+
+NS_IMETHODIMP
+nsDOMWindowUtils::GetNativeMenuItemTitle(const nsAString& aElementId,
+                                         nsAString& aResult) {
+  nsCOMPtr<nsIWidget> widget = GetWidget();
+  if (!widget) {
+    return NS_ERROR_FAILURE;
+  }
+
+  return widget->GetNativeMenuItemTitle(aElementId, aResult);
 }
 
 NS_IMETHODIMP
@@ -1602,13 +1625,13 @@ nsDOMWindowUtils::ScrollToVisual(float aOffsetX, float aOffsetY,
       presContext->PresShell()->GetRootScrollContainerFrame();
   NS_ENSURE_TRUE(sf, NS_ERROR_NOT_AVAILABLE);
 
-  FrameMetrics::ScrollOffsetUpdateType updateType;
+  ScrollOffsetUpdateType updateType;
   switch (aUpdateType) {
     case UPDATE_TYPE_RESTORE:
-      updateType = FrameMetrics::eRestore;
+      updateType = ScrollOffsetUpdateType::Restore;
       break;
     case UPDATE_TYPE_MAIN_THREAD:
-      updateType = FrameMetrics::eMainThread;
+      updateType = ScrollOffsetUpdateType::MainThread;
       break;
     default:
       return NS_ERROR_INVALID_ARG;
@@ -1751,6 +1774,20 @@ Result<mozilla::LayoutDeviceRect, nsresult> nsDOMWindowUtils::ConvertTo(
       break;
   }
   return devPixelsRect;
+}
+
+NS_IMETHODIMP
+nsDOMWindowUtils::GetElementBoundingScreenRect(Element* aElement,
+                                               DOMRect** aResult) {
+  NS_ENSURE_ARG_POINTER(aElement);
+
+  CSSRect rect;
+  if (nsIFrame* frame = aElement->GetPrimaryFrame(FlushType::Layout)) {
+    rect = CSSRect::FromAppUnits(frame->GetBoundingClientRect());
+  }
+
+  return ToScreenRectInCSSUnits(rect.x, rect.y, rect.width, rect.height,
+                                aResult);
 }
 
 NS_IMETHODIMP
@@ -1934,7 +1971,9 @@ nsDOMWindowUtils::NeedsFlush(int32_t aFlushType, bool* aResult) {
       return NS_ERROR_INVALID_ARG;
   }
 
-  *aResult = presShell->NeedFlush(flushType);
+  // FIXME(emilio): Some callers do care about aFlushAnimations and kinda work
+  // around it...
+  *aResult = presShell->NeedFlush(flushType, /* aFlushAnimations = */ true);
   return NS_OK;
 }
 
@@ -2362,21 +2401,24 @@ nsDOMWindowUtils::SendSelectionSetEvent(uint32_t aOffset, uint32_t aLength,
   *aResult = false;
 
   // get the widget to send the event to
-  nsCOMPtr<nsIWidget> widget = GetWidget();
-  if (!widget) {
+  const nsCOMPtr<nsIWidget> widget = GetWidget();
+  if (!widget) [[unlikely]] {
     return NS_ERROR_FAILURE;
   }
 
-  WidgetSelectionEvent selectionEvent(true, eSetSelection, widget);
-  InitEvent(selectionEvent);
+  const RefPtr<TextEventDispatcher> dispatcher =
+      widget->GetTextEventDispatcher();
+  if (NS_WARN_IF(!dispatcher)) [[unlikely]] {
+    return NS_ERROR_FAILURE;
+  }
 
-  selectionEvent.mOffset = aOffset;
-  selectionEvent.mLength = aLength;
-  selectionEvent.mReversed = (aAdditionalFlags & SELECTION_SET_FLAG_REVERSE);
-
-  widget->DispatchEvent(&selectionEvent);
-
-  *aResult = selectionEvent.mSucceeded;
+  *aResult = dispatcher->DispatchSetSelectionEvent(
+      aOffset, aLength,
+      aAdditionalFlags & SELECTION_EXPAND_TO_CLUSTER_BOUNDARY
+          ? ExpandToClusterBoundary::Yes
+          : ExpandToClusterBoundary::No,
+      aAdditionalFlags & SELECTION_SET_FLAG_REVERSE ? RangeDirection::Reversed
+                                                    : RangeDirection::Normal);
   return NS_OK;
 }
 
@@ -2386,10 +2428,21 @@ nsDOMWindowUtils::SendContentCommandEvent(const nsAString& aType,
                                           const nsAString& aString,
                                           uint32_t aOffset,
                                           const nsAString& aReplaceSrcString,
-                                          uint32_t aAdditionalFlags) {
+                                          uint32_t aAdditionalFlags,
+                                          bool* aOutEnabled) {
+  MOZ_ASSERT(aOutEnabled);
+  *aOutEnabled = false;
+
   // get the widget to send the event to
-  nsCOMPtr<nsIWidget> widget = GetWidget();
-  if (!widget) return NS_ERROR_FAILURE;
+  const nsCOMPtr<nsIWidget> widget = GetWidget();
+  if (!widget) [[unlikely]] {
+    return NS_ERROR_FAILURE;
+  }
+  const RefPtr<TextEventDispatcher> dispatcher =
+      widget->GetTextEventDispatcher();
+  if (!dispatcher) [[unlikely]] {
+    return NS_ERROR_FAILURE;
+  }
 
   EventMessage msg;
   if (aType.EqualsLiteral("cut")) {
@@ -2422,12 +2475,15 @@ nsDOMWindowUtils::SendContentCommandEvent(const nsAString& aType,
     event.mSelection.mReplaceSrcString = aReplaceSrcString;
     event.mSelection.mOffset = aOffset;
     event.mSelection.mPreventSetSelection =
-        !!(aAdditionalFlags & CONTENT_COMMAND_FLAG_PREVENT_SET_SELECTION);
+        aAdditionalFlags & CONTENT_COMMAND_FLAG_PREVENT_SET_SELECTION
+            ? PreventSetSelection::Yes
+            : PreventSetSelection::No;
   } else if (msg == eContentCommandPasteTransferable) {
     event.mTransferable = aTransferable;
   }
 
-  widget->DispatchEvent(&event);
+  dispatcher->DispatchContentCommandEvent(event);
+  *aOutEnabled = event.mSucceeded && event.mIsEnabled;
   return NS_OK;
 }
 
@@ -2594,29 +2650,34 @@ nsDOMWindowUtils::DefaultDevicesRoundTripLatency(Promise** aOutPromise) {
     return err.StealNSResult();
   }
 
-  NS_ADDREF(promise.get());
-  void* p = reinterpret_cast<void*>(promise.get());
-  NS_DispatchBackgroundTask(
-      NS_NewRunnableFunction("DefaultDevicesRoundTripLatency", [p]() {
-        double mean, stddev;
-        bool success =
-            CubebUtils::EstimatedLatencyDefaultDevices(&mean, &stddev);
+  using LatencyPromise = MozPromise<nsTArray<double>, nsresult, true>;
+  auto holder =
+      MakeRefPtr<DOMMozPromiseRequestHolder<LatencyPromise>>(inner->AsGlobal());
+  nsCOMPtr<nsISerialEventTarget> taskQueue;
+  nsresult rv = NS_CreateBackgroundTaskQueue("DefaultDevicesRoundTripLatency",
+                                             getter_AddRefs(taskQueue));
+  NS_ENSURE_SUCCESS(rv, rv);
 
-        NS_DispatchToMainThread(NS_NewRunnableFunction(
-            "DefaultDevicesRoundTripLatency", [p, success, mean, stddev]() {
-              Promise* promise = reinterpret_cast<Promise*>(p);
-              if (!success) {
-                promise->MaybeReject(NS_ERROR_FAILURE);
-                NS_RELEASE(promise);
-                return;
-              }
-              nsTArray<double> a;
-              a.AppendElement(mean);
-              a.AppendElement(stddev);
-              promise->MaybeResolve(a);
-              NS_RELEASE(promise);
-            }));
-      }));
+  InvokeAsync(
+      taskQueue, __func__,
+      []() {
+        double mean, stddev;
+        if (!CubebUtils::EstimatedLatencyDefaultDevices(&mean, &stddev)) {
+          return LatencyPromise::CreateAndReject(NS_ERROR_FAILURE, __func__);
+        }
+        return LatencyPromise::CreateAndResolve(nsTArray<double>{mean, stddev},
+                                                __func__);
+      })
+      ->Then(GetMainThreadSerialEventTarget(), __func__,
+             [holder, promise](LatencyPromise::ResolveOrRejectValue&& aValue) {
+               holder->Complete();
+               if (aValue.IsResolve()) {
+                 promise->MaybeResolve(aValue.ResolveValue());
+               } else {
+                 promise->MaybeReject(aValue.RejectValue());
+               }
+             })
+      ->Track(*holder);
 
   promise.forget(aOutPromise);
   return NS_OK;
@@ -2756,6 +2817,12 @@ nsDOMWindowUtils::GetIsTestControllingRefreshes(bool* aResult) {
   *aResult =
       pc ? pc->RefreshDriver()->IsTestControllingRefreshesEnabled() : false;
 
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsDOMWindowUtils::GetIsMouseDown(bool* aResult) {
+  *aResult = nsGlobalWindowInner::sMouseDown;
   return NS_OK;
 }
 

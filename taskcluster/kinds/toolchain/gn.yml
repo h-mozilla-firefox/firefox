@@ -22,13 +22,30 @@ linux64-gn:
         symbol: TL(gn)
     run:
         script: build-gn-linux.sh
+    fetches:
+        toolchain:
+            - linux64-clang-toolchain
+            # gn is built as C++23, which needs a more recent libstdc++ than
+            # the one in linux64-toolchain-sysroot.
+            - linux64-toolchain-sysroot-gcc11
 
 macosx64-gn:
     treeherder:
         symbol: TM(gn)
     run:
         script: build-gn-macosx.sh
-        toolchain-alias: macosx64-aarch64-gn
+    fetches:
+        toolchain:
+            - linux64-clang-toolchain
+            - macosx64-sdk-toolchain
+
+macosx64-aarch64-gn:
+    treeherder:
+        symbol: TMA64(gn)
+    run:
+        script: build-gn-macosx.sh
+        arguments:
+            - aarch64-apple-darwin
     fetches:
         toolchain:
             - linux64-clang-toolchain

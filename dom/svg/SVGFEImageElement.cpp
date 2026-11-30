@@ -60,7 +60,7 @@ NS_IMPL_ISUPPORTS_CYCLE_COLLECTION_INHERITED(SVGFEImageElement,
 // Implementation
 
 SVGFEImageElement::SVGFEImageElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : SVGFEImageElementBase(std::move(aNodeInfo)) {
   // We start out broken
   AddStatesSilently(ElementState::BROKEN);
@@ -133,6 +133,9 @@ bool SVGFEImageElement::ParseAttribute(int32_t aNamespaceID, nsAtom* aAttribute,
     if (aAttribute == nsGkAtoms::fetchpriority) {
       ParseFetchPriority(aValue, aResult);
       return true;
+    }
+    if (aAttribute == nsGkAtoms::referrerpolicy) {
+      return ParseReferrerAttribute(aValue, aResult);
     }
   }
   return SVGFEImageElementBase::ParseAttribute(
@@ -246,12 +249,9 @@ FilterPrimitiveDescription SVGFEImageElement::GetPrimitiveDescription(
   RefPtr<SourceSurface> image;
   nsIntSize nativeSize;
   if (imageContainer) {
-    if (NS_FAILED(imageContainer->GetWidth(&nativeSize.width))) {
-      nativeSize.width = kFallbackIntrinsicWidthInPixels;
-    }
-    if (NS_FAILED(imageContainer->GetHeight(&nativeSize.height))) {
-      nativeSize.height = kFallbackIntrinsicHeightInPixels;
-    }
+    CSSIntSize size = NaturalSize(DoDensityCorrection::No);
+    nativeSize.width = size.width;
+    nativeSize.height = size.height;
     uint32_t flags =
         imgIContainer::FLAG_SYNC_DECODE | imgIContainer::FLAG_ASYNC_NOTIFY;
     image = imageContainer->GetFrameAtSize(nativeSize,
@@ -360,17 +360,21 @@ SVGFEImageElement::FrameCreated(nsIFrame* aFrame) {
 
   mImageAnimationMode = mode;
 
-  if (mPendingRequest) {
+  if (!mImageLoadData) {
+    return;
+  }
+
+  if (mImageLoadData->mPendingRequest) {
     nsCOMPtr<imgIContainer> container;
-    mPendingRequest->GetImage(getter_AddRefs(container));
+    mImageLoadData->mPendingRequest->GetImage(getter_AddRefs(container));
     if (container) {
       container->SetAnimationMode(mode);
     }
   }
 
-  if (mCurrentRequest) {
+  if (mImageLoadData->mCurrentRequest) {
     nsCOMPtr<imgIContainer> container;
-    mCurrentRequest->GetImage(getter_AddRefs(container));
+    mImageLoadData->mCurrentRequest->GetImage(getter_AddRefs(container));
     if (container) {
       container->SetAnimationMode(mode);
     }

@@ -2,14 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "nsCRT.h"
+#include "nsICOEncoder.h"
+
+#include "BMPHeaders.h"
 #include "mozilla/EndianUtils.h"
 #include "nsBMPEncoder.h"
-#include "BMPHeaders.h"
+#include "nsCRT.h"
 #include "nsPNGEncoder.h"
-#include "nsICOEncoder.h"
-#include "nsString.h"
 #include "nsStreamUtils.h"
+#include "nsString.h"
 #include "nsTArray.h"
 
 using namespace mozilla;
@@ -53,7 +54,7 @@ nsICOEncoder::InitFromData(const uint8_t* aData, uint32_t aLength,
                            uint32_t aWidth, uint32_t aHeight, uint32_t aStride,
                            uint32_t aInputFormat,
                            const nsAString& aOutputOptions,
-                           const nsACString& aRandomizationKey) {
+                           const nsACString& /*aRandomizationKey*/) {
   // validate input format
   if (aInputFormat != INPUT_FORMAT_RGB && aInputFormat != INPUT_FORMAT_RGBA &&
       aInputFormat != INPUT_FORMAT_HOSTARGB) {
@@ -102,7 +103,7 @@ NS_IMETHODIMP
 nsICOEncoder::AddImageFrame(const uint8_t* aData, uint32_t aLength,
                             uint32_t aWidth, uint32_t aHeight, uint32_t aStride,
                             uint32_t aInputFormat,
-                            const nsAString& aFrameOptions) {
+                            const nsAString& /*aFrameOptions*/) {
   if (mUsePNG) {
     mContainedEncoder = new nsPNGEncoder();
     nsresult rv;
@@ -408,7 +409,7 @@ nsICOEncoder::AsyncWait(nsIInputStreamCallback* aCallback, uint32_t aFlags,
 }
 
 NS_IMETHODIMP
-nsICOEncoder::CloseWithStatus(nsresult aStatus) { return Close(); }
+nsICOEncoder::CloseWithStatus(nsresult /*aStatus*/) { return Close(); }
 
 void nsICOEncoder::NotifyListener() {
   if (mCallback && (GetCurrentImageBufferOffset() - mImageBufferReadPoint >=

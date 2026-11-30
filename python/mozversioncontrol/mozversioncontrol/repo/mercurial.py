@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this,
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import errno
 import os
 import re
@@ -18,7 +20,7 @@ from mozversioncontrol.errors import (
     CannotDeleteFromRootOfRepositoryException,
     MissingVCSExtension,
 )
-from mozversioncontrol.repo.base import Repository
+from mozversioncontrol.repo.base import HG_TRY_URL, Repository
 
 
 class HgRepository(Repository):
@@ -53,6 +55,10 @@ class HgRepository(Repository):
     @property
     def head_rev(self):
         return self._run("log", "-r", ".", "-T", "{node}")
+
+    @property
+    def is_shallow(self):
+        return False
 
     def is_cinnabar_repo(self) -> bool:
         return False
@@ -94,12 +100,21 @@ class HgRepository(Repository):
         self._client.close()
 
     def _run(self, *args, **runargs):
-        if not self._client.server:
+        if not self._client.server or runargs.get("env"):
             return super()._run(*args, **runargs)
+
+        import hglib.error
 
         # hglib requires bytes on python 3
         args = [a.encode("utf-8") if not isinstance(a, bytes) else a for a in args]
-        return self._client.rawcommand(args).decode("utf-8")
+        return_codes = runargs.get("return_codes") or []
+
+        def error_handler(ret, out, err):
+            if ret not in return_codes:
+                raise hglib.error.CommandError(args, ret, out, err)
+            return out
+
+        return self._client.rawcommand(args, eh=error_handler).decode("utf-8")
 
     def get_commit_time(self):
         newest_public_revision_time = self._run(
@@ -213,12 +228,12 @@ class HgRepository(Repository):
 
         paths = [str(path) for path in paths]
 
-        args = ["addremove"] + paths
+        args = ["addremove"]
         m = re.search(r"\d+\.\d+", self.tool_version)
         simplified_version = float(m.group(0)) if m else 0
         if simplified_version >= 3.9:
             args = ["--config", "extensions.automv="] + args
-        self._run(*args)
+        self._run_batched(*args, paths=paths)
 
     def forget_add_remove_files(self, *paths: Union[str, Path]):
         if not paths:
@@ -226,7 +241,7 @@ class HgRepository(Repository):
 
         paths = [str(path) for path in paths]
 
-        self._run("forget", *paths)
+        self._run_batched("forget", paths=paths)
 
     def get_tracked_files_finder(self, path=None):
         # Can return backslashes on Windows. Normalize to forward slashes.
@@ -234,6 +249,14 @@ class HgRepository(Repository):
             p.replace("\\", "/") for p in self._run("files", "-0").split("\0") if p
         )
         return FileListFinder(files)
+
+    def _get_tracked_files(self, patterns):
+        includes = [
+            arg for pattern in patterns for arg in ("-I", f"rootglob:{pattern}")
+        ]
+        files = self._run("files", "-0", *includes, return_codes=[1]).split("\0")
+        deleted = self._run("status", "-0", "-d", "-n", *includes).split("\0")
+        return sorted(p.replace("\\", "/") for p in set(files) - set(deleted) if p)
 
     def get_ignored_files_finder(self):
         # Can return backslashes on Windows. Normalize to forward slashes.
@@ -294,6 +317,7 @@ class HgRepository(Repository):
         ref: Optional[str] = None,
         dest_branch: Optional[str] = None,
         force: bool = False,
+        env: Optional[dict] = None,
     ):
         if ref and not remote:
             raise ValueError("Cannot specify ref without specifying remote")
@@ -305,19 +329,28 @@ class HgRepository(Repository):
             args.append(remote)
         if ref:
             args.extend(["-r", ref])
-        self._run(*args)
 
-    def push_to_try(
+        kwargs = {"env": env} if env else {}
+        self._run(*args, **kwargs)
+
+    def _resolve_try_branch(self):
+        return self.branch
+
+    def _push_to_git_try(self, *args, **kwargs):
+        raise ValueError("Unable to push to Git from a Mercurial repo")
+
+    def _push_to_hg_try(
         self,
         message: str,
         changed_files: dict[str, str] = {},
+        remote: str = HG_TRY_URL,
         allow_log_capture: bool = False,
     ):
         if changed_files:
             self.stage_changes(changed_files)
 
         try:
-            cmd = (str(self._tool), "push-to-try", "-m", message)
+            cmd = (str(self._tool), "push-to-try", "--message", message)
             if allow_log_capture:
                 self._push_to_try_with_log_capture(
                     cmd,
@@ -340,7 +373,7 @@ class HgRepository(Repository):
             self.raise_for_missing_extension("push-to-try")
             raise
         finally:
-            self._run("revert", "-a")
+            self._run("revert", "--all")
 
     def get_commits(
         self,
@@ -351,14 +384,14 @@ class HgRepository(Repository):
     ) -> list[str]:
         """Return a list of commit SHAs for nodes on the current branch."""
         if not base_ref:
-            base_ref = self.base_ref
+            base_ref = "last(ancestors(.) and public())"
 
-        head_ref = head or self.head_ref
+        head_ref = head or self.branch or "."
 
         cmd = [
             "log",
             "-r",
-            f"{base_ref}::{head_ref} and not {base_ref}",
+            f"({base_ref})::({head_ref}) and not ({base_ref})",
             "-T",
             "{node}\n",
         ]
@@ -500,7 +533,12 @@ class HgRepository(Repository):
 
         return vct_dir
 
-    def configure(self, state_dir: Path, update_only: bool = False):
+    def configure(
+        self,
+        state_dir: Path,
+        update_only: bool = False,
+        no_system_changes: bool = False,
+    ):
         """Run the Mercurial configuration wizard."""
         vct_dir = self._update_vct(state_dir)
 

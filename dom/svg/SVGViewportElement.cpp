@@ -44,7 +44,7 @@ SVGElement::LengthInfo SVGViewportElement::sLengthInfo[4] = {
 // Implementation
 
 SVGViewportElement::SVGViewportElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : SVGGraphicsElement(std::move(aNodeInfo)) {}
 
 //----------------------------------------------------------------------
@@ -61,8 +61,7 @@ SVGViewportElement::PreserveAspectRatio() {
 //----------------------------------------------------------------------
 // nsIContent methods
 
-NS_IMETHODIMP_(bool)
-SVGViewportElement::IsAttributeMapped(const nsAtom* name) const {
+bool SVGViewportElement::IsNoNamespaceAttrMapped(const nsAtom* name) const {
   // We want to map the 'width' and 'height' attributes into style for
   // outer-<svg>, except when the attributes aren't set (since their default
   // values of '100%' can cause unexpected and undesirable behaviour for SVG
@@ -77,7 +76,7 @@ SVGViewportElement::IsAttributeMapped(const nsAtom* name) const {
     return true;
   }
 
-  return SVGGraphicsElement::IsAttributeMapped(name);
+  return SVGGraphicsElement::IsNoNamespaceAttrMapped(name);
 }
 
 //----------------------------------------------------------------------
@@ -162,7 +161,7 @@ gfx::Matrix SVGViewportElement::GetViewBoxTransform() const {
 
   SVGViewBox viewBox = GetViewBoxWithSynthesis(viewportWidth, viewportHeight);
 
-  if (!viewBox.IsValid()) {
+  if (viewBox.IsEmpty()) {
     return gfx::Matrix(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);  // singular
   }
 
@@ -229,10 +228,10 @@ gfxMatrix SVGViewportElement::ChildToUserSpaceTransform() const {
   }
   if (IsRootSVGSVGElement()) {
     const auto* svg = static_cast<const SVGSVGElement*>(this);
-    const SVGPoint& translate = svg->GetCurrentTranslate();
+    const Point& translate = svg->GetCurrentTranslate();
     float scale = svg->CurrentScale();
-    return ThebesMatrix(viewBox.PostScale(scale, scale)
-                            .PostTranslate(translate.GetX(), translate.GetY()));
+    return ThebesMatrix(
+        viewBox.PostScale(scale, scale).PostTranslate(translate));
   }
   // outer-<svg>, but inline in some other content:
   return ThebesMatrix(viewBox);

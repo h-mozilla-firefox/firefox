@@ -22,7 +22,7 @@ class RemoteDecoderParent : public ShmemRecycleAllocator<RemoteDecoderParent>,
  public:
   // We refcount this class since the task queue can have runnables
   // that reference us.
-  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(RemoteDecoderParent)
+  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(RemoteDecoderParent, final)
 
   RemoteDecoderParent(RemoteMediaManagerParent* aParent,
                       const CreateDecoderParams::OptionSet& aOptions,
@@ -30,8 +30,6 @@ class RemoteDecoderParent : public ShmemRecycleAllocator<RemoteDecoderParent>,
                       TaskQueue* aDecodeTaskQueue,
                       const Maybe<uint64_t>& aMediaEngineId,
                       Maybe<TrackingId> aTrackingId, RemoteCDMParent* aCDM);
-
-  void Destroy();
 
   // PRemoteDecoderParent
   virtual IPCResult RecvConstruct(ConstructResolver&& aResolver) = 0;
@@ -50,6 +48,8 @@ class RemoteDecoderParent : public ShmemRecycleAllocator<RemoteDecoderParent>,
 
   bool OnManagerThread();
 
+  bool IsMediaEngineIdAllowed() const;
+
   // Rejects any in-flight IPC resolvers with NS_ERROR_DOM_MEDIA_CANCELED and
   // disconnects the matching MozPromiseRequestHolders so that their ThenValues
   // cannot trip AssertIsDead if the underlying decoder's promise chain is torn
@@ -58,6 +58,12 @@ class RemoteDecoderParent : public ShmemRecycleAllocator<RemoteDecoderParent>,
 
   virtual MediaResult ProcessDecodedData(MediaDataDecoder::DecodedData&& aData,
                                          DecodedOutputIPDL& aDecodedData) = 0;
+
+  // Gives subclasses a chance to replace a decode or drain error before it is
+  // returned to the child, e.g. to make it recoverable.
+  virtual MediaResult AdjustDecodeError(const MediaResult& aError) {
+    return aError;
+  }
 
   const RefPtr<RemoteMediaManagerParent> mParent;
   const CreateDecoderParams::OptionSet mOptions;
@@ -69,6 +75,7 @@ class RemoteDecoderParent : public ShmemRecycleAllocator<RemoteDecoderParent>,
   // Only be used on Windows when the media engine playback is enabled.
   const Maybe<uint64_t> mMediaEngineId;
 
+  bool mInitAttempted = false;
   bool mShutdown = false;
 
   // Pending IPC resolvers and matching request holders for the in-flight
@@ -86,7 +93,6 @@ class RemoteDecoderParent : public ShmemRecycleAllocator<RemoteDecoderParent>,
  private:
   void DecodeNextSample(const RefPtr<ArrayOfRemoteMediaRawData>& aData,
                         size_t aIndex, MediaDataDecoder::DecodedData&& aOutput);
-  RefPtr<RemoteDecoderParent> mIPDLSelfRef;
   const RefPtr<nsISerialEventTarget> mManagerThread;
 };
 

@@ -6,6 +6,7 @@ Library("devtoolstests")
 
 LOCAL_INCLUDES += [
     "../..",
+    "/third_party/abseil-cpp",
 ]
 
 DEFINES["GOOGLE_PROTOBUF_NO_RTTI"] = True
@@ -28,3 +29,7 @@ if CONFIG["CC_TYPE"] == "clang":
     CXXFLAGS += ["-Wno-inconsistent-missing-override"]
 
 FINAL_LIBRARY = "xul-gtest"
+
+SOURCE_HEADERS += [
+    "DevTools.h",
+]

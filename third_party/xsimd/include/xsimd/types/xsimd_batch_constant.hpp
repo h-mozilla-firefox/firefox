@@ -12,12 +12,14 @@
 #ifndef XSIMD_BATCH_CONSTANT_HPP
 #define XSIMD_BATCH_CONSTANT_HPP
 
+#include "../config/xsimd_config.hpp"
+#include "../utils/bits.hpp"
+#include "./xsimd_batch.hpp"
+#include "./xsimd_utils.hpp"
+
 #include <cstddef>
 #include <functional>
 #include <utility>
-
-#include "./xsimd_batch.hpp"
-#include "./xsimd_utils.hpp"
 
 namespace xsimd
 {
@@ -60,7 +62,7 @@ namespace xsimd
 
         static constexpr int mask() noexcept
         {
-            return mask_helper(0, static_cast<int>(Values)...);
+            return static_cast<int>(bits());
         }
 
         static constexpr bool none() noexcept
@@ -98,15 +100,35 @@ namespace xsimd
             return countl_one_impl(truncated_mask(), size);
         }
 
-    private:
-        static constexpr int mask_helper(int acc) noexcept { return acc; }
-
-        template <class... Tys>
-        static constexpr int mask_helper(int acc, int mask, Tys... masks) noexcept
+        // true when the set lanes form one contiguous run starting at lane 0
+        // (the empty and full masks are prefixes)
+        static constexpr bool is_prefix() noexcept
         {
-            return mask_helper(acc | mask, (masks << 1)...);
+            return (truncated_mask() & (truncated_mask() + 1u)) == 0u;
         }
 
+        // true when the set lanes form one contiguous run ending at the last
+        // lane (the empty and full masks are suffixes)
+        static constexpr bool is_suffix() noexcept
+        {
+            return ((truncated_mask() ^ low_mask(size)) & ((truncated_mask() ^ low_mask(size)) + 1u)) == 0u;
+        }
+
+        // length of the set run when the mask is a pure prefix (first k lanes
+        // set, rest clear), else size + 1 so `prefix() == k` stays exact
+        static constexpr std::size_t prefix() noexcept
+        {
+            return is_prefix() ? countr_one() : size + 1;
+        }
+
+        // length of the set run when the mask is a pure suffix (last k lanes
+        // set, rest clear), else size + 1 so `suffix() == k` stays exact
+        static constexpr std::size_t suffix() noexcept
+        {
+            return is_suffix() ? countl_one() : size + 1;
+        }
+
+    private:
         struct logical_or
         {
             constexpr bool operator()(bool x, bool y) const { return x || y; }
@@ -121,7 +143,7 @@ namespace xsimd
         };
 
         template <class F, class SelfPack, class OtherPack, std::size_t... Indices>
-        static constexpr batch_bool_constant<T, A, F()(std::tuple_element<Indices, SelfPack>::type::value, std::tuple_element<Indices, OtherPack>::type::value)...>
+        static constexpr batch_bool_constant<T, A, F()(std::tuple_element_t<Indices, SelfPack>::value, std::tuple_element_t<Indices, OtherPack>::value)...>
         apply(std::index_sequence<Indices...>)
         {
             return {};
@@ -162,25 +184,9 @@ namespace xsimd
 
     private:
         // Build a 64-bit mask from Values... (LSB = index 0)
-        template <std::size_t I, bool... Remaining>
-        struct build_bits_helper;
-
-        template <std::size_t I>
-        struct build_bits_helper<I>
-        {
-            static constexpr uint64_t value = 0u;
-        };
-
-        template <std::size_t I, bool Current, bool... Remaining>
-        struct build_bits_helper<I, Current, Remaining...>
-        {
-            static constexpr uint64_t value = (Current ? (uint64_t(1) << I) : 0u)
-                | build_bits_helper<I + 1, Remaining...>::value;
-        };
-
         static constexpr uint64_t bits() noexcept
         {
-            return build_bits_helper<0, Values...>::value;
+            return utils::make_bit_mask_from_bools<uint64_t>(Values...);
         }
         static constexpr uint64_t low_mask(std::size_t k) noexcept
         {
@@ -213,8 +219,8 @@ namespace xsimd
         template <class A2, std::size_t BeginIdx, typename T, class A, bool... Values, std::size_t... Is>
         XSIMD_INLINE constexpr batch_bool_constant<
             T, A2,
-            std::tuple_element<BeginIdx + Is,
-                               std::tuple<std::integral_constant<bool, Values>...>>::type::value...>
+            std::tuple_element_t<BeginIdx + Is,
+                                 std::tuple<std::integral_constant<bool, Values>...>>::value...>
         splice_impl(std::index_sequence<Is...>) noexcept
         {
             return {};
@@ -302,7 +308,7 @@ namespace xsimd
         };
 
         template <class F, class SelfPack, class OtherPack, std::size_t... Indices>
-        static constexpr batch_constant<T, A, F()(std::tuple_element<Indices, SelfPack>::type::value, std::tuple_element<Indices, OtherPack>::type::value)...>
+        static constexpr batch_constant<T, A, F()(std::tuple_element_t<Indices, SelfPack>::value, std::tuple_element_t<Indices, OtherPack>::value)...>
         apply(std::index_sequence<Indices...>)
         {
             return {};
@@ -342,7 +348,7 @@ namespace xsimd
 #undef MAKE_BINARY_OP
 
         template <class F, class SelfPack, class OtherPack, std::size_t... Indices>
-        static constexpr batch_bool_constant<T, A, F()(std::tuple_element<Indices, SelfPack>::type::value, std::tuple_element<Indices, OtherPack>::type::value)...>
+        static constexpr batch_bool_constant<T, A, F()(std::tuple_element_t<Indices, SelfPack>::value, std::tuple_element_t<Indices, OtherPack>::value)...>
         apply_bool(std::index_sequence<Indices...>)
         {
             return {};
@@ -408,7 +414,7 @@ namespace xsimd
             return {};
         }
 
-#if __cplusplus >= 202002L
+#if XSIMD_CPP_VERSION >= 202002L
         template <std::array Arr, class A, std::size_t... Is>
         XSIMD_INLINE constexpr batch_constant<typename decltype(Arr)::value_type, A, Arr[Is]...>
         make_batch_constant(std::index_sequence<Is...>) noexcept
@@ -431,7 +437,7 @@ namespace xsimd
             return {};
         }
 
-#if __cplusplus >= 202002L
+#if XSIMD_CPP_VERSION >= 202002L
         template <typename T, std::array Arr, class A, std::size_t... Is>
         XSIMD_INLINE constexpr batch_bool_constant<T, A, Arr[Is]...>
         make_batch_bool_constant(std::index_sequence<Is...>) noexcept
@@ -497,7 +503,7 @@ namespace xsimd
         return {};
     }
 
-#if __cplusplus >= 202002L
+#if XSIMD_CPP_VERSION >= 202002L
     /**
      * @brief Build a @c batch_constant from a std::array (C++20)
      *
@@ -524,7 +530,7 @@ namespace xsimd
         return {};
     }
 
-#if __cplusplus >= 202002L
+#if XSIMD_CPP_VERSION >= 202002L
     /**
      * @brief Build a @c batch_constant from a std::array of boolean (C++20)
      *

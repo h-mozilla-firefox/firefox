@@ -593,16 +593,15 @@ def load_wpt_tests(xul_tester, requested_paths, excluded_paths, update_manifest=
     release_or_beta = xul_tester.test("getBuildConfiguration('release_or_beta')")
     run_info["release_or_beta"] = release_or_beta
     run_info["nightly_build"] = not release_or_beta
-    early_beta_or_earlier = xul_tester.test(
-        "getBuildConfiguration('early_beta_or_earlier')"
-    )
-    run_info["early_beta_or_earlier"] = early_beta_or_earlier
+    # Still referenced by WPT metadata (wasm/jsapi/memory/constructor.any.js.ini).
+    run_info["early_beta_or_earlier"] = not release_or_beta
 
     path_filter = testloader.TestFilter(
         test_manifests, include=requested_paths, exclude=excluded_paths
     )
     subsuites = testloader.load_subsuites(logger, run_info, None, set())
     loader = testloader.TestLoader(
+        logger,
         test_manifests,
         ["testharness"],
         run_info,
@@ -617,7 +616,13 @@ def load_wpt_tests(xul_tester, requested_paths, excluded_paths, update_manifest=
     ]
 
     pref_prefix = "javascript.options."
-    recognized_prefs = set(["wasm_js_promise_integration"])
+    recognized_prefs = set([
+        "wasm_js_promise_integration",
+        "experimental.wasm_esm_integration",
+    ])
+    nightly_only_prefs = set([
+        "experimental.wasm_esm_integration",
+    ])
 
     def resolve(test_path, script):
         if script.startswith("/"):
@@ -643,6 +648,8 @@ def load_wpt_tests(xul_tester, requested_paths, excluded_paths, update_manifest=
                     continue
                 short_pref = pref.replace(pref_prefix, "")
                 if not short_pref in recognized_prefs:
+                    continue
+                if release_or_beta and short_pref in nightly_only_prefs:
                     continue
                 flags.append("--setpref=" + short_pref + "=" + pref_value)
 

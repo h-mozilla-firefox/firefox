@@ -13,21 +13,19 @@
 
 #include "mozilla/Atomics.h"
 #include "mozilla/Mutex.h"
-#include "nsSocketTransportService2.h"
-#include "nsString.h"
-#include "nsCOMPtr.h"
-
-#include "nsIInterfaceRequestor.h"
-#include "nsISocketTransport.h"
-#include "nsIAsyncInputStream.h"
-#include "nsIAsyncOutputStream.h"
-#include "nsIDNSListener.h"
-#include "nsIDNSRecord.h"
-#include "nsIClassInfo.h"
 #include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/net/DNS.h"
 #include "nsASocketHandler.h"
-
+#include "nsCOMPtr.h"
+#include "nsIAsyncInputStream.h"
+#include "nsIAsyncOutputStream.h"
+#include "nsIClassInfo.h"
+#include "nsIDNSListener.h"
+#include "nsIDNSRecord.h"
+#include "nsIInterfaceRequestor.h"
+#include "nsISocketTransport.h"
+#include "nsSocketTransportService2.h"
+#include "nsString.h"
 #include "prerror.h"
 #include "ssl.h"
 
@@ -232,13 +230,6 @@ class nsSocketTransport final : public nsASocketHandler,
   uint32_t mTlsFlags{0};
   bool mReuseAddrPort{false};
 
-  // The origin attributes are used to create sockets.  The first party domain
-  // will eventually be used to isolate OCSP cache and is only non-empty when
-  // "privacy.firstparty.isolate" is enabled.  Setting this is the only way to
-  // carry origin attributes down to NSPR layers which are final consumers.
-  // It must be set before the socket transport is built.
-  OriginAttributes mOriginAttributes;
-
   uint16_t SocketPort() {
     return (!mProxyHost.IsEmpty() && !mProxyTransparent) ? mProxyPort : mPort;
   }
@@ -311,6 +302,9 @@ class nsSocketTransport final : public nsASocketHandler,
 
   // called when the socket is connected
   void OnSocketConnected();
+  // Returns true if aFd is connected to a port blocked via
+  // nsIIOService::addBlockedLocalPort on this machine.
+  bool IsConnectedToBlockedLocalPort(PRFileDesc* aFd);
 
   //-------------------------------------------------------------------------
   // socket input/output objects.  these may be accessed on any thread with

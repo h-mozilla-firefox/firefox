@@ -57,15 +57,15 @@
 #include <utility>
 
 #include "js/Debug.h"
-#include "js/RealmOptions.h"
-#include "js/friend/CycleCollector.h"
-#include "js/friend/DumpFunctions.h"  // js::DumpHeap
 #include "js/GCAPI.h"
 #include "js/HeapAPI.h"
 #include "js/Object.h"  // JS::GetClass, JS::GetCompartment, JS::GetPrivate
 #include "js/PropertyAndElement.h"  // JS_DefineProperty
-#include "js/Warnings.h"            // JS::SetWarningReporter
+#include "js/RealmOptions.h"
 #include "js/SliceBudget.h"
+#include "js/Warnings.h"  // JS::SetWarningReporter
+#include "js/friend/CycleCollector.h"
+#include "js/friend/DumpFunctions.h"  // js::DumpHeap
 #include "jsfriendapi.h"
 #include "mozilla/AutoRestore.h"
 #include "mozilla/CycleCollectedJSContext.h"
@@ -76,7 +76,6 @@
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/Sprintf.h"
 #include "mozilla/StaticPrefs_javascript.h"
-#include "mozilla/glean/XpcomMetrics.h"
 #include "mozilla/UseCounter.h"
 #include "mozilla/dom/AutoEntryScript.h"
 #include "mozilla/dom/DOMJSClass.h"
@@ -85,6 +84,7 @@
 #include "mozilla/dom/PromiseBinding.h"
 #include "mozilla/dom/PromiseDebugging.h"
 #include "mozilla/dom/ScriptSettings.h"
+#include "mozilla/glean/XpcomMetrics.h"
 #include "nsContentUtils.h"
 #include "nsCycleCollectionNoteRootCallback.h"
 #include "nsCycleCollectionParticipant.h"
@@ -143,51 +143,64 @@ class IncrementalFinalizeRunnable : public DiscardableRunnable {
 
 }  // namespace mozilla
 
-struct NoteWeakMapChildrenTracer : public JS::CallbackTracer {
+struct NoteWeakMapChildrenTracer
+    : public js::GenericTracerImpl<NoteWeakMapChildrenTracer> {
   NoteWeakMapChildrenTracer(JSRuntime* aRt,
                             nsCycleCollectionNoteRootCallback& aCb)
-      : JS::CallbackTracer(aRt, JS::TracerKind::Callback),
+      : js::GenericTracerImpl<NoteWeakMapChildrenTracer>(
+            aRt, JS::TracerKind::Callback, JS::TraceOptions()),
         mCb(aCb),
         mTracedAny(false),
         mMap(nullptr),
         mKey(nullptr),
         mKeyDelegate(nullptr) {}
-  void onChild(JS::GCCellPtr aThing, const char* name) override;
   nsCycleCollectionNoteRootCallback& mCb;
   bool mTracedAny;
   JSObject* mMap;
   JS::GCCellPtr mKey;
-  JSObject* mKeyDelegate;
+  JS::GCCellPtr mKeyDelegate;
+
+ private:
+  template <typename T>
+  bool onEdge(T** aThingPtr, const char* aName);
+  friend class js::GenericTracerImpl<NoteWeakMapChildrenTracer>;
 };
 
-void NoteWeakMapChildrenTracer::onChild(JS::GCCellPtr aThing,
-                                        const char* name) {
-  if (aThing.is<JSString>()) {
-    return;
+template <typename T>
+bool NoteWeakMapChildrenTracer::onEdge(T** aThingPtr, const char* aName) {
+  if constexpr (std::is_same_v<T, JSString>) {
+    return true;
   }
 
-  if (!JS::GCThingIsMarkedGrayInCC(aThing) && !mCb.WantAllTraces()) {
-    return;
+  T* thing = *aThingPtr;
+  MOZ_ASSERT(thing);
+  if (JS::GCThingIsMarkedGrayInCC(js::gc::ToCell(thing)) &&
+      !mCb.WantAllTraces()) {
+    return true;
   }
 
-  if (JS::IsCCTraceKind(aThing.kind())) {
-    mCb.NoteWeakMapping(mMap, mKey, mKeyDelegate, aThing);
+  JS::GCCellPtr cellPtr(thing);
+  if constexpr (JS::IsCCTraceKind(JS::MapTypeToTraceKind<T>::kind)) {
+    mCb.NoteWeakMapping(mMap, mKey, mKeyDelegate, cellPtr);
     mTracedAny = true;
   } else {
-    JS::TraceChildren(this, aThing);
+    JS::TraceChildren(this, cellPtr);
   }
+
+  return true;
 }
 
 struct NoteWeakMapsTracer : public js::WeakMapTracer {
   NoteWeakMapsTracer(JSRuntime* aRt, nsCycleCollectionNoteRootCallback& aCccb)
       : js::WeakMapTracer(aRt), mCb(aCccb), mChildTracer(aRt, aCccb) {}
-  void trace(JSObject* aMap, JS::GCCellPtr aKey, JS::GCCellPtr aValue) override;
+  void trace(JSObject* aMap, JS::GCCellPtr aKey, JS::GCCellPtr aDelegate,
+             JS::GCCellPtr aValue) override;
   nsCycleCollectionNoteRootCallback& mCb;
   NoteWeakMapChildrenTracer mChildTracer;
 };
 
 void NoteWeakMapsTracer::trace(JSObject* aMap, JS::GCCellPtr aKey,
-                               JS::GCCellPtr aValue) {
+                               JS::GCCellPtr aDelegate, JS::GCCellPtr aValue) {
   // If nothing that could be held alive by this entry is marked gray, return.
   if ((!aKey || !JS::GCThingIsMarkedGrayInCC(aKey)) &&
       MOZ_LIKELY(!mCb.WantAllTraces())) {
@@ -199,8 +212,7 @@ void NoteWeakMapsTracer::trace(JSObject* aMap, JS::GCCellPtr aKey,
 
   // The cycle collector can only properly reason about weak maps if it can
   // reason about the liveness of their keys, which in turn requires that
-  // the key can be represented in the cycle collector graph.  All existing
-  // uses of weak maps use either objects or scripts as keys, which are okay.
+  // the key can be represented in the cycle collector graph.
   MOZ_ASSERT(JS::IsCCTraceKind(aKey.kind()));
 
   // As an emergency fallback for non-debug builds, if the key is not
@@ -211,28 +223,23 @@ void NoteWeakMapsTracer::trace(JSObject* aMap, JS::GCCellPtr aKey,
     aKey = nullptr;
   }
 
-  JSObject* kdelegate = nullptr;
-  if (aKey.is<JSObject>()) {
-    kdelegate = js::UncheckedUnwrapWithoutExpose(&aKey.as<JSObject>());
-  }
-
   if (JS::IsCCTraceKind(aValue.kind())) {
-    mCb.NoteWeakMapping(aMap, aKey, kdelegate, aValue);
+    mCb.NoteWeakMapping(aMap, aKey, aDelegate, aValue);
   } else {
     mChildTracer.mTracedAny = false;
     mChildTracer.mMap = aMap;
     mChildTracer.mKey = aKey;
-    mChildTracer.mKeyDelegate = kdelegate;
+    mChildTracer.mKeyDelegate = aDelegate;
 
-    if (!aValue.is<JSString>()) {
+    if (aValue && !aValue.is<JSString>()) {
       JS::TraceChildren(&mChildTracer, aValue);
     }
 
     // The delegate could hold alive the key, so report something to the CC
     // if we haven't already.
     if (!mChildTracer.mTracedAny && aKey && JS::GCThingIsMarkedGrayInCC(aKey) &&
-        kdelegate) {
-      mCb.NoteWeakMapping(aMap, aKey, kdelegate, nullptr);
+        aDelegate) {
+      mCb.NoteWeakMapping(aMap, aKey, aDelegate, nullptr);
     }
   }
 }
@@ -240,6 +247,7 @@ void NoteWeakMapsTracer::trace(JSObject* aMap, JS::GCCellPtr aKey,
 // Report whether the key or value of a weak mapping entry are gray but need to
 // be marked black.
 static void ShouldWeakMappingEntryBeBlack(JSObject* aMap, JS::GCCellPtr aKey,
+                                          JS::GCCellPtr aDelegate,
                                           JS::GCCellPtr aValue,
                                           bool* aKeyShouldBeBlack,
                                           bool* aValueShouldBeBlack) {
@@ -258,10 +266,8 @@ static void ShouldWeakMappingEntryBeBlack(JSObject* aMap, JS::GCCellPtr aKey,
     aKey = nullptr;
   }
 
-  if (keyMightNeedMarking && aKey.is<JSObject>()) {
-    JSObject* kdelegate =
-        js::UncheckedUnwrapWithoutExpose(&aKey.as<JSObject>());
-    if (kdelegate && !JS::ObjectIsMarkedGray(kdelegate) &&
+  if (keyMightNeedMarking) {
+    if (aDelegate && !JS::GCThingIsMarkedGrayInCC(aDelegate) &&
         (!aMap || !JS::ObjectIsMarkedGray(aMap))) {
       *aKeyShouldBeBlack = true;
     }
@@ -286,12 +292,12 @@ struct FixWeakMappingGrayBitsTracer : public js::WeakMapTracer {
     } while (mAnyMarked);
   }
 
-  void trace(JSObject* aMap, JS::GCCellPtr aKey,
+  void trace(JSObject* aMap, JS::GCCellPtr aKey, JS::GCCellPtr aDelegate,
              JS::GCCellPtr aValue) override {
     bool keyShouldBeBlack;
     bool valueShouldBeBlack;
-    ShouldWeakMappingEntryBeBlack(aMap, aKey, aValue, &keyShouldBeBlack,
-                                  &valueShouldBeBlack);
+    ShouldWeakMappingEntryBeBlack(aMap, aKey, aDelegate, aValue,
+                                  &keyShouldBeBlack, &valueShouldBeBlack);
     if (keyShouldBeBlack && JS::UnmarkGrayGCThingRecursively(aKey)) {
       mAnyMarked = true;
     }
@@ -316,12 +322,12 @@ struct CheckWeakMappingGrayBitsTracer : public js::WeakMapTracer {
     return !tracer.mFailed;
   }
 
-  void trace(JSObject* aMap, JS::GCCellPtr aKey,
+  void trace(JSObject* aMap, JS::GCCellPtr aKey, JS::GCCellPtr aDelegate,
              JS::GCCellPtr aValue) override {
     bool keyShouldBeBlack;
     bool valueShouldBeBlack;
-    ShouldWeakMappingEntryBeBlack(aMap, aKey, aValue, &keyShouldBeBlack,
-                                  &valueShouldBeBlack);
+    ShouldWeakMappingEntryBeBlack(aMap, aKey, aDelegate, aValue,
+                                  &keyShouldBeBlack, &valueShouldBeBlack);
 
     if (keyShouldBeBlack) {
       fprintf(stderr, "Weak mapping key %p of map %p should be black\n",
@@ -385,26 +391,38 @@ JSZoneParticipant::TraverseNative(void* aPtr,
   return NS_OK;
 }
 
-struct TraversalTracer : public JS::CallbackTracer {
+struct TraversalTracer : public js::GenericTracerImpl<TraversalTracer> {
   TraversalTracer(JSRuntime* aRt, nsCycleCollectionTraversalCallback& aCb)
-      : JS::CallbackTracer(aRt, JS::TracerKind::Callback,
-                           JS::TraceOptions(JS::WeakMapTraceAction::Skip,
-                                            JS::WeakEdgeTraceAction::Trace)),
+      : js::GenericTracerImpl<TraversalTracer>(
+            aRt, JS::TracerKind::Callback,
+            JS::TraceOptions(JS::WeakMapTraceAction::Skip,
+                             JS::WeakEdgeTraceAction::Trace)),
         mCb(aCb) {}
-  void onChild(JS::GCCellPtr aThing, const char* name) override;
   nsCycleCollectionTraversalCallback& mCb;
+
+ private:
+  template <typename T>
+  bool onEdge(T** aThingPtr, const char* aName);
+  friend class js::GenericTracerImpl<TraversalTracer>;
 };
 
-void TraversalTracer::onChild(JS::GCCellPtr aThing, const char* name) {
-  // Checking strings for being gray is rather slow, and we don't need them for
-  // the cycle collector.
-  if (aThing.is<JSString>()) {
-    return;
+template <typename T>
+bool TraversalTracer::onEdge(T** aThingPtr, const char* aName) {
+  // Strings can never be gray and don't participate in the CC graph.
+  if constexpr (std::is_same_v<T, JSString>) {
+    return true;
+  }
+
+  // Skip null edges.
+  T* thing = *aThingPtr;
+  if (!thing) {
+    return true;
   }
 
   // Don't traverse non-gray objects, unless we want all traces.
-  if (!JS::GCThingIsMarkedGrayInCC(aThing) && !mCb.WantAllTraces()) {
-    return;
+  if (!JS::GCThingIsMarkedGrayInCC(js::gc::ToCell(thing)) &&
+      !mCb.WantAllTraces()) {
+    return true;
   }
 
   /*
@@ -414,26 +432,28 @@ void TraversalTracer::onChild(JS::GCCellPtr aThing, const char* name) {
    * or cyclic chains of non-IsCCTraceKind GC things. Places where this can
    * occur use special APIs to handle such chains iteratively.
    */
-  if (JS::IsCCTraceKind(aThing.kind())) {
+  if constexpr (JS::IsCCTraceKind(JS::MapTypeToTraceKind<T>::kind)) {
     if (MOZ_UNLIKELY(mCb.WantDebugInfo())) {
       char buffer[200];
-      context().getEdgeName(name, buffer, sizeof(buffer));
+      context().getEdgeName(aName, buffer, sizeof(buffer));
       mCb.NoteNextEdgeName(buffer);
     }
-    mCb.NoteJSChild(aThing);
-    return;
+    mCb.NoteJSChild(JS::GCCellPtr(thing));
+    return true;
   }
 
   // Allow re-use of this tracer inside trace callback.
   JS::AutoClearTracingContext actc(this);
 
-  if (aThing.is<js::Shape>()) {
+  if constexpr (std::is_same_v<T, js::Shape>) {
     // The maximum depth of traversal when tracing a Shape is unbounded, due to
     // the parent pointers on the shape.
-    JS_TraceShapeCycleCollectorChildren(this, aThing);
+    JS_TraceShapeCycleCollectorChildren(this, thing);
   } else {
-    JS::TraceChildren(this, aThing);
+    JS::TraceChildren(this, JS::GCCellPtr(thing));
   }
+
+  return true;
 }
 
 /*
@@ -468,8 +488,6 @@ static void JSObjectsTenuredCb(JS::GCContext* aGCContext, void* aData) {
 static void MozCrashWarningReporter(JSContext*, JSErrorReport*) {
   MOZ_CRASH("Why is someone touching JSAPI without an AutoJSAPI?");
 }
-
-JSHolderMap::Entry::Entry() : Entry(nullptr, nullptr, nullptr) {}
 
 JSHolderMap::Entry::Entry(void* aHolder, nsScriptObjectTracer* aTracer,
                           JS::Zone* aZone)
@@ -534,8 +552,6 @@ void JSHolderMap::Iter::UpdateForRemovals() {
   mIter.Settle();
   Settle();
 }
-
-JSHolderMap::JSHolderMap() : mJSHolderMap(256) {}
 
 bool JSHolderMap::RemoveEntry(EntryVector& aJSHolders, Entry* aEntry) {
   MOZ_ASSERT(aEntry);
@@ -630,7 +646,7 @@ void JSHolderMap::Put(void* aHolder, nsScriptObjectTracer* aTracer,
     auto ptr = mPerZoneJSHolders.lookupForAdd(aZone);
     if (!ptr) {
       MOZ_ALWAYS_TRUE(
-          mPerZoneJSHolders.add(ptr, aZone, MakeUnique<EntryVector>()));
+          mPerZoneJSHolders.add(ptr, aZone, std::make_unique<EntryVector>()));
     }
     vector = ptr->value().get();
   }
@@ -884,10 +900,11 @@ class JSLeakTracer : public JS::CallbackTracer {
                            JS::WeakMapTraceAction::TraceKeysAndValues) {}
 
  private:
-  void onChild(JS::GCCellPtr thing, const char* name) override {
+  bool onChild(JS::GCCellPtr thing, const char* name) override {
     const char* kindName = JS::GCTraceKindToAscii(thing.kind());
     size_t size = JS::GCTraceKindSize(thing.kind());
     MOZ_LOG_CTOR(thing.asCell(), kindName, size);
+    return true;
   }
 };
 #endif
@@ -1193,12 +1210,44 @@ struct GCMajorMarker : public BaseMarkerType<GCMajorMarker> {
 
   using MS = MarkerSchema;
   static constexpr MS::PayloadField PayloadFields[] = {
+      // This marker has a special handling for its visualization in the
+      // frontend.
       {"timings", MS::InputType::CString, "GC timings", MS::Format::String,
        MS::PayloadFlags::Hidden}};
 
   static constexpr MS::Location Locations[] = {MS::Location::MarkerChart,
                                                MS::Location::MarkerTable,
                                                MS::Location::TimelineMemory};
+  static constexpr MS::ETWMarkerGroup Group = MS::ETWMarkerGroup::Memory;
+
+  static void StreamJSONMarkerData(
+      mozilla::baseprofiler::SpliceableJSONWriter& aWriter,
+      const mozilla::ProfilerString8View& aTimingJSON) {
+    if (aTimingJSON.Length() != 0) {
+      aWriter.SplicedJSONProperty("timings", aTimingJSON);
+    } else {
+      aWriter.NullProperty("timings");
+    }
+  }
+};
+
+struct GCSliceMarker : public BaseMarkerType<GCSliceMarker> {
+  static constexpr const char* Name = "GCSlice";
+  using MS = MarkerSchema;
+  static constexpr const MS::Location Locations[] = {
+      MS::Location::MarkerChart,
+      MS::Location::MarkerTable,
+      MS::Location::TimelineMemory,
+  };
+  static constexpr const MS::PayloadField PayloadFields[] = {
+      // This marker has a special handling for its visualization in the
+      // frontend.
+      {"timings", MS::InputType::CString, "GC timings", MS::Format::String,
+       MS::PayloadFlags::Hidden},
+  };
+  static constexpr const char* Description =
+      "One slice of an incremental garbage collection (GC). The main "
+      "thread is blocked during this time.";
   static constexpr MS::ETWMarkerGroup Group = MS::ETWMarkerGroup::Memory;
 
   static void StreamJSONMarkerData(
@@ -1228,33 +1277,6 @@ void CycleCollectedJSRuntime::GCSliceCallback(JSContext* aContext,
                           ProfilerString8View::WrapNullTerminatedString(
                               aDesc.formatJSONProfiler(aContext).get()));
     } else if (aProgress == JS::GC_SLICE_END) {
-      struct GCSliceMarker {
-        static constexpr mozilla::Span<const char> MarkerTypeName() {
-          return mozilla::MakeStringSpan("GCSlice");
-        }
-        static void StreamJSONMarkerData(
-            mozilla::baseprofiler::SpliceableJSONWriter& aWriter,
-            const mozilla::ProfilerString8View& aTimingJSON) {
-          if (aTimingJSON.Length() != 0) {
-            aWriter.SplicedJSONProperty("timings", aTimingJSON);
-          } else {
-            aWriter.NullProperty("timings");
-          }
-        }
-        static mozilla::MarkerSchema MarkerTypeDisplay() {
-          using MS = mozilla::MarkerSchema;
-          MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable,
-                    MS::Location::TimelineMemory};
-          schema.AddStaticLabelValue(
-              "Description",
-              "One slice of an incremental garbage collection (GC). The main "
-              "thread is blocked during this time.");
-          // No display instructions here, there is special handling in the
-          // front-end.
-          return schema;
-        }
-      };
-
       profiler_add_marker("GCSlice", baseprofiler::category::GCCC,
                           MarkerTiming::Interval(aDesc.lastSliceStart(aContext),
                                                  aDesc.lastSliceEnd(aContext)),
@@ -1738,6 +1760,23 @@ nsresult CycleCollectedJSRuntime::TraverseRoots(
   NoteWeakMapsTracer trc(mJSRuntime, aCb);
   js::TraceWeakMaps(&trc);
 
+  // Ensure WeakRef targets are represented in the graph so that we can check
+  // whether they are garbage with IsGCThingWhiteInCCGraph in
+  // ClearWhiteJSWeakRefTargets.
+  //
+  // Only objects are added. Symbols can be gray, but the only way they can
+  // reach anything else the CC cares about is by being a weak map key, in which
+  // case NoteWeakMapping has already added them to the graph.
+  JS::NoteWeakRefTargets(
+      mJSRuntime,
+      [](JS::GCCellPtr aTarget, void* aData) {
+        auto& cb = *static_cast<nsCycleCollectionNoteRootCallback*>(aData);
+        if (aTarget.is<JSObject>() && JS::GCThingIsMarkedGrayInCC(aTarget)) {
+          cb.NoteJSRoot(&aTarget.as<JSObject>());
+        }
+      },
+      &aCb);
+
   return NS_OK;
 }
 
@@ -1833,12 +1872,21 @@ void CycleCollectedJSRuntime::DeferredFinalize(
     void* aThing) {
   // Tell the analysis that the function pointers will not GC.
   JS::AutoSuppressGCAnalysis suppress;
+
+  if (aFunc == mLastDeferredFinalizeFunction) {
+    // aAppendFunc returns aData unchanged when it is non-null.
+    aAppendFunc(mLastDeferredFinalizeData, aThing);
+    return;
+  }
+
   mDeferredFinalizerTable.WithEntryHandle(aFunc, [&](auto&& entry) {
     if (entry) {
       aAppendFunc(entry.Data(), aThing);
+      mLastDeferredFinalizeData = entry.Data();
     } else {
-      entry.Insert(aAppendFunc(nullptr, aThing));
+      mLastDeferredFinalizeData = entry.Insert(aAppendFunc(nullptr, aThing));
     }
+    mLastDeferredFinalizeFunction = aFunc;
   });
 }
 
@@ -1995,6 +2043,10 @@ void CycleCollectedJSRuntime::FinalizeDeferredThings(
 
   mFinalizeRunnable =
       new IncrementalFinalizeRunnable(this, mDeferredFinalizerTable);
+
+  // The runnable took every entry, so the memoized one is stale.
+  mLastDeferredFinalizeFunction = nullptr;
+  mLastDeferredFinalizeData = nullptr;
 
   // Everything should be gone now.
   MOZ_ASSERT(mDeferredFinalizerTable.Count() == 0);

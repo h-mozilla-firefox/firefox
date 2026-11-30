@@ -33,9 +33,6 @@ use crate::{
     valid, FastHashMap, FastHashSet,
 };
 
-#[cfg(test)]
-use core::ptr;
-
 // This is a hack: we need to pass a pointer to an atomic,
 // but generally the backend isn't putting "&" in front of every pointer.
 // Some more general handling of pointers is needed to be implemented here.
@@ -373,16 +370,28 @@ impl Display for TypeContext<'_> {
                 write!(out, "{}", super::ray::metal_intersector_ty())
             }
             crate::TypeInner::BindingArray { base, .. } => {
+                let base_inner = &self.gctx.types[base].inner;
                 let base_tyname = Self {
                     handle: base,
                     first_time: false,
                     ..*self
                 };
-
-                write!(
-                    out,
-                    "constant {ARGUMENT_BUFFER_WRAPPER_STRUCT}<{base_tyname}>*"
-                )
+                match *base_inner {
+                    crate::TypeInner::Struct { .. } => {
+                        // Buffers in a binding array are pointers declared as `device T*`, so members use `->`.
+                        // Textures and samplers stay as plain values inside the wrapper.
+                        write!(
+                            out,
+                            "device {ARGUMENT_BUFFER_WRAPPER_STRUCT}<device {base_tyname}*>*"
+                        )
+                    }
+                    _ => {
+                        write!(
+                            out,
+                            "constant {ARGUMENT_BUFFER_WRAPPER_STRUCT}<{base_tyname}>*"
+                        )
+                    }
+                }
             }
         }
     }
@@ -433,29 +442,36 @@ impl TypedGlobalVariable<'_> {
             first_time: false,
         };
 
-        let access = if var.space.needs_access_qualifier()
-            && !self.usage.intersects(valid::GlobalUse::WRITE)
-        {
-            "const"
+        let (coherent, space, access, reference) = if matches!(
+            self.module.types[var.ty].inner,
+            crate::TypeInner::BindingArray { .. }
+        ) {
+            ("", "", "", "")
         } else {
-            ""
-        };
-        let (coherent, space, access, reference) = match (var.space.to_msl_name(), var.space) {
-            (Some(space), crate::AddressSpace::WorkGroup) => {
-                ("", space, access, if self.reference { "&" } else { "" })
+            let access = if var.space.needs_access_qualifier()
+                && !self.usage.intersects(valid::GlobalUse::WRITE)
+            {
+                "const"
+            } else {
+                ""
+            };
+            match (var.space.to_msl_name(), var.space) {
+                (Some(space), crate::AddressSpace::WorkGroup) => {
+                    ("", space, access, if self.reference { "&" } else { "" })
+                }
+                (Some(space), _) if self.reference => {
+                    let coherent = if var
+                        .memory_decorations
+                        .contains(crate::MemoryDecorations::COHERENT)
+                    {
+                        "coherent "
+                    } else {
+                        ""
+                    };
+                    (coherent, space, access, "&")
+                }
+                _ => ("", "", "", ""),
             }
-            (Some(space), _) if self.reference => {
-                let coherent = if var
-                    .memory_decorations
-                    .contains(crate::MemoryDecorations::COHERENT)
-                {
-                    "coherent "
-                } else {
-                    ""
-                };
-                (coherent, space, access, "&")
-            }
-            _ => ("", "", "", ""),
         };
 
         let ty = format!(
@@ -517,29 +533,52 @@ pub(super) enum WrappedFunction {
         columns: crate::CooperativeSize,
         rows: crate::CooperativeSize,
         intermediate: crate::CooperativeSize,
-        scalar: crate::Scalar,
+        ab_scalar: crate::Scalar,
+        c_scalar: crate::Scalar,
     },
     RayQueryGetIntersection {
         committed: bool,
     },
 }
 
+#[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct Writer<W> {
     pub(super) out: W,
     pub(super) names: FastHashMap<NameKey, String>,
+    /// Expressions we have given a value to, mapped to the names of the
+    /// temporaries holding it.
+    ///
+    /// Entries are added to this map when the expression's definition is
+    /// written, and are removed only when we move on to the next function.
+    /// Removing entries immediately when the enclosing block ends is not
+    /// necessary, because they go out of scope at that point and will not be
+    /// referenced in a valid module.
     pub(super) named_expressions: crate::NamedExpressions,
+    /// Expressions whose temporaries have been "hoisted" out of a loop body,
+    /// mapped to the names of those temporaries.
+    ///
+    /// Entries are added to this map when the relocated definition is written
+    /// (before the loop body). At the point the original definition appeared
+    /// (within the loop body), its entry is moved from
+    /// [`Self::hoisted_loop_expressions`] to [`Self::named_expressions`],
+    /// and an assignment (`name = value`) rather than declaration
+    /// (`T name = value`) is written to the output.
+    ///
+    /// [`Self::put_expression`] consults both maps, so that the `continuing`
+    /// block (written before the loop body) can read the value the body
+    /// stored in the temporary on the previous pass.
+    ///
+    /// See [the `hoist` module](super::hoist) for why this is needed.
+    pub(super) hoisted_loop_expressions: FastHashMap<Handle<crate::Expression>, String>,
     /// Set of expressions that need to be baked to avoid unnecessary repetition in output
-    pub(super) need_bake_expressions: back::NeedBakeExpressions,
+    need_bake_expressions: back::NeedBakeExpressions,
     pub(super) namer: proc::Namer,
     pub(super) wrapped_functions: FastHashSet<WrappedFunction>,
-    #[cfg(test)]
-    pub(super) put_expression_stack_pointers: FastHashSet<*const ()>,
-    #[cfg(test)]
-    pub(super) put_block_stack_pointers: FastHashSet<*const ()>,
+    emit_int_div_checks: bool,
     /// Set of (struct type, struct field index) denoting which fields require
     /// padding inserted **before** them (i.e. between fields at index - 1 and index)
-    pub(super) struct_member_pads: FastHashSet<(Handle<crate::Type>, u32)>,
-    pub(super) needs_object_memory_barriers: bool,
+    struct_member_pads: FastHashSet<(Handle<crate::Type>, u32)>,
+    needs_object_memory_barriers: bool,
 }
 
 impl crate::Scalar {
@@ -624,28 +663,6 @@ fn should_pack_struct_member(
     }
 }
 
-fn needs_array_length(ty: Handle<crate::Type>, arena: &crate::UniqueArena<crate::Type>) -> bool {
-    match arena[ty].inner {
-        crate::TypeInner::Struct { ref members, .. } => {
-            if let Some(member) = members.last() {
-                if let crate::TypeInner::Array {
-                    size: crate::ArraySize::Dynamic,
-                    ..
-                } = arena[member.ty].inner
-                {
-                    return true;
-                }
-            }
-            false
-        }
-        crate::TypeInner::Array {
-            size: crate::ArraySize::Dynamic,
-            ..
-        } => true,
-        _ => false,
-    }
-}
-
 impl crate::AddressSpace {
     /// Returns true if global variables in this address space are
     /// passed in function arguments. These arguments need to be
@@ -726,12 +743,12 @@ impl crate::Type {
 }
 
 #[derive(Clone, Copy)]
-enum FunctionOrigin {
+pub(super) enum FunctionOrigin {
     Handle(Handle<crate::Function>),
     EntryPoint(proc::EntryPointIndex),
 }
 
-trait NameKeyExt {
+pub(super) trait NameKeyExt {
     fn local(origin: FunctionOrigin, local_handle: Handle<crate::LocalVariable>) -> NameKey {
         match origin {
             FunctionOrigin::Handle(handle) => NameKey::FunctionLocal(handle, local_handle),
@@ -786,7 +803,7 @@ struct TexelAddress {
 
 pub(super) struct ExpressionContext<'a> {
     pub(super) function: &'a crate::Function,
-    origin: FunctionOrigin,
+    pub(super) origin: FunctionOrigin,
     pub(super) info: &'a valid::FunctionInfo,
     pub(super) module: &'a crate::Module,
     pub(super) mod_info: &'a valid::ModuleInfo,
@@ -800,11 +817,79 @@ pub(super) struct ExpressionContext<'a> {
     pub(super) guarded_indices: HandleSet<crate::Expression>,
     /// See [`Writer::gen_force_bounded_loop_statements`] for details.
     pub(super) force_loop_bounding: bool,
+    /// Whether to emit safety checks for integer division/modulo.
+    emit_int_div_checks: bool,
+    pub(super) ray_query_initialization_tracking: bool,
 }
 
 impl<'a> ExpressionContext<'a> {
     fn resolve_type(&self, handle: Handle<crate::Expression>) -> &'a crate::TypeInner {
         self.info[handle].ty.inner_with(&self.module.types)
+    }
+
+    /// Walks from an inner pointer toward a storage binding array global and
+    /// returns the element index at that global for MSL runtime buffer sizing.
+    fn binding_array_index_from_chain(
+        &self,
+        mut expr: Handle<crate::Expression>,
+        global: Handle<crate::GlobalVariable>,
+    ) -> Option<index::GuardedIndex> {
+        let expressions = &self.function.expressions;
+        loop {
+            match expressions[expr] {
+                crate::Expression::Load { pointer } => expr = pointer,
+                crate::Expression::Access { base, index } => {
+                    if matches!(
+                        expressions[base],
+                        crate::Expression::GlobalVariable(g) if g == global
+                    ) {
+                        return Some(index::GuardedIndex::Expression(index));
+                    }
+                    expr = base;
+                }
+                crate::Expression::AccessIndex { base, index } => {
+                    if matches!(
+                        expressions[base],
+                        crate::Expression::GlobalVariable(g) if g == global
+                    ) {
+                        return Some(index::GuardedIndex::Known(index));
+                    }
+                    expr = base;
+                }
+                crate::Expression::GlobalVariable(_) => return None,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether `expr` is directly indexing a global in the outer `Access`/`AccessIndex` shape.
+    fn is_global_access_chain(&self, expr: Handle<crate::Expression>) -> bool {
+        let expressions = &self.function.expressions;
+        match expressions[expr] {
+            crate::Expression::Access { base, .. } => match expressions[base] {
+                crate::Expression::GlobalVariable(_) => true,
+                crate::Expression::Access { .. } => self.is_global_access_chain(base),
+                _ => false,
+            },
+            crate::Expression::AccessIndex { base, .. } => {
+                matches!(expressions[base], crate::Expression::GlobalVariable(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn struct_member_needs_arrow(
+        &self,
+        base: Handle<crate::Expression>,
+        originating_global_ty: impl FnOnce(&crate::TypeInner) -> bool,
+    ) -> bool {
+        let originating_matches = match self.function.originating_global(base) {
+            Some(gv) => {
+                originating_global_ty(&self.module.types[self.module.global_variables[gv].ty].inner)
+            }
+            None => false,
+        };
+        originating_matches && self.is_global_access_chain(base)
     }
 
     /// Return true if calls to `image`'s `read` and `write` methods should supply a level of detail.
@@ -889,13 +974,11 @@ impl<W: Write> Writer<W> {
             out,
             names: FastHashMap::default(),
             named_expressions: Default::default(),
+            hoisted_loop_expressions: FastHashMap::default(),
             need_bake_expressions: Default::default(),
             namer: proc::Namer::default(),
             wrapped_functions: FastHashSet::default(),
-            #[cfg(test)]
-            put_expression_stack_pointers: Default::default(),
-            #[cfg(test)]
-            put_block_stack_pointers: Default::default(),
+            emit_int_div_checks: true,
             struct_member_pads: FastHashSet::default(),
             needs_object_memory_barriers: false,
         }
@@ -1114,6 +1197,27 @@ impl<W: Write> Writer<W> {
                 }
             };
             writeln!(self.out, ";")?;
+
+            // If this variable is a ray query, put in an initialization tracker.
+            if context.ray_query_initialization_tracking {
+                if let crate::TypeInner::RayQuery { .. } = context.module.types[ty].inner {
+                    writeln!(
+                        self.out,
+                        "{}uint {}{} = 0u;",
+                        back::INDENT,
+                        super::ray::RAY_QUERY_TRACKER_VARIABLE_PREFIX,
+                        self.names[&name_key]
+                    )?;
+
+                    writeln!(
+                        self.out,
+                        "{}float {}{} = 0.0;",
+                        back::INDENT,
+                        super::ray::RAY_QUERY_T_MAX_TRACKER_VARIABLE_PREFIX,
+                        self.names[&name_key]
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -1153,11 +1257,7 @@ impl<W: Write> Writer<W> {
         kind: crate::ScalarKind,
         context: &ExpressionContext,
     ) -> BackendResult {
-        if let crate::TypeInner::Image {
-            class: crate::ImageClass::External,
-            ..
-        } = *context.resolve_type(image)
-        {
+        if context.resolve_type(image).is_external_image() {
             write!(self.out, "{IMAGE_SIZE_EXTERNAL_FUNCTION}(")?;
             self.put_expression(image, context, true)?;
             write!(self.out, ")")?;
@@ -1264,7 +1364,21 @@ impl<W: Write> Writer<W> {
                 write!(self.out, ")")?;
             }
             crate::SampleLevel::Gradient { x, y } => {
-                write!(self.out, ", {NAMESPACE}::gradient2d(")?;
+                let dim = match *context.resolve_type(image) {
+                    crate::TypeInner::Image { dim, .. } => dim,
+                    ref other => unreachable!("Unexpected type {other:?}"),
+                };
+                let gradient = match dim {
+                    crate::ImageDimension::D2 => "gradient2d",
+                    crate::ImageDimension::D3 => "gradient3d",
+                    crate::ImageDimension::Cube => "gradientcube",
+                    // `image_needs_lod` is false for 1D images, so the
+                    // `!has_levels` arm above has already handled them.
+                    crate::ImageDimension::D1 => {
+                        unreachable!("1D image can't be sampled with a gradient")
+                    }
+                };
+                write!(self.out, ", {NAMESPACE}::{gradient}(")?;
                 self.put_expression(x, context, true)?;
                 write!(self.out, ", ")?;
                 self.put_expression(y, context, true)?;
@@ -1421,11 +1535,7 @@ impl<W: Write> Writer<W> {
         mut address: TexelAddress,
         context: &ExpressionContext,
     ) -> BackendResult {
-        if let crate::TypeInner::Image {
-            class: crate::ImageClass::External,
-            ..
-        } = *context.resolve_type(image)
-        {
+        if context.resolve_type(image).is_external_image() {
             write!(self.out, "{IMAGE_LOAD_EXTERNAL_FUNCTION}(")?;
             self.put_expression(image, context, true)?;
             write!(self.out, ", ")?;
@@ -1584,9 +1694,51 @@ impl<W: Write> Writer<W> {
     ///
     /// `handle` must be the handle of a global variable whose final member is a
     /// dynamically sized array.
+    ///
+    /// `chain_expr` sits on the pointer path from an inner access, such as the
+    /// value passed to array length, back toward this global. For storage binding
+    /// arrays, that path tells us which element index to use in `_buffer_sizes`.
+    fn binding_array_layout_count(
+        module: &crate::Module,
+        pipeline_options: &PipelineOptions,
+        global: Handle<crate::GlobalVariable>,
+    ) -> u32 {
+        let var = &module.global_variables[global];
+        let crate::TypeInner::BindingArray { size, .. } = module.types[var.ty].inner else {
+            unreachable!("binding_array_layout_count called on non-binding-array global");
+        };
+        let from_shader = match size {
+            crate::ArraySize::Constant(n) => n.get(),
+            crate::ArraySize::Pending(_) | crate::ArraySize::Dynamic => 0,
+        };
+        let from_layout = var
+            .binding
+            .and_then(|br| pipeline_options.binding_array_length_map.get(&br))
+            .copied()
+            .unwrap_or(0);
+        from_shader.max(from_layout).max(1)
+    }
+
+    fn put_binding_array_size_member_index(
+        &mut self,
+        index: index::GuardedIndex,
+        context: &ExpressionContext,
+    ) -> BackendResult {
+        match index {
+            index::GuardedIndex::Expression(expr) => {
+                write!(self.out, "unsigned(")?;
+                self.put_expression(expr, context, true)?;
+                write!(self.out, ")")?;
+            }
+            index::GuardedIndex::Known(value) => write!(self.out, "{value}u")?,
+        }
+        Ok(())
+    }
+
     fn put_dynamic_array_max_index(
         &mut self,
         handle: Handle<crate::GlobalVariable>,
+        chain_expr: Handle<crate::Expression>,
         context: &ExpressionContext,
     ) -> BackendResult {
         let global = &context.module.global_variables[handle];
@@ -1594,6 +1746,18 @@ impl<W: Write> Writer<W> {
             crate::TypeInner::Struct { ref members, .. } => match members.last() {
                 Some(&crate::StructMember { offset, ty, .. }) => (offset, ty),
                 None => return Err(Error::GenericValidation("Struct has no members".into())),
+            },
+            crate::TypeInner::BindingArray { base, .. } => match context.module.types[base].inner {
+                crate::TypeInner::Struct { ref members, .. } => match members.last() {
+                    Some(&crate::StructMember { offset, ty, .. }) => (offset, ty),
+                    None => return Err(Error::GenericValidation("Struct has no members".into())),
+                },
+                _ => {
+                    return Err(Error::GenericValidation(
+                        "binding_array element must be a struct with a runtime-sized array field"
+                            .into(),
+                    ))
+                }
             },
             crate::TypeInner::Array {
                 size: crate::ArraySize::Dynamic,
@@ -1634,8 +1798,32 @@ impl<W: Write> Writer<W> {
         // prevent that.
         write!(
             self.out,
-            "(_buffer_sizes.{member} - {offset} - {size}) / {stride}",
+            "(_buffer_sizes.{member}",
             member = ArraySizeMember(handle),
+        )?;
+        if let crate::TypeInner::BindingArray { .. } = context.module.types[global.ty].inner {
+            let Some(array_index) = context.binding_array_index_from_chain(chain_expr, handle)
+            else {
+                return Err(Error::GenericValidation(
+                    "Could not find binding_array index for buffer size".into(),
+                ));
+            };
+            write!(self.out, "[")?;
+            match array_index {
+                index::GuardedIndex::Expression(expr) => {
+                    write!(self.out, "unsigned(")?;
+                    self.put_expression(expr, context, true)?;
+                    write!(self.out, ")")?;
+                }
+                index::GuardedIndex::Known(i) => {
+                    write!(self.out, "{i}u")?;
+                }
+            }
+            write!(self.out, "]")?;
+        }
+        write!(
+            self.out,
+            " - {offset} - {size}) / {stride}",
             offset = offset,
             size = size,
             stride = stride,
@@ -1980,12 +2168,14 @@ impl<W: Write> Writer<W> {
         context: &ExpressionContext,
         is_scoped: bool,
     ) -> BackendResult {
-        // Add to the set in order to track the stack size.
-        #[cfg(test)]
-        self.put_expression_stack_pointers
-            .insert(ptr::from_ref(&expr_handle).cast());
-
-        if let Some(name) = self.named_expressions.get(&expr_handle) {
+        // A hoisted temporary has no value yet at the point it was declared,
+        // but it does hold one by the time anything reads it: the `continuing`
+        // block sees what the loop body left there on the previous pass.
+        let stored = self
+            .named_expressions
+            .get(&expr_handle)
+            .or_else(|| self.hoisted_loop_expressions.get(&expr_handle));
+        if let Some(name) = stored {
             write!(self.out, "{name}")?;
             return Ok(());
         }
@@ -2254,6 +2444,7 @@ impl<W: Write> Writer<W> {
 
                 if op == crate::BinaryOperator::Divide
                     && (kind == crate::ScalarKind::Sint || kind == crate::ScalarKind::Uint)
+                    && context.emit_int_div_checks
                 {
                     write!(self.out, "{DIV_FUNCTION}(")?;
                     self.put_expression(left, context, true)?;
@@ -2262,6 +2453,7 @@ impl<W: Write> Writer<W> {
                     write!(self.out, ")")?;
                 } else if op == crate::BinaryOperator::Modulo
                     && (kind == crate::ScalarKind::Sint || kind == crate::ScalarKind::Uint)
+                    && context.emit_int_div_checks
                 {
                     write!(self.out, "{MOD_FUNCTION}(")?;
                     self.put_expression(left, context, true)?;
@@ -2585,18 +2777,18 @@ impl<W: Write> Writer<W> {
                 };
 
                 match fun {
-                    Mf::ReverseBits | Mf::ExtractBits | Mf::InsertBits => {
-                        // reverse_bits is listed as requiring MSL 2.1 but that
-                        // is a copy/paste error. Looking at previous snapshots
-                        // on web.archive.org it's present in MSL 1.2.
-                        //
-                        // https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/WhatsNewiniOS10tvOS10andOSX1012/WhatsNewiniOS10tvOS10andOSX1012.html
-                        // also talks about MSL 1.2 adding "New integer
-                        // functions to extract, insert, and reverse bits, as
-                        // described in Integer Functions."
-                        if context.lang_version < (1, 2) {
-                            return Err(Error::UnsupportedFunction(fun_name.to_string()));
-                        }
+                    // reverse_bits is listed as requiring MSL 2.1 but that
+                    // is a copy/paste error. Looking at previous snapshots
+                    // on web.archive.org it's present in MSL 1.2.
+                    //
+                    // https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/WhatsNewiniOS10tvOS10andOSX1012/WhatsNewiniOS10tvOS10andOSX1012.html
+                    // also talks about MSL 1.2 adding "New integer
+                    // functions to extract, insert, and reverse bits, as
+                    // described in Integer Functions."
+                    Mf::ReverseBits | Mf::ExtractBits | Mf::InsertBits
+                        if context.lang_version < (1, 2) =>
+                    {
+                        return Err(Error::UnsupportedFunction(fun_name.to_string()));
                     }
                     _ => {}
                 }
@@ -2867,41 +3059,33 @@ impl<W: Write> Writer<W> {
                     )))
                 }
             },
-            // has to be a named expression
+            // These have no inline form, so they are only ever read through
+            // the temporary the statement that produced them stored them in,
+            // which one of the two tables above names. The one place that is
+            // not obviously true is a loop's `continuing` block, which we write
+            // out above the body that defines what it reads; see the `hoist`
+            // module for how those temporaries get declared in time.
             crate::Expression::CallResult(_)
             | crate::Expression::AtomicResult { .. }
             | crate::Expression::WorkGroupUniformLoadResult { .. }
             | crate::Expression::SubgroupBallotResult
             | crate::Expression::SubgroupOperationResult { .. }
             | crate::Expression::RayQueryProceedResult => {
-                unreachable!()
+                unreachable!("statement result {expr_handle:?} has no temporary holding it")
             }
             crate::Expression::ArrayLength(expr) => {
-                // Find the global to which the array belongs.
-                let global = match context.function.expressions[expr] {
-                    crate::Expression::AccessIndex { base, .. } => {
-                        match context.function.expressions[base] {
-                            crate::Expression::GlobalVariable(handle) => handle,
-                            ref ex => {
-                                return Err(Error::GenericValidation(format!(
-                                    "Expected global variable in AccessIndex, got {ex:?}"
-                                )))
-                            }
-                        }
-                    }
-                    crate::Expression::GlobalVariable(handle) => handle,
-                    ref ex => {
-                        return Err(Error::GenericValidation(format!(
-                            "Unexpected expression in ArrayLength, got {ex:?}"
-                        )))
-                    }
-                };
+                let global = context.function.originating_global(expr).ok_or_else(|| {
+                    Error::GenericValidation(format!(
+                        "Could not find global variable for ArrayLength operand {:?}",
+                        context.function.expressions[expr]
+                    ))
+                })?;
 
                 if !is_scoped {
                     write!(self.out, "(")?;
                 }
                 write!(self.out, "1 + ")?;
-                self.put_dynamic_array_max_index(global, context)?;
+                self.put_dynamic_array_max_index(global, expr, context)?;
                 if !is_scoped {
                     write!(self.out, ")")?;
                 }
@@ -2914,12 +3098,28 @@ impl<W: Write> Writer<W> {
                     return Err(Error::UnsupportedRayTracing);
                 }
 
+                // See comment in `write_ray_query_stmt` for why this is valid
+                let crate::Expression::LocalVariable(query_var) =
+                    context.function.expressions[query]
+                else {
+                    unreachable!()
+                };
+
+                let tracker_expr_name = format!(
+                    "{}{}",
+                    super::ray::RAY_QUERY_TRACKER_VARIABLE_PREFIX,
+                    self.names[&NameKey::local(context.origin, query_var)]
+                );
+
                 write!(
                     self.out,
                     "{}_{committed}(",
                     super::ray::INTERSECTION_FUNCTION_NAME
                 )?;
                 self.put_expression(query, context, true)?;
+                if context.ray_query_initialization_tracking {
+                    write!(self.out, ", {tracker_expr_name}")?;
+                }
                 write!(self.out, ")")?;
             }
             crate::Expression::CooperativeLoad { ref data, .. } => {
@@ -2931,7 +3131,13 @@ impl<W: Write> Writer<W> {
                 self.put_access_chain(data.pointer, context.policies.index, context)?;
                 write!(self.out, ", ")?;
                 self.put_expression(data.stride, context, true)?;
-                write!(self.out, ", {})", data.row_major)?;
+                // Metal's `simdgroup_load` treats its `transpose` flag as
+                // "memory is transposed from the simdgroup_matrix's canonical
+                // layout". On Apple GPUs that canonical layout is row-major,
+                // so `transpose=false` loads from row-major memory. WGSL's
+                // `coopLoadT` (row_major=true) = row-major memory, so it must
+                // map to `transpose=false`. Hence the negation.
+                write!(self.out, ", {})", !data.row_major)?;
             }
             crate::Expression::CooperativeMultiplyAdd { a, b, c } => {
                 if context.lang_version < (2, 3) {
@@ -3188,8 +3394,26 @@ impl<W: Write> Writer<W> {
                     let global = context.function.originating_global(base).ok_or_else(|| {
                         Error::GenericValidation("Could not find originating global".into())
                     })?;
-                    write!(self.out, "1 + ")?;
-                    self.put_dynamic_array_max_index(global, context)?
+                    if matches!(
+                        context.module.types[context.module.global_variables[global].ty].inner,
+                        crate::TypeInner::BindingArray { .. }
+                    ) {
+                        write!(
+                            self.out,
+                            "{} && _buffer_sizes.{}[",
+                            Self::binding_array_layout_count(
+                                context.module,
+                                context.pipeline_options,
+                                global,
+                            ),
+                            ArraySizeMember(global),
+                        )?;
+                        self.put_binding_array_size_member_index(index, context)?;
+                        write!(self.out, "] != 0u")?;
+                    } else {
+                        write!(self.out, "1 + ")?;
+                        self.put_dynamic_array_max_index(global, base, context)?
+                    }
                 }
             }
         }
@@ -3258,7 +3482,17 @@ impl<W: Write> Writer<W> {
                         let base_ty = base_ty_handle.unwrap();
                         self.put_access_chain(base, policy, context)?;
                         let name = &self.names[&NameKey::StructMember(base_ty, index)];
-                        write!(self.out, ".{name}")?;
+                        write!(
+                            self.out,
+                            "{}{name}",
+                            if context.struct_member_needs_arrow(base, |ty| {
+                                matches!(ty, crate::TypeInner::BindingArray { .. })
+                            }) {
+                                "->"
+                            } else {
+                                "."
+                            },
+                        )?;
                     }
                     crate::TypeInner::ValuePointer { .. } | crate::TypeInner::Vector { .. } => {
                         self.put_access_chain(base, policy, context)?;
@@ -3345,7 +3579,7 @@ impl<W: Write> Writer<W> {
                     let global = context.function.originating_global(base).ok_or_else(|| {
                         Error::GenericValidation("Could not find originating global".into())
                     })?;
-                    self.put_dynamic_array_max_index(global, context)?;
+                    self.put_dynamic_array_max_index(global, base, context)?;
                 }
             }
             write!(self.out, ")")?;
@@ -3433,7 +3667,7 @@ impl<W: Write> Writer<W> {
                 let result_ty = context.function.result.as_ref().unwrap().ty;
                 match context.module.types[result_ty].inner {
                     crate::TypeInner::Struct { ref members, .. } => {
-                        let tmp = "_tmp";
+                        let tmp = self.namer.call("_tmp");
                         write!(self.out, "{level}const auto {tmp} = ")?;
                         self.put_expression(expr_handle, context, true)?;
                         writeln!(self.out, ";")?;
@@ -3559,17 +3793,17 @@ impl<W: Write> Writer<W> {
                     crate::MathFunction::FirstLeadingBit => {
                         self.need_bake_expressions.insert(arg);
                     }
+                    // On MSL < 2.1, we emit a polyfill for these functions that uses the
+                    // argument multiple times. This is no longer necessary on MSL >= 2.1.
                     crate::MathFunction::Pack4xI8
                     | crate::MathFunction::Pack4xU8
                     | crate::MathFunction::Pack4xI8Clamp
                     | crate::MathFunction::Pack4xU8Clamp
                     | crate::MathFunction::Unpack4xI8
-                    | crate::MathFunction::Unpack4xU8 => {
-                        // On MSL < 2.1, we emit a polyfill for these functions that uses the
-                        // argument multiple times. This is no longer necessary on MSL >= 2.1.
-                        if context.lang_version < (2, 1) {
-                            self.need_bake_expressions.insert(arg);
-                        }
+                    | crate::MathFunction::Unpack4xU8
+                        if context.lang_version < (2, 1) =>
+                    {
+                        self.need_bake_expressions.insert(arg);
                     }
                     crate::MathFunction::ExtractBits => {
                         // Only argument 1 is re-used.
@@ -3595,11 +3829,12 @@ impl<W: Write> Writer<W> {
         }
     }
 
-    pub(super) fn start_baking_expression(
+    /// Write the type of `handle`'s value, as used when declaring a temporary
+    /// to hold it.
+    pub(super) fn put_baked_type(
         &mut self,
         handle: Handle<crate::Expression>,
         context: &ExpressionContext,
-        name: &str,
     ) -> BackendResult {
         match context.info[handle].ty {
             TypeResolution::Handle(ty_handle) => {
@@ -3646,10 +3881,55 @@ impl<W: Write> Writer<W> {
             }
         }
 
-        //TODO: figure out the naming scheme that wouldn't collide with user names.
+        Ok(())
+    }
+
+    /// Declare a temporary named `name` to hold `handle`'s value, writing
+    /// everything up to and including the `=`.
+    ///
+    /// `name` must be unique within the function. Take it from either
+    /// [`Baked`], which derives a name from the expression's handle, or
+    /// [`Self::namer`], which tracks the names it hands out.
+    pub(super) fn start_baking_expression(
+        &mut self,
+        handle: Handle<crate::Expression>,
+        context: &ExpressionContext,
+        name: &str,
+    ) -> BackendResult {
+        self.put_baked_type(handle, context)?;
         write!(self.out, " {name} = ")?;
 
         Ok(())
+    }
+
+    /// Write the left-hand side of the assignment that stores a statement's
+    /// `result`, and register the name of the temporary holding it in
+    /// [`Self::named_expressions`].
+    ///
+    /// Normally this declares the temporary. If it was instead declared ahead
+    /// of an enclosing loop by [`Self::hoist_continuing_dependencies`], we only
+    /// assign to it, and move it from [`Self::hoisted_loop_expressions`] to
+    /// [`Self::named_expressions`] now that it has a value.
+    ///
+    /// Returns the name, for statements that need to refer to it again.
+    pub(super) fn write_result_assignment(
+        &mut self,
+        result: Handle<crate::Expression>,
+        context: &ExpressionContext,
+    ) -> Result<String, Error> {
+        let name = match self.hoisted_loop_expressions.remove(&result) {
+            Some(hoisted) => {
+                write!(self.out, "{hoisted} = ")?;
+                hoisted
+            }
+            None => {
+                let name = Baked(result).to_string();
+                self.start_baking_expression(result, context, &name)?;
+                name
+            }
+        };
+        self.named_expressions.insert(result, name.clone());
+        Ok(name)
     }
 
     /// Cache a clamped level of detail value, if necessary.
@@ -3729,17 +4009,65 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
+    /// Whether writing `handle` out stores its value in a temporary.
+    pub(super) fn bakes_expression(
+        &self,
+        handle: Handle<crate::Expression>,
+        context: &ExpressionContext,
+    ) -> bool {
+        // There is no way to write the result of a statement inline, so it
+        // always gets a temporary, whether or not anything asked for one.
+        if super::hoist::is_statement_result(&context.function.expressions[handle]) {
+            return true;
+        }
+
+        // If this expression is an index that we're going to first compare
+        // against a limit, and then actually use as an index, then we may
+        // want to cache it in a temporary, to avoid evaluating it twice.
+        if context.guarded_indices.contains(handle) {
+            return true;
+        }
+
+        if self.need_bake_expressions.contains(&handle) {
+            return true;
+        }
+
+        // Don't bake pointer expressions
+        if context.resolve_type(handle).pointer_space().is_some() {
+            return false;
+        }
+
+        // The `crate::Function::named_expressions` table holds expressions that
+        // should be saved in temporaries once they are `Emit`ted.
+        context.function.named_expressions.contains_key(&handle)
+    }
+
+    /// The name of the temporary to store `handle`'s value in, if writing it
+    /// out introduces one.
+    ///
+    /// This reserves the name, so call it at most once per expression.
+    pub(super) fn baked_name(
+        &mut self,
+        handle: Handle<crate::Expression>,
+        context: &ExpressionContext,
+    ) -> Option<String> {
+        if !self.bakes_expression(handle, context) {
+            return None;
+        }
+        Some(match context.function.named_expressions.get(&handle) {
+            // Don't assume the names in `named_expressions` are unique, or even
+            // valid. Use the `Namer`.
+            Some(name) => self.namer.call(name),
+            None => Baked(handle).to_string(),
+        })
+    }
+
     fn put_block(
         &mut self,
         level: back::Level,
         statements: &[crate::Statement],
         context: &StatementContext,
     ) -> BackendResult {
-        // Add to the set in order to track the stack size.
-        #[cfg(test)]
-        self.put_block_stack_pointers
-            .insert(ptr::from_ref(&level).cast());
-
         for statement in statements {
             log::trace!("statement[{}] {:?}", level.0, statement);
             match *statement {
@@ -3786,43 +4114,24 @@ impl<W: Write> Writer<W> {
                             _ => (),
                         }
 
-                        let ptr_class = context.expression.resolve_type(handle).pointer_space();
-                        let expr_name = if ptr_class.is_some() {
-                            None // don't bake pointer expressions (just yet)
-                        } else if let Some(name) =
-                            context.expression.function.named_expressions.get(&handle)
-                        {
-                            // The `crate::Function::named_expressions` table holds
-                            // expressions that should be saved in temporaries once they
-                            // are `Emit`ted. We only add them to `self.named_expressions`
-                            // when we reach the `Emit` that covers them, so that we don't
-                            // try to use their names before we've actually initialized
-                            // the temporary that holds them.
-                            //
-                            // Don't assume the names in `named_expressions` are unique,
-                            // or even valid. Use the `Namer`.
-                            Some(self.namer.call(name))
-                        } else {
-                            // If this expression is an index that we're going to first compare
-                            // against a limit, and then actually use as an index, then we may
-                            // want to cache it in a temporary, to avoid evaluating it twice.
-                            let bake = if context.expression.guarded_indices.contains(handle) {
-                                true
-                            } else {
-                                self.need_bake_expressions.contains(&handle)
-                            };
-
-                            if bake {
-                                Some(Baked(handle).to_string())
-                            } else {
-                                None
-                            }
-                        };
+                        // A temporary already declared ahead of an enclosing
+                        // loop just needs assigning to; otherwise, decide
+                        // whether this expression needs one at all.
+                        let hoisted = self.hoisted_loop_expressions.remove(&handle);
+                        let declare = hoisted.is_none();
+                        let expr_name =
+                            hoisted.or_else(|| self.baked_name(handle, &context.expression));
 
                         if let Some(name) = expr_name {
                             write!(self.out, "{level}")?;
-                            self.start_baking_expression(handle, &context.expression, &name)?;
+                            if declare {
+                                self.start_baking_expression(handle, &context.expression, &name)?;
+                            } else {
+                                write!(self.out, "{name} = ")?;
+                            }
                             self.put_expression(handle, &context.expression, true)?;
+                            // The temporary only counts as holding this
+                            // expression's value once we have written it.
                             self.named_expressions.insert(handle, name);
                             writeln!(self.out, ";")?;
                         }
@@ -3899,6 +4208,14 @@ impl<W: Write> Writer<W> {
                         self.gen_force_bounded_loop_statements(level, context);
                     let gate_name = (!continuing.is_empty() || break_if.is_some())
                         .then(|| self.namer.call("loop_init"));
+
+                    // We generate `continuing` above `body`, so the temporaries
+                    // it needs from `body` must be declared outside the loop.
+                    if gate_name.is_some() {
+                        self.hoist_continuing_dependencies(
+                            level, body, continuing, break_if, context,
+                        )?;
+                    }
 
                     if let Some((ref decl, _)) = force_loop_bound_statements {
                         writeln!(self.out, "{decl}")?;
@@ -3980,9 +4297,7 @@ impl<W: Write> Writer<W> {
                 } => {
                     write!(self.out, "{level}")?;
                     if let Some(expr) = result {
-                        let name = Baked(expr).to_string();
-                        self.start_baking_expression(expr, &context.expression, &name)?;
-                        self.named_expressions.insert(expr, name);
+                        self.write_result_assignment(expr, &context.expression)?;
                     }
                     let fun_name = &self.names[&NameKey::Function(function)];
                     write!(self.out, "{fun_name}(")?;
@@ -4010,8 +4325,9 @@ impl<W: Write> Writer<W> {
                             }
                             write!(self.out, "{name}")?;
                         }
-                        needs_buffer_sizes |=
-                            needs_array_length(var.ty, &context.expression.module.types);
+                        needs_buffer_sizes |= context.expression.module.types[var.ty]
+                            .inner
+                            .needs_host_buffer_byte_size(&context.expression.module.types);
                     }
                     if needs_buffer_sizes {
                         if separate {
@@ -4037,9 +4353,7 @@ impl<W: Write> Writer<W> {
                     // operating on a 64-bit value, `result` is `None`.
                     write!(self.out, "{level}")?;
                     let fun_key = if let Some(result) = result {
-                        let res_name = Baked(result).to_string();
-                        self.start_baking_expression(result, context, &res_name)?;
-                        self.named_expressions.insert(result, res_name);
+                        self.write_result_assignment(result, context)?;
                         fun.to_msl()
                     } else if context.resolve_type(value).scalar_width() == Some(8) {
                         fun.to_msl_64_bit()?
@@ -4109,10 +4423,8 @@ impl<W: Write> Writer<W> {
                     self.write_barrier(crate::Barrier::WORK_GROUP, level)?;
 
                     write!(self.out, "{level}")?;
-                    let name = self.namer.call("");
-                    self.start_baking_expression(result, &context.expression, &name)?;
+                    self.write_result_assignment(result, &context.expression)?;
                     self.put_load(pointer, &context.expression, true)?;
-                    self.named_expressions.insert(result, name);
 
                     writeln!(self.out, ";")?;
                     self.write_barrier(crate::Barrier::WORK_GROUP, level)?;
@@ -4122,9 +4434,7 @@ impl<W: Write> Writer<W> {
                 }
                 crate::Statement::SubgroupBallot { result, predicate } => {
                     write!(self.out, "{level}")?;
-                    let name = self.namer.call("");
-                    self.start_baking_expression(result, &context.expression, &name)?;
-                    self.named_expressions.insert(result, name);
+                    self.write_result_assignment(result, &context.expression)?;
                     write!(
                         self.out,
                         "{NAMESPACE}::uint4((uint64_t){NAMESPACE}::simd_ballot("
@@ -4143,9 +4453,7 @@ impl<W: Write> Writer<W> {
                     result,
                 } => {
                     write!(self.out, "{level}")?;
-                    let name = self.namer.call("");
-                    self.start_baking_expression(result, &context.expression, &name)?;
-                    self.named_expressions.insert(result, name);
+                    self.write_result_assignment(result, &context.expression)?;
                     match (collective_op, op) {
                         (crate::CollectiveOperation::Reduce, crate::SubgroupOperation::All) => {
                             write!(self.out, "{NAMESPACE}::simd_all(")?
@@ -4201,9 +4509,7 @@ impl<W: Write> Writer<W> {
                     result,
                 } => {
                     write!(self.out, "{level}")?;
-                    let name = self.namer.call("");
-                    self.start_baking_expression(result, &context.expression, &name)?;
-                    self.named_expressions.insert(result, name);
+                    self.write_result_assignment(result, &context.expression)?;
                     match mode {
                         crate::GatherMode::BroadcastFirst => {
                             write!(self.out, "{NAMESPACE}::simd_broadcast_first(")?;
@@ -4270,7 +4576,11 @@ impl<W: Write> Writer<W> {
                     )?;
                     write!(self.out, ", ")?;
                     self.put_expression(data.stride, &context.expression, true)?;
-                    if data.row_major {
+                    // See the comment in `CooperativeLoad` above: WGSL's
+                    // row_major flag is negated when emitting Metal's
+                    // `transpose` flag, so a col-major store (row_major=false)
+                    // must use `transpose=true`.
+                    if !data.row_major {
                         let matrix_origin = "0";
                         let transpose = true;
                         write!(self.out, ", {matrix_origin}, {transpose}")?;
@@ -4278,18 +4588,29 @@ impl<W: Write> Writer<W> {
                     writeln!(self.out, ");")?;
                 }
                 crate::Statement::RayPipelineFunction(_) => unreachable!(),
-            }
-        }
+                crate::Statement::DebugPrintf {
+                    ref format,
+                    ref arguments,
+                } => {
+                    // Shader logging is only available in MSL 3.2 and later.
+                    if context.expression.lang_version < (3, 2) {
+                        return Err(Error::UnsupportedDebugPrintf);
+                    }
 
-        // un-emit expressions
-        //TODO: take care of loop/continuing?
-        for statement in statements {
-            if let crate::Statement::Emit(ref range) = *statement {
-                for handle in range.clone() {
-                    self.named_expressions.shift_remove(&handle);
+                    write!(
+                        self.out,
+                        "{level}metal::os_log_default.log_info(\"{}\"",
+                        format
+                    )?;
+                    for &arg in arguments {
+                        write!(self.out, ", ")?;
+                        self.put_expression(arg, &context.expression, true)?;
+                    }
+                    writeln!(self.out, ");")?;
                 }
             }
         }
+
         Ok(())
     }
 
@@ -4354,6 +4675,7 @@ impl<W: Write> Writer<W> {
         options: &Options,
         pipeline_options: &PipelineOptions,
     ) -> Result<TranslationInfo, Error> {
+        self.emit_int_div_checks = options.emit_int_div_checks;
         self.names.clear();
         self.namer.reset(
             module,
@@ -4363,6 +4685,8 @@ impl<W: Write> Writer<W> {
             &[
                 CLAMPED_LOD_LOAD_PREFIX,
                 super::ray::INTERSECTION_FUNCTION_NAME,
+                super::ray::RAY_QUERY_TRACKER_VARIABLE_PREFIX,
+                super::ray::RAY_QUERY_T_MAX_TRACKER_VARIABLE_PREFIX,
             ],
             &mut self.names,
         );
@@ -4410,7 +4734,11 @@ impl<W: Write> Writer<W> {
             let globals: Vec<Handle<crate::GlobalVariable>> = module
                 .global_variables
                 .iter()
-                .filter(|&(_, var)| needs_array_length(var.ty, &module.types))
+                .filter(|&(_, var)| {
+                    module.types[var.ty]
+                        .inner
+                        .needs_host_buffer_byte_size(&module.types)
+                })
                 .map(|(handle, _)| handle)
                 .collect();
 
@@ -4423,12 +4751,26 @@ impl<W: Write> Writer<W> {
                 writeln!(self.out, "struct _mslBufferSizes {{")?;
 
                 for global in globals {
-                    writeln!(
-                        self.out,
-                        "{}uint {};",
-                        back::INDENT,
-                        ArraySizeMember(global)
-                    )?;
+                    let var = &module.global_variables[global];
+                    let var_ty = var.ty;
+                    match module.types[var_ty].inner {
+                        crate::TypeInner::BindingArray { .. } => {
+                            let n =
+                                Self::binding_array_layout_count(module, pipeline_options, global);
+                            writeln!(
+                                self.out,
+                                "{}uint {}[{n}];",
+                                back::INDENT,
+                                ArraySizeMember(global),
+                            )?;
+                        }
+                        _ => writeln!(
+                            self.out,
+                            "{}uint {};",
+                            back::INDENT,
+                            ArraySizeMember(global)
+                        )?,
+                    }
                 }
 
                 for idx in buffer_indices {
@@ -4745,6 +5087,7 @@ template <typename A>
         &mut self,
         level: back::Level,
         sampler: &sm::InlineSampler,
+        options: &Options,
     ) -> BackendResult {
         for (&letter, address) in ['s', 't', 'r'].iter().zip(sampler.address.iter()) {
             writeln!(
@@ -4789,17 +5132,26 @@ template <typename A>
                 sampler.border_color.as_str(),
             )?;
         }
-        //TODO: I'm not able to feed this in a way that MSL likes:
-        //>error: use of undeclared identifier 'lod_clamp'
-        //>error: no member named 'max_anisotropy' in namespace 'metal'
-        if false {
+
+        if options.lang_version >= (1, 2) {
             if let Some(ref lod) = sampler.lod_clamp {
-                writeln!(self.out, "{}lod_clamp({},{}),", level, lod.start, lod.end,)?;
+                writeln!(
+                    self.out,
+                    "{}{}::lod_clamp({},{}),",
+                    level, NAMESPACE, lod.start, lod.end,
+                )?;
             }
             if let Some(aniso) = sampler.max_anisotropy {
-                writeln!(self.out, "{}max_anisotropy({}),", level, aniso.get(),)?;
+                writeln!(
+                    self.out,
+                    "{}{}::max_anisotropy({}),",
+                    level,
+                    NAMESPACE,
+                    aniso.get(),
+                )?;
             }
         }
+
         if sampler.compare_func != sm::CompareFunc::Never {
             writeln!(
                 self.out,
@@ -4821,10 +5173,10 @@ template <typename A>
 
     fn write_unpacking_function(
         &mut self,
-        format: back::msl::VertexFormat,
+        format: nt::VertexFormat,
     ) -> Result<(String, u32, Option<crate::VectorSize>, crate::Scalar), Error> {
         use crate::{Scalar, VectorSize};
-        use back::msl::VertexFormat::*;
+        use nt::VertexFormat::*;
         match format {
             Uint8 => {
                 let name = self.namer.call("unpackUint8");
@@ -5602,6 +5954,29 @@ template <typename A>
                 writeln!(self.out, "}}")?;
                 Ok((name, 4, Some(VectorSize::Quad), Scalar::F32))
             }
+            Snorm10_10_10_2 => {
+                let name = self.namer.call("unpackSnorm10_10_10_2");
+                writeln!(
+                    self.out,
+                    "metal::float4 {name}(uint b0, \
+                                          uint b1, \
+                                          uint b2, \
+                                          uint b3) {{"
+                )?;
+                writeln!(
+                    self.out,
+                    // Sign-extend by shifting to the top of the word and back.
+                    "{}uint v = (b3 << 24 | b2 << 16 | b1 << 8 | b0); \
+                       return metal::max(metal::float4(float(as_type<int>(v << 22) >> 22) / 511.0f, \
+                                                       float(as_type<int>(v << 12) >> 22) / 511.0f, \
+                                                       float(as_type<int>(v << 2) >> 22) / 511.0f, \
+                                                       float(as_type<int>(v) >> 30)), \
+                                         metal::float4(-1.0f));",
+                    back::INDENT
+                )?;
+                writeln!(self.out, "}}")?;
+                Ok((name, 4, Some(VectorSize::Quad), Scalar::F32))
+            }
             Unorm8x4Bgra => {
                 let name = self.namer.call("unpackUnorm8x4Bgra");
                 writeln!(
@@ -5622,6 +5997,7 @@ template <typename A>
                 writeln!(self.out, "}}")?;
                 Ok((name, 4, Some(VectorSize::Quad), Scalar::F32))
             }
+            Float64 | Float64x2 | Float64x3 | Float64x4 => unreachable!(),
         }
     }
 
@@ -5717,7 +6093,7 @@ template <typename A>
             (
                 crate::BinaryOperator::Divide,
                 Some(crate::ScalarKind::Sint | crate::ScalarKind::Uint),
-            ) => {
+            ) if self.emit_int_div_checks => {
                 let Some(left_wrapped_ty) = left_ty.vector_size_and_scalar() else {
                     return Ok(());
                 };
@@ -5800,7 +6176,7 @@ template <typename A>
             (
                 crate::BinaryOperator::Modulo,
                 Some(crate::ScalarKind::Sint | crate::ScalarKind::Uint),
-            ) => {
+            ) if self.emit_int_div_checks => {
                 let Some(left_wrapped_ty) = left_ty.vector_size_and_scalar() else {
                     return Ok(());
                 };
@@ -6455,9 +6831,10 @@ template <typename A>
         space: crate::AddressSpace,
         a: Handle<crate::Expression>,
         b: Handle<crate::Expression>,
+        c: Handle<crate::Expression>,
     ) -> BackendResult {
         let space_name = space.to_msl_name().unwrap_or_default();
-        let (a_c, a_r, scalar) = match *func_ctx.resolve_type(a, &module.types) {
+        let (a_c, a_r, ab_scalar) = match *func_ctx.resolve_type(a, &module.types) {
             crate::TypeInner::CooperativeMatrix {
                 columns,
                 rows,
@@ -6470,26 +6847,32 @@ template <typename A>
             crate::TypeInner::CooperativeMatrix { columns, rows, .. } => (columns, rows),
             _ => unreachable!(),
         };
+        let c_scalar = match *func_ctx.resolve_type(c, &module.types) {
+            crate::TypeInner::CooperativeMatrix { scalar, .. } => scalar,
+            _ => unreachable!(),
+        };
         let wrapped = WrappedFunction::CooperativeMultiplyAdd {
             space_name,
             columns: b_c,
             rows: a_r,
             intermediate: a_c,
-            scalar,
+            ab_scalar,
+            c_scalar,
         };
         if !self.wrapped_functions.insert(wrapped) {
             return Ok(());
         }
-        let scalar_name = scalar.to_msl_name();
+        let ab_scalar_name = ab_scalar.to_msl_name();
+        let c_scalar_name = c_scalar.to_msl_name();
         writeln!(
             self.out,
-            "{NAMESPACE}::simdgroup_{scalar_name}{}x{} {COOPERATIVE_MULTIPLY_ADD_FUNCTION}(const {space_name} {NAMESPACE}::simdgroup_{scalar_name}{}x{}& a, const {space_name} {NAMESPACE}::simdgroup_{scalar_name}{}x{}& b, const {space_name} {NAMESPACE}::simdgroup_{scalar_name}{}x{}& c) {{",
+            "{NAMESPACE}::simdgroup_{c_scalar_name}{}x{} {COOPERATIVE_MULTIPLY_ADD_FUNCTION}(const {space_name} {NAMESPACE}::simdgroup_{ab_scalar_name}{}x{}& a, const {space_name} {NAMESPACE}::simdgroup_{ab_scalar_name}{}x{}& b, const {space_name} {NAMESPACE}::simdgroup_{c_scalar_name}{}x{}& c) {{",
             b_c as u32, a_r as u32, a_c as u32, a_r as u32, b_c as u32, b_r as u32, b_c as u32, a_r as u32,
         )?;
         let l1 = back::Level(1);
         writeln!(
             self.out,
-            "{l1}{NAMESPACE}::simdgroup_{scalar_name}{}x{} d;",
+            "{l1}{NAMESPACE}::simdgroup_{c_scalar_name}{}x{} d;",
             b_c as u32, a_r as u32
         )?;
         writeln!(self.out, "{l1}simdgroup_multiply_accumulate(d,a,b,c);")?;
@@ -6503,6 +6886,7 @@ template <typename A>
         &mut self,
         module: &crate::Module,
         func_ctx: &back::FunctionCtx,
+        options: &Options,
     ) -> BackendResult {
         for (expr_handle, expr) in func_ctx.expressions.iter() {
             match *expr {
@@ -6587,12 +6971,12 @@ template <typename A>
                         data.pointer,
                     )?;
                 }
-                crate::Expression::CooperativeMultiplyAdd { a, b, c: _ } => {
+                crate::Expression::CooperativeMultiplyAdd { a, b, c } => {
                     let space = crate::AddressSpace::Private;
-                    self.write_wrapped_cooperative_multiply_add(module, func_ctx, space, a, b)?;
+                    self.write_wrapped_cooperative_multiply_add(module, func_ctx, space, a, b, c)?;
                 }
                 crate::Expression::RayQueryGetIntersection { committed, .. } => {
-                    self.write_rq_get_intersection_function(module, committed)?;
+                    self.write_rq_get_intersection_function(module, committed, options)?;
                 }
                 _ => {}
             }
@@ -6609,7 +6993,7 @@ template <typename A>
         options: &Options,
         pipeline_options: &PipelineOptions,
     ) -> Result<TranslationInfo, Error> {
-        use back::msl::VertexFormat;
+        use nt::VertexFormat;
 
         // Define structs to hold resolved/generated data for vertex buffers and
         // their attributes.
@@ -6728,7 +7112,7 @@ template <typename A>
             };
 
             writeln!(self.out)?;
-            self.write_wrapped_functions(module, &ctx)?;
+            self.write_wrapped_functions(module, &ctx, options)?;
 
             let fun_info = &mod_info[fun_handle];
             pass_through_globals.clear();
@@ -6738,7 +7122,9 @@ template <typename A>
                     if var.space.needs_pass_through() {
                         pass_through_globals.push(handle);
                     }
-                    needs_buffer_sizes |= needs_array_length(var.ty, &module.types);
+                    needs_buffer_sizes |= module.types[var.ty]
+                        .inner
+                        .needs_host_buffer_byte_size(&module.types);
                 }
             }
 
@@ -6766,7 +7152,13 @@ template <typename A>
                     handle: arg.ty,
                     gctx: module.to_ctx(),
                     names: &self.names,
-                    access: crate::StorageAccess::empty(),
+                    access: match module.types[arg.ty].inner {
+                        crate::TypeInner::Image {
+                            class: crate::ImageClass::Storage { access, .. },
+                            ..
+                        } => access,
+                        _ => crate::StorageAccess::empty(),
+                    },
                     first_time: false,
                 };
                 let separator = separate(
@@ -6823,6 +7215,8 @@ template <typename A>
                     mod_info,
                     pipeline_options,
                     force_loop_bounding: options.force_loop_bounding,
+                    emit_int_div_checks: options.emit_int_div_checks,
+                    ray_query_initialization_tracking: options.ray_query_initialization_tracking,
                 },
                 result_struct: None,
             };
@@ -6832,6 +7226,7 @@ template <typename A>
             self.put_block(back::Level(1), &fun.body, &context)?;
             writeln!(self.out, "}}")?;
             self.named_expressions.clear();
+            self.hoisted_loop_expressions.clear();
         }
 
         let ep_range = get_entry_points(module, pipeline_options.entry_point.as_ref())
@@ -6866,7 +7261,7 @@ template <typename A>
                 named_expressions: &fun.named_expressions,
             };
 
-            self.write_wrapped_functions(module, &ctx)?;
+            self.write_wrapped_functions(module, &ctx, options)?;
 
             let (em_str, in_mode, out_mode, can_vertex_pull) = match ep.stage {
                 crate::ShaderStage::Vertex => (
@@ -6910,7 +7305,11 @@ template <typename A>
                     .global_variables
                     .iter()
                     .filter(|&(handle, _)| !fun_info[handle].is_empty())
-                    .any(|(_, var)| needs_array_length(var.ty, &module.types));
+                    .any(|(_, var)| {
+                        module.types[var.ty]
+                            .inner
+                            .needs_host_buffer_byte_size(&module.types)
+                    });
 
             // skip this entry point if any global bindings are missing,
             // or their types are incompatible.
@@ -7884,13 +8283,9 @@ template <typename A>
                             NAMESPACE,
                             name
                         )?;
-                        self.put_inline_sampler_properties(back::Level(2), sampler)?;
+                        self.put_inline_sampler_properties(back::Level(2), sampler, options)?;
                         writeln!(self.out, "{});", back::INDENT)?;
-                    } else if let crate::TypeInner::Image {
-                        class: crate::ImageClass::External,
-                        ..
-                    } = module.types[var.ty].inner
-                    {
+                    } else if module.types[var.ty].inner.is_external_image() {
                         // Wrap the individual arguments for each external texture global
                         // in a struct which can be easily passed around.
                         let wrapper_name = &self.names[&NameKey::GlobalVariable(handle)];
@@ -7977,10 +8372,8 @@ template <typename A>
                                     )?;
                                     continue;
                                 }
-                                Some(crate::Binding::Location { .. }) => {
-                                    if has_varyings {
-                                        write!(self.out, "{varyings_member_name}.")?;
-                                    }
+                                Some(crate::Binding::Location { .. }) if has_varyings => {
+                                    write!(self.out, "{varyings_member_name}.")?;
                                 }
                                 _ => (),
                             }
@@ -8009,17 +8402,17 @@ template <typename A>
                             )?;
                         }
                         Some(crate::Binding::Location { .. })
-                        | Some(crate::Binding::BuiltIn(crate::BuiltIn::Barycentric { .. })) => {
-                            if has_varyings {
-                                writeln!(
-                                    self.out,
-                                    "{}const auto {} = {}.{};",
-                                    back::INDENT,
-                                    arg_name,
-                                    varyings_member_name,
-                                    arg_name
-                                )?;
-                            }
+                        | Some(crate::Binding::BuiltIn(crate::BuiltIn::Barycentric { .. }))
+                            if has_varyings =>
+                        {
+                            writeln!(
+                                self.out,
+                                "{}const auto {} = {}.{};",
+                                back::INDENT,
+                                arg_name,
+                                varyings_member_name,
+                                arg_name
+                            )?;
                         }
                         _ => {}
                     },
@@ -8041,6 +8434,8 @@ template <typename A>
                     mod_info,
                     pipeline_options,
                     force_loop_bounding: options.force_loop_bounding,
+                    emit_int_div_checks: options.emit_int_div_checks,
+                    ray_query_initialization_tracking: options.ray_query_initialization_tracking,
                 },
                 result_struct: if ep.stage == crate::ShaderStage::Task {
                     None
@@ -8059,6 +8454,7 @@ template <typename A>
                 writeln!(self.out)?;
             }
             self.named_expressions.clear();
+            self.hoisted_loop_expressions.clear();
 
             if is_wrapped {
                 self.write_wrapper_function(NestedFunctionInfo {
@@ -8147,10 +8543,10 @@ mod workgroup_mem_init {
         ) -> Result<(), core::fmt::Error> {
             match *self {
                 Access::GlobalVariable(handle) => {
-                    write!(writer, "{}", &names[&NameKey::GlobalVariable(handle)])
+                    write!(writer, "{}", names[&NameKey::GlobalVariable(handle)])
                 }
                 Access::StructMember(handle, index) => {
-                    write!(writer, ".{}", &names[&NameKey::StructMember(handle, index)])
+                    write!(writer, ".{}", names[&NameKey::StructMember(handle, index)])
                 }
                 Access::Array(depth) => write!(writer, ".{WRAPPED_ARRAY_FIELD}[__i{depth}]"),
             }

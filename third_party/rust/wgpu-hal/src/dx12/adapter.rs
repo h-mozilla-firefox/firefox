@@ -1,8 +1,8 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{ptr, sync::atomic::AtomicU64};
+use core::ptr;
 use std::thread;
 
-use parking_lot::Mutex;
+use wgpu_sync::{atomic::AtomicU64, Mutex};
 use windows::{
     core::Interface as _,
     Win32::{
@@ -207,7 +207,7 @@ impl super::Adapter {
             driver_info: String::new(),
             subgroup_min_size: features1.WaveLaneCountMin,
             subgroup_max_size: features1.WaveLaneCountMax,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
             limit_bucket: None,
         };
 
@@ -458,33 +458,34 @@ impl super::Adapter {
 
         // these should always be available on d3d12
         let mut features = wgt::Features::empty()
-            | wgt::Features::DEPTH_CLIP_CONTROL
-            | wgt::Features::DEPTH32FLOAT_STENCIL8
-            | wgt::Features::INDIRECT_FIRST_INSTANCE
-            | wgt::Features::MAPPABLE_PRIMARY_BUFFERS
-            | wgt::Features::MULTI_DRAW_INDIRECT_COUNT
             | wgt::Features::ADDRESS_MODE_CLAMP_TO_BORDER
             | wgt::Features::ADDRESS_MODE_CLAMP_TO_ZERO
-            | wgt::Features::POLYGON_MODE_LINE
-            | wgt::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-            | wgt::Features::TIMESTAMP_QUERY
-            | wgt::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-            | wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-            | wgt::Features::TEXTURE_COMPRESSION_BC
-            | wgt::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
             | wgt::Features::CLEAR_TEXTURE
-            | wgt::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgt::Features::DEPTH32FLOAT_STENCIL8
+            | wgt::Features::DEPTH_CLIP_CONTROL
+            | wgt::Features::DUAL_SOURCE_BLENDING
+            | wgt::Features::EXTERNAL_TEXTURE
+            | wgt::Features::FLOAT32_BLENDABLE
+            | wgt::Features::FLOAT32_FILTERABLE
             | wgt::Features::IMMEDIATES
+            | wgt::Features::INDIRECT_FIRST_INSTANCE
+            | wgt::Features::MAPPABLE_PRIMARY_BUFFERS
+            | wgt::Features::MEMORY_DECORATION_COHERENT
+            | wgt::Features::MULTI_DRAW_INDIRECT_COUNT
+            | wgt::Features::PASSTHROUGH_SHADERS
+            | wgt::Features::POLYGON_MODE_LINE
             | wgt::Features::PRIMITIVE_INDEX
             | wgt::Features::RG11B10UFLOAT_RENDERABLE
-            | wgt::Features::DUAL_SOURCE_BLENDING
-            | wgt::Features::TEXTURE_FORMAT_NV12
-            | wgt::Features::FLOAT32_FILTERABLE
-            | wgt::Features::FLOAT32_BLENDABLE
+            | wgt::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
             | wgt::Features::TEXTURE_ATOMIC
-            | wgt::Features::PASSTHROUGH_SHADERS
-            | wgt::Features::EXTERNAL_TEXTURE
-            | wgt::Features::MEMORY_DECORATION_COHERENT;
+            | wgt::Features::TEXTURE_COMPONENT_SWIZZLE
+            | wgt::Features::TEXTURE_COMPRESSION_BC
+            | wgt::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
+            | wgt::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgt::Features::TEXTURE_FORMAT_NV12
+            | wgt::Features::TIMESTAMP_QUERY
+            | wgt::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+            | wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
 
         //TODO: in order to expose this, we need to run a compute shader
         // that extract the necessary statistics out of the D3D12 result.
@@ -905,8 +906,12 @@ impl super::Adapter {
                     max_bindings_per_bind_group: u32::MAX,
                     max_sampled_textures_per_shader_stage,
                     max_samplers_per_shader_stage,
-                    max_storage_textures_per_shader_stage,
                     max_storage_buffers_per_shader_stage,
+                    max_storage_buffers_in_vertex_stage: 0,
+                    max_storage_buffers_in_fragment_stage: 0,
+                    max_storage_textures_per_shader_stage,
+                    max_storage_textures_in_vertex_stage: 0,
+                    max_storage_textures_in_fragment_stage: 0,
                     max_uniform_buffers_per_shader_stage,
                     // See `InputSlot` param docs: https://learn.microsoft.com/en-ca/windows/win32/api/d3d12/ns-d3d12-d3d12_input_element_desc
                     max_vertex_buffers: 16,
@@ -918,7 +923,7 @@ impl super::Adapter {
                     // 65536
                     max_uniform_buffer_binding_size:
                         Direct3D12::D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT as u64 * 16,
-                    // 254
+                    // 256
                     min_uniform_buffer_offset_alignment:
                         Direct3D12::D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
                     // 16
@@ -1013,9 +1018,14 @@ impl super::Adapter {
                         0
                     },
                     max_acceleration_structures_per_shader_stage,
+                    max_buffers_and_acceleration_structures_per_shader_stage: u32::MAX,
                     max_binding_array_acceleration_structure_elements_per_shader_stage:
                         max_acceleration_structures_per_shader_stage,
                     max_multiview_view_count,
+
+                    // not yet implemented
+                    max_ray_dispatch_count: 0,
+                    max_ray_recursion_depth: 0,
                 }),
                 alignments: crate::Alignments {
                     buffer_copy_offset: wgt::BufferSize::new(
@@ -1035,6 +1045,10 @@ impl super::Adapter {
                     .unwrap(),
                     ray_tracing_scratch_buffer_alignment:
                         Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT,
+                    // Not yet implemented
+                    ray_tracing_pipeline_group_data_size: 0,
+                    ray_tracing_pipeline_group_data_alignment: 0,
+                    ray_tracing_pipeline_data_offset_alignment: 0,
                 },
                 downlevel,
                 cooperative_matrix_properties: Vec::new(),
@@ -1310,14 +1324,41 @@ impl crate::Adapter for super::Adapter {
         }
 
         Some(crate::SurfaceCapabilities {
-            formats: vec![
+            // `Surface::configure` applies the requested color space with
+            // `IDXGISwapChain3::SetColorSpace1`. fp16 buffers keep DXGI's
+            // scRGB interpretation (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`)
+            // and `Rgb10a2Unorm` additionally supports BT.2100 PQ (HDR10).
+            //
+            // These color spaces are advertised unconditionally, not gated on
+            // whether the output is currently in HDR mode: Windows always
+            // composites in scRGB and tone-maps PQ down to an SDR output, so the
+            // color space is configurable regardless, and `CheckColorSpaceSupport`
+            // returning false does not mean it won't present. Whether HDR is
+            // actually *visible* is a separate, live question (the upcoming
+            // display-HDR query, #9739), not a configuration gate. Display-P3 and
+            // HLG are never reported: DXGI has no RGB HLG swapchain color space,
+            // and P3 isn't a DXGI swapchain color space.
+            formats: [
                 wgt::TextureFormat::Bgra8UnormSrgb,
                 wgt::TextureFormat::Bgra8Unorm,
                 wgt::TextureFormat::Rgba8UnormSrgb,
                 wgt::TextureFormat::Rgba8Unorm,
                 wgt::TextureFormat::Rgb10a2Unorm,
                 wgt::TextureFormat::Rgba16Float,
-            ],
+            ]
+            .map(|format| wgt::SurfaceFormatCapabilities {
+                format,
+                color_spaces: match format {
+                    wgt::TextureFormat::Rgba16Float => {
+                        wgt::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
+                    }
+                    wgt::TextureFormat::Rgb10a2Unorm => {
+                        wgt::SurfaceColorSpaces::SRGB | wgt::SurfaceColorSpaces::BT2100_PQ
+                    }
+                    _ => wgt::SurfaceColorSpaces::SRGB,
+                },
+            })
+            .to_vec(),
             // See https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice1-setmaximumframelatency
             maximum_frame_latency: 1..=16,
             current_extent,
@@ -1341,6 +1382,13 @@ impl crate::Adapter for super::Adapter {
         })
     }
 
+    unsafe fn surface_display_hdr_info(
+        &self,
+        surface: &super::Surface,
+    ) -> Option<wgt::DisplayHdrInfo> {
+        surface.hdr_source.as_ref()?.display_hdr_info()
+    }
+
     unsafe fn get_presentation_timestamp(&self) -> wgt::PresentationTimestamp {
         wgt::PresentationTimestamp(self.presentation_timer.get_timestamp_ns())
     }
@@ -1354,7 +1402,8 @@ impl crate::Adapter for super::Adapter {
     fn get_ordered_texture_usages(&self) -> wgt::TextureUses {
         wgt::TextureUses::INCLUSIVE
             | wgt::TextureUses::COLOR_TARGET
-            | wgt::TextureUses::DEPTH_STENCIL_WRITE
+            | wgt::TextureUses::DEPTH_WRITE
+            | wgt::TextureUses::STENCIL_WRITE
     }
 }
 

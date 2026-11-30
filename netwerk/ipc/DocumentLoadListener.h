@@ -5,12 +5,14 @@
 #ifndef mozilla_net_DocumentLoadListener_h
 #define mozilla_net_DocumentLoadListener_h
 
+#include "EarlyHintsService.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/Variant.h"
 #include "mozilla/WeakPtr.h"
-#include "mozilla/ipc/Endpoint.h"
+#include "mozilla/dom/PrefetchMatchWaiter.h"
+#include "mozilla/dom/RemoteType.h"
 #include "mozilla/dom/SessionHistoryEntry.h"
-#include "EarlyHintsService.h"
+#include "mozilla/ipc/Endpoint.h"
 #include "mozilla/net/NeckoCommon.h"
 #include "mozilla/net/NeckoParent.h"
 #include "mozilla/net/PDocumentChannelParent.h"
@@ -32,6 +34,7 @@
 namespace mozilla {
 namespace dom {
 class CanonicalBrowsingContext;
+class ParentProcessChannelHandle;
 struct NavigationIsolationOptions;
 }  // namespace dom
 namespace net {
@@ -180,26 +183,20 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
 
   // Creates a DocumentLoadListener directly in the parent process and opens it,
   // without needing an existing DocumentChannel.
-  // If successful it registers a unique identifier (return in aOutIdent) to
-  // keep it alive until a future DocumentChannel can attach to it, or we fail
-  // and clean up.
+  // If successful, aLoadState will be given a SpeculativeListener, which will
+  // be used for the load when the DocumentChannel is connected from the content
+  // process.
   static bool SpeculativeLoadInParent(
       dom::CanonicalBrowsingContext* aBrowsingContext,
       nsDocShellLoadState* aLoadState);
 
-  // Ensures that a load identifier allocated by OpenFromParent has
-  // been deregistered if it hasn't already been claimed.
-  // This also cancels the load.
-  static void CleanupParentLoadAttempt(uint64_t aLoadIdent);
+  // Called when we were created without a document channel, and the
+  // nsDocShellLoadState was destroyed without the load being claimed.
+  void CleanupParentLoadAttempt();
 
-  // Looks up aLoadIdent to find the associated, cleans up the registration
-  static RefPtr<OpenPromise> ClaimParentLoad(DocumentLoadListener** aListener,
-                                             uint64_t aLoadIdent,
-                                             Maybe<uint64_t> aChannelId);
-
-  // Called by the DocumentChannelParent if actor got destroyed or the parent
-  // channel got deleted.
-  void Abort();
+  // Called when the content process's DocumentChannel has connected to this
+  // speculative load. Returns the promise for the load's result.
+  RefPtr<OpenPromise> ClaimParentLoad();
 
   NS_DECL_ISUPPORTS
   NS_DECL_NSIREQUESTOBSERVER
@@ -228,6 +225,10 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
   nsIChannel* GetChannel() const { return mChannel; }
 
   uint32_t GetRedirectChannelId() const { return mRedirectChannelId; }
+
+  const Maybe<uint64_t>& GetDocumentChannelId() const {
+    return mDocumentChannelId;
+  }
 
   nsresult ReportSecurityMessage(const nsAString& aMessageTag,
                                  const nsAString& aMessageCategory) override {
@@ -339,10 +340,6 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
   void DisconnectListeners(nsresult aStatus, nsresult aLoadGroupStatus,
                            bool aContinueNavigating = false);
 
-  // Called when we were created without a document channel, and creation has
-  // failed, and won't ever be attached.
-  void NotifyDocumentChannelFailed();
-
   // Initiates the switch from DocumentChannel to the real protocol-specific
   // channel, and ensures that RedirectToRealChannelFinished is called when
   // this is complete.
@@ -374,6 +371,18 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
   // and that the new remote type will be something other than NOT_REMOTE
   MOZ_CAN_RUN_SCRIPT
   bool MaybeTriggerProcessSwitch(bool* aWillSwitchToRemote);
+
+  // The commit part of DoOnStartRequest. MaybeBeginOutboundViewTransition can
+  // delay it.
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
+  nsresult ContinueDoOnStartRequestCommit(bool aSilentErrorLoad);
+
+  // Lets the old document fire pageswap before the commit. If the navigation
+  // can have a view transition, the old document also captures its state. This
+  // then returns true and commits after the capture. Otherwise it returns
+  // false, and the caller commits right away.
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY
+  bool MaybeBeginOutboundViewTransition();
 
   // Called when the process switch is going to happen, potentially
   // asynchronously, from `MaybeTriggerProcessSwitch`.
@@ -419,6 +428,22 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
   // is being performed in. For toplevel loads, this will return `nullptr`.
   dom::WindowGlobalParent* GetParentWindowContext() const;
 
+  // Looks for a speculation rules prefetch of aURI issued by the document
+  // currently in the browsing context. Activates synchronously if a
+  // completed prefetch matches. If one is still in flight, returns a promise
+  // for AsyncOpenAfterPrefetchWait; otherwise null.
+  // Spec:
+  // https://wicg.github.io/nav-speculation/prefetch.html#create-navigation-params-from-a-prefetch-record
+  RefPtr<dom::PrefetchMatchPromise> TryActivateFromPrefetch(nsIURI* aURI);
+  // Copies the prefetch's cookies into the destination partition and marks
+  // the navigation timing as activated from a prefetch.
+  void ActivateFromPrefetch(dom::PrefetchRecordParent* aRec);
+  // Waits on aPromise (from TryActivateFromPrefetch), activates from the
+  // resolved record if any, then calls AsyncOpen on mChannel. Does nothing if
+  // the load was cancelled while waiting.
+  void AsyncOpenAfterPrefetchWait(dom::PrefetchMatchPromise* aPromise,
+                                  nsIStreamListener* aListener);
+
   void AddURIVisit(nsIChannel* aChannel, uint32_t aLoadFlags);
   bool HasCrossOriginOpenerPolicyMismatch() const;
   void ApplyPendingFunctions(nsIParentChannel* aChannel) const;
@@ -439,7 +464,7 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
   // created a fixed URI to attempt loading instead.
   // If successful, this calls DisconnectListeners to completely finish
   // the current load, and calls BrowsingContext::LoadURI to start the new one.
-  bool MaybeHandleLoadErrorWithURIFixup(nsresult aStatus);
+  MOZ_CAN_RUN_SCRIPT bool MaybeHandleLoadErrorWithURIFixup(nsresult aStatus);
 
   // This defines a variant that describes all the attribute setters (and their
   // parameters) from nsIParentChannel
@@ -563,11 +588,19 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
   uint32_t mLoadStateInternalLoadFlags = 0;
   uint32_t mLoadStateLoadType = 0;
 
+  // See nsDocShellLoadState::PageSwapFired.
+  bool mLoadStatePageSwapFired = false;
+
   // Indicates if this load is a download.
   bool mIsDownload = false;
 
   // Indicates if we are loading a javascript URI.
   bool mIsLoadingJSURI = false;
+
+  // Set to true if this load was moved into a container other than the one of
+  // the browsing context it started in, because its URI is bound to that
+  // container. Such a load must be retargeted into a new tab.
+  bool mSwitchedContainer = false;
 
   // Corresponding redirect channel registrar Id for the final channel that
   // we want to use when redirecting the child, or doing a process switch.
@@ -599,7 +632,12 @@ class DocumentLoadListener : public nsIInterfaceRequestor,
   // Parent-initiated loads do not support redirects to real channels.
   bool mSupportsRedirectToRealChannel = true;
 
-  Maybe<nsCString> mRemoteTypeOverride;
+  // Handle which will be passed to the content process. This will be passed to
+  // the WindowGlobalParent via. the content process to allow correlating the
+  // channel to the final document.
+  RefPtr<dom::ParentProcessChannelHandle> mParentProcessChannelHandle;
+
+  Maybe<dom::RemoteType> mRemoteTypeOverride;
 
   // The ContentParent which this channel is currently connected to, or nullptr
   // if connected to the parent process.

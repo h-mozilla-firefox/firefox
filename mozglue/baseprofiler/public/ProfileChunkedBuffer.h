@@ -960,11 +960,18 @@ class ProfileChunkedBuffer {
     // `RequestedChunkHolder`, so it's guaranteed to live until it's invoked,
     // even if this `ProfileChunkedBuffer` changes its `ChunkManager` or is
     // destroyed.
-    mChunkManager->RequestChunk(
+    auto chunkReceiver =
         [requestedChunkHolder = RefPtr<RequestedChunkRefCountedHolder>(
              mRequestedChunkHolder)](UniquePtr<ProfileBufferChunk> aChunk) {
           requestedChunkHolder->AddRequestedChunk(std::move(aChunk));
-        });
+        };
+    // Requesting a chunk must not allocate, see
+    // `ProfileBufferChunkManager::RequestChunk()`, so the receiver must fit in
+    // `MoveOnlyFunction`'s inline storage, which holds two pointers. Requiring
+    // that it stays within one keeps some margin.
+    static_assert(sizeof(chunkReceiver) <= sizeof(void*),
+                  "The chunk receiver should only capture one RefPtr");
+    mChunkManager->RequestChunk(std::move(chunkReceiver));
   }
 
   [[nodiscard]] bool HandleRequestedChunk_IsPending(
@@ -1441,7 +1448,8 @@ struct ProfileBufferEntryReader::Deserializer<ProfileChunkedBuffer> {
     } else {
       // Output buffer is out-of-session, set a new chunk manager that will
       // provide a single chunk of just the right size.
-      aBuffer.SetChunkManager(MakeUnique<ProfileBufferChunkManagerSingle>(len));
+      aBuffer.SetChunkManager(
+          std::make_unique<ProfileBufferChunkManagerSingle>(len));
       MOZ_ASSERT(aBuffer.BufferLength().value() >= len);
     }
 
@@ -1542,7 +1550,7 @@ struct ProfileBufferEntryReader::Deserializer<UniquePtr<ProfileChunkedBuffer>> {
     }
     // We have a non-empty buffer.
     // allocate an empty ProfileChunkedBuffer without mutex.
-    bufferUPtr = MakeUnique<ProfileChunkedBuffer>(
+    bufferUPtr = std::make_unique<ProfileChunkedBuffer>(
         ProfileChunkedBuffer::ThreadSafety::WithoutMutex);
     // Rewind the reader before the length and deserialize the contents, using
     // the non-UniquePtr Deserializer.

@@ -462,15 +462,22 @@ void CreateEcnFeedbackGraph(Plot* plot,
   TimeSeries ect_1("ECN capable", LineStyle::kBar, PointStyle::kHighlight);
   TimeSeries ce("Congestion experienced", LineStyle::kBar,
                 PointStyle::kHighlight);
+  TimeSeries reported_lost("Reported lost", LineStyle::kBar,
+                           PointStyle::kHighlight);
 
   for (const LoggedRtcpCongestionControlFeedback& feedback :
        parsed_log.congestion_feedback(direction)) {
     int ect_1_count = 0;
     int not_ect_count = 0;
     int ce_count = 0;
+    int reported_lost_count = 0;
 
     for (const rtcp::CongestionControlFeedback::PacketInfo& info :
          feedback.congestion_feedback.packets()) {
+      if (!info.received()) {
+        ++reported_lost_count;
+        continue;
+      }
       switch (info.ecn) {
         case EcnMarking::kNotEct:
           ++not_ect_count;
@@ -491,11 +498,14 @@ void CreateEcnFeedbackGraph(Plot* plot,
     not_ect.points.emplace_back(config.GetCallTimeSec(feedback.timestamp),
                                 not_ect_count);
     ce.points.emplace_back(config.GetCallTimeSec(feedback.timestamp), ce_count);
+    reported_lost.points.emplace_back(config.GetCallTimeSec(feedback.timestamp),
+                                      reported_lost_count);
   }
 
   plot->AppendTimeSeriesIfNotEmpty(std::move(ect_1));
   plot->AppendTimeSeriesIfNotEmpty(std::move(not_ect));
   plot->AppendTimeSeriesIfNotEmpty(std::move(ce));
+  plot->AppendTimeSeriesIfNotEmpty(std::move(reported_lost));
 
   plot->SetXAxis(config.CallBeginTimeSec(), config.CallEndTimeSec(), "Time (s)",
                  kLeftMargin, kRightMargin);
@@ -756,18 +766,25 @@ void CreateSenderAndReceiverReportPlot(
     const ParsedRtcEventLog& parsed_log,
     const AnalyzerConfig& config,
     Plot* plot) {
+  // RTCP Sender/Receiver Reports report statistics for media streams.
+  // When receiving an incoming RTCP report (direction == kIncomingPacket),
+  // the report block pertains to a sent media stream (kOutgoingPacket).
+  // Furthermore, each report block reports on `block.source_ssrc()`, not
+  // `rtcp.rr.sender_ssrc()` (which is the SSRC of the RTCP packet sender).
+  PacketDirection media_direction =
+      direction == kIncomingPacket ? kOutgoingPacket : kIncomingPacket;
   std::map<uint32_t, TimeSeries> sr_reports_by_ssrc;
   const auto& sender_reports = parsed_log.sender_reports(direction);
   for (const auto& rtcp : sender_reports) {
     float x = config.GetCallTimeSec(rtcp.log_time());
-    uint32_t ssrc = rtcp.sr.sender_ssrc();
     for (const auto& block : rtcp.sr.report_blocks()) {
+      uint32_t ssrc = block.source_ssrc();
       float y = fy(block);
       auto sr_report_it = sr_reports_by_ssrc.find(ssrc);
       bool inserted;
       if (sr_report_it == sr_reports_by_ssrc.end()) {
         std::tie(sr_report_it, inserted) = sr_reports_by_ssrc.emplace(
-            ssrc, TimeSeries(GetStreamName(parsed_log, direction, ssrc) +
+            ssrc, TimeSeries(GetStreamName(parsed_log, media_direction, ssrc) +
                                  " Sender Reports",
                              LineStyle::kLine, PointStyle::kHighlight));
       }
@@ -782,14 +799,14 @@ void CreateSenderAndReceiverReportPlot(
   const auto& receiver_reports = parsed_log.receiver_reports(direction);
   for (const auto& rtcp : receiver_reports) {
     float x = config.GetCallTimeSec(rtcp.log_time());
-    uint32_t ssrc = rtcp.rr.sender_ssrc();
     for (const auto& block : rtcp.rr.report_blocks()) {
+      uint32_t ssrc = block.source_ssrc();
       float y = fy(block);
       auto rr_report_it = rr_reports_by_ssrc.find(ssrc);
       bool inserted;
       if (rr_report_it == rr_reports_by_ssrc.end()) {
         std::tie(rr_report_it, inserted) = rr_reports_by_ssrc.emplace(
-            ssrc, TimeSeries(GetStreamName(parsed_log, direction, ssrc) +
+            ssrc, TimeSeries(GetStreamName(parsed_log, media_direction, ssrc) +
                                  " Receiver Reports",
                              LineStyle::kLine, PointStyle::kHighlight));
       }

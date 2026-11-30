@@ -37,6 +37,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.mozilla.gecko.Clipboard;
@@ -194,8 +195,13 @@ public final class GeckoRuntime implements Parcelable {
       GeckoNetworkManager.getInstance().start(GeckoAppShell.getApplicationContext());
 
       // Set settings that may have changed between last app opening
-      GeckoAppShell.setIs24HourFormat(
-          DateFormat.is24HourFormat(GeckoAppShell.getApplicationContext()));
+      ThreadUtils.postToBackgroundThread(
+          () -> {
+            // DateFormat.is24HourFormat is expensive.
+            // If this is first call that ICU is used, it is 7-40ms on Pixel 6a. 3ms on next calls.
+            GeckoAppShell.setIs24HourFormat(
+                DateFormat.is24HourFormat(GeckoAppShell.getApplicationContext()));
+          });
 
       // OnPrimaryClipChangedListener() won’t be triggered for a background
       // application, so update the clipboard sequence number once the
@@ -329,6 +335,9 @@ public final class GeckoRuntime implements Parcelable {
   @OptIn(markerClass = ExperimentalGeckoViewApi.class)
   private final BundleEventListener mEventListener =
       new BundleEventListener() {
+        // ThreadConstraint false positive: runs in a GeckoResult continuation on the UI thread,
+        // which lint cannot model.
+        @SuppressLint("ThreadConstraint")
         @Override
         public void handleMessage(
             final String event, final GeckoBundle message, final EventCallback callback) {
@@ -431,7 +440,7 @@ public final class GeckoRuntime implements Parcelable {
     }
 
     final Context context = GeckoAppShell.getApplicationContext();
-    final CrashHelper.Pipes pipes = CrashHelper.createCrashHelperPipes(context);
+    final CrashHelper.Pipes pipes = CrashHelper.createCrashHelperPipes();
 
     if (pipes == null) {
       Log.e(LOGTAG, "Could not create the crash reporter IPC pipes");
@@ -526,7 +535,16 @@ public final class GeckoRuntime implements Parcelable {
     }
 
     final GeckoProcessManager pm = GeckoProcessManager.getInstance();
-    pm.setIsolatedProcessEnabled(settings.getIsolatedProcessEnabled());
+    // Process-selection related environment variables must be applied before GeckoThread starts and
+    // XPCOMEventTarget.launcherThread() blocks are run.
+    final ArrayList<String> env = GeckoThread.getEnvFromExtras(extras);
+    if (env.contains("MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS=1")) {
+      Log.i(LOGTAG, "Enabling isolated process mode for content service processes at force");
+      pm.setIsolatedProcessEnabled(true);
+    } else {
+      pm.setIsolatedProcessEnabled(settings.getIsolatedProcessEnabled());
+    }
+    // TODO(m_kato): We have to check environment variables for Zygote process support.
     pm.setAppZygoteEnabled(settings.getAppZygoteProcessEnabled());
 
     final int[] fds = startCrashHelper();
@@ -896,6 +914,8 @@ public final class GeckoRuntime implements Parcelable {
     return mNotificationDelegate;
   }
 
+  // ThreadConstraint false positive: the @UiThread work runs inside ThreadUtils.runOnUiThread.
+  @SuppressLint("ThreadConstraint")
   @WrapForJNI
   @AnyThread
   private void notifyOnShow(final WebNotification notification) {
@@ -909,6 +929,8 @@ public final class GeckoRuntime implements Parcelable {
         });
   }
 
+  // ThreadConstraint false positive: the @UiThread work runs inside ThreadUtils.runOnUiThread.
+  @SuppressLint("ThreadConstraint")
   @WrapForJNI
   @AnyThread
   private void notifyOnClose(final WebNotification notification) {

@@ -9,12 +9,14 @@
  */
 
 add_task(async function test_dom_extractor_default_options() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <article>
       <h1>Hello World</h1>
       <p>This is a paragraph</p>
     </article>
   `;
+  const actor = getPageExtractor();
 
   is(
     (await actor.getText()).text,
@@ -37,7 +39,8 @@ add_task(async function test_dom_extractor_default_options() {
 });
 
 add_task(async function test_dom_extractor_sufficient_length_option() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <article>
       <h1>Hello World</h1>
       <p>First paragraph.</p>
@@ -52,7 +55,7 @@ add_task(async function test_dom_extractor_sufficient_length_option() {
   );
 
   is(
-    (await actor.getText()).text,
+    (await getPageExtractor().getText()).text,
     allText,
     "All text is returned with the default options."
   );
@@ -75,7 +78,7 @@ add_task(async function test_dom_extractor_sufficient_length_option() {
     }
 
     is(
-      (await actor.getText({ sufficientLength })).text,
+      (await getPageExtractor().getText({ sufficientLength })).text,
       expectedValue,
       `The text, given sufficientLength of ${sufficientLength}, matches the expectation.`
     );
@@ -86,7 +89,8 @@ add_task(async function test_dom_extractor_sufficient_length_option() {
 
 add_task(
   async function test_dom_extractor_sufficient_length_with_boilerplate_removal() {
-    const { actor, cleanup } = await html`
+    const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+    const { getPageExtractor, cleanup } = await html`
       <article>
         <p>
           This is some article text that has some kind of sufficient length. It
@@ -103,7 +107,7 @@ add_task(
 
     is(
       (
-        await actor.getText({
+        await getPageExtractor().getText({
           sufficientLength,
           removeBoilerplate: true,
           _forceRemoveBoilerplate: true,
@@ -173,8 +177,9 @@ add_task(function test_whitespace_collapse() {
 });
 
 add_task(async function test_dom_extractor_whitespace_collapse_reader_mode() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
   // prettier-ignore
-  const { actor, cleanup } = await html`
+  const { getPageExtractor, cleanup } = await html`
       <article>
         <!-- A single newlines by count -->
         <pre>newlines\nrepeated</pre>
@@ -195,6 +200,8 @@ add_task(async function test_dom_extractor_whitespace_collapse_reader_mode() {
         <pre>space\t \tbehavior</pre>
       </article>
     `;
+
+  const actor = getPageExtractor();
 
   is(
     (
@@ -227,9 +234,10 @@ add_task(async function test_dom_extractor_whitespace_collapse_reader_mode() {
  * Test whitespace collapse behavior.
  */
 add_task(async function test_dom_extractor_normalize_whitespace() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
   // Ignore prettier since newlines get rewritten making this test case harder to read.
   // prettier-ignore
-  const { actor, cleanup } = await html`
+  const { getPageExtractor, cleanup } = await html`
     <!-- The HTML algorithm already collapses whitespace -->
     <p>aaaa      aaaa</p>
     <p>bbbb\n\n\ncccc</p>
@@ -250,7 +258,7 @@ add_task(async function test_dom_extractor_normalize_whitespace() {
   `;
 
   is(
-    (await actor.getText()).text,
+    (await getPageExtractor().getText()).text,
 
     [
       // The whitespace is removed by the html rendering algorithm..
@@ -271,7 +279,8 @@ add_task(async function test_dom_extractor_normalize_whitespace() {
 
 add_task(
   async function test_dom_extractor_ignores_hidden_and_collapsed_nodes() {
-    const { actor, cleanup } = await html`
+    const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+    const { getPageExtractor, cleanup } = await html`
       <article>
         <!-- Visible header -->
         <h1>Visible Title</h1>
@@ -354,7 +363,7 @@ add_task(
     ].join("\n");
 
     is(
-      (await actor.getText()).text,
+      (await getPageExtractor().getText()).text,
       expected,
       "The extractor returns only visible text."
     );
@@ -364,7 +373,8 @@ add_task(
 );
 
 add_task(async function test_dom_extractor_inline_batching() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <div>This is a simple section.</div>
     <div>
       <a href="http://example.com">This entire</a>
@@ -374,7 +384,7 @@ add_task(async function test_dom_extractor_inline_batching() {
   `;
 
   is(
-    (await actor.getText()).text,
+    (await getPageExtractor().getText()).text,
     [
       "This is a simple section.",
       "[This entire](http://example.com/) section continues in a batch.",
@@ -390,7 +400,8 @@ add_task(async function test_dom_extractor_inline_batching() {
 // https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/a
 
 add_task(async function test_dom_extractor_link_anchors() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <article>
       <h1>Comprehensive Anchor Test</h1>
 
@@ -429,7 +440,7 @@ add_task(async function test_dom_extractor_link_anchors() {
     </article>
   `;
 
-  const result = await actor.getText();
+  const result = await getPageExtractor().getText();
   const { text, links } = result;
 
   const actualLines = text
@@ -444,7 +455,7 @@ add_task(async function test_dom_extractor_link_anchors() {
       "Reach us via [Email](mailto:user@mozilla.org).",
       "[New Tab Link](https://example.com/external)",
       "[Download Attribute](https://example.com/files/report.pdf)",
-      "Card Title",
+      "[Card Title](https://example.com/card)",
       "Card description.",
       "[Read bold text and italic text inside.](https://example.com/mixed)",
       "[Company Logo](https://example.com/with-alt)",
@@ -471,13 +482,14 @@ add_task(async function test_dom_extractor_link_anchors() {
 
 // Test that empty href resolves to current page URL via .href property
 add_task(async function test_dom_extractor_empty_href() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <article>
       <p><a href="">Empty Href Link</a></p>
     </article>
   `;
 
-  const result = await actor.getText();
+  const result = await getPageExtractor().getText();
   const { text, links } = result;
 
   // Empty href resolves to current page URL via .href property
@@ -496,7 +508,8 @@ add_task(async function test_dom_extractor_empty_href() {
 
 // Original test case from Bug 1995618 - validates the core requirement
 add_task(async function test_dom_extractor_links() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <article>
       <h1>Example of Links</h1>
       <ul>
@@ -510,7 +523,7 @@ add_task(async function test_dom_extractor_links() {
       </ul>
     </article>
   `;
-  const { text, links } = await actor.getText();
+  const { text, links } = await getPageExtractor().getText();
 
   const lines = text.split("\n").filter(l => l.trim());
 
@@ -534,7 +547,8 @@ add_task(async function test_dom_extractor_links() {
 });
 
 add_task(async function test_dom_extractor_inline_block_styling() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     Bare text is sent in a batch.
     <span>Inline text at the root is sent in a <b>batch</b>.</span>
     <div>
@@ -544,7 +558,7 @@ add_task(async function test_dom_extractor_inline_block_styling() {
   `;
 
   is(
-    (await actor.getText()).text,
+    (await getPageExtractor().getText()).text,
     [
       "Bare text is sent in a batch.",
       "Inline text at the root is sent in a batch.",
@@ -558,7 +572,8 @@ add_task(async function test_dom_extractor_inline_block_styling() {
 });
 
 add_task(async function test_extractor_edge_cases() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <article>
       <p>
         <a href="https://example.com/1">Link with [Brackets]</a>
@@ -586,7 +601,7 @@ add_task(async function test_extractor_edge_cases() {
     </article>
   `;
 
-  const result = await actor.getText();
+  const result = await getPageExtractor().getText();
   const { text, links } = result;
 
   const lines = text
@@ -601,7 +616,7 @@ add_task(async function test_extractor_edge_cases() {
     [
       "[Link with \\[Brackets\\]](https://example.com/1) [Link with \\(Parens\\)](https://example.com/2) [URL with Parens](https://en.wikipedia.org/wiki/HTML_%28standard%29)",
       "[Multiline Href](https://example.com/messy)",
-      "Card Title",
+      "[Card Title](https://example.com/card)",
       "Description",
     ],
     "Text output matches expected markdown format with escaped characters"
@@ -630,7 +645,8 @@ add_task(async function test_extractor_edge_cases() {
 // becomes effectively:
 //   <a href="outer">text1</a><a href="inner">text2</a>
 add_task(async function test_extractor_nested_anchors() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <article>
       <div>
         <a href="https://example.com/outer-link">
@@ -641,7 +657,7 @@ add_task(async function test_extractor_nested_anchors() {
     </article>
   `;
 
-  const result = await actor.getText();
+  const result = await getPageExtractor().getText();
   const { text, links } = result;
 
   const lines = text
@@ -705,7 +721,8 @@ async function assertSnapshotPixel(
 }
 
 add_task(async function test_canvas_snapshot_basic() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="test" width="200" height="200"></canvas>
     <script>
       const ctx = document.getElementById("test").getContext("2d");
@@ -714,7 +731,7 @@ add_task(async function test_canvas_snapshot_basic() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
   });
 
@@ -736,7 +753,8 @@ add_task(async function test_canvas_snapshot_basic() {
 });
 
 add_task(async function test_canvas_snapshot_multiple_limited() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="c1" width="100" height="100"></canvas>
     <canvas id="c2" width="100" height="100"></canvas>
     <canvas id="c3" width="100" height="100"></canvas>
@@ -750,7 +768,7 @@ add_task(async function test_canvas_snapshot_multiple_limited() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
     maxCanvasCount: 2,
   });
@@ -761,7 +779,8 @@ add_task(async function test_canvas_snapshot_multiple_limited() {
 });
 
 add_task(async function test_canvas_snapshot_scaling() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="large" width="2000" height="1000"></canvas>
     <script>
       const ctx = document.getElementById("large").getContext("2d");
@@ -770,7 +789,7 @@ add_task(async function test_canvas_snapshot_scaling() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
     maxCanvasDimension: 500,
   });
@@ -783,7 +802,8 @@ add_task(async function test_canvas_snapshot_scaling() {
 });
 
 add_task(async function test_canvas_snapshot_viewport_filtering() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas
       id="visible"
       width="100"
@@ -805,7 +825,7 @@ add_task(async function test_canvas_snapshot_viewport_filtering() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
     justViewport: true,
   });
@@ -816,7 +836,8 @@ add_task(async function test_canvas_snapshot_viewport_filtering() {
 });
 
 add_task(async function test_canvas_snapshot_min_size_filter() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="large" width="100" height="100"></canvas>
     <canvas id="small" width="30" height="30"></canvas>
     <script>
@@ -828,7 +849,7 @@ add_task(async function test_canvas_snapshot_min_size_filter() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
     minCanvasSize: 50,
   });
@@ -840,7 +861,8 @@ add_task(async function test_canvas_snapshot_min_size_filter() {
 });
 
 add_task(async function test_canvas_snapshot_shadow_dom() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <div id="host"></div>
     <script>
       const host = document.getElementById("host");
@@ -855,7 +877,7 @@ add_task(async function test_canvas_snapshot_shadow_dom() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
   });
 
@@ -875,7 +897,8 @@ add_task(async function test_canvas_snapshot_shadow_dom() {
 });
 
 add_task(async function test_canvas_snapshot_closed_shadow_dom() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <div id="host"></div>
     <script>
       const host = document.getElementById("host");
@@ -890,7 +913,7 @@ add_task(async function test_canvas_snapshot_closed_shadow_dom() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
   });
 
@@ -910,11 +933,12 @@ add_task(async function test_canvas_snapshot_closed_shadow_dom() {
 });
 
 add_task(async function test_canvas_snapshot_crossorigin() {
-  const { actor, tab, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, tab, cleanup } = await html`
     <canvas id="crossorigin" width="200" height="200"></canvas>
     <img
       id="crossorigin-img"
-      src="https://example.com/browser/browser/base/content/test/general/moz.png"
+      src="https://example.com/browser/browser/base/content/test/browser-general/moz.png"
     />
     <script>
       window.drawCrossOriginImage = () => {
@@ -940,7 +964,7 @@ add_task(async function test_canvas_snapshot_crossorigin() {
     await content.wrappedJSObject.drawCrossOriginImage();
   });
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
   });
 
@@ -952,11 +976,12 @@ add_task(async function test_canvas_snapshot_crossorigin() {
 });
 
 add_task(async function test_canvas_snapshot_empty() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="empty" width="100" height="100"></canvas>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
   });
 
@@ -967,7 +992,8 @@ add_task(async function test_canvas_snapshot_empty() {
 });
 
 add_task(async function test_canvas_snapshot_webp_format() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="test" width="100" height="100"></canvas>
     <script>
       const ctx = document.getElementById("test").getContext("2d");
@@ -976,7 +1002,7 @@ add_task(async function test_canvas_snapshot_webp_format() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
     canvasQuality: 0.5,
   });
@@ -989,7 +1015,8 @@ add_task(async function test_canvas_snapshot_webp_format() {
 });
 
 add_task(async function test_canvas_snapshot_quality_impact() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="test" width="200" height="200"></canvas>
     <script>
       const ctx = document.getElementById("test").getContext("2d");
@@ -1002,12 +1029,12 @@ add_task(async function test_canvas_snapshot_quality_impact() {
     </script>
   `;
 
-  const highQuality = await actor.getText({
+  const highQuality = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
     canvasQuality: 0.95,
   });
 
-  const lowQuality = await actor.getText({
+  const lowQuality = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
     canvasQuality: 0.1,
   });
@@ -1025,7 +1052,8 @@ add_task(async function test_canvas_snapshot_quality_impact() {
 });
 
 add_task(async function test_canvas_snapshot_webgl() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="webgl" width="100" height="100"></canvas>
     <script>
       const canvas = document.getElementById("webgl");
@@ -1035,7 +1063,7 @@ add_task(async function test_canvas_snapshot_webgl() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({
+  const { canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
   });
 
@@ -1055,7 +1083,8 @@ add_task(async function test_canvas_snapshot_webgl() {
 });
 
 add_task(async function test_canvas_snapshot_disabled_by_default() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <canvas id="test" width="100" height="100"></canvas>
     <script>
       const ctx = document.getElementById("test").getContext("2d");
@@ -1064,7 +1093,7 @@ add_task(async function test_canvas_snapshot_disabled_by_default() {
     </script>
   `;
 
-  const { canvasSnapshots } = await actor.getText({});
+  const { canvasSnapshots } = await getPageExtractor().getText({});
 
   is(canvasSnapshots.length, 0, "No canvas captured when option disabled");
 
@@ -1072,7 +1101,8 @@ add_task(async function test_canvas_snapshot_disabled_by_default() {
 });
 
 add_task(async function test_canvas_snapshot_with_text_extraction() {
-  const { actor, cleanup } = await html`
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
     <h1>Page Title</h1>
     <p>Some text content</p>
     <canvas id="test" width="100" height="100"></canvas>
@@ -1083,7 +1113,7 @@ add_task(async function test_canvas_snapshot_with_text_extraction() {
     </script>
   `;
 
-  const { text, links, canvasSnapshots } = await actor.getText({
+  const { text, links, canvasSnapshots } = await getPageExtractor().getText({
     includeCanvasSnapshots: true,
   });
 
@@ -1091,6 +1121,411 @@ add_task(async function test_canvas_snapshot_with_text_extraction() {
   ok(text.includes("Some text content"), "Paragraph text extracted");
   Assert.deepEqual(links, [], "No links on page");
   is(canvasSnapshots.length, 1, "Canvas captured alongside text");
+
+  return cleanup();
+});
+
+// useSimpleText
+
+add_task(async function test_dom_extractor_simple_text_anchors() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  // The same markup as test_dom_extractor_link_anchors, so this asserts the
+  // simplified form of an output that is already pinned down above.
+  const { getPageExtractor, cleanup } = await html`
+    <article>
+      <h1>Comprehensive Anchor Test</h1>
+
+      <p>Reach us via <a href="mailto:user@mozilla.org">Email</a>.</p>
+
+      <p>Literal text with [name](value).</p>
+
+      <p>
+        <a href="https://example.com/external" target="_blank">New Tab Link</a>
+      </p>
+
+      <a href="https://example.com/card" id="card-link">
+        <div class="card">
+          <h2>Card Title</h2>
+          <p>Card description.</p>
+        </div>
+      </a>
+
+      <p>
+        <a href="https://example.com/mixed">
+          Read <strong>bold text</strong> and <em>italic text</em> inside.
+        </a>
+      </p>
+
+      <p>
+        <a href="https://example.com/with-alt"
+          ><img src="logo.png" alt="Company Logo"
+        /></a>
+      </p>
+    </article>
+  `;
+
+  const { text, links } = await getPageExtractor().getText({
+    useSimpleText: true,
+  });
+
+  const actualLines = text
+    .split("\n")
+    .map(line => line.trim())
+    .filter(line => !!line.length);
+
+  Assert.deepEqual(
+    actualLines,
+    [
+      "Comprehensive Anchor Test",
+      "Reach us via Email.",
+      "Literal text with [name](value).",
+      "New Tab Link",
+      "Card Title",
+      "Card description.",
+      "Read bold text and italic text inside.",
+      "Company Logo",
+    ],
+    "Anchors keep their text and lose their target."
+  );
+
+  Assert.deepEqual(
+    links,
+    [
+      "mailto:user@mozilla.org",
+      "https://example.com/external",
+      "https://example.com/card",
+      "https://example.com/mixed",
+      "https://example.com/with-alt",
+    ],
+    "Every href is still reported even though none appear in the text."
+  );
+
+  return cleanup();
+});
+
+add_task(async function test_dom_extractor_simple_text_whitespace() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  // The same markup as test_dom_extractor_normalize_whitespace, which asserts
+  // this document extracts as "aaaa aaaa\nbbbb cccc\ndddd      dddd\neeee\n\n\nffff".
+  // prettier-ignore
+  const { getPageExtractor, cleanup } = await html`
+    <p>aaaa      aaaa</p>
+    <p>bbbb\n\n\ncccc</p>
+
+    <pre>dddd      dddd</pre>
+    <pre>eeee\n\n\nffff</pre>
+  `;
+
+  is(
+    (await getPageExtractor().getText({ useSimpleText: true })).text,
+
+    [
+      "aaaa aaaa",
+      "bbbb cccc",
+      // Runs of spaces preserved by <pre> collapse, since they are within a block.
+      "dddd dddd",
+      // The blank lines between these collapse to a single paragraph break.
+      "eeee",
+      "ffff",
+    ].join("\n"),
+    "Whitespace collapses within a block while paragraph breaks survive."
+  );
+
+  return cleanup();
+});
+
+add_task(async function test_dom_extractor_simple_text_with_site_strategy() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
+    <div>
+      <a href="https://example.com/result">
+        <div>
+          <h3>Result Title</h3>
+          <cite>https://example.com › path</cite>
+        </div>
+      </a>
+    </div>
+  `;
+
+  const { text } = await getPageExtractor().getText({
+    useSimpleText: true,
+    sourceUrl: "https://www.google.com/search?q=test",
+  });
+
+  ok(
+    text.includes("Result Title"),
+    `The block text survives simplification: ${JSON.stringify(text)}`
+  );
+  ok(
+    !text.includes("›"),
+    `The site strategy's cite filter still applies: ${JSON.stringify(text)}`
+  );
+  ok(
+    !text.includes("]("),
+    `Markdown from formatBlockAnchorsAsMarkdown is flattened: ${JSON.stringify(text)}`
+  );
+
+  return cleanup();
+});
+
+add_task(async function test_dom_extractor_block_anchor_links() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
+    <article>
+      <h1>Hotels</h1>
+      <a href="https://example.com/hotel-a">
+        <div>
+          <h2>Hotel A</h2>
+          <p>Scored 8.9</p>
+        </div>
+      </a>
+      <a href="https://example.com/hotel-b">
+        <div>
+          <div>Scored 9.1</div>
+          <h3>Hotel B</h3>
+          <p>Free cancellation</p>
+        </div>
+      </a>
+      <a href="https://example.com/hotel-c">
+        <div>
+          <p>Hotel C</p>
+          <p>Scored 7.6</p>
+        </div>
+      </a>
+      <p>See <a href="https://example.com/all">all hotels</a>.</p>
+    </article>
+  `;
+  const actor = getPageExtractor();
+  const lines = text =>
+    text
+      .split("\n")
+      .map(line => line.trim())
+      .filter(line => !!line.length);
+
+  const { text, links } = await actor.getText();
+  Assert.deepEqual(
+    lines(text),
+    [
+      "Hotels",
+      "[Hotel A](https://example.com/hotel-a)",
+      "Scored 8.9",
+      "Scored 9.1",
+      "[Hotel B](https://example.com/hotel-b)",
+      "Free cancellation",
+      "[Hotel C](https://example.com/hotel-c)",
+      "Scored 7.6",
+      "See [all hotels](https://example.com/all).",
+    ],
+    "Each anchor around block content links its heading, or else its first block."
+  );
+  Assert.deepEqual(
+    links,
+    [
+      "https://example.com/hotel-a",
+      "https://example.com/hotel-b",
+      "https://example.com/hotel-c",
+      "https://example.com/all",
+    ],
+    "Every anchor is collected once."
+  );
+
+  Assert.deepEqual(
+    lines((await actor.getText({ useSimpleText: true })).text),
+    [
+      "Hotels",
+      "Hotel A",
+      "Scored 8.9",
+      "Scored 9.1",
+      "Hotel B",
+      "Free cancellation",
+      "Hotel C",
+      "Scored 7.6",
+      "See all hotels.",
+    ],
+    "useSimpleText keeps the text of block anchors without their URLs."
+  );
+
+  return cleanup();
+});
+
+/**
+ * Lines of extracted text, trimmed, without empty lines.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function textLines(text) {
+  return text
+    .split("\n")
+    .map(line => line.trim())
+    .filter(line => !!line.length);
+}
+
+/**
+ * Append a card, an anchor around a div, to the page's article. The HTML is
+ * parsed inside the div, so an inner anchor stays nested in the card's anchor,
+ * which the HTML parser would not allow in page markup.
+ *
+ * @param {string} href
+ * @param {string} innerHTML
+ */
+async function appendCard(href, innerHTML) {
+  await SpecialPowers.spawn(
+    gBrowser.selectedBrowser,
+    [href, innerHTML],
+    (cardHref, cardHTML) => {
+      const doc = content.document;
+      const anchor = doc.createElement("a");
+      anchor.href = cardHref;
+      const div = doc.createElement("div");
+      anchor.appendChild(div);
+      doc.querySelector("article").appendChild(anchor);
+      div.innerHTML = cardHTML;
+    }
+  );
+}
+
+add_task(async function test_dom_extractor_link_target_length() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const tracking = "?tracking=" + "x".repeat(200);
+  const { getPageExtractor, cleanup } = await html`
+    <article>
+      <p><a href="https://example.com/a${tracking}">Hotel A</a></p>
+      <p><a href="https://example.com/b${tracking}">Hotel B</a></p>
+      <p><a href="https://example.com/c${tracking}">Hotel C</a></p>
+      <p>Filler after the links that the budget does not reach.</p>
+    </article>
+  `;
+  // Each link counts as about 50 characters, so 3 links reach the budget. At
+  // their real length, the first URL alone would use it up.
+  const { text } = await getPageExtractor().getText({ sufficientLength: 140 });
+
+  Assert.deepEqual(
+    textLines(text),
+    [
+      `[Hotel A](https://example.com/a${tracking})`,
+      `[Hotel B](https://example.com/b${tracking})`,
+      `[Hotel C](https://example.com/c${tracking})`,
+    ],
+    "Link URLs count as a fixed length, and the text stops at the budget."
+  );
+
+  return cleanup();
+});
+
+add_task(async function test_dom_extractor_block_anchor_inner_link() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`<article></article>`;
+  await appendCard(
+    "https://example.com/card",
+    `<h3>Hotel A</h3>
+     <p>Read the <a href="https://example.com/review">review</a></p>`
+  );
+
+  Assert.deepEqual(
+    textLines((await getPageExtractor().getText()).text),
+    [
+      "[Hotel A](https://example.com/card)",
+      "Read the [review](https://example.com/review)",
+    ],
+    "The heading links the card, and the inner link keeps its own URL."
+  );
+
+  return cleanup();
+});
+
+add_task(
+  async function test_dom_extractor_block_anchor_inner_link_no_heading() {
+    const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+    const { getPageExtractor, cleanup } = await html`<article></article>`;
+    await appendCard(
+      "https://example.com/card",
+      `<p>Read the <a href="https://example.com/review">review</a></p>
+     <p>Hotel B</p>`
+    );
+
+    Assert.deepEqual(
+      textLines((await getPageExtractor().getText()).text),
+      [
+        "Read the [review](https://example.com/review)",
+        "[Hotel B](https://example.com/card)",
+      ],
+      "Without a heading, the first block with no link of its own links the card."
+    );
+
+    return cleanup();
+  }
+);
+
+add_task(async function test_dom_extractor_block_anchor_linked_heading() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`<article></article>`;
+  await appendCard(
+    "https://example.com/card",
+    `<h2><a href="https://example.com/hotel">Hotel C</a></h2>
+     <p>Scored 8.9</p>`
+  );
+
+  Assert.deepEqual(
+    textLines((await getPageExtractor().getText()).text),
+    [
+      "[Hotel C](https://example.com/hotel)",
+      "[Scored 8.9](https://example.com/card)",
+    ],
+    "A heading with its own link is not the label, so no link is nested."
+  );
+
+  return cleanup();
+});
+
+add_task(async function test_dom_extractor_block_anchor_hidden_heading() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`<article></article>`;
+  await appendCard(
+    "https://example.com/card-1",
+    `<h2 hidden>Hotel D</h2>
+     <p>Hotel D, Lisbon</p>`
+  );
+  await appendCard(
+    "https://example.com/card-2",
+    `<div style="display: none"><h2>Hotel E</h2></div>
+     <p>Hotel E, Porto</p>`
+  );
+
+  Assert.deepEqual(
+    textLines((await getPageExtractor().getText()).text),
+    [
+      "[Hotel D, Lisbon](https://example.com/card-1)",
+      "[Hotel E, Porto](https://example.com/card-2)",
+    ],
+    "A hidden heading is not the label, so the card's URL is still in the text."
+  );
+
+  return cleanup();
+});
+
+add_task(async function test_dom_extractor_block_anchor_without_text() {
+  const { html } = await MLTestUtils.serveHTMLInTab({ browser: gBrowser });
+  const { getPageExtractor, cleanup } = await html`
+    <article>
+      <a href="https://example.com/empty"
+        ><div><img src="spacer.png" /></div
+      ></a>
+      <p>After the empty card.</p>
+    </article>
+  `;
+  const { text, links } = await getPageExtractor().getText();
+
+  Assert.deepEqual(
+    textLines(text),
+    ["After the empty card."],
+    "A card with no text adds no line."
+  );
+  Assert.deepEqual(
+    links,
+    [],
+    "Like any block with no text, the empty card is skipped, so its URL is not collected."
+  );
 
   return cleanup();
 });

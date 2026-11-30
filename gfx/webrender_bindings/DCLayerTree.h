@@ -5,20 +5,24 @@
 #ifndef MOZILLA_GFX_DCLAYER_TREE_H
 #define MOZILLA_GFX_DCLAYER_TREE_H
 
-#include <deque>
+// clang-format off
+#include <windows.h>
+#include <dxgicommon.h>
 #include <dxgiformat.h>
+// clang-format on
+
+#include <deque>
 #include <unordered_map>
 #include <vector>
-#include <windows.h>
 
 #include "Colorspaces.h"
 #include "GLTypes.h"
 #include "mozilla/HashFunctions.h"
-#include "mozilla/layers/OverlayInfo.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/UniquePtr.h"
+#include "mozilla/layers/OverlayInfo.h"
 #include "mozilla/webrender/WebRenderTypes.h"
 
 struct ID3D11Device;
@@ -30,6 +34,7 @@ struct ID3D11VideoProcessor;
 struct ID3D11VideoProcessorEnumerator;
 struct ID3D11VideoProcessorOutputView;
 struct IDCompositionColorMatrixEffect;
+struct IDCompositionDynamicTexture;
 struct IDCompositionFilterEffect;
 struct IDCompositionTableTransferEffect;
 struct IDCompositionTexture;
@@ -43,6 +48,17 @@ struct IDXGIResource;
 struct IDXGISwapChain1;
 struct IDCompositionVirtualSurface;
 struct IDCompositionRectangleClip;
+struct ID3D11VertexShader;
+struct ID3D11PixelShader;
+struct ID3D10Blob;
+typedef ID3D10Blob ID3DBlob;
+struct D3D11_SHADER_RESOURCE_VIEW_DESC;
+struct ID3D11Buffer;
+struct ID3D11InputLayout;
+struct ID3D11ShaderResourceView;
+struct ID3D11RasterizerState;
+struct ID3D11BlendState;
+struct ID3D11SamplerState;
 
 namespace mozilla {
 
@@ -55,10 +71,6 @@ class GLContext;
 }
 
 namespace wr {
-
-// The size of the virtual surface. This is large enough such that we
-// will never render a surface larger than this.
-#define VIRTUAL_SURFACE_SIZE (1024 * 1024)
 
 class DCLayerSurface;
 class DCLayerDCompositionTexture;
@@ -138,7 +150,6 @@ class DCLayerTree {
   void MaybeCommit();
   void WaitForCommitCompletion();
 
-  bool UseCompositor() const;
   bool UseLayerCompositor() const;
   void DisableNativeCompositor();
   bool EnableAsyncScreenshot();
@@ -147,18 +158,11 @@ class DCLayerTree {
   // Interface for wr::Compositor
   void CompositorBeginFrame();
   void CompositorEndFrame();
-  void Bind(wr::NativeTileId aId, wr::DeviceIntPoint* aOffset, uint32_t* aFboId,
-            wr::DeviceIntRect aDirtyRect, wr::DeviceIntRect aValidRect);
-  void Unbind();
-  void CreateSurface(wr::NativeSurfaceId aId, wr::DeviceIntPoint aVirtualOffset,
-                     wr::DeviceIntSize aTileSize, bool aIsOpaque);
   void CreateSwapChainSurface(wr::NativeSurfaceId aId, wr::DeviceIntSize aSize,
                               bool aIsOpaque, bool aNeedsSyncDcompCommit);
   void ResizeSwapChainSurface(wr::NativeSurfaceId aId, wr::DeviceIntSize aSize);
   void CreateExternalSurface(wr::NativeSurfaceId aId, bool aIsOpaque);
   void DestroySurface(NativeSurfaceId aId);
-  void CreateTile(wr::NativeSurfaceId aId, int32_t aX, int32_t aY);
-  void DestroyTile(wr::NativeSurfaceId aId, int32_t aX, int32_t aY);
   void AttachExternalImage(wr::NativeSurfaceId aId,
                            wr::ExternalImageId aExternalImage);
   void AddSurface(wr::NativeSurfaceId aId,
@@ -224,11 +228,7 @@ class DCLayerTree {
   void ReleaseNativeCompositorResources();
   layers::OverlayInfo GetOverlayInfo();
 
-  enum class WebRenderOsCompositorKind {
-    LayerCompositor,
-  };
-
-  Maybe<WebRenderOsCompositorKind> mCompositorKind;
+  bool mUseLayerCompositor = false;
   bool mEnableAsyncScreenshot = false;
   bool mEnableAsyncScreenshotInNextFrame = false;
   int mAsyncScreenshotLastFrameUsed = 0;
@@ -434,9 +434,12 @@ class DCLayerDCompositionTexture : public DCLayerSurface {
     RefPtr<ID3D11Texture2D> mTexture;
     RefPtr<IDCompositionTexture> mDCompositionTexture;
     EGLSurface mEGLSurface;
+    bool mHasBeenPresented = false;
   };
 
   bool AllocateTextures();
+  UniquePtr<TextureHolder> AllocateTexture();
+  void DestroyTexture(UniquePtr<TextureHolder> aHolder);
   void DestroyTextures();
   UniquePtr<TextureHolder> GetNextTexture();
   void UpdateCurrentTexture();
@@ -446,6 +449,10 @@ class DCLayerDCompositionTexture : public DCLayerSurface {
 
   UniquePtr<TextureHolder> mCurrentTextureHolder;
   UniquePtr<TextureHolder> mPresentingTextureHolder;
+
+  // Kept across buffer rotations and resizes. The previous texture stays
+  // displayed until the next successful present replaces it.
+  RefPtr<IDCompositionDynamicTexture> mDCompositionDynamicTexture;
 };
 
 class DCSwapChain : public DCLayerSurface {
@@ -568,6 +575,9 @@ class DCSurfaceVideo : public DCSurface {
                                  bool aUseRGBA16F);
   bool CreateVideoSwapChain(DXGI_FORMAT aFormat);
   bool CallVideoProcessorBlt();
+  bool ShaderBltSetup();
+  bool ShaderBlt(const RECT& sourceRect, DXGI_COLOR_SPACE_TYPE outputColorSpace,
+                 const RECT& destRect);
   void ReleaseDecodeSwapChainResources();
 
   RefPtr<ID3D11VideoProcessorOutputView> mOutputView;
@@ -594,6 +604,17 @@ class DCSurfaceVideo : public DCSurface {
   bool mVpSuperResolutionFailed = false;
   bool mContentIsHDR = false;
   bool mUseHDR = false;
+  RefPtr<ID3D11VertexShader> mShaderBltVertexShader;
+  RefPtr<ID3DBlob> mShaderBltVSBlob;
+  RefPtr<ID3D11PixelShader> mShaderBltPixelShader;
+  RefPtr<ID3DBlob> mShaderBltPSBlob;
+  RefPtr<ID3D11Buffer> mShaderBltIndexBuffer;
+  RefPtr<ID3D11Buffer> mShaderBltVertexBuffer;
+  RefPtr<ID3D11InputLayout> mShaderBltInputLayout;
+  RefPtr<ID3D11RasterizerState> mShaderBltRasterizerState;
+  RefPtr<ID3D11BlendState> mShaderBltBlendState;
+  RefPtr<ID3D11Buffer> mShaderBltConstantBuffer;
+  RefPtr<ID3D11SamplerState> mShaderBltSamplerState;
 };
 
 /**

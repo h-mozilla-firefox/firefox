@@ -147,7 +147,7 @@ class MOZ_STACK_CLASS SprintfState final : private mozilla::PrintfTarget,
   explicit SprintfState(char* base)
       : mMaxlen(base ? strlen(base) : 0),
         mBase(base),
-        mCur(base ? base + mMaxlen : 0) {}
+        mCur(base ? base + mMaxlen : nullptr) {}
 
   ~SprintfState() { this->free_(mBase); }
 
@@ -170,7 +170,7 @@ class MOZ_STACK_CLASS SprintfState final : private mozilla::PrintfTarget,
     size_t newlen;
 
     off = mCur - mBase;
-    if (off + len >= mMaxlen) {
+    if (len >= mMaxlen - off) {
       /* Grow the buffer */
       newlen = mMaxlen + ((len > 32) ? len : 32);
       newbase = this->template maybe_pod_malloc<char>(newlen);

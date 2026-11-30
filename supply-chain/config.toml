@@ -19,6 +19,10 @@ url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/au
 [imports.mozilla]
 url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 
+[policy."aa-stroke:0.1.0@git:5776bdfc8ad664a1503db668fab397d818a5f98a"]
+audit-as-crates-io = false
+notes = "aa-stroke is not on crates.io yet, and is written by us."
+
 [policy.allocator-api2]
 audit-as-crates-io = true
 notes = "This is the upstream code with a fix for rust 1.89."
@@ -27,21 +31,56 @@ notes = "This is the upstream code with a fix for rust 1.89."
 audit-as-crates-io = true
 notes = "This is the upstream code plus the ARM intrinsics workaround from qcms, see bug 1882209."
 
+[policy.authenticator]
+audit-as-crates-io = false
+notes = "This is a first-party crate which is developed in mozilla-central, see dom/webauthn/authenticator."
+
 [policy.autocfg]
 audit-as-crates-io = true
 notes = "This is the upstream code plus a few local fixes, see bug 1685697."
 
-[policy."bindgen:0.72.0@git:9366e0af8da529c958b4cd4fcbe492d951c86f5c"]
+[policy."base64:0.21.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for base64 0.21."
+
+[policy."bindgen:0.72.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for bindgen 0.72."
+
+[policy."bindgen:0.73.1"]
 audit-as-crates-io = true
-notes = "This is the upstream code not yet released"
+notes = "Upstream code with a backported fix"
+
+[policy."bitflags:1.999.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for bitflags 1."
+
+[policy.cc]
+audit-as-crates-io = true
+notes = "This is the upstream code plus a fix for https://github.com/rust-lang/cc-rs/issues/1883"
+
+[policy."core-foundation:0.9.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for core-foundation 0.9."
+
+[policy."core-graphics-types:0.1.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for core-graphics-types 0.1."
 
 [policy.cose]
 audit-as-crates-io = true
 notes = "This is upstream plus a warning fix from bug 1823866."
 
-[policy.encoding_rs]
+[policy."crash-context:0.8.0@git:3ab1604f91db05ec3f3a84d779a2871df7d9afd7"]
 audit-as-crates-io = true
-notes = "This is upstream plus a build fix for bug 2033279."
+
+[policy.cssparser]
+audit-as-crates-io = true
+notes = "Upstream not yet published changes"
+
+[policy.cssparser-macros]
+audit-as-crates-io = true
+notes = "Upstream not yet published changes"
 
 [policy.firefox-on-glean]
 audit-as-crates-io = false
@@ -52,6 +91,10 @@ audit-as-crates-io = false
 criteria = "safe-to-run"
 notes = "This is a first-party crate which is also published to crates.io. We certify audits for this crate as part of the documented release process, but that step happens after the version bump lands on central so we don't enforce it here. It's also used only for automation, so its subtree can be safe-to-run."
 
+[policy."getrandom:0.2.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for getrandom 0.2."
+
 [policy.gkrust-gtest]
 criteria = "safe-to-run"
 notes = "Used for testing."
@@ -60,9 +103,17 @@ notes = "Used for testing."
 dependency-criteria = { tokio-reactor = [], tokio-threadpool = [] }
 notes = "The dependencies on tokio-reactor and tokio-threadpools are just a hack to pin the version used by audioipc-{client,server}. Suppress vetting on those for the same reasons behind the policy entries."
 
+[policy."gl_generator:0.14.0@git:71c792dbfe0ec5caeb242fc90937e19098386342"]
+audit-as-crates-io = true
+notes = "This is upstream plus a build fix from rust-windowing/gl-rs#566. Can be removed once PR is merged upstream and gleam is updated to include the fix."
+
 [policy.gluesmith]
 criteria = "safe-to-run"
 notes = "Used for fuzzing."
+
+[policy."goblin:0.8.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for goblin 0.8."
 
 [policy.harfbuzz]
 audit-as-crates-io = true
@@ -75,6 +126,30 @@ notes = "Patched version of upstream to remove bundled HarfBuzz"
 [policy.harfbuzz-traits]
 audit-as-crates-io = true
 notes = "Vendored with harfbuzz to avoid duplicates"
+
+[policy."hashbrown:0.13.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for hashbrown 0.13."
+
+[policy."hashbrown:0.14.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for hashbrown 0.14."
+
+[policy."hashbrown:0.15.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for hashbrown 0.15."
+
+[policy."hashbrown:0.16.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for hashbrown 0.16."
+
+[policy."hashlink:0.10.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for hashlink 0.10."
+
+[policy."hermit-abi:0.3.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for hermit-abi 0.3."
 
 [policy.http3server]
 criteria = "safe-to-run"
@@ -116,21 +191,21 @@ notes = "Patched version of upstream"
 audit-as-crates-io = true
 notes = "Patched version of upstream"
 
-[policy.jxl]
-audit-as-crates-io = true
-notes = "Vendored from libjxl/jxl-rs git, a few commits past the 0.4.3 tag."
+[policy."itertools:0.13.0"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for itertools 0.13.0."
 
-[policy.jxl_macros]
-audit-as-crates-io = true
-notes = "Vendored from libjxl/jxl-rs git, a few commits past the 0.4.3 tag."
+[policy."itertools:0.14.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for itertools 0.14."
 
 [policy.jxl_simd]
 audit-as-crates-io = true
-notes = "Vendored from libjxl/jxl-rs git, a few commits past the 0.4.3 tag."
+notes = "Upstream 0.8.0 with a local Mac/x86_64 workaround patched in (see bug 2043090) and path-sourced via a [patch.crates-io] entry in the root Cargo.toml."
 
-[policy.jxl_transforms]
+[policy."khronos_api:3.1.0@git:71c792dbfe0ec5caeb242fc90937e19098386342"]
 audit-as-crates-io = true
-notes = "Vendored from libjxl/jxl-rs git, a few commits past the 0.4.3 tag."
+notes = "Vendored from same repository as gl_generator."
 
 [policy.l10nregistry]
 dependency-criteria = { fluent-testing = "safe-to-run", tokio = "safe-to-run" }
@@ -140,9 +215,17 @@ notes = "This crate has two testing-only dependencies which are specified as reg
 audit-as-crates-io = true
 notes = "Patched version of upstream to avoid unnecessary unused dependencies and conflicts."
 
+[policy.libdbus-sys]
+audit-as-crates-io = true
+notes = "Patched version of upstream to avoid vendoring unnecessary massive libdbus source."
+
 [policy.libudev-sys]
 audit-as-crates-io = false
 notes = "This override is an api-compatible fork with an orthogonal implementation."
+
+[policy."mach2:0.4.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for mach2 0.4."
 
 [policy.malloc_size_of_derive]
 audit-as-crates-io = false
@@ -159,9 +242,9 @@ audit-as-crates-io = true
 audit-as-crates-io = true
 notes = "This is a pinned version of the upstream code, presumably to get a fix that hadn't been released yet. We should consider switching to the latest official release."
 
-[policy."mio:1.1.1@git:5e8b202db39facecc343170f50a07916640a607c"]
-audit-as-crates-io = false
-notes = "Fork of mio 1.1.1 with windows-sys downgraded to 0.52."
+[policy.minidump-writer]
+audit-as-crates-io = true
+notes = "We are letting a pre-release ride the trains to catch any regressions before we cut an actual release."
 
 [policy.mls-rs-provider-sqlite]
 audit-as-crates-io = true
@@ -209,9 +292,17 @@ audit-as-crates-io = true
 audit-as-crates-io = true
 notes = "Part of the wgpu repository, pinned as the rest of wgpu crates."
 
+[policy.naga-types]
+audit-as-crates-io = true
+notes = "Part of the wgpu repository, pinned as the rest of wgpu crates."
+
 [policy.nimbus-sdk]
 audit-as-crates-io = false
 notes = "This lives in application-services but was pushed to crates.io a very long time ago."
+
+[policy.nss-rs]
+audit-as-crates-io = false
+notes = "Fetched from mozilla/nss-rs on GitHub. The crates.io name only holds a 0.0.0 placeholder reserved by an nss-rs maintainer."
 
 [policy.objc]
 audit-as-crates-io = true
@@ -231,6 +322,21 @@ audit-as-crates-io = false
 [policy.peek-poke-derive]
 audit-as-crates-io = false
 
+[policy."process-backend:0.1.0@git:3ab1604f91db05ec3f3a84d779a2871df7d9afd7"]
+audit-as-crates-io = false
+notes = """
+This was originally intended to be a minidump-writer internal crate (and thus
+audited as part of minidump-writer), however an author accidentally published
+it publicly (so it is on crates.io now).
+"""
+
+[policy."process-reader:0.1.0@git:3ab1604f91db05ec3f3a84d779a2871df7d9afd7"]
+audit-as-crates-io = false
+
+[policy."procfs-core:0.17.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for procfs-core 0.17."
+
 [policy.pulse]
 audit-as-crates-io = false
 notes = "This is a first-party crate which is entirely unrelated to the crates.io package of the same name."
@@ -239,9 +345,21 @@ notes = "This is a first-party crate which is entirely unrelated to the crates.i
 audit-as-crates-io = true
 notes = "This is a first-party crate which is also published to crates.io, but we should publish audits for it for the benefit of the ecosystem."
 
+[policy."redox_syscall:0.5.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for redox_syscall 0.5."
+
 [policy.rure]
 audit-as-crates-io = true
 notes = "Identical to upstream, but with cdylib and staticlib targets disabled to avoid unnecessary build artifacts and linker errors."
+
+[policy."rusqlite:0.31.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for rusqlite 0.31."
+
+[policy."rustc-hash:1.999.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for rustc-hash 1."
 
 [policy.selectors]
 audit-as-crates-io = true
@@ -250,6 +368,10 @@ notes = "This is a first-party crate which is also published to crates.io, but w
 [policy.servo_arc]
 audit-as-crates-io = true
 notes = "This is a first-party crate which is also published to crates.io, but we should publish audits for it for the benefit of the ecosystem."
+
+[policy.simdutf8]
+audit-as-crates-io = true
+notes = "Patched version of upstream"
 
 [policy.storage]
 audit-as-crates-io = false
@@ -263,6 +385,10 @@ notes = "This is an in-tree first-party crate that is published to crates.io by 
 audit-as-crates-io = false
 notes = "This is a first-party crate, maintained by the appservices team, which is entirely unrelated to the crates.io package of the same name."
 
+[policy."thiserror:1.999.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for thiserror 1."
+
 [policy.to_shmem]
 audit-as-crates-io = true
 notes = "This is a first-party crate which is also published to crates.io"
@@ -271,18 +397,24 @@ notes = "This is a first-party crate which is also published to crates.io"
 audit-as-crates-io = true
 notes = "This is a first-party crate which is also published to crates.io"
 
+[policy."toml:0.5.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for toml 0.5."
+
+[policy."toml:0.9.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for toml 0.9."
+
 [policy.unicode-bidi]
-audit-as-crates-io = true
-
-[policy.utf16_iter]
-audit-as-crates-io = true
-
-[policy.utf8_iter]
 audit-as-crates-io = true
 
 [policy.viaduct]
 audit-as-crates-io = false
 notes = "This is a first-party crate, maintained by the appservices team, which is entirely unrelated to the crates.io package of the same name."
+
+[policy."wasi:0.11.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for wasi 0.11."
 
 [policy.webdriver]
 audit-as-crates-io = false
@@ -291,8 +423,15 @@ notes = "This is a first-party crate which is also published to crates.io. We ce
 
 [policy.webrender]
 audit-as-crates-io = false
-dependency-criteria = { hyper = "safe-to-run", tokio = "safe-to-run" }
-notes = "the hyper and tokio dependencies are only enabled in local debug builds, and are not shipped to users"
+notes = "the hyper and tokio dependencies (and their transitive deps) are only enabled via the debugger feature in local debug builds, and are not shipped to users"
+
+[policy.webrender.dependency-criteria]
+http-body = "safe-to-run"
+http-body-util = "safe-to-run"
+hyper = "safe-to-run"
+hyper-util = "safe-to-run"
+tokio = "safe-to-run"
+tower-service = "safe-to-run"
 
 [policy.webrender_api]
 audit-as-crates-io = false
@@ -305,10 +444,6 @@ audit-as-crates-io = true
 notes = "Upstream project which we pin."
 
 [policy.wgpu-core-deps-apple]
-audit-as-crates-io = true
-notes = "Upstream project which we pin."
-
-[policy.wgpu-core-deps-windows-linux-android]
 audit-as-crates-io = true
 notes = "Upstream project which we pin."
 
@@ -328,12 +463,24 @@ notes = "Upstream project which we pin."
 audit-as-crates-io = true
 notes = "Local override of the crates.io crate that uses a non-vendored local copy of the downloaded crate"
 
+[policy."windows-targets:0.52.999"]
+audit-as-crates-io = false
+notes = "Backwards-compatible patching crate for windows-targets 0.52."
+
+[policy."wpf-gpu-raster:0.1.0@git:99979da091fd58fba8477e7fcdf5ec0727102916"]
+audit-as-crates-io = true
+notes = "Unpublished changes to wpf-gpu-raster"
+
 [policy.wr_glyph_rasterizer]
 audit-as-crates-io = false
 notes = "This is an in-tree first-party crate that is published to crates.io by others."
 
 [policy.wr_malloc_size_of]
 audit-as-crates-io = false
+
+[policy."zip:2.4.2"]
+audit-as-crates-io = true
+notes = "Upstream zip with a patch for omnijars."
 
 [policy.zlib-rs]
 audit-as-crates-io = true
@@ -435,10 +582,6 @@ criteria = "safe-to-deploy"
 version = "2.3.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.dbus]]
-version = "0.6.5"
-criteria = "safe-to-deploy"
-
 [[exemptions.devd-rs]]
 version = "0.3.4"
 criteria = "safe-to-deploy"
@@ -469,14 +612,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.env_logger]]
 version = "0.9.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.fallible-iterator]]
-version = "0.2.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.fallible-streaming-iterator]]
-version = "0.1.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.fallible_collections]]
@@ -523,14 +658,6 @@ criteria = "safe-to-deploy"
 version = "0.1.3"
 criteria = "safe-to-deploy"
 
-[[exemptions.gpu-descriptor]]
-version = "0.2.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.gpu-descriptor-types]]
-version = "0.1.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.harfbuzz-sys]]
 version = "0.6.1"
 criteria = "safe-to-deploy"
@@ -549,10 +676,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.khronos_api]]
 version = "3.1.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.libdbus-sys]]
-version = "0.2.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.libloading]]
@@ -635,10 +758,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.quick-error]]
 version = "1.2.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.remove_dir_all]]
-version = "0.5.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.replace_with]]

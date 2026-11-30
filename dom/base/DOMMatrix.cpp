@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <new>
+#include <numbers>
 
 #include "ErrorList.h"
 #include "js/Conversions.h"
@@ -389,12 +390,12 @@ already_AddRefed<DOMMatrix> DOMMatrixReadOnly::FlipX() const {
   if (mMatrix3D) {
     gfx::Matrix4x4Double m;
     m._11 = -1;
-    retval->mMatrix3D = MakeUnique<gfx::Matrix4x4Double>(m * *mMatrix3D);
+    retval->mMatrix3D = std::make_unique<gfx::Matrix4x4Double>(m * *mMatrix3D);
   } else {
     gfx::MatrixDouble m;
     m._11 = -1;
     retval->mMatrix2D =
-        MakeUnique<gfx::MatrixDouble>(mMatrix2D ? m * *mMatrix2D : m);
+        std::make_unique<gfx::MatrixDouble>(mMatrix2D ? m * *mMatrix2D : m);
   }
 
   return retval.forget();
@@ -405,12 +406,12 @@ already_AddRefed<DOMMatrix> DOMMatrixReadOnly::FlipY() const {
   if (mMatrix3D) {
     gfx::Matrix4x4Double m;
     m._22 = -1;
-    retval->mMatrix3D = MakeUnique<gfx::Matrix4x4Double>(m * *mMatrix3D);
+    retval->mMatrix3D = std::make_unique<gfx::Matrix4x4Double>(m * *mMatrix3D);
   } else {
     gfx::MatrixDouble m;
     m._22 = -1;
     retval->mMatrix2D =
-        MakeUnique<gfx::MatrixDouble>(mMatrix2D ? m * *mMatrix2D : m);
+        std::make_unique<gfx::MatrixDouble>(mMatrix2D ? m * *mMatrix2D : m);
   }
 
   return retval.forget();
@@ -528,49 +529,53 @@ void DOMMatrixReadOnly::ToFloat64Array(JSContext* aCx,
   aResult.set(&value.toObject());
 }
 
-void DOMMatrixReadOnly::Stringify(nsAString& aResult, ErrorResult& aRv) {
+void DOMMatrixReadOnly::Stringify(nsACString& aResult, ErrorResult& aRv) {
+  Stringify(/* aIs2D */ !mMatrix3D, aResult, aRv);
+}
+
+void DOMMatrixReadOnly::Stringify(bool aIs2D, nsACString& aResult,
+                                  ErrorResult& aRv) {
   char cbuf[JS::MaximumNumberToStringLength];
-  nsAutoString matrixStr;
-  auto AppendDouble = [&aRv, &cbuf, &matrixStr](double d,
-                                                bool isLastItem = false) {
+  auto AppendDouble = [&aRv, &cbuf, &aResult](double d,
+                                              bool isLastItem = false) {
     if (!std::isfinite(d)) {
       aRv.ThrowInvalidStateError(
           "Matrix with a non-finite element cannot be stringified.");
       return false;
     }
     JS::NumberToString(d, cbuf);
-    matrixStr.AppendASCII(cbuf);
+    aResult.AppendASCII(cbuf);
     if (!isLastItem) {
-      matrixStr.AppendLiteral(", ");
+      aResult.AppendLiteral(", ");
     }
     return true;
   };
 
-  if (mMatrix3D) {
+  if (!aIs2D) {
     // We can't use AppendPrintf here, because it does locale-specific
     // formatting of floating-point values.
-    matrixStr.AssignLiteral("matrix3d(");
+    aResult.AssignLiteral("matrix3d(");
     if (!AppendDouble(M11()) || !AppendDouble(M12()) || !AppendDouble(M13()) ||
         !AppendDouble(M14()) || !AppendDouble(M21()) || !AppendDouble(M22()) ||
         !AppendDouble(M23()) || !AppendDouble(M24()) || !AppendDouble(M31()) ||
         !AppendDouble(M32()) || !AppendDouble(M33()) || !AppendDouble(M34()) ||
         !AppendDouble(M41()) || !AppendDouble(M42()) || !AppendDouble(M43()) ||
         !AppendDouble(M44(), true)) {
+      aResult.Truncate();
       return;
     }
-    matrixStr.AppendLiteral(")");
+    aResult.AppendLiteral(")");
   } else {
     // We can't use AppendPrintf here, because it does locale-specific
     // formatting of floating-point values.
-    matrixStr.AssignLiteral("matrix(");
+    aResult.AssignLiteral("matrix(");
     if (!AppendDouble(A()) || !AppendDouble(B()) || !AppendDouble(C()) ||
         !AppendDouble(D()) || !AppendDouble(E()) || !AppendDouble(F(), true)) {
+      aResult.Truncate();
       return;
     }
-    matrixStr.AppendLiteral(")");
+    aResult.AppendLiteral(")");
   }
-
-  aResult = std::move(matrixStr);
 }
 
 // https://drafts.fxtf.org/geometry/#structured-serialization
@@ -788,10 +793,29 @@ already_AddRefed<DOMMatrix> DOMMatrix::ReadStructuredClone(
 
 void DOMMatrixReadOnly::Ensure3DMatrix() {
   if (!mMatrix3D) {
-    mMatrix3D = MakeUnique<gfx::Matrix4x4Double>(
+    mMatrix3D = std::make_unique<gfx::Matrix4x4Double>(
         gfx::Matrix4x4Double::From2D(*mMatrix2D));
     mMatrix2D = nullptr;
   }
+}
+
+DOMMatrix* DOMMatrix::MultiplySelf(const DOMMatrix& aOther) {
+  if (aOther.IsIdentity()) {
+    return this;
+  }
+
+  if (aOther.Is2D()) {
+    if (mMatrix3D) {
+      *mMatrix3D = gfx::Matrix4x4Double::From2D(*aOther.mMatrix2D) * *mMatrix3D;
+    } else {
+      *mMatrix2D = *aOther.mMatrix2D * *mMatrix2D;
+    }
+  } else {
+    Ensure3DMatrix();
+    *mMatrix3D = *aOther.mMatrix3D * *mMatrix3D;
+  }
+
+  return this;
 }
 
 DOMMatrix* DOMMatrix::MultiplySelf(const DOMMatrixInit& aOtherInit,
@@ -800,23 +824,9 @@ DOMMatrix* DOMMatrix::MultiplySelf(const DOMMatrixInit& aOtherInit,
   if (aRv.Failed()) {
     return nullptr;
   }
+
   MOZ_ASSERT(other);
-  if (other->IsIdentity()) {
-    return this;
-  }
-
-  if (other->Is2D()) {
-    if (mMatrix3D) {
-      *mMatrix3D = gfx::Matrix4x4Double::From2D(*other->mMatrix2D) * *mMatrix3D;
-    } else {
-      *mMatrix2D = *other->mMatrix2D * *mMatrix2D;
-    }
-  } else {
-    Ensure3DMatrix();
-    *mMatrix3D = *other->mMatrix3D * *mMatrix3D;
-  }
-
-  return this;
+  return MultiplySelf(*other);
 }
 
 DOMMatrix* DOMMatrix::PreMultiplySelf(const DOMMatrixInit& aOtherInit,
@@ -896,7 +906,7 @@ DOMMatrix* DOMMatrix::Scale3dSelf(double aScale, double aOriginX,
 DOMMatrix* DOMMatrix::RotateFromVectorSelf(double aX, double aY) {
   const double angle = (aX == 0.0 && aY == 0.0) ? 0 : atan2(aY, aX);
 
-  if (fmod(angle, 2 * M_PI) == 0) {
+  if (fmod(angle, 2 * std::numbers::pi) == 0) {
     return this;
   }
 
@@ -983,6 +993,26 @@ DOMMatrix* DOMMatrix::RotateAxisAngleSelf(double aX, double aY, double aZ,
   return this;
 }
 
+DOMMatrix* DOMMatrix::SkewSelf(double aSx, double aSy) {
+  if (fmod(aSx, 360) == 0 && fmod(aSy, 360) == 0) {
+    return this;
+  }
+
+  if (mMatrix3D) {
+    gfx::Matrix4x4Double m;
+    m._21 = tan(aSx * kRadPerDegree);
+    m._12 = tan(aSy * kRadPerDegree);
+    *mMatrix3D = m * *mMatrix3D;
+  } else {
+    gfx::MatrixDouble m;
+    m._21 = tan(aSx * kRadPerDegree);
+    m._12 = tan(aSy * kRadPerDegree);
+    *mMatrix2D = m * *mMatrix2D;
+  }
+
+  return this;
+}
+
 DOMMatrix* DOMMatrix::SkewXSelf(double aSx) {
   if (fmod(aSx, 360) == 0) {
     return this;
@@ -1019,6 +1049,13 @@ DOMMatrix* DOMMatrix::SkewYSelf(double aSy) {
   return this;
 }
 
+DOMMatrix* DOMMatrix::PerspectiveSelf(double aDepth) {
+  Ensure3DMatrix();
+  mMatrix3D->Perspective(aDepth);
+
+  return this;
+}
+
 DOMMatrix* DOMMatrix::InvertSelf() {
   if (mMatrix3D) {
     if (!mMatrix3D->Invert()) {
@@ -1027,7 +1064,7 @@ DOMMatrix* DOMMatrix::InvertSelf() {
   } else if (!mMatrix2D->Invert()) {
     mMatrix2D = nullptr;
 
-    mMatrix3D = MakeUnique<gfx::Matrix4x4Double>();
+    mMatrix3D = std::make_unique<gfx::Matrix4x4Double>();
     mMatrix3D->SetNAN();
   }
 
@@ -1052,7 +1089,7 @@ DOMMatrixReadOnly* DOMMatrixReadOnly::SetMatrixValue(
   if (!contains3dTransform) {
     mMatrix3D = nullptr;
     if (!mMatrix2D) {
-      mMatrix2D = MakeUnique<gfx::MatrixDouble>();
+      mMatrix2D = std::make_unique<gfx::MatrixDouble>();
     }
 
     SetA(transform._11);
@@ -1062,7 +1099,7 @@ DOMMatrixReadOnly* DOMMatrixReadOnly::SetMatrixValue(
     SetE(transform._41);
     SetF(transform._42);
   } else {
-    mMatrix3D = MakeUnique<gfx::Matrix4x4Double>(transform);
+    mMatrix3D = std::make_unique<gfx::Matrix4x4Double>(transform);
     mMatrix2D = nullptr;
   }
 

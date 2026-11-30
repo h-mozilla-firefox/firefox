@@ -22,7 +22,9 @@
 #include "mozilla/StaticPtr.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/UniquePtr.h"
+#include "mozilla/dom/AudioSessionBinding.h"
 #include "mozilla/dom/JSProcessActorParent.h"
+#include "mozilla/dom/LoadedOriginSet.h"
 #include "mozilla/dom/MediaSessionBinding.h"
 #include "mozilla/dom/MessageManagerCallback.h"
 #include "mozilla/dom/PContentParent.h"
@@ -35,6 +37,7 @@
 #include "mozilla/dom/ipc/IdType.h"
 #include "mozilla/gfx/GPUProcessListener.h"
 #include "mozilla/gfx/gfxVarReceiver.h"
+#include "mozilla/glean/FOGTransportParent.h"
 #include "mozilla/ipc/BackgroundUtils.h"
 #include "mozilla/ipc/GeckoChildProcessHost.h"
 #include "mozilla/ipc/InputStreamUtils.h"
@@ -63,7 +66,6 @@ class nsITimer;
 class ParentIdleListener;
 class nsIOriginsListLoadCallback;
 class nsIWidget;
-class nsIX509Cert;
 
 namespace CrashReporter {
 class CrashReporterInitArgs;
@@ -71,6 +73,9 @@ class CrashReporterInitArgs;
 
 namespace mozilla {
 class PClipboardWriteRequestParent;
+#ifdef MOZ_WIDGET_ANDROID
+class ProcInfoParent;
+#endif
 class PRemoteSpellcheckEngineParent;
 
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
@@ -89,6 +94,7 @@ class PageloadEventData;
 namespace ipc {
 class CrashReporterHost;
 class TestShellParent;
+class UtilityProcessKeepAlive;
 class SharedPreferenceSerializer;
 }  // namespace ipc
 
@@ -101,10 +107,12 @@ namespace dom {
 class BrowsingContextGroup;
 class Element;
 class BrowserParent;
+class IPCTabContext;
 class MemoryReport;
 class TabContext;
 class GetFilesHelper;
 class MemoryReportRequestHost;
+class ParentProcessChannelHandle;
 class RemoteWorkerDebuggerManagerParent;
 class RemoteWorkerManager;
 class RemoteWorkerServiceParent;
@@ -164,11 +172,11 @@ class ContentParent final : public PContentParent,
   /** Shut down the content-process machinery. */
   static void ShutDown();
 
-  static uint32_t GetPoolSize(const nsACString& aContentProcessType);
+  static uint32_t GetPoolSize(const RemoteType& aContentProcessType);
 
-  static uint32_t GetMaxProcessCount(const nsACString& aContentProcessType);
+  static uint32_t GetMaxProcessCount(const RemoteType& aContentProcessType);
 
-  static bool IsMaxProcessCountReached(const nsACString& aContentProcessType);
+  static bool IsMaxProcessCountReached(const RemoteType& aContentProcessType);
 
   static void ReleaseCachedProcesses();
 
@@ -214,7 +222,7 @@ class ContentParent final : public PContentParent,
    *                   The returned KeepAlive will be for this BrowserId.
    */
   static UniqueContentParentKeepAlive GetNewOrUsedLaunchingBrowserProcess(
-      const nsACString& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
+      const RemoteType& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
       hal::ProcessPriority aPriority =
           hal::ProcessPriority::PROCESS_PRIORITY_FOREGROUND,
       bool aPreferUsed = false, uint64_t aBrowserId = 0);
@@ -224,7 +232,7 @@ class ContentParent final : public PContentParent,
    * resolves when the process is finished launching.
    */
   static RefPtr<ContentParent::LaunchPromise> GetNewOrUsedBrowserProcessAsync(
-      const nsACString& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
+      const RemoteType& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
       hal::ProcessPriority aPriority =
           hal::ProcessPriority::PROCESS_PRIORITY_FOREGROUND,
       bool aPreferUsed = false, uint64_t aBrowserId = 0);
@@ -234,7 +242,7 @@ class ContentParent final : public PContentParent,
    * until the process process is finished launching before returning.
    */
   static UniqueContentParentKeepAlive GetNewOrUsedBrowserProcess(
-      const nsACString& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
+      const RemoteType& aRemoteType, BrowsingContextGroup* aGroup = nullptr,
       hal::ProcessPriority aPriority =
           hal::ProcessPriority::PROCESS_PRIORITY_FOREGROUND,
       bool aPreferUsed = false, uint64_t aBrowserId = 0);
@@ -272,7 +280,7 @@ class ContentParent final : public PContentParent,
    */
   static already_AddRefed<RemoteBrowser> CreateBrowser(
       const TabContext& aContext, Element* aFrameElement,
-      const nsACString& aRemoteType, BrowsingContext* aBrowsingContext,
+      const RemoteType& aRemoteType, BrowsingContext* aBrowsingContext,
       ContentParent* aOpenerContentParent);
 
   /**
@@ -298,11 +306,11 @@ class ContentParent final : public PContentParent,
   static void BroadcastMediaCodecsSupportedUpdate(
       RemoteMediaIn aLocation, const media::MediaCodecsSupported& aSupported);
 
-  const nsACString& GetRemoteType() const override;
+  const RemoteType& GetRemoteType() const override;
 
   virtual void DoGetRemoteType(nsACString& aRemoteType,
                                ErrorResult& aError) const override {
-    aRemoteType = GetRemoteType();
+    aRemoteType = GetRemoteType().Stringify();
   }
 
   enum CPIteratorPolicy { eLive, eAll };
@@ -365,7 +373,7 @@ class ContentParent final : public PContentParent,
 
   NS_DECL_CYCLE_COLLECTION_CLASS_AMBIGUOUS(ContentParent, nsIObserver)
 
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_NSIDOMPROCESSPARENT
   NS_DECL_NSIOBSERVER
   NS_DECL_NSIDOMGEOPOSITIONCALLBACK
@@ -441,6 +449,12 @@ class ContentParent final : public PContentParent,
   }
   bool IsDead() const { return mLifecycleState == LifecycleState::DEAD; }
 
+  /**
+   * Whether or not the content process has reported that it has become
+   * untrusted. See the documentation in ContentChild for more details.
+   */
+  bool IsUntrusted() const { return mIsUntrusted; }
+
   bool IsForBrowser() const { return mIsForBrowser; }
 
   GeckoChildProcessHost* Process() const { return mSubprocess; }
@@ -462,6 +476,12 @@ class ContentParent final : public PContentParent,
   already_AddRefed<nsDocShellLoadState> TakePendingLoadStateForId(
       uint64_t aLoadIdentifier);
   void StorePendingLoadState(nsDocShellLoadState* aLoadState);
+
+  // Helper methods for managing parent-process channel handles for channels
+  // which are being loaded into this process.
+  nsID AddParentProcessChannelHandle(ParentProcessChannelHandle* aHandle);
+  already_AddRefed<ParentProcessChannelHandle> ReadParentProcessChannelHandle(
+      const nsID& aUuid);
 
   /**
    * Kill our subprocess and make sure it dies.  Should only be used
@@ -511,15 +531,6 @@ class ContentParent final : public PContentParent,
     return PContentParent::RecvPHalConstructor(aActor);
   }
 
-  mozilla::ipc::IPCResult RecvAttributionEvent(
-      const nsACString& aHost, PrivateAttributionImpressionType aType,
-      uint32_t aIndex, const nsAString& aAd, const nsACString& aTargetHost);
-  mozilla::ipc::IPCResult RecvAttributionConversion(
-      const nsACString& aHost, const nsAString& aTask, uint32_t aHistogramSize,
-      const Maybe<uint32_t>& aLookbackDays,
-      const Maybe<PrivateAttributionImpressionType>& aImpressionType,
-      const nsTArray<nsString>& aAds, const nsTArray<nsCString>& aSourceHosts);
-
   PHeapSnapshotTempFileHelperParent* AllocPHeapSnapshotTempFileHelperParent();
 
   PRemoteSpellcheckEngineParent* AllocPRemoteSpellcheckEngineParent();
@@ -535,7 +546,8 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvNotifyShutdownSuccess();
 
-  PContentPermissionRequestParent* AllocPContentPermissionRequestParent(
+  already_AddRefed<PContentPermissionRequestParent>
+  AllocPContentPermissionRequestParent(
       const nsTArray<PermissionRequest>& aRequests, nsIPrincipal* aPrincipal,
       nsIPrincipal* aTopLevelPrincipal, const bool& aIsHandlingUserInput,
       const bool& aMaybeUnsafePermissionDelegate, const TabId& aTabId,
@@ -547,9 +559,6 @@ class ContentParent final : public PContentParent,
       nsIPrincipal* aTopLevelPrincipal, const bool& aIsHandlingUserInput,
       const bool& aMaybeUnsafePermissionDelegate, const TabId& tabId,
       const bool& aIgnoreAllowSitePermission) override;
-
-  bool DeallocPContentPermissionRequestParent(
-      PContentPermissionRequestParent* actor);
 
   void ForkNewProcess(bool aBlocking);
 
@@ -564,16 +573,6 @@ class ContentParent final : public PContentParent,
       nsIReferrerInfo* aReferrerInfo, const OriginAttributes& aOriginAttributes,
       bool aUserActivation, bool aTextDirectiveUserActivation,
       CreateWindowResolver&& aResolve);
-
-  mozilla::ipc::IPCResult RecvCreateWindowInDifferentProcess(
-      PBrowserParent* aThisTab, const MaybeDiscarded<BrowsingContext>& aParent,
-      const uint32_t& aChromeFlags, const bool& aCalledFromJS,
-      const bool& aTopLevelCreatedByWebContent, nsIURI* aURIToLoad,
-      const nsACString& aFeatures, const UserActivation::Modifiers& aModifiers,
-      const nsAString& aName, nsIPrincipal* aTriggeringPrincipal,
-      nsIPolicyContainer* aPolicyContainer, nsIReferrerInfo* aReferrerInfo,
-      const OriginAttributes& aOriginAttributes, bool aUserActivation,
-      bool aTextDirectiveUserActivation);
 
   static void BroadcastBlobURLRegistration(
       const nsACString& aURI, BlobImpl* aBlobImpl, nsIPrincipal* aPrincipal,
@@ -654,11 +653,6 @@ class ContentParent final : public PContentParent,
   // documents, and javascript: URI response documents.
   nsresult AboutToLoadDocumentForChild(nsIChannel* aChannel);
 
-  // Send Blob URLs for this aPrincipal if they are not already known to this
-  // content process and mark the process to receive any new/revoked Blob URLs
-  // to this content process forever.
-  void TransmitBlobURLsForPrincipal(nsIPrincipal* aPrincipal);
-
   // Update a cache list of allowed domains to store cookies for the current
   // process. This method is called when PCookieServiceParent actor is not
   // available yet.
@@ -673,18 +667,7 @@ class ContentParent final : public PContentParent,
       nsIPrincipal* aPrincipal,
       const EnumSet<ValidatePrincipalOptions>& aOptions = {});
 
-  // This function is called in BrowsingContext immediately before IPC call to
-  // load a URI. If aURI is a BlobURL, this method transmits all BlobURLs for
-  // aURI's principal that were previously not transmitted. This allows for
-  // opening a locally created BlobURL in a new tab.
-  //
-  // The reason all previously untransmitted Blobs are transmitted is that the
-  // current BlobURL could contain html code, referring to another untransmitted
-  // BlobURL.
-  //
-  // Should eventually be made obsolete by broader design changes that only
-  // store BlobURLs in the parent process.
-  void TransmitBlobDataIfBlobURL(nsIURI* aURI, const OriginAttributes& aAttrs);
+  nsIDOMProcessParent* ProcessParent() override { return this; }
 
   void OnCompositorDeviceReset() override;
 
@@ -749,6 +732,8 @@ class ContentParent final : public PContentParent,
       const OriginAttributes& aOriginAttributes, uint64_t aInnerWindowId,
       const nsCString& aPartitionKey, BlobURLDataRequestResolver&& aResolver);
 
+  bool WasA11yEverActivated() const { return mWasA11yEverActivated; }
+
  protected:
   bool CheckBrowsingContextEmbedder(CanonicalBrowsingContext* aBC,
                                     const char* aOperation) const;
@@ -769,7 +754,8 @@ class ContentParent final : public PContentParent,
    * removed from this list, but will still be in the sContentParents list for
    * the GetAll/GetAllEvenIfDead APIs.
    */
-  static nsClassHashtable<nsCStringHashKey, nsTArray<ContentParent*>>*
+  static mozilla::StaticAutoPtr<
+      nsClassHashtable<nsGenericHashKey<RemoteType>, nsTArray<ContentParent*>>>
       sBrowserContentParents;
   static mozilla::StaticAutoPtr<LinkedList<ContentParent>> sContentParents;
 
@@ -781,24 +767,22 @@ class ContentParent final : public PContentParent,
   static mozilla::StaticAutoPtr<std::vector<std::string>> sMacSandboxParams;
 #endif
 
-  // Set aLoadUri to true to load aURIToLoad and to false to only create the
-  // window. aURIToLoad should always be provided, if available, to ensure
-  // compatibility with GeckoView.
+  // aURIToLoad should always be provided, if available, to ensure compatibility
+  // with GeckoView.
   mozilla::ipc::IPCResult CommonCreateWindow(
       PBrowserParent* aThisTab, BrowsingContext& aParent, bool aSetOpener,
       const uint32_t& aChromeFlags, const bool& aCalledFromJS,
       const bool& aForPrinting, const bool& aForWindowDotPrint,
       const bool& aIsTopLevelCreatedByWebContent, nsIURI* aURIToLoad,
       const nsACString& aFeatures, const UserActivation::Modifiers& aModifiers,
-      BrowserParent* aNextRemoteBrowser, const nsAString& aName,
-      nsresult& aResult, nsCOMPtr<nsIRemoteTab>& aNewRemoteTab,
-      bool* aWindowIsNew, int32_t& aOpenLocation,
-      nsIPrincipal* aTriggeringPrincipal, nsIReferrerInfo* aReferrerInfo,
-      bool aLoadUri, nsIPolicyContainer* aPolicyContainer,
+      BrowserParent* aNextRemoteBrowser, nsresult& aResult,
+      nsCOMPtr<nsIRemoteTab>& aNewRemoteTab, bool* aWindowIsNew,
+      int32_t& aOpenLocation, nsIPrincipal* aTriggeringPrincipal,
+      nsIReferrerInfo* aReferrerInfo, nsIPolicyContainer* aPolicyContainer,
       const OriginAttributes& aOriginAttributes, bool aUserActivation,
       bool aTextDirectiveUserActivation);
 
-  explicit ContentParent(const nsACString& aRemoteType);
+  explicit ContentParent(const RemoteType& aRemoteType);
 
   // Common implementation of LaunchSubprocess{Sync,Async}.
   // Return `true` in case of success, `false` if launch was
@@ -890,7 +874,7 @@ class ContentParent final : public PContentParent,
    * |aContentProcessType|.
    */
   static nsTArray<ContentParent*>& GetOrCreatePool(
-      const nsACString& aContentProcessType);
+      const RemoteType& aContentProcessType);
 
   mozilla::ipc::IPCResult RecvInitBackground(
       Endpoint<mozilla::ipc::PBackgroundStarterParent>&& aEndpoint);
@@ -945,8 +929,8 @@ class ContentParent final : public PContentParent,
       const nsACString& aMimeContentType, const nsACString& aContentDisposition,
       const uint32_t& aContentDispositionHint,
       const nsAString& aContentDispositionFilename, const bool& aForceSave,
-      const int64_t& aContentLength, const bool& aWasFileChannel,
-      nsIURI* aReferrer, const MaybeDiscarded<BrowsingContext>& aContext);
+      const int64_t& aContentLength, nsIURI* aReferrer,
+      const MaybeDiscarded<BrowsingContext>& aContext);
 
   mozilla::ipc::IPCResult RecvPExternalHelperAppConstructor(
       PExternalHelperAppParent* actor, nsIURI* uri,
@@ -954,8 +938,7 @@ class ContentParent final : public PContentParent,
       const nsACString& aContentDisposition,
       const uint32_t& aContentDispositionHint,
       const nsAString& aContentDispositionFilename, const bool& aForceSave,
-      const int64_t& aContentLength, const bool& aWasFileChannel,
-      nsIURI* aReferrer,
+      const int64_t& aContentLength, nsIURI* aReferrer,
       const MaybeDiscarded<BrowsingContext>& aContext) override;
 
   already_AddRefed<PHandlerServiceParent> AllocPHandlerServiceParent();
@@ -981,11 +964,25 @@ class ContentParent final : public PContentParent,
       const nsIClipboard::ClipboardType& aWhichClipboard,
       const MaybeDiscarded<WindowContext>& aRequestingWindowContext);
 
+  template <typename GetClipboardDataFunction>
+  nsresult GetClipboardDataInternal(
+      nsTArray<nsCString>&& aTypes,
+      const nsIClipboard::ClipboardType& aWhichClipboard,
+      const MaybeDiscarded<WindowContext>& aRequestingWindowContext,
+      IPCTransferableDataOrError* aResult,
+      GetClipboardDataFunction&& aFunction);
+
   mozilla::ipc::IPCResult RecvGetClipboard(
       nsTArray<nsCString>&& aTypes,
       const nsIClipboard::ClipboardType& aWhichClipboard,
       const MaybeDiscarded<WindowContext>& aRequestingWindowContext,
       IPCTransferableDataOrError* aTransferableDataOrError);
+
+  mozilla::ipc::IPCResult RecvGetClipboardDataIfSmallerThan(
+      nsTArray<nsCString>&& aTypes, uint64_t aThreshold,
+      const nsIClipboard::ClipboardType& aWhichClipboard,
+      const MaybeDiscarded<WindowContext>& aRequestingWindowContext,
+      GetClipboardDataIfSmallerThanResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvEmptyClipboard(
       const nsIClipboard::ClipboardType& aWhichClipboard);
@@ -1022,7 +1019,7 @@ class ContentParent final : public PContentParent,
   mozilla::ipc::IPCResult RecvSetURITitle(nsIURI* uri, const nsAString& title);
 
   mozilla::ipc::IPCResult RecvLoadURIExternal(
-      nsIURI* uri, nsIPrincipal* triggeringPrincipal,
+      NotNull<nsIURI*> uri, NotNull<nsIPrincipal*> triggeringPrincipal,
       nsIPrincipal* redirectPrincipal,
       const MaybeDiscarded<BrowsingContext>& aContext,
       bool aWasExternallyTriggered, bool aHasValidUserGestureActivation,
@@ -1077,6 +1074,13 @@ class ContentParent final : public PContentParent,
       StructuredCloneData* aStack = nullptr);
 
  public:
+  /**
+   * Returns the canonical browsing context for `aContext` if it's managed by
+   * this ContentParent and is current, otherwise null.
+   */
+  CanonicalBrowsingContext* GetBrowsingContextIfCurrent(
+      const MaybeDiscardedWindowContext& aContext);
+
   mozilla::ipc::IPCResult RecvCommitBrowsingContextTransaction(
       const MaybeDiscarded<BrowsingContext>& aContext,
       BrowsingContext::BaseTransaction&& aTransaction, uint64_t aEpoch);
@@ -1084,9 +1088,6 @@ class ContentParent final : public PContentParent,
   mozilla::ipc::IPCResult RecvCommitWindowContextTransaction(
       const MaybeDiscarded<WindowContext>& aContext,
       WindowContext::BaseTransaction&& aTransaction, uint64_t aEpoch);
-
-  mozilla::ipc::IPCResult RecvAddSecurityState(
-      const MaybeDiscarded<WindowContext>& aContext, uint32_t aStateFlags);
 
   mozilla::ipc::IPCResult RecvFirstIdle();
 
@@ -1122,6 +1123,21 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvCreateAudioIPCConnection(
       CreateAudioIPCConnectionResolver&& aResolver);
+
+#ifndef ANDROID
+  // Points mHWInferenceKeepAlive at the live HWInference process, launching it
+  // if it is gone. Leaves it null once the restart budget is spent.
+  void EnsureHWInferenceConnection();
+
+  mozilla::ipc::IPCResult RecvAcquireHWInferenceProcess();
+
+#  ifdef MOZ_WEBSPEECH
+  mozilla::ipc::IPCResult RecvCreateSpeechRecognition(
+      Endpoint<hwinference::PSpeechRecognitionParent>&& aEndpoint);
+#  endif
+
+  mozilla::ipc::IPCResult RecvReleaseHWInferenceConnection();
+#endif  // !ANDROID
 
   already_AddRefed<extensions::PExtensionsParent> AllocPExtensionsParent();
 
@@ -1194,11 +1210,6 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvBHRThreadHang(const HangDetails& aHangDetails);
 
-  mozilla::ipc::IPCResult RecvAddCertException(
-      nsIX509Cert* aCert, const nsACString& aHostName, int32_t aPort,
-      const OriginAttributes& aOriginAttributes, bool aIsTemporary,
-      AddCertExceptionResolver&& aResolver);
-
   mozilla::ipc::IPCResult RecvAutomaticStorageAccessPermissionCanBeGranted(
       nsIPrincipal* aPrincipal,
       AutomaticStorageAccessPermissionCanBeGrantedResolver&& aResolver);
@@ -1220,6 +1231,7 @@ class ContentParent final : public PContentParent,
       const nsACString& aTrackingOrigin, uint32_t aCookieBehavior,
       const ContentBlockingNotifier::StorageAccessPermissionGrantedReason&
           aReason,
+      const Maybe<bool>& aHadPriorUserInteraction,
       CompleteAllowAccessForResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvStoreUserInteractionAsPermission(
@@ -1235,7 +1247,7 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvNotifyMediaAudibleChanged(
       const MaybeDiscarded<BrowsingContext>& aContext, MediaAudibleState aState,
-      ControlType aType);
+      ControlType aType, AudioSessionType aSessionType);
 
   mozilla::ipc::IPCResult RecvNotifyPictureInPictureModeChanged(
       const MaybeDiscarded<BrowsingContext>& aContext, bool aEnabled);
@@ -1272,7 +1284,7 @@ class ContentParent final : public PContentParent,
 
 #if defined(XP_WIN)
   mozilla::ipc::IPCResult RecvGetModulesTrust(
-      ModulePaths&& aModPaths, bool aRunAtNormalPriority,
+      ModuleIdentifiers&& aModIdents, bool aRunAtNormalPriority,
       GetModulesTrustResolver&& aResolver);
 #endif  // defined(XP_WIN)
 
@@ -1288,8 +1300,8 @@ class ContentParent final : public PContentParent,
       const MaybeDiscarded<BrowsingContext>& aContext);
 
   mozilla::ipc::IPCResult RecvNotifyOnHistoryReload(
-      const MaybeDiscarded<BrowsingContext>& aContext, const bool& aForceReload,
-      NotifyOnHistoryReloadResolver&& aResolver);
+      const MaybeDiscarded<BrowsingContext>& aContext,
+      const uint32_t& aReloadFlags, NotifyOnHistoryReloadResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvHistoryCommit(
       const MaybeDiscarded<BrowsingContext>& aContext, const uint64_t& aLoadID,
@@ -1336,9 +1348,9 @@ class ContentParent final : public PContentParent,
   RecvSessionHistoryEntryStoreWindowNameInContiguousEntries(
       const MaybeDiscarded<BrowsingContext>& aContext, const nsAString& aName);
 
-  mozilla::ipc::IPCResult RecvGetLoadingSessionHistoryInfoFromParent(
+  mozilla::ipc::IPCResult RecvAdoptChildSHEntry(
       const MaybeDiscarded<BrowsingContext>& aContext,
-      GetLoadingSessionHistoryInfoFromParentResolver&& aResolver);
+      AdoptChildSHEntryResolver&& aResolver);
 
   mozilla::ipc::IPCResult RecvSynchronizeNavigationAPIState(
       const MaybeDiscarded<BrowsingContext>& aContext,
@@ -1348,13 +1360,14 @@ class ContentParent final : public PContentParent,
       const MaybeDiscarded<BrowsingContext>& aContext);
 
   mozilla::ipc::IPCResult RecvSetActiveSessionHistoryEntry(
-      const MaybeDiscarded<BrowsingContext>& aContext,
+      const MaybeDiscarded<WindowContext>& aContext,
       const Maybe<nsPoint>& aPreviousScrollPos, SessionHistoryInfo&& aInfo,
-      uint32_t aLoadType, uint32_t aUpdatedCacheKey, const nsID& aChangeID);
+      uint32_t aLoadType, uint32_t aUpdatedCacheKey, const nsID& aChangeID,
+      const Maybe<NewSessionHistorySharedState>& aNewSharedState);
 
   mozilla::ipc::IPCResult RecvReplaceActiveSessionHistoryEntry(
-      const MaybeDiscarded<BrowsingContext>& aContext,
-      SessionHistoryInfo&& aInfo);
+      const MaybeDiscarded<WindowContext>& aContext, SessionHistoryInfo&& aInfo,
+      const Maybe<NewSessionHistorySharedState>& aNewSharedState);
 
   mozilla::ipc::IPCResult RecvRemoveDynEntriesFromActiveSessionHistoryEntry(
       const MaybeDiscarded<BrowsingContext>& aContext);
@@ -1383,11 +1396,13 @@ class ContentParent final : public PContentParent,
 
   mozilla::ipc::IPCResult RecvFOGData(ByteBuf&& buf);
 
+  RefPtr<FlushFOGDataPromise> DoFlushFOGData();
+
   mozilla::ipc::IPCResult RecvGeckoTraceExport(ByteBuf&& aBuf);
 
-  mozilla::ipc::IPCResult RecvSetContainerFeaturePolicy(
+  mozilla::ipc::IPCResult RecvSetContainerPermissionsPolicy(
       const MaybeDiscardedBrowsingContext& aContainerContext,
-      MaybeFeaturePolicyInfo&& aContainerFeaturePolicyInfo);
+      MaybePermissionsPolicyInfo&& aContainerPermissionsPolicyInfo);
 
   mozilla::ipc::IPCResult RecvUpdateAncestorOriginsList(
       const MaybeDiscardedBrowsingContext& aContext);
@@ -1418,6 +1433,13 @@ class ContentParent final : public PContentParent,
   mozilla::ipc::IPCResult RecvKillGPUProcess();
 #endif
 
+  mozilla::ipc::IPCResult RecvDropParentProcessChannelHandle(const nsID& aUuid);
+
+  mozilla::ipc::IPCResult RecvBecomeUntrusted() {
+    mIsUntrusted = true;
+    return IPC_OK();
+  }
+
  public:
   void SendGetFilesResponseAndForget(const nsID& aID,
                                      const GetFilesResponseResult& aResult);
@@ -1442,9 +1464,6 @@ class ContentParent final : public PContentParent,
                                         ErrorResult& aRv) override;
   mozilla::ipc::IProtocol* AsNativeActor() override { return this; }
 
-  static already_AddRefed<nsIPrincipal> CreateRemoteTypeIsolationPrincipal(
-      const nsACString& aRemoteType);
-
 #ifdef MOZ_DIAGNOSTIC_ASSERT_ENABLED
   bool IsBlockingShutdown() { return mBlockShutdownCalled; }
 #endif
@@ -1453,6 +1472,8 @@ class ContentParent final : public PContentParent,
     return mThreadsafeHandle;
   }
 
+  LoadedOriginSet* LoadedOrigins() const;
+
   RemoteWorkerServiceParent* GetRemoteWorkerServiceParent() const {
     return mRemoteWorkerServiceActor;
   }
@@ -1460,11 +1481,9 @@ class ContentParent final : public PContentParent,
  private:
   // Return an existing ContentParent if possible. Otherwise, `nullptr`.
   static UniqueContentParentKeepAlive GetUsedBrowserProcess(
-      const nsACString& aRemoteType, nsTArray<ContentParent*>& aContentParents,
-      uint32_t aMaxContentParents, bool aPreferUsed, ProcessPriority aPriority,
-      uint64_t aBrowserId);
+      const RemoteType& aRemoteType, bool aPreferUsed, uint64_t aBrowserId);
 
-  void AddToPool(nsTArray<ContentParent*>&);
+  void AddToPool();
   void RemoveFromPool(nsTArray<ContentParent*>&);
   void AssertNotInPool();
 
@@ -1485,15 +1504,14 @@ class ContentParent final : public PContentParent,
   // release these objects in ShutDownProcess.  See the comment there for more
   // details.
 
-  GeckoChildProcessHost* mSubprocess;
+  RefPtr<GeckoChildProcessHost> mSubprocess;
   const TimeStamp mLaunchTS;  // used to calculate time to start content process
   TimeStamp mLaunchYieldTS;   // used to calculate async launch main thread time
 
   bool mIsAPreallocBlocker;  // We called AddBlocker for this ContentParent
 
-  nsCString mRemoteType;
+  RemoteType mRemoteType;
   nsCString mProfile;
-  nsCOMPtr<nsIPrincipal> mRemoteTypeIsolationPrincipal;
 
   ContentParentId mChildID;
   int32_t mGeolocationWatchID;
@@ -1514,6 +1532,12 @@ class ContentParent final : public PContentParent,
   // track the identity and other relevant information about the content process
   // they're attached to.
   const RefPtr<ThreadsafeContentParentHandle> mThreadsafeHandle;
+
+#ifndef ANDROID
+  // One keep-alive held for as long as this process has a connection.
+  uint32_t mHWInferenceConnections = 0;
+  RefPtr<mozilla::ipc::UtilityProcessKeepAlive> mHWInferenceKeepAlive;
+#endif  // !ANDROID
 
   // The process starts in the LAUNCHING state, and transitions to
   // ALIVE once it can accept IPC messages.  It remains ALIVE only
@@ -1543,6 +1567,9 @@ class ContentParent final : public PContentParent,
   uint8_t mLaunchResolved : 1;
   uint8_t mLaunchResolvedOk : 1;
 
+  // True if this process has marked itself as untrusted.
+  uint8_t mIsUntrusted : 1;
+
   // True if the input event queue on the main thread of the content process is
   // enabled.
   uint8_t mIsRemoteInputEventQueueEnabled : 1;
@@ -1559,6 +1586,8 @@ class ContentParent final : public PContentParent,
   // ClipboardContentAnalysis actor
   uint8_t mClipboardContentAnalysisCreated : 1;
 
+  bool mWasA11yEverActivated : 1 = false;
+
 #ifdef MOZ_DIAGNOSTIC_ASSERT_ENABLED
   bool mBlockShutdownCalled;
 #endif
@@ -1571,6 +1600,10 @@ class ContentParent final : public PContentParent,
   UniqueFileHandle mChildXSocketFdDup;
 #endif
 
+#ifdef MOZ_WIDGET_ANDROID
+  RefPtr<ProcInfoParent> mProcInfoParent;
+#endif
+
   RefPtr<PProcessHangMonitorParent> mHangMonitorActor;
 
   RefPtr<RemoteWorkerServiceParent> mRemoteWorkerServiceActor;
@@ -1579,6 +1612,8 @@ class ContentParent final : public PContentParent,
 
   UniquePtr<gfx::DriverCrashGuard> mDriverCrashGuard;
   UniquePtr<MemoryReportRequestHost> mMemoryReportRequest;
+
+  RefPtr<glean::FOGTransportParent> mFOGTransportParentActor;
 
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
   RefPtr<SandboxBroker> mSandboxBroker;
@@ -1594,15 +1629,6 @@ class ContentParent final : public PContentParent,
   nsTHashSet<nsCString> mActiveSecondaryPermissionKeys;
 
   nsTArray<nsCOMPtr<nsIPrincipal>> mCookieInContentListCache;
-
-  // This is intended to be a memory and time efficient means of determining
-  // whether an origin has ever existed in a process so that Blob URL broadcast
-  // doesn't need to transmit every Blob URL to every content process. False
-  // positives are acceptable because receiving a Blob URL does not grant access
-  // to its contents, and the act of creating/revoking a Blob is currently
-  // viewed as an acceptable side-channel leak. In the future bug 1491018 will
-  // moot the need for this structure.
-  nsTArray<uint64_t> mLoadedOriginHashes;
 
   UniquePtr<mozilla::ipc::CrashReporterHost> mCrashReporter;
 
@@ -1627,6 +1653,13 @@ class ContentParent final : public PContentParent,
   // load ID. If the load is then requested from the content process, we can
   // compare the load state and ensure it matches.
   nsTHashMap<uint64_t, RefPtr<nsDocShellLoadState>> mPendingLoadStates;
+
+  // When a content process is given a handle for the channel completing a
+  // document load, that handle is assigned a unique UUID. That UUID is stored
+  // here, and can be used by the content process to name the specific channel
+  // when creating the final document.
+  nsTHashMap<nsID, RefPtr<ParentProcessChannelHandle>>
+      mPendingParentProcessChannelHandles;
 
   // See `BrowsingContext::mEpochs` for an explanation of this field.
   uint64_t mBrowsingContextFieldEpoch = 0;
@@ -1661,9 +1694,9 @@ class ThreadsafeContentParentHandle final {
   ContentParentId ChildID() const { return mChildID; }
 
   // Get the current RemoteType of this ContentParent. Safe to call from any
-  // thread. If the returned RemoteType is PREALLOC_REMOTE_TYPE, it may change
-  // again in the future.
-  nsCString GetRemoteType() MOZ_EXCLUDES(mMutex);
+  // thread. If the returned RemoteType is Prealloc, it may change again in the
+  // future.
+  RemoteType GetRemoteType() MOZ_EXCLUDES(mMutex);
 
   // Try to get a reference to the real `ContentParent` object from this weak
   // reference. This may only be called on the main thread.
@@ -1682,17 +1715,27 @@ class ThreadsafeContentParentHandle final {
   [[nodiscard]] UniqueThreadsafeContentParentKeepAlive TryAddKeepAlive(
       uint64_t aBrowserId = 0) MOZ_EXCLUDES(mMutex);
 
+  LoadedOriginSet* LoadedOrigins() const { return mLoadedOrigins; }
+
+  // Whenever receiving a Principal we need to validate that Principal case
+  // by case, where we grant individual callsites to customize the checks!
+  bool ValidatePrincipal(
+      nsIPrincipal* aPrincipal,
+      const EnumSet<ValidatePrincipalOptions>& aOptions = {});
+
  private:
   ThreadsafeContentParentHandle(ContentParent* aActor, ContentParentId aChildID,
-                                const nsACString& aRemoteType)
-      : mChildID(aChildID), mRemoteType(aRemoteType), mWeakActor(aActor) {}
+                                const RemoteType& aRemoteType)
+      : mChildID(aChildID),
+        mLoadedOrigins(MakeRefPtr<LoadedOriginSet>(aRemoteType)),
+        mWeakActor(aActor) {}
   ~ThreadsafeContentParentHandle() { MOZ_ASSERT(!mWeakActor); }
 
   mozilla::RecursiveMutex mMutex{"ContentParentIdentity"};
 
   const ContentParentId mChildID;
 
-  nsCString mRemoteType MOZ_GUARDED_BY(mMutex);
+  const RefPtr<LoadedOriginSet> mLoadedOrigins;
 
   // Keepalives for this browser, keyed by BrowserId. A BrowserId of `0` is used
   // for non-tab code keeping the process alive (such as for workers).
@@ -1710,16 +1753,6 @@ class ThreadsafeContentParentHandle final {
   // thread to read or clear.
   ContentParent* mWeakActor MOZ_GUARDED_BY(sMainThreadCapability);
 };
-
-// This is the C++ version of remoteTypePrefix in E10SUtils.sys.mjs.
-nsDependentCSubstring RemoteTypePrefix(const nsACString& aContentProcessType);
-
-// This is based on isWebRemoteType in E10SUtils.sys.mjs.
-bool IsWebRemoteType(const nsACString& aContentProcessType);
-
-bool IsWebCoopCoepRemoteType(const nsACString& aContentProcessType);
-
-bool IsExtensionRemoteType(const nsACString& aContentProcessType);
 
 inline nsISupports* ToSupports(mozilla::dom::ContentParent* aContentParent) {
   return static_cast<nsIDOMProcessParent*>(aContentParent);

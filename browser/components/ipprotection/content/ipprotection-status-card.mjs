@@ -6,10 +6,17 @@ import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
 import { html } from "chrome://global/content/vendor/lit.all.mjs";
 import { countryName } from "chrome://browser/content/ipprotection/ipprotection-utils.mjs";
 
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://global/content/elements/moz-toggle.mjs";
-// eslint-disable-next-line import/no-unassigned-import
+// eslint-disable-next-line import-x/no-unassigned-import
 import "chrome://browser/content/ipprotection/bandwidth-usage.mjs";
+
+const lazy = {};
+
+ChromeUtils.defineESModuleGetters(lazy, {
+  IPProtectionServerlist:
+    "moz-src:///toolkit/components/ipprotection/IPProtectionServerlist.sys.mjs",
+});
 
 /**
  * Custom element that implements a status card for IP protection.
@@ -36,7 +43,6 @@ export default class IPProtectionStatusCard extends MozLitElement {
     bandwidthUsage: { type: Object },
     hasExclusion: { type: Boolean },
     isActivating: { type: Boolean },
-    showLocationButtonBadge: { type: Boolean },
   };
 
   #actionButtonFocused = false;
@@ -69,18 +75,20 @@ export default class IPProtectionStatusCard extends MozLitElement {
 
   updated(changedProperties) {
     super.updated(changedProperties);
-    // a11y: For screen readers, returns focus to the title after the button state changes (Bug 2027928)
-    if (
-      this.#actionButtonFocused &&
-      (changedProperties.has("protectionEnabled") ||
-        changedProperties.has("isActivating") ||
-        changedProperties.has("hasExclusion"))
-    ) {
-      this.#actionButtonFocused = false;
-      this.statusBoxEl.updateComplete.then(() => {
-        this.statusBoxEl.titleEl.focus();
-      });
+
+    let stateChanged =
+      changedProperties.has("protectionEnabled") ||
+      changedProperties.has("isActivating") ||
+      changedProperties.has("hasExclusion");
+    if (!this.#actionButtonFocused || !stateChanged || this.isActivating) {
+      return;
     }
+
+    this.#actionButtonFocused = false;
+
+    this.actionButtonEl.updateComplete.then(() => {
+      this.focus();
+    });
   }
 
   focus() {
@@ -102,6 +110,15 @@ export default class IPProtectionStatusCard extends MozLitElement {
   }
 
   locationSelectionButtonTemplate() {
+    let countryObject;
+    if (this.location) {
+      countryObject = lazy.IPProtectionServerlist.getLocation(this.location);
+    }
+
+    if (!this.isPremium && countryObject?.country.locked) {
+      this.location = "REC";
+    }
+
     const country =
       this.location && this.location !== "REC"
         ? countryName(this.location)
@@ -111,13 +128,11 @@ export default class IPProtectionStatusCard extends MozLitElement {
       <moz-button
         class="toolbarbutton"
         slot="location-action"
+        ?disabled=${this.isActivating}
         closemenu="none"
         @click=${this.handleLocationButtonClick}
       >
         <span class="location-btn-content">
-          ${this.showLocationButtonBadge
-            ? html`<moz-badge type="new"></moz-badge>`
-            : null}
           ${country
             ? html`<span
                 data-l10n-id="ipprotection-location-country-button"
@@ -183,7 +198,7 @@ export default class IPProtectionStatusCard extends MozLitElement {
   render() {
     let type = "disconnected";
     let headerL10nId = "ipprotection-connection-status-disconnected-1";
-    let buttonL10nId = "ipprotection-button-turn-vpn-on";
+    let buttonL10nId = "ipprotection-button-turn-vpn-on-1";
     let buttonDisabled = false;
     let iconSrc = null;
 
@@ -203,7 +218,7 @@ export default class IPProtectionStatusCard extends MozLitElement {
     } else if (this.protectionEnabled) {
       type = "connected";
       headerL10nId = "ipprotection-connection-status-connected-1";
-      buttonL10nId = "ipprotection-button-turn-vpn-off";
+      buttonL10nId = "ipprotection-button-turn-vpn-off-1";
       iconSrc =
         "chrome://browser/content/ipprotection/assets/states/ipprotection-on.svg";
     }

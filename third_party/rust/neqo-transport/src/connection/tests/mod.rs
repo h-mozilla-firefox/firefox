@@ -7,6 +7,7 @@
 use std::{
     cell::RefCell,
     cmp::min,
+    convert::identity,
     mem,
     net::SocketAddr,
     rc::Rc,
@@ -48,6 +49,7 @@ mod null;
 mod pmtud;
 mod priority;
 mod recovery;
+mod reset_stream_at;
 mod resumption;
 mod stream;
 mod vn;
@@ -101,9 +103,9 @@ impl ConnectionIdGenerator for CountingConnectionIdGenerator {
 // test_fixture because they produce different - and incompatible - types.
 //
 // These are a direct copy of those functions.
-pub fn new_client(params: ConnectionParameters) -> Connection {
+fn new_client_with_qlog(params: ConnectionParameters) -> (Connection, test_fixture::SharedVec) {
     fixture_init();
-    let (log, _contents) = new_neqo_qlog();
+    let (log, contents) = new_neqo_qlog();
     let mut client = Connection::new_client(
         test_fixture::DEFAULT_SERVER_NAME,
         test_fixture::DEFAULT_ALPN,
@@ -115,7 +117,11 @@ pub fn new_client(params: ConnectionParameters) -> Connection {
     )
     .expect("create a default client");
     client.set_qlog(log);
-    client
+    (client, contents)
+}
+
+pub fn new_client(params: ConnectionParameters) -> Connection {
+    new_client_with_qlog(params).0
 }
 
 pub fn default_client() -> Connection {
@@ -135,9 +141,9 @@ fn zero_len_cid_client(local_addr: SocketAddr, remote_addr: SocketAddr) -> Conne
     .unwrap()
 }
 
-pub fn new_server(params: ConnectionParameters) -> Connection {
+fn new_server_with_qlog(params: ConnectionParameters) -> (Connection, test_fixture::SharedVec) {
     fixture_init();
-    let (log, _contents) = new_neqo_qlog();
+    let (log, contents) = new_neqo_qlog();
     let mut c = Connection::new_server(
         test_fixture::DEFAULT_KEYS,
         test_fixture::DEFAULT_ALPN,
@@ -148,7 +154,11 @@ pub fn new_server(params: ConnectionParameters) -> Connection {
     c.set_qlog(log);
     c.server_enable_0rtt(&test_fixture::anti_replay(), AllowZeroRtt {})
         .expect("enable 0-RTT");
-    c
+    (c, contents)
+}
+
+pub fn new_server(params: ConnectionParameters) -> Connection {
+    new_server_with_qlog(params).0
 }
 pub fn default_server() -> Connection {
     new_server(ConnectionParameters::default())
@@ -185,6 +195,47 @@ impl test_internal::FrameWriter for PingWriter {
     fn write_frames(&mut self, builder: &mut packet::Builder<&mut Vec<u8>>) {
         builder.encode_varint(FrameType::Ping);
     }
+}
+
+/// This inserts a single byte of CRYPTO at offset 0 into packets. A peer that already has that
+/// offset discards the byte, so this is also how to produce a duplicate CRYPTO frame.
+struct CryptoWriter {}
+
+impl test_internal::FrameWriter for CryptoWriter {
+    fn write_frames(&mut self, builder: &mut packet::Builder<&mut Vec<u8>>) {
+        builder.encode_varint(FrameType::Crypto);
+        builder.encode_varint(0_u64); // Offset
+        builder.encode_varint(1_u64); // Length
+        builder.encode_byte(2); // Indicates a ServerHello.
+    }
+}
+
+/// The next datagram from `send`, waiting out pacing delays.
+fn next_dgram(now: &mut Instant, mut send: impl FnMut(Instant) -> Output) -> Option<Datagram> {
+    loop {
+        match send(*now) {
+            Output::Datagram(d) => return Some(d),
+            Output::Callback(t) if t < DEFAULT_RTT => *now += t,
+            _ => return None, // Too long to be pacing.
+        }
+    }
+}
+
+/// Drain everything `c` will send, following a paced sender by advancing `now` over short delays.
+fn drain(c: &mut Connection, now: &mut Instant, mut deliver: impl FnMut(Datagram, Instant)) {
+    while let Some(d) = next_dgram(now, |t| c.process_output(t)) {
+        deliver(d, *now);
+    }
+}
+
+/// Move everything `from` has to send to `to`.
+fn flush_to(from: &mut Connection, to: &mut Connection, now: &mut Instant) {
+    drain(from, now, |d, t| to.process_input(d, t));
+}
+
+/// Drop everything `c` has to send, as if it were all lost, including anything a PTO adds.
+fn drop_flight(c: &mut Connection, now: &mut Instant) {
+    drain(c, now, |_, _| {});
 }
 
 /// Drive the handshake between the client and server.
@@ -234,6 +285,8 @@ where
         input = output.and_then(&mut modifier);
         qtrace!("handshake: t += {:?}", rtt / 2);
         now += rtt / 2;
+        #[allow(clippy::allow_attributes, // TODO: Switch to expect once MSRV>=1.99.
+                clippy::mut_mut, reason = "Correct here.")]
         mem::swap(&mut a, &mut b);
     }
     if let Some(d) = input {
@@ -267,10 +320,10 @@ fn connect_with_rtt_and_modifier<F>(
     server: &mut Connection,
     now: Instant,
     rtt: Duration,
-    modifier: F,
+    mut modifier: F,
 ) -> Instant
 where
-    F: FnMut(Datagram) -> Option<Datagram>,
+    F: FnMut(Datagram) -> Datagram,
 {
     fn check_rtt(stats: &Stats, rtt: Duration) {
         assert_eq!(stats.rtt, rtt);
@@ -278,7 +331,7 @@ where
         let n = stats.frame_rx.ack + usize::from(stats.rtt_init_guess);
         assert_eq!(stats.rttvar, rttvar_after_n_updates(n, rtt));
     }
-    let now = handshake_with_modifier(client, server, now, rtt, modifier);
+    let now = handshake_with_modifier(client, server, now, rtt, move |d| Some(modifier(d)));
     assert_eq!(*client.state(), State::Confirmed);
     assert_eq!(*server.state(), State::Confirmed);
 
@@ -293,7 +346,7 @@ fn connect_with_rtt(
     now: Instant,
     rtt: Duration,
 ) -> Instant {
-    connect_with_rtt_and_modifier(client, server, now, rtt, Some)
+    connect_with_rtt_and_modifier(client, server, now, rtt, identity)
 }
 
 fn connect(client: &mut Connection, server: &mut Connection) {
@@ -306,6 +359,16 @@ fn assert_error(c: &Connection, expected: &CloseReason) {
             assert_eq!(*error, *expected, "{c} error mismatch");
         }
         _ => panic!("bad state {:?}", c.state()),
+    }
+}
+
+/// Pump datagrams between two peers until neither has anything more to send.
+fn exchange(a: &mut Connection, b: &mut Connection) {
+    let mut d = a.process_output(now()).dgram();
+    while let Some(dgram) = d {
+        let r = b.process(Some(dgram), now()).dgram();
+        mem::swap(a, b);
+        d = r;
     }
 }
 
@@ -349,7 +412,7 @@ fn connect_rtt_idle_with_modifier<F>(
     modifier: F,
 ) -> Instant
 where
-    F: FnMut(Datagram) -> Option<Datagram>,
+    F: FnMut(Datagram) -> Datagram,
 {
     let now = connect_with_rtt_and_modifier(client, server, now(), rtt, modifier);
     assert_idle(client, server, rtt, now);
@@ -361,19 +424,19 @@ where
 }
 
 fn connect_rtt_idle(client: &mut Connection, server: &mut Connection, rtt: Duration) -> Instant {
-    connect_rtt_idle_with_modifier(client, server, rtt, Some)
+    connect_rtt_idle_with_modifier(client, server, rtt, identity)
 }
 
 fn connect_force_idle_with_modifier(
     client: &mut Connection,
     server: &mut Connection,
-    modifier: fn(Datagram) -> Option<Datagram>,
+    modifier: fn(Datagram) -> Datagram,
 ) {
     connect_rtt_idle_with_modifier(client, server, Duration::new(0, 0), modifier);
 }
 
 fn connect_force_idle(client: &mut Connection, server: &mut Connection) {
-    connect_force_idle_with_modifier(client, server, Some);
+    connect_force_idle_with_modifier(client, server, identity);
 }
 
 fn fill_stream(c: &mut Connection, stream: StreamId) {
@@ -595,7 +658,7 @@ fn send_something_paced_with_modifier(
     sender: &mut Connection,
     mut now: Instant,
     allow_pacing: bool,
-    modifier: fn(Datagram) -> Option<Datagram>,
+    modifier: impl Fn(Datagram) -> Datagram,
 ) -> (Datagram, Instant) {
     let stream_id = sender.stream_create(StreamType::UniDi).unwrap();
     assert!(sender.stream_send(stream_id, DEFAULT_STREAM_DATA).is_ok());
@@ -613,7 +676,7 @@ fn send_something_paced_with_modifier(
         Output::Datagram(d) => d,
         Output::None => panic!("send_something: got Output::None"),
     };
-    (modifier(dgram).unwrap(), now)
+    (modifier(dgram), now)
 }
 
 fn send_something_paced(
@@ -621,13 +684,13 @@ fn send_something_paced(
     now: Instant,
     allow_pacing: bool,
 ) -> (Datagram, Instant) {
-    send_something_paced_with_modifier(sender, now, allow_pacing, Some)
+    send_something_paced_with_modifier(sender, now, allow_pacing, identity)
 }
 
 fn send_something_with_modifier(
     sender: &mut Connection,
     now: Instant,
-    modifier: fn(Datagram) -> Option<Datagram>,
+    modifier: impl Fn(Datagram) -> Datagram,
 ) -> Datagram {
     send_something_paced_with_modifier(sender, now, false, modifier).0
 }
@@ -635,7 +698,7 @@ fn send_something_with_modifier(
 /// Send something on a stream from `sender` to `receiver`.
 /// Return the resulting datagram.
 fn send_something(sender: &mut Connection, now: Instant) -> Datagram {
-    send_something_with_modifier(sender, now, Some)
+    send_something_with_modifier(sender, now, identity)
 }
 
 /// Send something, but add a little something extra into the output.
@@ -644,7 +707,7 @@ where
     W: test_internal::FrameWriter + 'static,
 {
     sender.test_frame_writer = Some(Box::new(writer));
-    let res = send_something_with_modifier(sender, now, Some);
+    let res = send_something_with_modifier(sender, now, identity);
     sender.test_frame_writer = None;
     res
 }
@@ -655,7 +718,7 @@ fn send_with_modifier_and_receive(
     sender: &mut Connection,
     receiver: &mut Connection,
     now: Instant,
-    modifier: fn(Datagram) -> Option<Datagram>,
+    modifier: impl Fn(Datagram) -> Datagram,
 ) -> Option<Datagram> {
     let dgram = send_something_with_modifier(sender, now, modifier);
     receiver.process(Some(dgram), now).dgram()
@@ -668,7 +731,7 @@ fn send_and_receive(
     receiver: &mut Connection,
     now: Instant,
 ) -> Option<Datagram> {
-    send_with_modifier_and_receive(sender, receiver, now, Some)
+    send_with_modifier_and_receive(sender, receiver, now, identity)
 }
 
 fn get_tokens(client: &mut Connection) -> Vec<ResumptionToken> {

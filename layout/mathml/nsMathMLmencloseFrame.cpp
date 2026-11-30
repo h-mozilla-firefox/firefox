@@ -5,6 +5,7 @@
 #include "nsMathMLmencloseFrame.h"
 
 #include <algorithm>
+#include <numbers>
 
 #include "gfx2DGlue.h"
 #include "gfxContext.h"
@@ -41,8 +42,7 @@ static const uint8_t kPhasorangleWidth = 8;
 
 nsIFrame* NS_NewMathMLmencloseFrame(PresShell* aPresShell,
                                     ComputedStyle* aStyle) {
-  return new (aPresShell)
-      nsMathMLmencloseFrame(aStyle, aPresShell->GetPresContext());
+  return new nsMathMLmencloseFrame(aStyle, aPresShell->GetPresContext());
 }
 
 NS_IMPL_FRAMEARENA_HELPERS(nsMathMLmencloseFrame)
@@ -195,7 +195,8 @@ void nsMathMLmencloseFrame::BuildDisplayList(nsDisplayListBuilder* aBuilder,
   }
 
   if (IsToDraw(MencloseNotation::LongDiv)) {
-    mMathMLChar[mLongDivCharIndex].Display(aBuilder, this, aLists, 1);
+    mMathMLChar[mLongDivCharIndex].Display(aBuilder, this, aLists, 1,
+                                           /* aIsArtifact */ true);
 
     nsRect rect;
     mMathMLChar[mLongDivCharIndex].GetRect(rect);
@@ -407,7 +408,7 @@ void nsMathMLmencloseFrame::Place(DrawTarget* aDrawTarget,
   // content. Hence, we need to increase the size of the bounding box by a
   // factor of at least sqrt(2).
   if (IsToDraw(MencloseNotation::Circle)) {
-    double ratio = (sqrt(2.0) - 1.0) / 2.0;
+    double ratio = (std::numbers::sqrt2 - 1.0) / 2.0;
     nscoord padding2;
 
     // Update horizontal parameters

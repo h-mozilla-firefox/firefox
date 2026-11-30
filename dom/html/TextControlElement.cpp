@@ -39,7 +39,7 @@ static RefPtr<Element> MakeAnonElement(Document& aDoc,
     // all our pseudo-elements other than the root should not show up in the
     // a11y tree.
     element->SetAttr(kNameSpaceID_None, nsGkAtoms::aria_hidden, u"true"_ns,
-                     false);
+                     false, IsKnownNewAttr::Yes);
   }
   return element;
 }
@@ -51,21 +51,6 @@ RefPtr<Element> MakePlaceholderOrPreview(Document& aDoc,
   RefPtr text = aDoc.CreateTextNode(aValue);
   el->AppendChildTo(text, false, IgnoreErrors());
   return el;
-}
-
-Element* TextControlElement::FindShadowPseudo(PseudoStyleType aType) const {
-  auto* sr = GetShadowRoot();
-  if (!sr) {
-    return nullptr;
-  }
-  for (auto* child = sr->GetFirstChild(); child;
-       child = child->GetNextSibling()) {
-    auto* el = Element::FromNode(child);
-    if (el->GetPseudoElementType() == aType) {
-      return el;
-    }
-  }
-  return nullptr;
 }
 
 void TextControlElement::GetPreviewValue(nsAString& aValue) {
@@ -178,8 +163,8 @@ already_AddRefed<Element> TextControlElement::CreateButton() const {
           doc.ChromeRulesEnabled()) {
         RefPtr button =
             MakeAnonElement(doc, PseudoStyleType::MozReveal, nsGkAtoms::button);
-        button->SetAttr(kNameSpaceID_None, nsGkAtoms::tabindex, u"-1"_ns,
-                        false);
+        button->SetAttr(kNameSpaceID_None, nsGkAtoms::tabindex, u"-1"_ns, false,
+                        IsKnownNewAttr::Yes);
         return button.forget();
       }
       break;
@@ -191,9 +176,10 @@ already_AddRefed<Element> TextControlElement::CreateButton() const {
           doc.ChromeRulesEnabled()) {
         RefPtr button = MakeAnonElement(
             doc, PseudoStyleType::MozSearchClearButton, nsGkAtoms::button);
-        button->SetAttr(kNameSpaceID_None, nsGkAtoms::tabindex, u"-1"_ns,
-                        false);
-        button->SetAttr(kNameSpaceID_None, nsGkAtoms::title, u""_ns, false);
+        button->SetAttr(kNameSpaceID_None, nsGkAtoms::tabindex, u"-1"_ns, false,
+                        IsKnownNewAttr::Yes);
+        button->SetAttr(kNameSpaceID_None, nsGkAtoms::title, u""_ns, false,
+                        IsKnownNewAttr::Yes);
         return button.forget();
       }
       break;
@@ -390,8 +376,9 @@ bool TextControlElement::NeedToInitializeEditorForEvent(
   }
 }
 
-void TextControlElement::OnFocus(const WidgetEvent& aFocusEvent) {
+void TextControlElement::WillFocus(const WidgetEvent& aFocusEvent) {
   MOZ_ASSERT(aFocusEvent.mMessage == eFocus);
+  MOZ_ASSERT(aFocusEvent.IsTrusted());
 
   if (!IsInComposedDoc()) {
     return;
@@ -406,7 +393,7 @@ void TextControlElement::OnFocus(const WidgetEvent& aFocusEvent) {
   //
   // While it'd usually make sense, we don't do this for JS callers
   // because it causes some compat issues, see bug 1712724 for example.
-  nsFocusManager* fm = nsFocusManager::GetFocusManager();
+  const RefPtr<nsFocusManager> fm = nsFocusManager::GetFocusManager();
   if (!IsTextArea() && !aFocusEvent.AsFocusEvent()->mFromRaise &&
       SelectTextFieldOnFocus()) {
     uint32_t lastFocusMethod = fm->GetLastFocusMethod(OwnerDoc()->GetWindow());
@@ -421,6 +408,28 @@ void TextControlElement::OnFocus(const WidgetEvent& aFocusEvent) {
     }();
     if (shouldSelectAllOnFocus) {
       SelectAll();
+    }
+  }
+  if (fm && fm->GetFocusedElement() == this && aFocusEvent.IsTrusted())
+      [[likely]] {
+    const RefPtr<TextEditor> textEditor = GetExtantTextEditor();
+    if (textEditor) [[likely]] {
+      DebugOnly<nsresult> rv = textEditor->OnFocus(*this);
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                           "EditorBase::OnFocus() failed, but ignored");
+    }
+  }
+}
+
+void TextControlElement::WillBlur(const WidgetEvent& aBlurEvent) {
+  MOZ_ASSERT(aBlurEvent.mMessage == eBlur);
+
+  if (aBlurEvent.IsTrusted()) {
+    const RefPtr<TextEditor> textEditor = GetExtantTextEditor();
+    if (textEditor) [[likely]] {
+      DebugOnly<nsresult> rv = textEditor->OnBlur(this);
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                           "EditorBase::OnBlur() failed, but ignored");
     }
   }
 }

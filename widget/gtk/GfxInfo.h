@@ -18,8 +18,6 @@ class GfxInfo final : public GfxInfoBase {
   // rest is brought forward from GfxInfoBase.
   NS_IMETHOD GetDWriteEnabled(bool* aDWriteEnabled) override;
   NS_IMETHOD GetDWriteVersion(nsAString& aDwriteVersion) override;
-  NS_IMETHOD GetEmbeddedInFirefoxReality(
-      bool* aEmbeddedInFirefoxReality) override;
   NS_IMETHOD GetHasBattery(bool* aHasBattery) override;
   NS_IMETHOD GetCleartypeParameters(nsAString& aCleartypeParams) override;
   NS_IMETHOD GetWindowProtocol(nsAString& aWindowProtocol) override;
@@ -51,6 +49,8 @@ class GfxInfo final : public GfxInfoBase {
   virtual nsresult Init() override;
 
   NS_IMETHOD_(void) GetData() override;
+
+  const nsTArray<uint64_t>& GetDMABufEGLModifiers(uint32_t aDrmFourcc) const;
 
   static bool FireGLXTestProcess();
 
@@ -128,6 +128,12 @@ class GfxInfo final : public GfxInfoBase {
   int mV4L2SupportedCodecs = 0;
   mozilla::Maybe<bool> mIsVulkanSupported;
   int mVulkanSupportedCodecs = 0;
+
+  nsTArray<uint64_t> mDMABufEGLModifiersXRGB;
+  nsTArray<uint64_t> mDMABufEGLModifiersARGB;
+  nsTArray<uint64_t> mDMABufEGLModifiersNV12;
+  nsTArray<uint64_t> mDMABufEGLModifiersP010;
+  nsTArray<uint64_t> mDMABufEGLModifiersYUV420;
 
   static int sGLXTestPipe;
   static pid_t sGLXTestPID;

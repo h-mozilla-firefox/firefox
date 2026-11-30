@@ -5,10 +5,10 @@
 //! Registered custom properties.
 
 use super::rule::{Descriptors, PropertyRuleName};
+use crate::Atom;
 use crate::derives::*;
 use crate::selector_map::PrecomputedHashMap;
 use crate::stylesheets::UrlExtraData;
-use crate::Atom;
 use cssparser::SourceLocation;
 
 /// A computed, already-validated property registration.
@@ -29,8 +29,7 @@ pub struct PropertyRegistration {
 
 /// The script registry of custom properties.
 /// <https://drafts.css-houdini.org/css-properties-values-api-1/#dom-window-registeredpropertyset-slot>
-#[derive(Default)]
-#[cfg_attr(feature = "servo", derive(MallocSizeOf))]
+#[derive(Default, MallocSizeOf)]
 pub struct ScriptRegistry {
     properties: PrecomputedHashMap<Atom, PropertyRegistration>,
 }

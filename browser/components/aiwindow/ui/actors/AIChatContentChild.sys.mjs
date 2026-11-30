@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+import { serializeClientErrorDetail } from "chrome://browser/content/aiwindow/modules/ClientErrorTelemetry.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {});
@@ -37,8 +38,8 @@ export class AIChatContentChild extends JSWindowActorChild {
     "AIChatContent:AssetsReady": {
       event: "aiChatContentActor:assets-ready",
     },
-    "AIChatContent:HistoryResults": {
-      event: "aiChatContentActor:history-results",
+    "AIChatContent:SetMode": {
+      event: "aiChatContentActor:set-mode",
     },
   };
 
@@ -47,12 +48,15 @@ export class AIChatContentChild extends JSWindowActorChild {
     "AIChatContent:Ready",
     "AIChatContent:DispatchAction",
     "AIChatContent:OpenLink",
+    "AIChatContent:OpenTabGroup",
     "AIChatContent:DispatchNewChat",
     "AIChatContent:AccountSignIn",
     "AIChatContent:ToolUIUpdate",
     "AIChatContent:RequestAssets",
     "AIChatContent:HistoryGridRender",
     "AIChatContent:HistoryGridItemClick",
+    "AIChatContent:FirstCharacterDisplayed",
+    "AIChatContent:ClientError",
   ]);
 
   /**
@@ -122,7 +126,23 @@ export class AIChatContentChild extends JSWindowActorChild {
       return true;
     } catch (error) {
       console.error(`Error dispatching ${eventName} to chat content:`, error);
+      this.#reportDispatchFailure(error);
       return false;
+    }
+  }
+
+  #reportDispatchFailure(error) {
+    try {
+      this.sendAsyncMessage(
+        "AIChatContent:ClientError",
+        serializeClientErrorDetail(
+          error,
+          "message-data",
+          "message_dispatch_failed"
+        )
+      );
+    } catch (e) {
+      console.warn("Could not report dispatch failure:", e);
     }
   }
 }

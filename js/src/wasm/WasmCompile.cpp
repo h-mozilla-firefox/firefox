@@ -28,6 +28,7 @@
 #  include "jit/ProcessExecutableMemory.h"
 #endif
 
+#include "jit/AtomicOperations.h"
 #include "jit/FlushICache.h"
 #include "jit/JitOptions.h"
 #include "util/Text.h"
@@ -35,6 +36,7 @@
 #include "vm/JSAtomState.h"
 #include "vm/Realm.h"
 #include "wasm/WasmBaselineCompile.h"
+#include "wasm/WasmConstants.h"
 #include "wasm/WasmFeatures.h"
 #include "wasm/WasmGenerator.h"
 #include "wasm/WasmIonCompile.h"
@@ -58,7 +60,8 @@ ScriptedCaller ScriptedCaller::selfHosted(JSContext* cx) {
   if (!selfHosted) {
     oomUnsafe.crash("ScriptedCaller::selfHosted");
   }
-  return ScriptedCaller(std::move(selfHosted), false, 0);
+  return ScriptedCaller(std::move(selfHosted), ScriptedCallerKind::SelfHosted,
+                        0);
 }
 
 uint32_t wasm::ObservedCPUFeatures() {
@@ -268,14 +271,27 @@ SharedCompileArgs CompileArgs::build(JSContext* cx,
     ion = false;
   }
 
+  // true iff the user requested debug code, and we're able to honour that.
+  bool forceDebug = JS::Prefs::wasm_baseline_debug() && baseline;
+
   // Debug information such as source view or debug traps will require
-  // additional memory and permanently stay in baseline code, so we try to
-  // only enable it when a developer actually cares: when the debugger tab
-  // is open.
-  bool debug = cx->realm() && cx->realm()->debuggerObservesWasm();
+  // additional memory and permanently stay in baseline code, so we try to only
+  // enable it when a developer actually cares: when the debugger tab is open.
+  // Or when --setpref=wasm_baseline_debug=true is given to the shell and
+  // we have baseline available.
+  bool debug =
+      (cx->realm() && cx->realm()->debuggerObservesWasm()) || forceDebug;
 
   bool forceTiering =
       cx->options().testWasmAwaitTier2() || JitOptions.wasmDelayTier2;
+
+  if (forceDebug) {
+    // If --setpref=wasm_baseline_debug=true is specified and we can honour it
+    // (because baseline is available), disable Ion and tiering so as to avoid
+    // failures below.
+    ion = false;
+    forceTiering = false;
+  }
 
   // The <Compiler>Available() predicates should ensure no failure here, but
   // when we're fuzzing we allow inconsistent switches and the check may thus
@@ -318,23 +334,6 @@ void wasm::SetUseCountersForFeatureUsage(JSContext* cx, JSObject* object,
   if (usage & FeatureUsage::LegacyExceptions) {
     cx->runtime()->setUseCounter(object, JSUseCounter::WASM_LEGACY_EXCEPTIONS);
   }
-}
-
-SharedCompileArgs CompileArgs::buildForAsmJS(ScriptedCaller&& scriptedCaller) {
-  CompileArgs* target = js_new<CompileArgs>();
-  if (!target) {
-    return nullptr;
-  }
-
-  target->scriptedCaller = std::move(scriptedCaller);
-  // AsmJS is deprecated and doesn't have mechanisms for experimental features,
-  // so we don't need to initialize the FeatureArgs. It also only targets the
-  // Ion backend and does not need WASM debug support since it is de-optimized
-  // to JS in that case.
-  target->ionEnabled = true;
-  target->debugEnabled = false;
-
-  return target;
 }
 
 SharedCompileArgs CompileArgs::buildForValidation(const FeatureArgs& args) {
@@ -386,34 +385,41 @@ SharedCompileArgs CompileArgs::buildAndReport(JSContext* cx,
   return nullptr;
 }
 
-BytecodeSource::BytecodeSource(const uint8_t* begin, size_t length) {
+struct ModuleRegions {
+  BytecodeRange env;
+  BytecodeRange code;
+  BytecodeRange tail;
+
+  bool operator==(const ModuleRegions& other) const = default;
+};
+
+// Split a module of `length` bytes into regions. Only the bytes in
+// [begin, headersEnd) are read, which must contain every section header up to
+// and including the code section header.
+static ModuleRegions SplitModule(const uint8_t* begin,
+                                 const uint8_t* headersEnd, size_t length) {
   BytecodeRange codeRange;
-  if (!StartsCodeSection(begin, begin + length, &codeRange)) {
-    env_ = BytecodeSpan(begin, length);
-    code_ = BytecodeSpan();
-    tail_ = BytecodeSpan();
-    return;
+  if (!StartsCodeSection(begin, headersEnd, &codeRange)) {
+    return ModuleRegions{BytecodeRange(0, length), BytecodeRange(length, 0),
+                         BytecodeRange(length, 0)};
   }
 
-  BytecodeRange envRange;
-  BytecodeRange tailRange;
-  if (codeRange.end <= length) {
-    envRange = BytecodeRange(0, codeRange.start);
-    tailRange = BytecodeRange(codeRange.end, length - codeRange.end);
-  } else {
-    MOZ_RELEASE_ASSERT(codeRange.start <= length);
+  MOZ_RELEASE_ASSERT(codeRange.start <= length);
+  if (codeRange.end > length) {
     // If the specified code range is larger than the buffer, clamp it to the
     // the buffer size. This buffer will be rejected later.
-    envRange = BytecodeRange(0, codeRange.start);
     codeRange = BytecodeRange(codeRange.start, length - codeRange.start);
-    MOZ_RELEASE_ASSERT(codeRange.end == length);
-    tailRange = BytecodeRange(length, 0);
   }
+  return ModuleRegions{BytecodeRange(0, codeRange.start), codeRange,
+                       BytecodeRange(codeRange.end, length - codeRange.end)};
+}
 
+BytecodeSource::BytecodeSource(const uint8_t* begin, size_t length) {
+  ModuleRegions regions = SplitModule(begin, begin + length, length);
   BytecodeSpan module(begin, length);
-  env_ = envRange.toSpan(module);
-  code_ = codeRange.toSpan(module);
-  tail_ = tailRange.toSpan(module);
+  env_ = regions.env.toSpan(module);
+  code_ = regions.code.toSpan(module);
+  tail_ = regions.tail.toSpan(module);
 }
 
 BytecodeBuffer::BytecodeBuffer(const ShareableBytes* env,
@@ -456,6 +462,58 @@ bool BytecodeBuffer::fromSource(const BytecodeSource& bytecodeSource,
 
   *bytecodeBuffer = BytecodeBuffer(env, code, tail);
   return true;
+}
+
+static bool CopySharedRegion(SharedMem<uint8_t*> module,
+                             const BytecodeRange& region, SharedBytes* bytes) {
+  if (region.isEmpty()) {
+    return true;
+  }
+
+  MutableBytes copy = js_new<ShareableBytes>();
+  if (!copy || !copy->vector.resizeUninitialized(region.size())) {
+    return false;
+  }
+  jit::AtomicOperations::memcpySafeWhenRacy(
+      copy->begin(), module + region.start, region.size());
+  *bytes = copy;
+  return true;
+}
+
+bool BytecodeBuffer::fromSharedMemory(SharedMem<uint8_t*> begin, size_t length,
+                                      BytecodeBuffer* bytecodeBuffer) {
+  // Split the module while it may be concurrently mutated, then copy each
+  // region.
+  const uint8_t* racyBegin = begin.unwrap();
+  ModuleRegions regions = SplitModule(racyBegin, racyBegin + length, length);
+  SharedBytes env;
+  SharedBytes code;
+  SharedBytes tail;
+  if (!CopySharedRegion(begin, regions.env, &env) ||
+      !CopySharedRegion(begin, regions.code, &code) ||
+      !CopySharedRegion(begin, regions.tail, &tail)) {
+    return false;
+  }
+  BytecodeBuffer buffer(env, code, tail);
+
+  // The split only depends on the env region, so check that our copy of it
+  // splits the same way.
+  BytecodeSpan envSpan = buffer.source().envSpan();
+  if (SplitModule(envSpan.data(), envSpan.data() + envSpan.size(), length) ==
+      regions) {
+    *bytecodeBuffer = std::move(buffer);
+    return true;
+  }
+
+  // The module was mutated while we were copying it. Split the concatenation
+  // of the copied regions instead.
+  Bytes module;
+  if (!module.resizeUninitialized(length)) {
+    return false;
+  }
+  buffer.source().copyTo(module.begin());
+  return fromSource(BytecodeSource(module.begin(), module.length()),
+                    bytecodeBuffer);
 }
 
 /*
@@ -976,7 +1034,7 @@ static bool DecodeCodeSection(const CodeMetadata& codeMeta, DecoderT& d,
   return mg.finishFuncDefs();
 }
 
-SharedModule wasm::CompileBuffer(const CompileArgs& args,
+SharedModule wasm::CompileModule(const CompileArgs& args,
                                  const BytecodeBufferOrSource& bytecode,
                                  UniqueChars* error,
                                  UniqueCharsVector* warnings,
@@ -1054,6 +1112,49 @@ SharedModule wasm::CompileBuffer(const CompileArgs& args,
   return mg.finishModule(bytecode, *moduleMeta, listener);
 }
 
+#ifdef ENABLE_WASM_COMPONENTS
+SharedComponent wasm::CompileComponent(
+    const CompileArgs& args, const BytecodeBufferOrSource& bytecode,
+    UniqueChars* error, UniqueCharsVector* warnings,
+    JS::OptimizedEncodingListener* listener) {
+  MutableComponent c = js_new<Component>();
+  if (!c) {
+    return nullptr;
+  }
+
+  const BytecodeSource& bytecodeSource = bytecode.source();
+  Decoder d(bytecodeSource.envSpan(), bytecodeSource.envRange().start, error,
+            warnings);
+
+  if (!DecodeComponent(d, c, args, listener)) {
+    return nullptr;
+  }
+
+  return c;
+}
+
+SharedModuleOrComponent wasm::CompileBuffer(
+    const CompileArgs& args, const BytecodeBufferOrSource& bytecode,
+    UniqueChars* error, UniqueCharsVector* warnings,
+    JS::OptimizedEncodingListener* listener) {
+  const BytecodeSource& bytecodeSource = bytecode.source();
+  Decoder preambleDecoder(bytecodeSource.envSpan(),
+                          bytecodeSource.envRange().start, error, warnings);
+  if (IsComponent(preambleDecoder)) {
+    // TODO(wasm-cm)
+    preambleDecoder.fail("components are not supported yet");
+    return mozilla::Nothing();
+  }
+
+  SharedModule module =
+      CompileModule(args, bytecode, error, warnings, listener);
+  if (!module) {
+    return mozilla::Nothing();
+  }
+  return SharedModuleOrComponent(std::in_place, module);
+}
+#endif  // ENABLE_WASM_COMPONENTS
+
 bool wasm::CompileCompleteTier2(const ShareableBytes* codeSection,
                                 const Module& module, UniqueChars* error,
                                 UniqueCharsVector* warnings,
@@ -1065,7 +1166,7 @@ bool wasm::CompileCompleteTier2(const ShareableBytes* codeSection,
   const CodeMetadata& codeMeta = module.codeMeta();
   ModuleGenerator mg(codeMeta, compilerEnv, CompileState::EagerTier2, cancelled,
                      error, warnings);
-  if (!mg.initializeCompleteTier(nullptr, &module.codeTailMeta())) {
+  if (!mg.initializeCompleteTier(&module.codeTailMeta())) {
     return false;
   }
 
@@ -1258,14 +1359,13 @@ class DumpIonModuleGenerator {
         error_(error) {}
 
   bool finishFuncDefs() { return true; }
-  bool compileFuncDef(uint32_t funcIndex, uint32_t lineOrBytecode,
+  bool compileFuncDef(uint32_t funcIndex, uint32_t bytecodeOffset,
                       const uint8_t* begin, const uint8_t* end) {
     if (funcIndex != targetFuncIndex_) {
       return true;
     }
 
-    FuncCompileInput input(funcIndex, lineOrBytecode, begin, end,
-                           Uint32Vector());
+    FuncCompileInput input(funcIndex, bytecodeOffset, begin, end);
     return IonDumpFunction(compilerEnv_, codeMeta_, input, out_, error_);
   }
 };

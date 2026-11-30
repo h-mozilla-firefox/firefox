@@ -2,11 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import React, { useCallback, useEffect, useRef } from "react";
-import { useSelector, batch } from "react-redux";
+import React, { useCallback, useContext, useEffect, useRef } from "react";
+import { useSelector } from "react-redux";
 import { actionCreators as ac, actionTypes as at } from "common/Actions.mjs";
-import { useIntersectionObserver } from "../../../lib/utils";
+import { PREF_WEATHER_SIZE, WIDGET_REGISTRY } from "common/WidgetsRegistry.mjs";
 import { LocationSearch } from "content-src/components/Weather/LocationSearch";
+import { SizeSubmenu } from "../SizeSubmenu";
+import { WidgetMenuButton } from "../WidgetMenuButton";
+import { WidgetMenuFooter } from "../WidgetMenuFooter";
+import { useWidgetTelemetry } from "../useWidgetTelemetry";
+import { SpaceActiveContext } from "content-src/lib/SpaceActiveContext";
 
 const USER_ACTION_TYPES = {
   CHANGE_LOCATION: "change_location",
@@ -18,15 +23,38 @@ const USER_ACTION_TYPES = {
   PROVIDER_LINK_CLICK: "provider_link_click",
 };
 
-const PREF_WEATHER_SIZE = "widgets.weather.size";
+const WEATHER_PROVIDER = "AccuWeather®";
 
-function Weather({ dispatch, size }) {
+const WEATHER_ENTRY = WIDGET_REGISTRY.find(w => w.id === "weather");
+
+function SponsoredText({ size }) {
+  if (size === "small") {
+    return (
+      <span className="sponsored-text" aria-hidden="true">
+        {WEATHER_PROVIDER}
+      </span>
+    );
+  }
+  return (
+    <span
+      className="sponsored-text"
+      aria-hidden="true"
+      data-l10n-id="newtab-weather-sponsored"
+      data-l10n-args={JSON.stringify({ provider: WEATHER_PROVIDER })}
+    />
+  );
+}
+
+function Weather({ dispatch, size, widgetEnabledMap }) {
   const prefs = useSelector(state => state.Prefs.values);
   const weatherData = useSelector(state => state.Weather);
-  const impressionFired = useRef(false);
+  const { impressionRef, recordUserAction, recordError } = useWidgetTelemetry({
+    dispatch,
+    widget: WEATHER_ENTRY,
+    widgetSize: size,
+  });
   const errorTelemetrySent = useRef(false);
   const errorRef = useRef(null);
-  const sizeSubmenuRef = useRef(null);
   const currentWeatherSize = prefs[PREF_WEATHER_SIZE] || "medium";
   const trainhopWidgetsEnabled = prefs.trainhopConfig?.widgets?.enabled;
   const widgetsSystemEnabled =
@@ -38,65 +66,23 @@ function Weather({ dispatch, size }) {
 
   const handleChangeSize = useCallback(
     newSize => {
-      batch(() => {
-        dispatch(
-          ac.OnlyToMain({
-            type: at.SET_PREF,
-            data: {
-              name: PREF_WEATHER_SIZE,
-              value: newSize,
-            },
-          })
-        );
-        dispatch(
-          ac.OnlyToMain({
-            type: at.WIDGETS_USER_EVENT,
-            data: {
-              widget_name: "weather",
-              widget_source: "context_menu",
-              user_action: USER_ACTION_TYPES.CHANGE_SIZE,
-              action_value: newSize,
-              widget_size: newSize,
-            },
-          })
-        );
+      dispatch(
+        ac.OnlyToMain({
+          type: at.SET_PREF,
+          data: {
+            name: PREF_WEATHER_SIZE,
+            value: newSize,
+          },
+        })
+      );
+      recordUserAction(USER_ACTION_TYPES.CHANGE_SIZE, {
+        source: "context_menu",
+        value: newSize,
+        size: newSize,
       });
     },
-    [dispatch]
+    [dispatch, recordUserAction]
   );
-
-  useEffect(() => {
-    const el = sizeSubmenuRef.current;
-    if (!el) {
-      return undefined;
-    }
-    const listener = e => {
-      const item = e.composedPath().find(node => node.dataset?.size);
-      if (item) {
-        handleChangeSize(item.dataset.size);
-      }
-    };
-    el.addEventListener("click", listener);
-    return () => el.removeEventListener("click", listener);
-  }, [handleChangeSize]);
-
-  const handleIntersection = useCallback(() => {
-    if (impressionFired.current) {
-      return;
-    }
-    impressionFired.current = true;
-    dispatch(
-      ac.AlsoToMain({
-        type: at.WIDGETS_IMPRESSION,
-        data: {
-          widget_name: "weather",
-          widget_size: size,
-        },
-      })
-    );
-  }, [dispatch, size]);
-
-  const weatherRef = useIntersectionObserver(handleIntersection);
 
   const weatherExperimentEnabled = prefs.trainhopConfig?.weather?.enabled;
   const isWeatherEnabled =
@@ -116,24 +102,18 @@ function Weather({ dispatch, size }) {
     entries => {
       const entry = entries.find(e => e.isIntersecting);
       if (entry && !errorTelemetrySent.current) {
-        dispatch(
-          ac.AlsoToMain({
-            type: at.WIDGETS_ERROR,
-            data: {
-              widget_name: "weather",
-              widget_size: size,
-              error_type: "load_error",
-            },
-          })
-        );
+        recordError("load_error");
         errorTelemetrySent.current = true;
       }
     },
-    [dispatch, size]
+    [recordError]
   );
 
+  // Bug 2083119: in the spaces-peek layout a peeked space is visible without
+  // being active, so the error waits until its space is.
+  const spaceActive = useContext(SpaceActiveContext);
   useEffect(() => {
-    if (errorRef.current && !errorTelemetrySent.current) {
+    if (spaceActive && errorRef.current && !errorTelemetrySent.current) {
       const observer = new IntersectionObserver(handleErrorIntersection);
       observer.observe(errorRef.current);
       return () => {
@@ -141,7 +121,7 @@ function Weather({ dispatch, size }) {
       };
     }
     return undefined;
-  }, [handleErrorIntersection, hasError]);
+  }, [handleErrorIntersection, hasError, spaceActive]);
 
   // Must be declared before the early return to satisfy React's Rules of Hooks.
   const handleOptInLocationSelected = useCallback(() => {
@@ -154,217 +134,118 @@ function Weather({ dispatch, size }) {
 
   const weatherOptIn = prefs["system.showWeatherOptIn"];
   const nimbusWeatherOptInEnabled =
+    prefs.trainhopConfig?.widgetWeather?.weatherOptInEnabled ??
     prefs.trainhopConfig?.weather?.weatherOptInEnabled;
   const isOptInEnabled = weatherOptIn || nimbusWeatherOptInEnabled;
-  const optInDisplayed = prefs["weather.optInDisplayed"];
   const optInUserChoice = prefs["weather.optInAccepted"];
-  const showOptInState = isOptInEnabled && optInDisplayed && !optInUserChoice;
+  // Show the opt-in prompt whenever opt-in is required and the user has not yet
+  // accepted, independent of weather.optInDisplayed. The Nova widget has no
+  // reject button, so the only path to optInDisplayed=false is acceptance (which
+  // sets optInAccepted=true); gating on optInDisplayed previously let real
+  // location weather render for users migrated from a legacy reject (Bug 2046143).
+  const showOptInState = isOptInEnabled && !optInUserChoice;
 
   const { searchActive } = weatherData;
 
   function handleChangeLocation() {
-    batch(() => {
-      dispatch(
-        ac.BroadcastToContent({
-          type: at.WEATHER_SEARCH_ACTIVE,
-          data: true,
-        })
-      );
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "weather",
-            widget_source: "context_menu",
-            user_action: USER_ACTION_TYPES.CHANGE_LOCATION,
-            widget_size: size,
-          },
-        })
-      );
+    dispatch(
+      ac.BroadcastToContent({
+        type: at.WEATHER_SEARCH_ACTIVE,
+        data: true,
+      })
+    );
+    recordUserAction(USER_ACTION_TYPES.CHANGE_LOCATION, {
+      source: "context_menu",
     });
   }
 
   function handleDetectLocation() {
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WEATHER_USER_OPT_IN_LOCATION,
-        })
-      );
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "weather",
-            widget_source: "context_menu",
-            user_action: USER_ACTION_TYPES.DETECT_LOCATION,
-            widget_size: size,
-          },
-        })
-      );
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WEATHER_USER_OPT_IN_LOCATION,
+      })
+    );
+    recordUserAction(USER_ACTION_TYPES.DETECT_LOCATION, {
+      source: "context_menu",
     });
   }
 
   function handleChangeTempUnit(unit) {
-    batch(() => {
-      dispatch(
-        ac.OnlyToMain({
-          type: at.SET_PREF,
-          data: {
-            name: "weather.temperatureUnits",
-            value: unit,
-          },
-        })
-      );
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "weather",
-            widget_source: "context_menu",
-            user_action: USER_ACTION_TYPES.CHANGE_TEMP_UNIT,
-            widget_size: size,
-            action_value: unit,
-          },
-        })
-      );
-    });
-  }
-
-  function handleHideWeather() {
-    batch(() => {
-      dispatch(
-        ac.OnlyToMain({
-          type: at.SET_PREF,
-          data: {
-            name: "widgets.weather.enabled",
-            value: false,
-          },
-        })
-      );
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_ENABLED,
-          data: {
-            widget_name: "weather",
-            widget_source: "context_menu",
-            enabled: false,
-            widget_size: size,
-          },
-        })
-      );
+    dispatch(
+      ac.OnlyToMain({
+        type: at.SET_PREF,
+        data: {
+          name: "weather.temperatureUnits",
+          value: unit,
+        },
+      })
+    );
+    recordUserAction(USER_ACTION_TYPES.CHANGE_TEMP_UNIT, {
+      source: "context_menu",
+      value: unit,
     });
   }
 
   function handleLearnMore() {
-    batch(() => {
-      dispatch(
-        ac.OnlyToMain({
-          type: at.OPEN_LINK,
-          data: {
-            url: "https://support.mozilla.org/kb/firefox-new-tab-widgets",
-          },
-        })
-      );
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "weather",
-            widget_source: "context_menu",
-            user_action: USER_ACTION_TYPES.LEARN_MORE,
-            widget_size: size,
-          },
-        })
-      );
-    });
+    recordUserAction(USER_ACTION_TYPES.LEARN_MORE, { source: "context_menu" });
   }
 
   function handleProviderLinkClick() {
-    dispatch(
-      ac.OnlyToMain({
-        type: at.WIDGETS_USER_EVENT,
-        data: {
-          widget_name: "weather",
-          widget_source: "widget",
-          user_action: USER_ACTION_TYPES.PROVIDER_LINK_CLICK,
-          widget_size: size,
-        },
-      })
-    );
+    recordUserAction(USER_ACTION_TYPES.PROVIDER_LINK_CLICK, {
+      source: "widget",
+    });
   }
 
   function handleOptInChooseLocation() {
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WEATHER_OPT_IN_PROMPT_SELECTION,
-          data: "choose_location",
-        })
-      );
-      dispatch(
-        ac.BroadcastToContent({
-          type: at.WEATHER_SEARCH_ACTIVE,
-          data: true,
-        })
-      );
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "weather",
-            widget_source: "widget",
-            user_action: USER_ACTION_TYPES.OPT_IN_ACCEPTED,
-            widget_size: size,
-            action_value: "choose_location",
-          },
-        })
-      );
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WEATHER_OPT_IN_PROMPT_SELECTION,
+        data: "choose_location",
+      })
+    );
+    dispatch(
+      ac.BroadcastToContent({
+        type: at.WEATHER_SEARCH_ACTIVE,
+        data: true,
+      })
+    );
+    recordUserAction(USER_ACTION_TYPES.OPT_IN_ACCEPTED, {
+      source: "widget",
+      value: "choose_location",
     });
   }
 
   function handleAcceptOptIn() {
-    batch(() => {
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WEATHER_USER_OPT_IN_LOCATION,
-        })
-      );
-      dispatch(
-        ac.AlsoToMain({
-          type: at.WEATHER_OPT_IN_PROMPT_SELECTION,
-          data: "use_location",
-        })
-      );
-      dispatch(
-        ac.OnlyToMain({
-          type: at.WIDGETS_USER_EVENT,
-          data: {
-            widget_name: "weather",
-            widget_source: "widget",
-            user_action: USER_ACTION_TYPES.OPT_IN_ACCEPTED,
-            widget_size: size,
-            action_value: "use_location",
-          },
-        })
-      );
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WEATHER_USER_OPT_IN_LOCATION,
+      })
+    );
+    dispatch(
+      ac.AlsoToMain({
+        type: at.WEATHER_OPT_IN_PROMPT_SELECTION,
+        data: "use_location",
+      })
+    );
+    recordUserAction(USER_ACTION_TYPES.OPT_IN_ACCEPTED, {
+      source: "widget",
+      value: "use_location",
     });
   }
 
   function renderContextMenu() {
     return (
       <div className="weather-context-menu-wrapper">
-        <moz-button
+        <WidgetMenuButton
           className="weather-context-menu-button"
-          data-l10n-id="newtab-menu-section-tooltip"
-          iconSrc="chrome://global/skin/icons/more.svg"
           menuId="weather-widget-context-menu"
-          type="ghost"
-          size="small"
+          l10nId="newtab-weather-widget-open-menu-button"
         />
-        <panel-list id="weather-widget-context-menu">
+        <panel-list
+          className="panel-list-no-icons"
+          id="weather-widget-context-menu"
+        >
           {!showOptInState &&
-            !isOptInEnabled &&
             (prefs["weather.temperatureUnits"] === "f" ? (
               <panel-item
                 data-l10n-id="newtab-weather-menu-change-temperature-units-celsius"
@@ -388,37 +269,32 @@ function Weather({ dispatch, size }) {
               onClick={handleDetectLocation}
             />
           )}
-          {/* Only show size options when both system and user prefs are enabled;
-              medium/large sizes require the widgets row, which only renders when both are true.
-              trainhopConfig.widgets.enabled overrides either system or user pref so
-              an experiment payload can drive the submenu without flipping local prefs. */}
-          {widgetsSystemEnabled && widgetsEnabled && widgetsMayBeMaximized && (
-            <panel-item submenu="weather-size-submenu">
-              <span data-l10n-id="newtab-widget-menu-change-size"></span>
-              <panel-list
-                ref={sizeSubmenuRef}
-                slot="submenu"
-                id="weather-size-submenu"
-              >
-                {["small", "medium", "large"].map(s => (
-                  <panel-item
-                    key={s}
-                    type="checkbox"
-                    checked={currentWeatherSize === s || undefined}
-                    data-size={s}
-                    data-l10n-id={`newtab-widget-size-${s}`}
-                  />
-                ))}
-              </panel-list>
-            </panel-item>
-          )}
-          <panel-item
-            data-l10n-id="newtab-widget-menu-hide"
-            onClick={handleHideWeather}
-          />
-          <panel-item
-            data-l10n-id="newtab-weather-menu-learn-more"
-            onClick={handleLearnMore}
+          <WidgetMenuFooter
+            dispatch={dispatch}
+            widgetId="weather"
+            widgetEnabledMap={widgetEnabledMap}
+            widgetName="weather"
+            enabledPref="widgets.weather.enabled"
+            widgetSize={size}
+            learnMoreL10nId="newtab-weather-menu-learn-more"
+            onLearnMore={handleLearnMore}
+            showDivider={!showOptInState}
+            sizeSubmenu={
+              /* Only show size options when both system and user prefs are enabled;
+                 medium/large sizes require the widgets row, which only renders when both are true.
+                 trainhopConfig.widgets.enabled overrides either system or user pref so
+                 an experiment payload can drive the submenu without flipping local prefs. */
+              widgetsSystemEnabled &&
+              widgetsEnabled &&
+              widgetsMayBeMaximized && (
+                <SizeSubmenu
+                  submenuId="weather-size-submenu"
+                  sizes={["small", "medium", "large"]}
+                  checkedSize={currentWeatherSize}
+                  onChangeSize={handleChangeSize}
+                />
+              )
+            }
           />
         </panel-list>
       </div>
@@ -430,7 +306,9 @@ function Weather({ dispatch, size }) {
       "weather-widget",
       "col-4",
       `${size}-widget`,
-      hasError && "weather-error-state",
+      // weather-error-state is suppressed during opt-in so the error UI does
+      // not overlap or push the opt-in layout out of its container.
+      hasError && !showOptInState && "weather-error-state",
       // weather-opt-in is suppressed while search is active so the opt-in
       // layout styles don't conflict with the search UI layout.
       showOptInState && !searchActive && "weather-opt-in",
@@ -442,12 +320,7 @@ function Weather({ dispatch, size }) {
   }
 
   return (
-    <article
-      className={getArticleClassNames()}
-      ref={el => {
-        weatherRef.current = [el];
-      }}
-    >
+    <article className={getArticleClassNames()} ref={impressionRef}>
       {!hasError && !showOptInState && (
         <a
           className="weather-anchor"
@@ -463,12 +336,14 @@ function Weather({ dispatch, size }) {
       <div className="widget-title-bar">
         <div className="widget-title">
           {!showOptInState && !searchActive && (
-            <h3>{weatherData.locationData.city}</h3>
+            <h3 className="newtab-widget-title">
+              {weatherData.locationData.city}
+            </h3>
           )}
         </div>
         {!searchActive && renderContextMenu()}
       </div>
-      {hasError && (
+      {hasError && !showOptInState && (
         <div className="weather-error" ref={errorRef}>
           <span className="icon icon-info-warning" />{" "}
           <p data-l10n-id="newtab-weather-error-not-available"></p>
@@ -520,7 +395,9 @@ function Weather({ dispatch, size }) {
               <div className="weather-conditions-view">
                 <a
                   data-l10n-id="newtab-weather-see-forecast-description"
-                  data-l10n-args='{"provider": "AccuWeather®"}'
+                  data-l10n-args={JSON.stringify({
+                    provider: WEATHER_PROVIDER,
+                  })}
                   data-l10n-attrs="aria-description"
                   href={WEATHER_SUGGESTION.forecast.url}
                   className="weather-info-link"
@@ -574,6 +451,7 @@ function Weather({ dispatch, size }) {
                     </div>
                   </div>
                 </a>
+                {size === "medium" && <SponsoredText size={size} />}
               </div>
             )}
             {!hasError && showForecast && (
@@ -607,14 +485,9 @@ function Weather({ dispatch, size }) {
               </div>
             )}
           </div>
-          {!hasError && (
+          {!hasError && size !== "medium" && (
             <div className="forecast-footer">
-              <span
-                className="sponsored-text"
-                aria-hidden="true"
-                data-l10n-id="newtab-weather-sponsored"
-                data-l10n-args='{"provider": "AccuWeather®"}'
-              ></span>
+              <SponsoredText size={size} />
               {showForecast && (
                 <a
                   className="full-forecast"

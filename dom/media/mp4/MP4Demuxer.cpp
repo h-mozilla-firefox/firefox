@@ -7,7 +7,9 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <memory>
 
+#include "AOMDecoder.h"
 #include "AnnexB.h"
 #include "BufferStream.h"
 #include "H264.h"
@@ -23,9 +25,9 @@
 #include "mozilla/StaticPrefs_media.h"
 #include "nsPrintfCString.h"
 
-#define LOG(arg, ...)                                                 \
-  DDMOZ_LOG(gMediaDemuxerLog, mozilla::LogLevel::Debug, "::%s: " arg, \
-            __func__, ##__VA_ARGS__)
+#define LOG(arg, ...)                                                     \
+  DDMOZ_LOG_FMT(gMediaDemuxerLog, mozilla::LogLevel::Debug, "::{}: " arg, \
+                __func__, ##__VA_ARGS__)
 
 namespace mozilla {
 
@@ -72,7 +74,7 @@ class MP4TrackDemuxer : public MediaTrackDemuxer,
   // Queued samples extracted by the demuxer, but not yet returned.
   RefPtr<MediaRawData> mQueuedSample;
   bool mNeedReIndex;
-  enum CodecType { kH264, kVP9, kAAC, kHEVC, kOther } mType = kOther;
+  enum CodecType { kH264, kVP9, kAV1, kAAC, kHEVC, kOther } mType = kOther;
 };
 
 MP4Demuxer::MP4Demuxer(MediaResource* aResource)
@@ -184,7 +186,7 @@ RefPtr<MP4Demuxer::InitPromise> MP4Demuxer::Init() {
         }
         continue;
       }
-      LOG("Created audio track demuxer for info (%s)",
+      LOG("Created audio track demuxer for info ({})",
           info.Ref()->ToString().get());
       RefPtr<MP4TrackDemuxer> demuxer =
           new MP4TrackDemuxer(mResource, std::move(info.Ref()),
@@ -224,7 +226,7 @@ RefPtr<MP4Demuxer::InitPromise> MP4Demuxer::Init() {
         }
         continue;
       }
-      LOG("Created video track demuxer for info (%s)",
+      LOG("Created video track demuxer for info ({})",
           info.Ref()->ToString().get());
       RefPtr<MP4TrackDemuxer> demuxer =
           new MP4TrackDemuxer(mResource, std::move(info.Ref()),
@@ -303,7 +305,7 @@ void MP4Demuxer::NotifyDataRemoved() {
 UniquePtr<EncryptionInfo> MP4Demuxer::GetCrypto() {
   UniquePtr<EncryptionInfo> crypto;
   if (!mCryptoInitData.IsEmpty()) {
-    crypto.reset(new EncryptionInfo{});
+    crypto = std::make_unique<EncryptionInfo>();
     crypto->AddInitData(u"cenc"_ns, mCryptoInitData);
   }
   return crypto;
@@ -318,7 +320,7 @@ MP4TrackDemuxer::MP4TrackDemuxer(MediaResource* aResource,
       mInfo(std::move(aInfo)),
       mIndex(new MP4SampleIndex(aIndices, mStream, mInfo->mTrackId,
                                 mInfo->IsAudio(), aTimeScale)),
-      mIterator(MakeUnique<SampleIterator>(mIndex)),
+      mIterator(std::make_unique<SampleIterator>(mIndex)),
       mNeedReIndex(true) {
   EnsureUpToDateIndex();  // Force update of index
 
@@ -338,6 +340,8 @@ MP4TrackDemuxer::MP4TrackDemuxer(MediaResource* aResource,
     }
   } else if (videoInfo && VPXDecoder::IsVP9(mInfo->mMimeType)) {
     mType = kVP9;
+  } else if (videoInfo && AOMDecoder::IsAV1(mInfo->mMimeType)) {
+    mType = kAV1;
   } else if (audioInfo && MP4Decoder::IsAAC(mInfo->mMimeType)) {
     mType = kAAC;
   } else if (videoInfo && MP4Decoder::IsHEVC(mInfo->mMimeType)) {
@@ -385,17 +389,14 @@ RefPtr<MP4TrackDemuxer::SeekPromise> MP4TrackDemuxer::Seek(
     if (next.isErr()) {
       auto error = next.unwrapErr();
 #ifdef MOZ_APPLEMEDIA
-      // On macOS, only IDR frames are marked as key frames. This means some
-      // sync samples (e.g., Recovery SEI or I-slices) are not treated as key
-      // frames, as they may not be supported by Apple’s VideoToolbox H.264
-      // decoder. If we have seen samples but found no key frame, it indicates
-      // we need to look further back for an earlier sample where an IDR frame
-      // should exist per spec. In that case, we retry from the first sync
-      // sample in the GOP, which is typically an IDR frame. This situation
-      // suggests a poorly muxed file that wastes seek time, but unfortunately
-      // such cases do occur in real-world content.
-      if (mType == kH264 && error == NS_ERROR_DOM_MEDIA_END_OF_STREAM &&
-          hasSeenValidSamples && !seekingFromFirstSyncSample) {
+      // On macOS VideoToolbox can return a bad data error if a non-IDR I-frame
+      // (H.264) or a CRA frame (HEVC) is the first sample fed after seeking.
+      // GetNextSample() strips those from being keyframes, so if we reached EOS
+      // without finding one we retry from the first sync sample in the stss,
+      // which is always an IDR.
+      if ((mType == kH264 || mType == kHEVC) &&
+          error == NS_ERROR_DOM_MEDIA_END_OF_STREAM && hasSeenValidSamples &&
+          !seekingFromFirstSyncSample) {
         LOG("Can not find a key frame from the closet sync sample, try again "
             "from the first sync sample");
         seekingFromFirstSyncSample = true;
@@ -475,10 +476,40 @@ MP4TrackDemuxer::GetNextSample() {
           // TODO: make demuxer errors non-fatal.
           break;
       }
+    } else if (mType == kHEVC && !sample->mCrypto.IsEncrypted()) {
+#ifdef MOZ_APPLEMEDIA
+      // VideoToolbox can return a bad data error if a CRA frame is the first
+      // sample after a seek. Only IDR_W_RADL/IDR_N_LP are safe starting points.
+      auto isIDR = H265::IsKeyFrame(sample);
+      bool keyframe = isIDR.isOk() && isIDR.unwrap();
+      if (sample->mKeyframe != keyframe) {
+        NS_WARNING(nsPrintfCString(
+                       "HEVC frame incorrectly marked as %skeyframe "
+                       "@ pts:%" PRId64 " dur:%" PRId64 " dts:%" PRId64,
+                       keyframe ? "" : "non-", sample->mTime.ToMicroseconds(),
+                       sample->mDuration.ToMicroseconds(),
+                       sample->mTimecode.ToMicroseconds())
+                       .get());
+        sample->mKeyframe = keyframe;
+      }
+#endif
     } else if (mType == kVP9 && !sample->mCrypto.IsEncrypted()) {
       bool keyframe = VPXDecoder::IsKeyframe(
           Span<const uint8_t>(sample->Data(), sample->Size()),
           VPXDecoder::Codec::VP9);
+      if (sample->mKeyframe != keyframe) {
+        NS_WARNING(nsPrintfCString(
+                       "Frame incorrectly marked as %skeyframe "
+                       "@ pts:%" PRId64 " dur:%" PRId64 " dts:%" PRId64,
+                       keyframe ? "" : "non-", sample->mTime.ToMicroseconds(),
+                       sample->mDuration.ToMicroseconds(),
+                       sample->mTimecode.ToMicroseconds())
+                       .get());
+        sample->mKeyframe = keyframe;
+      }
+    } else if (mType == kAV1 && !sample->mCrypto.IsEncrypted()) {
+      bool keyframe = AOMDecoder::IsKeyframe(
+          Span<const uint8_t>(sample->Data(), sample->Size()));
       if (sample->mKeyframe != keyframe) {
         NS_WARNING(nsPrintfCString(
                        "Frame incorrectly marked as %skeyframe "
@@ -539,8 +570,8 @@ MP4TrackDemuxer::GetNextSample() {
       originalStart = sample->mOriginalPresentationWindow->mStart;
       originalEnd = sample->mOriginalPresentationWindow->mEnd;
     }
-    LOG("%s packet demuxed (track id: %d): [%s,%s], duration: %s (original "
-        "time: [%s,%s])",
+    LOG("{} packet demuxed (track id: {}): [{},{}], duration: {} (original "
+        "time: [{},{}])",
         isAudio ? "Audio" : "Video", mInfo->mTrackId,
         sample->mTime.ToString().get(), sample->GetEndTime().ToString().get(),
         sample->mDuration.ToString().get(), originalStart.ToString().get(),

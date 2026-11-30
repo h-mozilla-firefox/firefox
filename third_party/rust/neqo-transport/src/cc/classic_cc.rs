@@ -23,25 +23,30 @@ use crate::{
     recovery::sent,
     rtt::RttEstimate,
     sender::PACING_BURST_SIZE,
-    stats::{CongestionControlStats, SlowStartExitReason},
+    stats::{CongestionControlStats, SlowStartExitReason, SlowStartExitStats},
 };
 
 pub const CWND_INITIAL_PKTS: usize = 10;
 pub const PERSISTENT_CONG_THRESH: u32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+pub enum Phase {
     /// In either slow start or congestion avoidance, not recovery.
+    #[strum(to_string = "slow_start")]
     SlowStart,
     /// In congestion avoidance.
+    #[strum(to_string = "congestion_avoidance")]
     CongestionAvoidance,
     /// In a recovery period, but no packets have been sent yet.  This is a
     /// transient phase because we want to exempt the first packet sent after
     /// entering recovery from the congestion window.
+    #[strum(to_string = "recovery")]
     RecoveryStart,
     /// In a recovery period, with the first packet sent at this time.
+    #[strum(to_string = "recovery")]
     Recovery,
     /// Start of persistent congestion, which is transient, like `RecoveryStart`.
+    #[strum(to_string = "slow_start")]
     PersistentCongestion,
 }
 
@@ -66,14 +71,6 @@ impl Phase {
             Self::RecoveryStart => Self::Recovery,
             _ => unreachable!(),
         };
-    }
-
-    pub const fn to_qlog(self) -> &'static str {
-        match self {
-            Self::SlowStart | Self::PersistentCongestion => "slow_start",
-            Self::CongestionAvoidance => "congestion_avoidance",
-            Self::Recovery | Self::RecoveryStart => "recovery",
-        }
     }
 }
 
@@ -158,7 +155,7 @@ struct State {
     phase: Phase,
     congestion_window: usize,
     acked_bytes: usize,
-    ssthresh: usize,
+    ssthresh: Option<usize>,
     /// Packet number of the first packet that was sent after a congestion event. When this one is
     /// acked we will exit [`Phase::Recovery`] and enter [`Phase::CongestionAvoidance`].
     recovery_start: Option<packet::Number>,
@@ -168,7 +165,7 @@ impl Display for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "State [phase: {:?}, cwnd: {}, ssthresh: {}, recovery_start: {:?}]",
+            "State [phase: {:?}, cwnd: {}, ssthresh: {:?}, recovery_start: {:?}]",
             self.phase, self.congestion_window, self.ssthresh, self.recovery_start
         )
     }
@@ -180,7 +177,7 @@ impl State {
             phase: Phase::SlowStart,
             congestion_window: cwnd_initial(mtu),
             acked_bytes: 0,
-            ssthresh: usize::MAX,
+            ssthresh: None,
             recovery_start: None,
         }
     }
@@ -203,7 +200,7 @@ pub struct ClassicCongestionController<S, T> {
     /// increasing the congestion window.
     ///
     /// [1]: https://datatracker.ietf.org/doc/html/rfc9002#section-7.8
-    first_app_limited: packet::Number,
+    first_app_limited: Option<packet::Number>,
     pmtud: Pmtud,
     qlog: Qlog,
     /// Current congestion controller parameters.
@@ -297,10 +294,6 @@ where
             .first()
             .expect("`acked_pkts.first().is_some()` is checked in `Loss::on_ack_received`");
 
-        // Initialize the stat to the initial congestion window value. If we early return on
-        // `is_app_limited` the stat is never set on very short connections otherwise.
-        cc_stats.cwnd.get_or_insert(self.current.congestion_window);
-
         // Supplying `true` for `rtt_est.pto(true)` here is best effort not to have to track
         // `recovery::Loss::confirmed()` all the way down to the congestion controller. Having too
         // big a PTO does no harm here.
@@ -319,7 +312,7 @@ where
             if !pkt.cc_outstanding() {
                 continue;
             }
-            if pkt.pn() < self.first_app_limited {
+            if self.first_app_limited.is_some_and(|f| pkt.pn() < f) {
                 is_app_limited = false;
             }
             // BIF is set to 0 on a path change, but in case that was because of a simple rebinding
@@ -351,11 +344,20 @@ where
                 self.current.congestion_window,
                 self.current.phase
             );
+            qlog::metrics_updated(
+                &mut self.qlog,
+                [qlog::Metric::BytesInFlight(self.bytes_in_flight)],
+                now,
+            );
             return;
         }
 
         // Slow start: grow up to ssthresh.
-        if self.current.congestion_window < self.current.ssthresh {
+        if self
+            .current
+            .ssthresh
+            .is_none_or(|s| self.current.congestion_window < s)
+        {
             // Check if the slow start algorithm wants to exit.
             if let Some(exit_cwnd) = self.slow_start.on_packets_acked(
                 rtt_est,
@@ -365,10 +367,14 @@ where
                 now,
             ) {
                 qdebug!("Exited slow start by algorithm");
+                cc_stats.slow_start_exit = Some(SlowStartExitStats {
+                    reason: SlowStartExitReason::Heuristic,
+                    detection_cwnd: self.current.congestion_window,
+                    exit_cwnd,
+                    bytes_in_flight: self.bytes_in_flight,
+                });
                 self.current.congestion_window = exit_cwnd;
-                self.current.ssthresh = exit_cwnd;
-                cc_stats.slow_start_exit_cwnd = Some(exit_cwnd);
-                cc_stats.slow_start_exit_reason = Some(SlowStartExitReason::Heuristic);
+                self.current.ssthresh = Some(exit_cwnd);
                 self.set_phase(Phase::CongestionAvoidance, None, now);
             } else {
                 let cwnd_increase = self
@@ -380,22 +386,27 @@ where
                 // This can only happen after persistent congestion when we re-enter slow start
                 // while having a previously established `ssthresh` which has now
                 // been reached.
-                if self.current.congestion_window >= self.current.ssthresh {
+                if let Some(ssthresh) = self.current.ssthresh
+                    && self.current.congestion_window >= ssthresh
+                {
                     qdebug!(
-                        "Exited slow start because the threshold was reached, ssthresh: {}",
-                        self.current.ssthresh
+                        "Exited slow start because the threshold was reached, ssthresh: {ssthresh}",
                     );
                     // Clamp congestion window to ssthresh.
-                    self.current.congestion_window = self.current.ssthresh;
+                    self.current.congestion_window = ssthresh;
                     self.set_phase(Phase::CongestionAvoidance, None, now);
                 }
             }
         }
 
         // Congestion avoidance, above the slow start threshold.
-        if self.current.congestion_window >= self.current.ssthresh {
-            // The following function return the amount acked bytes a controller needs
-            // to collect to be allowed to increase its cwnd by MAX_DATAGRAM_SIZE.
+        if self
+            .current
+            .ssthresh
+            .is_some_and(|s| self.current.congestion_window >= s)
+        {
+            // The following function returns the amount of acked bytes a controller
+            // needs to collect to be allowed to increase its cwnd by one datagram.
             let bytes_for_increase = self.congestion_control.bytes_for_cwnd_increase(
                 self.current.congestion_window,
                 new_acked,
@@ -404,30 +415,23 @@ where
                 now,
             );
             debug_assert!(bytes_for_increase > 0);
-            // If enough credit has been accumulated already, apply them gradually.
-            // If we have sudden increase in allowed rate we actually increase cwnd gently.
-            if self.current.acked_bytes >= bytes_for_increase {
-                self.current.acked_bytes = 0;
-                self.current.congestion_window += self.max_datagram_size();
-            }
-            self.current.acked_bytes += new_acked;
-            if self.current.acked_bytes >= bytes_for_increase {
-                self.current.acked_bytes -= bytes_for_increase;
-                self.current.congestion_window += self.max_datagram_size(); // or is this the current MTU?
-            }
-            // The number of bytes we require can go down over time with Cubic.
-            // That might result in an excessive rate of increase, so limit the number of unused
-            // acknowledged bytes after increasing the congestion window twice.
-            self.current.acked_bytes = min(bytes_for_increase, self.current.acked_bytes);
+            // Cap prior credit to one increment (in case bytes_for_increase dropped between
+            // calls), then apply all increments earned, allowing >1 MSS of growth when a large
+            // burst is acknowledged (RFC 9002 has no 2-MSS cap; RFC 3465 §2.3 is TCP-only).
+            let acked = min(self.current.acked_bytes, bytes_for_increase) + new_acked;
+            let n = acked / bytes_for_increase;
+            self.current.acked_bytes = acked % bytes_for_increase;
+            self.current.congestion_window += n * self.max_datagram_size();
         }
 
-        cc_stats.cwnd = Some(self.current.congestion_window);
         qlog::metrics_updated(
             &mut self.qlog,
             [
                 qlog::Metric::CongestionWindow(self.current.congestion_window),
                 qlog::Metric::BytesInFlight(self.bytes_in_flight),
-            ],
+            ]
+            .into_iter()
+            .chain(self.current.ssthresh.map(qlog::Metric::SsThresh)),
             now,
         );
 
@@ -452,6 +456,9 @@ where
         if lost_packets.is_empty() {
             return false;
         }
+
+        let bif_at_detection = self.bytes_in_flight;
+        let maybe_lost_before = self.maybe_lost_packets.len();
 
         for pkt in lost_packets {
             if pkt.cc_in_flight() {
@@ -482,6 +489,8 @@ where
             }
         }
 
+        let lost_packets_count = self.maybe_lost_packets.len() - maybe_lost_before;
+
         qlog::metrics_updated(
             &mut self.qlog,
             [qlog::Metric::BytesInFlight(self.bytes_in_flight)],
@@ -498,7 +507,13 @@ where
             return false;
         };
 
-        let congestion = self.on_congestion_event(last_lost_packet, Loss, now, cc_stats);
+        let congestion = self.on_congestion_event(
+            last_lost_packet,
+            Loss(lost_packets_count),
+            bif_at_detection,
+            now,
+            cc_stats,
+        );
         // Persistent congestion checks still need to see lost packets that are not in-flight for
         // continuity checks. That is why only the closure to filter out lost PMTUD probes is used.
         let persistent_congestion = self.detect_persistent_congestion(
@@ -507,7 +522,6 @@ where
             pto,
             lost_packets_no_pmtud(),
             now,
-            cc_stats,
         );
         qdebug!(
             "on_packets_lost this={self:p}, bytes_in_flight={}, cwnd={}, phase={:?}",
@@ -528,7 +542,7 @@ where
         now: Instant,
         cc_stats: &mut CongestionControlStats,
     ) -> bool {
-        self.on_congestion_event(largest_acked_pkt, Ecn, now, cc_stats)
+        self.on_congestion_event(largest_acked_pkt, Ecn, self.bytes_in_flight, now, cc_stats)
     }
 
     fn discard(&mut self, pkt: &sent::Packet, now: Instant) {
@@ -570,15 +584,17 @@ where
             self.slow_start.on_packet_sent(pkt.pn(), pkt.len());
         }
 
+        // Update bytes in flight first; a fully consumed congestion window is not app-limited.
+        self.bytes_in_flight += pkt.len();
+
         if !self.app_limited() {
             // Given the current non-app-limited condition, we're fully utilizing the congestion
             // window. Assume that all in-flight packets up to this one are NOT app-limited.
             // However, subsequent packets might be app-limited. Set `first_app_limited` to the
             // next packet number.
-            self.first_app_limited = pkt.pn() + 1;
+            self.first_app_limited = Some(pkt.pn() + 1);
         }
 
-        self.bytes_in_flight += pkt.len();
         qdebug!(
             "packet_sent this={self:p}, pn={}, ps={}",
             pkt.pn(),
@@ -619,7 +635,7 @@ where
             bytes_in_flight: 0,
             maybe_lost_packets: HashMap::default(),
             qlog: Qlog::disabled(),
-            first_app_limited: 0,
+            first_app_limited: None,
             pmtud,
             current: State::new(mtu),
             stored: None,
@@ -629,13 +645,13 @@ where
 
     #[cfg(test)]
     #[must_use]
-    pub const fn ssthresh(&self) -> usize {
+    pub const fn ssthresh(&self) -> Option<usize> {
         self.current.ssthresh
     }
 
     #[cfg(test)]
     pub const fn set_ssthresh(&mut self, v: usize) {
-        self.current.ssthresh = v;
+        self.current.ssthresh = Some(v);
     }
 
     /// Accessor for [`ClassicCongestionController::congestion_control`]. Is used to call Cubic
@@ -669,11 +685,11 @@ where
         qdebug!("[{self}] phase -> {phase:?}");
         let old_state = self.current.phase;
         // Only emit a qlog event when a transition changes the qlog state.
-        if old_state.to_qlog() != phase.to_qlog() {
+        if !str::eq(old_state.into(), phase.into()) {
             qlog::congestion_state_updated(
                 &mut self.qlog,
-                old_state.to_qlog(),
-                phase.to_qlog(),
+                Some(old_state.into()),
+                phase.into(),
                 trigger,
                 now,
             );
@@ -770,8 +786,7 @@ where
 
         // If we are restoring back to slow start then we should undo the stat recording.
         if self.current.phase.in_slow_start() {
-            cc_stats.slow_start_exit_cwnd = None;
-            cc_stats.slow_start_exit_reason = None;
+            cc_stats.slow_start_exit = None;
         }
         qinfo!("[{self}] Spurious cong event -> RESTORED;");
     }
@@ -783,7 +798,6 @@ where
         pto: Duration,
         lost_packets: impl IntoIterator<Item = &'a sent::Packet>,
         now: Instant,
-        cc_stats: &mut CongestionControlStats,
     ) -> bool {
         if first_rtt_sample_time.is_none() {
             return false;
@@ -791,7 +805,7 @@ where
 
         let pc_period = pto * PERSISTENT_CONG_THRESH;
 
-        let mut last_pn = 1 << 62; // Impossibly large, but not enough to overflow.
+        let mut last_pn: Option<packet::Number> = None;
         let mut start = None;
 
         // Look for the first lost packet after the previous largest acknowledged.
@@ -803,11 +817,11 @@ where
             .into_iter()
             .skip_while(|p| Some(p.time_sent()) < cutoff)
         {
-            if p.pn() != last_pn + 1 {
+            if last_pn.is_none_or(|l| p.pn() != l + 1) {
                 // Not a contiguous range of lost packets, start over.
                 start = None;
             }
-            last_pn = p.pn();
+            last_pn = Some(p.pn());
             if !p.cc_in_flight() {
                 // Not interesting, keep looking.
                 continue;
@@ -830,13 +844,16 @@ where
                     // state leftover from initial slow start to have it perform correctly.
                     self.slow_start.reset();
 
-                    cc_stats.cwnd = Some(self.current.congestion_window);
                     qlog::metrics_updated(
                         &mut self.qlog,
                         [
-                            qlog::Metric::CongestionWindow(self.current.congestion_window),
-                            qlog::Metric::SsThresh(self.current.ssthresh),
-                        ],
+                            Some(qlog::Metric::CongestionWindow(
+                                self.current.congestion_window,
+                            )),
+                            self.current.ssthresh.map(qlog::Metric::SsThresh),
+                        ]
+                        .into_iter()
+                        .flatten(),
                         now,
                     );
 
@@ -870,6 +887,7 @@ where
         &mut self,
         last_packet: &sent::Packet,
         congestion_trigger: CongestionTrigger,
+        bif_at_detection: usize,
         now: Instant,
         cc_stats: &mut CongestionControlStats,
     ) -> bool {
@@ -889,6 +907,7 @@ where
             self.congestion_control.save_undo_state();
         }
 
+        let detection_cwnd = self.current.congestion_window;
         let (cwnd, acked_bytes) = self.congestion_control.reduce_cwnd(
             self.current.congestion_window,
             self.current.acked_bytes,
@@ -898,31 +917,38 @@ where
         );
         self.current.congestion_window = max(cwnd, self.cwnd_min());
         self.current.acked_bytes = acked_bytes;
-        self.current.ssthresh = self.current.congestion_window;
+        self.current.ssthresh = Some(self.current.congestion_window);
         qinfo!(
-            "[{self}] Cong event -> recovery; cwnd {}, ssthresh {}",
+            "[{self}] Cong event -> recovery; cwnd {}, ssthresh {:?}",
             self.current.congestion_window,
             self.current.ssthresh
         );
 
         match congestion_trigger {
-            Loss => cc_stats.congestion_events.loss += 1,
+            Loss(_) => cc_stats.congestion_events.loss += 1,
             Ecn => cc_stats.congestion_events.ecn += 1,
         }
-        cc_stats.cwnd = Some(self.current.congestion_window);
         // If we were in slow start when `on_congestion_event` was called we will exit slow start
-        // and should record the exit congestion window.
+        // and should record the exit stats.
         if self.current.phase.in_slow_start() {
-            cc_stats.slow_start_exit_cwnd = Some(self.current.congestion_window);
-            cc_stats.slow_start_exit_reason = Some(SlowStartExitReason::CongestionEvent);
+            cc_stats.slow_start_exit = Some(SlowStartExitStats {
+                reason: SlowStartExitReason::CongestionEvent(congestion_trigger),
+                detection_cwnd,
+                exit_cwnd: self.current.congestion_window,
+                bytes_in_flight: bif_at_detection,
+            });
         }
 
         qlog::metrics_updated(
             &mut self.qlog,
             [
-                qlog::Metric::CongestionWindow(self.current.congestion_window),
-                qlog::Metric::SsThresh(self.current.ssthresh),
-            ],
+                Some(qlog::Metric::CongestionWindow(
+                    self.current.congestion_window,
+                )),
+                self.current.ssthresh.map(qlog::Metric::SsThresh),
+            ]
+            .into_iter()
+            .flatten(),
             now,
         );
         let trigger = (congestion_trigger == Ecn).then_some(qlog::CongestionStateTrigger::Ecn);
@@ -952,10 +978,13 @@ where
 mod tests {
     use std::time::{Duration, Instant};
 
-    use neqo_common::qinfo;
+    use neqo_common::{qinfo, to_u64};
     use test_fixture::{new_neqo_qlog, now};
 
-    use super::{ClassicCongestionController, PERSISTENT_CONG_THRESH, SlowStart, WindowAdjustment};
+    use super::{
+        ClassicCongestionController, PACING_BURST_SIZE, PERSISTENT_CONG_THRESH, SlowStart,
+        WindowAdjustment,
+    };
     use crate::{
         MIN_INITIAL_PACKET_SIZE, Pmtud,
         cc::{
@@ -977,19 +1006,20 @@ mod tests {
     const EPSILON: Duration = Duration::from_nanos(1);
     const GAP: Duration = Duration::from_secs(1);
     /// The largest time between packets without causing persistent congestion.
-    const SUB_PC: Duration = Duration::from_millis(100 * PERSISTENT_CONG_THRESH as u64);
+    const SUB_PC: Duration = Duration::from_millis(100 * to_u64(PERSISTENT_CONG_THRESH as usize));
     /// The minimum time between packets to cause persistent congestion.
     /// Uses an odd expression because `Duration` arithmetic isn't `const`.
-    const PC: Duration = Duration::from_nanos(100_000_000 * (PERSISTENT_CONG_THRESH as u64) + 1);
+    const PC: Duration =
+        Duration::from_nanos(100_000_000 * to_u64(PERSISTENT_CONG_THRESH as usize) + 1);
 
     fn cwnd_is_default(cc: &ClassicCongestionController<ClassicSlowStart, NewReno>) {
         assert_eq!(cc.cwnd(), cc.cwnd_initial());
-        assert_eq!(cc.ssthresh(), usize::MAX);
+        assert_eq!(cc.ssthresh(), None);
     }
 
     fn cwnd_is_halved(cc: &ClassicCongestionController<ClassicSlowStart, NewReno>) {
         assert_eq!(cc.cwnd(), cc.cwnd_initial() / 2);
-        assert_eq!(cc.ssthresh(), cc.cwnd_initial() / 2);
+        assert_eq!(cc.ssthresh(), Some(cc.cwnd_initial() / 2));
     }
 
     fn lost(pn: packet::Number, ack_eliciting: bool, t: Duration) -> sent::Packet {
@@ -1198,7 +1228,7 @@ mod tests {
             .map(|(i, &t)| {
                 sent::Packet::new(
                     packet::Type::Short,
-                    u64::try_from(i).unwrap(),
+                    to_u64(i),
                     by_pto(t),
                     true,
                     recovery::Tokens::new(),
@@ -1219,18 +1249,17 @@ mod tests {
     ) -> bool {
         let now = now();
         assert_eq!(cc.cwnd(), cc.cwnd_initial());
-        let mut cc_stats = CongestionControlStats::default();
 
         let last_ack = Some(by_pto(last_ack));
         let rtt_time = Some(by_pto(rtt_time));
 
         // Persistent congestion is never declared if the RTT time is `None`.
-        cc.detect_persistent_congestion(None, None, PTO, lost.iter(), now, &mut cc_stats);
+        cc.detect_persistent_congestion(None, None, PTO, lost.iter(), now);
         assert_eq!(cc.cwnd(), cc.cwnd_initial());
-        cc.detect_persistent_congestion(None, last_ack, PTO, lost.iter(), now, &mut cc_stats);
+        cc.detect_persistent_congestion(None, last_ack, PTO, lost.iter(), now);
         assert_eq!(cc.cwnd(), cc.cwnd_initial());
 
-        cc.detect_persistent_congestion(rtt_time, last_ack, PTO, lost.iter(), now, &mut cc_stats);
+        cc.detect_persistent_congestion(rtt_time, last_ack, PTO, lost.iter(), now);
         cc.cwnd() == cc.cwnd_min()
     }
 
@@ -1327,15 +1356,7 @@ mod tests {
     fn persistent_congestion_no_prev_ack_newreno() {
         let lost = make_lost(&[1, PERSISTENT_CONG_THRESH + 2]);
         let mut cc = make_cc_newreno();
-        let mut cc_stats = CongestionControlStats::default();
-        cc.detect_persistent_congestion(
-            Some(by_pto(0)),
-            None,
-            PTO,
-            lost.iter(),
-            now(),
-            &mut cc_stats,
-        );
+        cc.detect_persistent_congestion(Some(by_pto(0)), None, PTO, lost.iter(), now());
         assert_eq!(cc.cwnd(), cc.cwnd_min());
     }
 
@@ -1343,15 +1364,7 @@ mod tests {
     fn persistent_congestion_no_prev_ack_cubic() {
         let lost = make_lost(&[1, PERSISTENT_CONG_THRESH + 2]);
         let mut cc = make_cc_cubic();
-        let mut cc_stats = CongestionControlStats::default();
-        cc.detect_persistent_congestion(
-            Some(by_pto(0)),
-            None,
-            PTO,
-            lost.iter(),
-            now(),
-            &mut cc_stats,
-        );
+        cc.detect_persistent_congestion(Some(by_pto(0)), None, PTO, lost.iter(), now());
         assert_eq!(cc.cwnd(), cc.cwnd_min());
     }
 
@@ -1378,7 +1391,8 @@ mod tests {
 
     #[test]
     fn app_limited_slow_start() {
-        const BELOW_APP_LIMIT_PKTS: usize = 5;
+        // The threshold is half the window, so the largest app-limited burst is one short.
+        const BELOW_APP_LIMIT_PKTS: usize = CWND_INITIAL_PKTS / 2 - 1;
         const ABOVE_APP_LIMIT_PKTS: usize = BELOW_APP_LIMIT_PKTS + 1;
         let mut cc = make_cc_newreno();
         let cwnd = cc.current.congestion_window;
@@ -1391,14 +1405,7 @@ mod tests {
             // always stay below app_limit during sent.
             let mut pkts = Vec::new();
             for _ in 0..packet_burst_size {
-                let p = sent::Packet::new(
-                    packet::Type::Short,
-                    next_pn,
-                    now,
-                    true,
-                    recovery::Tokens::new(),
-                    cc.max_datagram_size(),
-                );
+                let p = sent::make_packet(next_pn, now, cc.max_datagram_size());
                 next_pn += 1;
                 cc.on_packet_sent(&p, now);
                 pkts.push(p);
@@ -1407,6 +1414,7 @@ mod tests {
                 cc.bytes_in_flight(),
                 packet_burst_size * cc.max_datagram_size()
             );
+            assert!(cc.app_limited(), "burst must stay below the threshold");
             now += RTT;
             cc.on_packets_acked(
                 &pkts,
@@ -1424,14 +1432,7 @@ mod tests {
         // have `bytes_in_flight` above the `app_limited` threshold.
         let mut pkts = Vec::new();
         for _ in 0..ABOVE_APP_LIMIT_PKTS {
-            let p = sent::Packet::new(
-                packet::Type::Short,
-                next_pn,
-                now,
-                true,
-                recovery::Tokens::new(),
-                cc.max_datagram_size(),
-            );
+            let p = sent::make_packet(next_pn, now, cc.max_datagram_size());
             next_pn += 1;
             cc.on_packet_sent(&p, now);
             pkts.push(p);
@@ -1440,6 +1441,7 @@ mod tests {
             cc.bytes_in_flight(),
             ABOVE_APP_LIMIT_PKTS * cc.max_datagram_size()
         );
+        assert!(!cc.app_limited(), "burst must fill `cwnd`");
         now += RTT;
         // Check if congestion window gets increased for all packets currently in flight
         for (i, pkt) in pkts.into_iter().enumerate() {
@@ -1468,14 +1470,35 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "A lot of multiline function calls due to formatting"
-    )]
+    /// Filling `cwnd` is congestion-limited, not app-limited, so `cwnd` must still grow.
+    #[test]
+    fn not_app_limited_when_one_packet_fills_cwnd() {
+        let mut cc = make_cc_newreno();
+        let cwnd = cc.cwnd();
+        let mut cc_stats = CongestionControlStats::default();
+        let now = now();
+
+        // Fill `cwnd` in a single send.
+        let p = sent::make_packet(0, now, cwnd);
+        cc.on_packet_sent(&p, now);
+        assert_eq!(cc.bytes_in_flight(), cwnd);
+
+        cc.on_packets_acked(
+            &[p],
+            &RttEstimate::new(crate::DEFAULT_INITIAL_RTT),
+            now + RTT,
+            &mut cc_stats,
+        );
+
+        assert_eq!(cc.bytes_in_flight(), 0);
+        assert_eq!(cc.cwnd(), 2 * cwnd, "cwnd must double when filled");
+    }
+
     #[test]
     fn app_limited_congestion_avoidance() {
         const CWND_PKTS_CA: usize = CWND_INITIAL_PKTS / 2;
-        const BELOW_APP_LIMIT_PKTS: usize = CWND_PKTS_CA - 2;
+        // The threshold adds a pacing burst, so the largest app-limited burst is one short.
+        const BELOW_APP_LIMIT_PKTS: usize = CWND_PKTS_CA - PACING_BURST_SIZE - 1;
         const ABOVE_APP_LIMIT_PKTS: usize = BELOW_APP_LIMIT_PKTS + 1;
 
         let mut cc = make_cc_newreno();
@@ -1484,27 +1507,13 @@ mod tests {
 
         // Change phase to congestion avoidance by introducing loss.
 
-        let p_lost = sent::Packet::new(
-            packet::Type::Short,
-            1,
-            now,
-            true,
-            recovery::Tokens::new(),
-            cc.max_datagram_size(),
-        );
+        let p_lost = sent::make_packet(1, now, cc.max_datagram_size());
         cc.on_packet_sent(&p_lost, now);
         cwnd_is_default(&cc);
         now += PTO;
         cc.on_packets_lost(Some(now), None, PTO, &[p_lost], now, &mut cc_stats);
         cwnd_is_halved(&cc);
-        let p_not_lost = sent::Packet::new(
-            packet::Type::Short,
-            2,
-            now,
-            true,
-            recovery::Tokens::new(),
-            cc.max_datagram_size(),
-        );
+        let p_not_lost = sent::make_packet(2, now, cc.max_datagram_size());
         cc.on_packet_sent(&p_not_lost, now);
         now += RTT;
         cc.on_packets_acked(
@@ -1525,14 +1534,7 @@ mod tests {
             // always stay below app_limit during sent.
             let mut pkts = Vec::new();
             for _ in 0..packet_burst_size {
-                let p = sent::Packet::new(
-                    packet::Type::Short,
-                    next_pn,
-                    now,
-                    true,
-                    recovery::Tokens::new(),
-                    cc.max_datagram_size(),
-                );
+                let p = sent::make_packet(next_pn, now, cc.max_datagram_size());
                 next_pn += 1;
                 cc.on_packet_sent(&p, now);
                 pkts.push(p);
@@ -1541,6 +1543,7 @@ mod tests {
                 cc.bytes_in_flight(),
                 packet_burst_size * cc.max_datagram_size()
             );
+            assert!(cc.app_limited(), "burst must stay below the threshold");
             now += RTT;
             for (i, pkt) in pkts.into_iter().enumerate() {
                 cc.on_packets_acked(
@@ -1563,14 +1566,7 @@ mod tests {
         // have `bytes_in_flight` above the `app_limited` threshold.
         let mut pkts = Vec::new();
         for _ in 0..ABOVE_APP_LIMIT_PKTS {
-            let p = sent::Packet::new(
-                packet::Type::Short,
-                next_pn,
-                now,
-                true,
-                recovery::Tokens::new(),
-                cc.max_datagram_size(),
-            );
+            let p = sent::make_packet(next_pn, now, cc.max_datagram_size());
             next_pn += 1;
             cc.on_packet_sent(&p, now);
             pkts.push(p);
@@ -1579,6 +1575,7 @@ mod tests {
             cc.bytes_in_flight(),
             ABOVE_APP_LIMIT_PKTS * cc.max_datagram_size()
         );
+        assert!(!cc.app_limited(), "burst must fill `cwnd`");
         now += RTT;
         let mut last_acked_bytes = 0;
         // Check if congestion window gets increased for all packets currently in flight
@@ -1618,14 +1615,14 @@ mod tests {
         );
         cc.on_packet_sent(&p_ce, now);
         assert_eq!(cc.cwnd(), cc.cwnd_initial());
-        assert_eq!(cc.ssthresh(), usize::MAX);
+        assert_eq!(cc.ssthresh(), None);
         assert_eq!(cc.current.phase, Phase::SlowStart);
         assert_eq!(cc_stats.congestion_events.ecn, 0);
 
         // Signal congestion (ECN CE) and thus change phase to recovery start.
         cc.on_ecn_ce_received(&p_ce, now, &mut cc_stats);
         assert_eq!(cc.cwnd(), cc.cwnd_initial() * 85 / 100);
-        assert_eq!(cc.ssthresh(), cc.cwnd_initial() * 85 / 100);
+        assert_eq!(cc.ssthresh(), Some(cc.cwnd_initial() * 85 / 100));
         assert_eq!(cc.current.phase, Phase::RecoveryStart);
         assert_eq!(cc_stats.congestion_events.ecn, 1);
     }
@@ -1671,11 +1668,7 @@ mod tests {
             &mut cc_stats,
         );
         assert_eq!(cc.current.phase, Phase::RecoveryStart);
-        assert!(cc_stats.slow_start_exit_cwnd.is_some());
-        assert_eq!(
-            cc_stats.slow_start_exit_reason,
-            Some(SlowStartExitReason::CongestionEvent)
-        );
+        assert!(cc_stats.slow_start_exit.is_some());
         assert_eq!(cc_stats.congestion_events.loss, 1);
         #[expect(
             clippy::cast_sign_loss,
@@ -1726,8 +1719,7 @@ mod tests {
             &mut cc_stats,
         );
         assert_eq!(cc.current.phase, Phase::SlowStart);
-        assert_eq!(cc_stats.slow_start_exit_cwnd, None);
-        assert_eq!(cc_stats.slow_start_exit_reason, None);
+        assert_eq!(cc_stats.slow_start_exit, None);
         assert_eq!(cc_stats.congestion_events.loss, 1);
         assert_eq!(cc_stats.congestion_events.spurious, 1);
         assert_eq!(cc.cwnd(), cc.cwnd_initial());
@@ -1771,7 +1763,7 @@ mod tests {
         assert_eq!(cc.current.phase, Phase::RecoveryStart);
         assert_eq!(cc_stats.congestion_events.loss, 1);
         let cwnd_after_loss = cc.cwnd();
-        assert!(cc_stats.slow_start_exit_cwnd.is_some());
+        assert!(cc_stats.slow_start_exit.is_some());
 
         // 3. Send packet (3) --> `Recovery`
         let pkt3 = sent::make_packet(3, now, 1000);
@@ -1807,8 +1799,7 @@ mod tests {
         assert_eq!(cc_stats.congestion_events.spurious, 1);
         assert_eq!(cc.cwnd(), cwnd_after_loss);
         assert_eq!(cc.current.phase, Phase::CongestionAvoidance);
-        assert!(cc_stats.slow_start_exit_cwnd.is_some());
-        assert!(cc_stats.slow_start_exit_reason.is_some());
+        assert!(cc_stats.slow_start_exit.is_some());
         assert!(cc_stats.w_max.is_some());
     }
 
@@ -2007,9 +1998,10 @@ mod tests {
         let mut cc_stats = CongestionControlStats::default();
         let rtt_estimate = RttEstimate::new(RTT);
 
+        let initial_cwnd = cc.cwnd();
+
         assert!(cc.current.phase.in_slow_start());
-        assert_eq!(cc_stats.slow_start_exit_cwnd, None);
-        assert_eq!(cc_stats.slow_start_exit_reason, None);
+        assert_eq!(cc_stats.slow_start_exit, None);
 
         let pkt1 = sent::make_packet(1, now, 1000);
         cc.on_packet_sent(&pkt1, now);
@@ -2018,7 +2010,7 @@ mod tests {
             Ecn => {
                 cc.on_ecn_ce_received(&pkt1, now, &mut cc_stats);
             }
-            Loss => {
+            Loss(_) => {
                 cc.on_packets_lost(
                     Some(now),
                     None,
@@ -2030,16 +2022,22 @@ mod tests {
             }
         }
 
-        // Should have exited slow start with cwnd captured AFTER reduction.
+        // Should have exited slow start and recorded stats.
         assert!(!cc.current.phase.in_slow_start());
-        assert_eq!(cc_stats.slow_start_exit_cwnd, Some(cc.cwnd()));
+        let exit_stats = cc_stats
+            .slow_start_exit
+            .as_ref()
+            .expect("slow_start_exit must be set after congestion exit");
+        assert_eq!(exit_stats.exit_cwnd, cc.cwnd());
+        assert_eq!(exit_stats.detection_cwnd, initial_cwnd);
+        assert_eq!(exit_stats.bytes_in_flight, 1000);
         assert_eq!(
-            cc_stats.slow_start_exit_reason,
-            Some(SlowStartExitReason::CongestionEvent)
+            exit_stats.reason,
+            SlowStartExitReason::CongestionEvent(congestion_trigger)
         );
 
         // For loss, test that a spurious congestion event resets the stats.
-        if congestion_trigger == Loss {
+        if matches!(congestion_trigger, Loss(_)) {
             // Send recovery packet and ack it to exit recovery.
             let pkt2 = sent::make_packet(2, now, 1000);
             cc.on_packet_sent(&pkt2, now);
@@ -2049,14 +2047,13 @@ mod tests {
             cc.on_packets_acked(&[pkt1], &rtt_estimate, now, &mut cc_stats);
 
             assert!(cc.current.phase.in_slow_start());
-            assert_eq!(cc_stats.slow_start_exit_cwnd, None);
-            assert_eq!(cc_stats.slow_start_exit_reason, None);
+            assert_eq!(cc_stats.slow_start_exit, None);
         }
     }
 
     #[test]
     fn slow_start_exit_stats_loss() {
-        slow_start_exit_stats(Loss);
+        slow_start_exit_stats(Loss(1));
     }
 
     #[test]
@@ -2067,11 +2064,12 @@ mod tests {
     #[test]
     fn state_to_qlog() {
         use super::Phase;
-        assert_eq!(Phase::SlowStart.to_qlog(), "slow_start");
-        assert_eq!(Phase::PersistentCongestion.to_qlog(), "slow_start");
-        assert_eq!(Phase::CongestionAvoidance.to_qlog(), "congestion_avoidance");
-        assert_eq!(Phase::Recovery.to_qlog(), "recovery");
-        assert_eq!(Phase::RecoveryStart.to_qlog(), "recovery");
+        let qlog = |p: Phase| -> &str { p.into() };
+        assert_eq!(qlog(Phase::SlowStart), "slow_start");
+        assert_eq!(qlog(Phase::PersistentCongestion), "slow_start");
+        assert_eq!(qlog(Phase::CongestionAvoidance), "congestion_avoidance");
+        assert_eq!(qlog(Phase::Recovery), "recovery");
+        assert_eq!(qlog(Phase::RecoveryStart), "recovery");
     }
 
     #[test]
@@ -2095,19 +2093,17 @@ mod tests {
         cc.on_packets_acked(&sent_packets, &rtt_estimate, now, &mut cc_stats);
         let cwnd_after_growth = cc.cwnd();
         assert!(cwnd_after_growth > cwnd_initial);
-        assert_eq!(cc_stats.cwnd, Some(cwnd_after_growth));
 
-        // Tracks cwnd after congestion event reduction
+        // cwnd shrinks after congestion event
         let pkt_lost = sent::make_packet(next_pn, now, 1000);
         cc.on_packet_sent(&pkt_lost, now);
         cc.on_packets_lost(Some(now), None, PTO, &[pkt_lost], now, &mut cc_stats);
-        assert_eq!(cc_stats.cwnd, Some(cc.cwnd()));
-        assert!(cc_stats.cwnd.is_some_and(|cwnd| cwnd < cwnd_after_growth));
+        assert!(cc.cwnd() < cwnd_after_growth);
 
-        // Tracks cwnd after persistent congestion
+        // cwnd resets to minimum after persistent congestion
         let lost = make_lost(&[1, PERSISTENT_CONG_THRESH + 2]);
-        cc.detect_persistent_congestion(Some(now), None, PTO, lost.iter(), now, &mut cc_stats);
-        assert_eq!(cc_stats.cwnd, Some(cc.cwnd_min()));
+        cc.detect_persistent_congestion(Some(now), None, PTO, lost.iter(), now);
+        assert_eq!(cc.cwnd(), cc.cwnd_min());
     }
 
     #[test]
@@ -2129,7 +2125,6 @@ mod tests {
         cc.on_packets_acked(&[pkt], &rtt_estimate, now, &mut cc_stats);
 
         assert_eq!(cc.cwnd(), cwnd_initial);
-        assert_eq!(cc_stats.cwnd, Some(cwnd_initial));
     }
 
     #[test]
@@ -2143,14 +2138,7 @@ mod tests {
             .on_packets_acked(&RttEstimate::new(RTT), 0, cc.cwnd(), &mut cc_stats, now());
         assert!(cc.slow_start.current_round_min_rtt().is_some());
 
-        cc.detect_persistent_congestion(
-            Some(by_pto(0)),
-            None,
-            PTO,
-            lost.iter(),
-            now(),
-            &mut cc_stats,
-        );
+        cc.detect_persistent_congestion(Some(by_pto(0)), None, PTO, lost.iter(), now());
         assert_eq!(cc.cwnd(), cc.cwnd_min());
 
         // HyStart state should be reset, so current_round_min_rtt is None again.
@@ -2245,6 +2233,6 @@ mod tests {
 
         // there should be no reaction to the non-ack-eliciting packet
         assert_eq!(cc.cwnd(), initial_cwnd);
-        assert_eq!(cc_stats.slow_start_exit_cwnd, None);
+        assert_eq!(cc_stats.slow_start_exit, None);
     }
 }

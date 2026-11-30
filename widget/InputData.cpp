@@ -4,19 +4,20 @@
 
 #include "InputData.h"
 
-#include "mozilla/dom/MouseEventBinding.h"
-#include "mozilla/dom/Touch.h"
-#include "mozilla/dom/WheelEventBinding.h"
+#include <type_traits>
+
+#include "UnitTransforms.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/SwipeTracker.h"
 #include "mozilla/TextEvents.h"
 #include "mozilla/TouchEvents.h"
+#include "mozilla/dom/MouseEventBinding.h"
+#include "mozilla/dom/Touch.h"
+#include "mozilla/dom/WheelEventBinding.h"
 #include "nsContentUtils.h"
 #include "nsDebug.h"
 #include "nsThreadUtils.h"
-#include "UnitTransforms.h"
-#include <type_traits>
 
 namespace mozilla {
 
@@ -77,12 +78,16 @@ SingleTouchData::SingleTouchData()
 already_AddRefed<Touch> SingleTouchData::ToNewDOMTouch() const {
   MOZ_ASSERT(NS_IsMainThread(),
              "Can only create dom::Touch instances on main thread");
-  RefPtr<Touch> touch =
-      new Touch(mIdentifier,
-                LayoutDeviceIntPoint::Truncate(mScreenPoint.x, mScreenPoint.y),
-                LayoutDeviceIntPoint::Truncate(mRadius.width, mRadius.height),
-                mRotationAngle, mForce);
-  touch->mTilt.emplace(mTiltX, mTiltY);
+  auto touch = MakeRefPtr<Touch>(
+      mIdentifier,
+      LayoutDeviceIntPoint::Truncate(mScreenPoint.x, mScreenPoint.y),
+      LayoutDeviceIntPoint::Truncate(mRadius.width, mRadius.height),
+      mRotationAngle, mForce);
+  if (mAngle) {
+    touch->mAngle = mAngle;
+  } else {
+    touch->mTilt.emplace(mTiltX, mTiltY);
+  }
   touch->twist = mTwist;
   return touch.forget();
 }
@@ -146,6 +151,13 @@ MultiTouchInput::MultiTouchInput(const WidgetTouchEvent& aTouchEvent)
             domTouch->mRefPoint,
             PixelCastJustification::LayoutDeviceIsScreenForUntransformedEvent),
         ScreenSize((float)radiusX, (float)radiusY), rotationAngle, force);
+
+    if (domTouch->mTilt) {
+      data.mTiltX = domTouch->mTilt->mX;
+      data.mTiltY = domTouch->mTilt->mY;
+    }
+    data.mTwist = domTouch->twist;
+    data.mAngle = domTouch->mAngle;
 
     mTouches.AppendElement(data);
   }
@@ -290,8 +302,6 @@ MouseInput::MouseInput(const WidgetMouseEvent& aMouseEvent)
   MOZ_ASSERT(NS_IsMainThread(),
              "Can only copy from WidgetTouchEvent on main thread");
 
-  mButtonType = NONE;
-
   switch (aMouseEvent.mButton) {
     case MouseButton::ePrimary:
       mButtonType = MouseInput::PRIMARY_BUTTON;
@@ -301,6 +311,15 @@ MouseInput::MouseInput(const WidgetMouseEvent& aMouseEvent)
       break;
     case MouseButton::eSecondary:
       mButtonType = MouseInput::SECONDARY_BUTTON;
+      break;
+    case MouseButton::eX1:
+      mButtonType = MouseInput::X1_BUTTON;
+      break;
+    case MouseButton::eX2:
+      mButtonType = MouseInput::X2_BUTTON;
+      break;
+    default:
+      mButtonType = MouseInput::NONE;
       break;
   }
 
@@ -337,9 +356,6 @@ MouseInput::MouseInput(const WidgetMouseEvent& aMouseEvent)
       break;
     case eMouseExitFromWidget:
       mType = MOUSE_WIDGET_EXIT;
-      break;
-    case eMouseExploreByTouch:
-      mType = MOUSE_EXPLORE_BY_TOUCH;
       break;
     case eMouseHitTest:
       mType = MOUSE_HITTEST;
@@ -380,11 +396,11 @@ WidgetMouseOrPointerEvent MouseInput::ToWidgetEvent(nsIWidget* aWidget) const {
              "Can only convert To WidgetTouchEvent on main thread");
 
   const DebugOnly<bool> isPointerEvent =
-      std::is_same<WidgetMouseOrPointerEvent, WidgetPointerEvent>::value;
+      std::is_same_v<WidgetMouseOrPointerEvent, WidgetPointerEvent>;
   const DebugOnly<bool> isMouseEvent =
-      std::is_same<WidgetMouseOrPointerEvent, WidgetMouseEvent>::value;
+      std::is_same_v<WidgetMouseOrPointerEvent, WidgetMouseEvent>;
   const DebugOnly<bool> isDragEvent =
-      std::is_same<WidgetMouseOrPointerEvent, WidgetDragEvent>::value;
+      std::is_same_v<WidgetMouseOrPointerEvent, WidgetDragEvent>;
   MOZ_ASSERT(!IsPointerEventType() || isPointerEvent,
              "Please use ToWidgetEvent<WidgetPointerEvent>() for the instance");
   MOZ_ASSERT(IsPointerEventType() || isMouseEvent || isDragEvent,
@@ -428,9 +444,6 @@ WidgetMouseOrPointerEvent MouseInput::ToWidgetEvent(nsIWidget* aWidget) const {
       msg = eMouseExitFromWidget;
       exitFrom = Some(WidgetMouseEvent::ePlatformChild);
       break;
-    case MOUSE_EXPLORE_BY_TOUCH:
-      msg = eMouseExploreByTouch;
-      break;
     case MOUSE_HITTEST:
       msg = eMouseHitTest;
       break;
@@ -459,6 +472,12 @@ WidgetMouseOrPointerEvent MouseInput::ToWidgetEvent(nsIWidget* aWidget) const {
       break;
     case MouseInput::SECONDARY_BUTTON:
       event.mButton = MouseButton::eSecondary;
+      break;
+    case MouseInput::X1_BUTTON:
+      event.mButton = MouseButton::eX1;
+      break;
+    case MouseInput::X2_BUTTON:
+      event.mButton = MouseButton::eX2;
       break;
     case MouseInput::NONE:
     default:
@@ -514,7 +533,8 @@ PanGestureInput::PanGestureInput(PanGestureType aType, TimeStamp aTimeStamp,
       mOverscrollBehaviorAllowsSwipe(false),
       mSimulateMomentum(false),
       mIsNoLineOrPageDelta(true) {
-  mMayTriggerSwipe = SwipeTracker::CanTriggerSwipe(*this);
+  mMayTriggerSwipe =
+      SwipeTracker::CanTriggerSwipe(*this, SwipeInputSource::Touchpad);
 }
 
 PanGestureInput::PanGestureInput(PanGestureType aType, TimeStamp aTimeStamp,
@@ -542,6 +562,21 @@ bool PanGestureInput::IsMomentum() const {
       return true;
     default:
       return false;
+  }
+}
+
+bool PanGestureInput::ShouldDispatchToContentAfterAPZ() const {
+  if (mPanDisplacement != ScreenPoint()) {
+    return true;
+  }
+  switch (mType) {
+    case PanGestureInput::PANGESTURE_START:
+    case PanGestureInput::PANGESTURE_PAN:
+    case PanGestureInput::PANGESTURE_MOMENTUMSTART:
+    case PanGestureInput::PANGESTURE_MOMENTUMPAN:
+      return false;
+    default:
+      return true;
   }
 }
 

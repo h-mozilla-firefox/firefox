@@ -25,7 +25,6 @@ support-files = [
   "test-simple-function.js",
   "!/devtools/client/shared/test/shared-head.js",
   "!/devtools/client/debugger/test/mochitest/shared-head.js",
-  "!/devtools/client/shared/test/telemetry-test-helpers.js",
   "!/devtools/client/shared/test/highlighter-test-actor.js",
   "../../../../../toolkit/components/reader/tests/browser/readerModeArticle.html",
 ]
@@ -226,9 +225,6 @@ fail-if = [
 ["browser_jsterm_helpers_no_override.js"]
 
 ["browser_jsterm_hide_when_devtools_chrome_enabled_false.js"]
-fail-if = [
-  "a11y_checks", # Bug 1849028
-]
 
 ["browser_jsterm_history.js"]
 
@@ -262,6 +258,10 @@ fail-if = [
 ["browser_jsterm_null_undefined.js"]
 
 ["browser_jsterm_popup_close_on_tab_switch.js"]
+
+["browser_jsterm_redeclare_let_const.js"]
+
+["browser_jsterm_redeclare_let_const_in_frame.js"]
 
 ["browser_jsterm_screenshot_command_clipboard.js"]
 

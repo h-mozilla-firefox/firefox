@@ -62,10 +62,6 @@ window.addEventListener("load", () => {
   );
 
   document
-    .getElementById("sidebar-panel-close")
-    .addEventListener("click", closeSidebarPanel);
-
-  document
     .getElementById("placesCommands")
     .addEventListener("command", event => {
       let label;
@@ -175,15 +171,11 @@ function clearCumulativeCounter() {
 window.addEventListener("unload", () => {
   clearCumulativeCounter();
   PlacesUIUtils.setMouseoverURL("", window);
+  if (window === PlacesUIUtils.lastContextMenuTriggerNode?.documentGlobal) {
+    PlacesUIUtils.lastContextMenuTriggerNode = null;
+    PlacesUIUtils.lastContextMenuCommand = null;
+  }
 });
-
-function closeSidebarPanel(e) {
-  e.preventDefault();
-  let view = e.target.getAttribute("view");
-  window.browsingContext.embedderWindowGlobal.browsingContext.window.SidebarController.toggle(
-    view
-  );
-}
 
 window.addEventListener("SidebarFocused", () =>
   document.getElementById("search-box").focus()

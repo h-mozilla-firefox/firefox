@@ -18,14 +18,14 @@ using namespace mozilla;
 class nsLayoutHistoryState final : public nsILayoutHistoryState,
                                    public nsSupportsWeakReference {
  public:
-  nsLayoutHistoryState() : mScrollPositionOnly(false) {}
+  nsLayoutHistoryState() = default;
 
   NS_DECL_ISUPPORTS
   NS_DECL_NSILAYOUTHISTORYSTATE
 
  private:
   ~nsLayoutHistoryState() = default;
-  bool mScrollPositionOnly;
+  bool mScrollPositionOnly = false;
 
   nsTHashMap<nsCString, UniquePtr<PresState>> mStates;
 };
@@ -113,6 +113,21 @@ void nsLayoutHistoryState::RemoveState(const nsCString& aKey) {
   mStates.Remove(aKey);
 }
 
+UniquePtr<PresState> nsLayoutHistoryState::TakeState(const nsCString& aKey) {
+  UniquePtr<PresState> state;
+  if (auto entry = mStates.Extract(aKey)) {
+    state = std::move(*entry);
+  }
+
+  if (state && mScrollPositionOnly) {
+    // Ensure any state that shouldn't be restored is removed
+    state->contentData() = void_t();
+    state->disabledSet() = false;
+  }
+
+  return state;
+}
+
 bool nsLayoutHistoryState::HasStates() { return mStates.Count() != 0; }
 
 void nsLayoutHistoryState::SetScrollPositionOnly(const bool aFlag) {
@@ -146,11 +161,11 @@ void nsLayoutHistoryState::Reset() {
 
 namespace mozilla {
 UniquePtr<PresState> NewPresState() {
-  return MakeUnique<PresState>(
+  return std::make_unique<PresState>(
       /* contentData */ mozilla::void_t(),
-      /* scrollState */ nsPoint(0, 0),
-      /* allowScrollOriginDowngrade */ true,
+      /* scrollState */ nsPoint(),
       /* resolution */ 1.0,
+      /* allowScrollOriginDowngrade */ true,
       /* disabledSet */ false,
       /* disabled */ false,
       /* droppedDown */ false);

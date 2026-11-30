@@ -26,6 +26,7 @@
 #include "mozilla/StaticPrefs_accessibility.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_layout.h"
+#include "mozilla/TextControlElement.h"
 #include "mozilla/TextEditor.h"
 #include "mozilla/TextEvents.h"
 #include "mozilla/dom/AncestorIterator.h"
@@ -48,12 +49,18 @@
 #include "mozilla/dom/HTMLDialogElement.h"
 #include "mozilla/dom/HTMLElementBinding.h"
 #include "mozilla/dom/HTMLFormElement.h"
+#include "mozilla/dom/HTMLHeadingElement.h"
 #include "mozilla/dom/HTMLInputElement.h"
 #include "mozilla/dom/HTMLLabelElement.h"
+#include "mozilla/dom/HTMLSelectElement.h"
+#include "mozilla/dom/HTMLSlotElement.h"
 #include "mozilla/dom/InputEvent.h"
 #include "mozilla/dom/Link.h"
 #include "mozilla/dom/MouseEventBinding.h"
+#include "mozilla/dom/PerformanceContainerTiming.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/ScriptLoader.h"
+#include "mozilla/dom/ShadowIncludingTreeIterator.h"
 #include "mozilla/dom/ToggleEvent.h"
 #include "mozilla/dom/TouchEvent.h"
 #include "mozilla/dom/UnbindContext.h"
@@ -76,6 +83,7 @@
 #include "nsGlobalWindowInner.h"
 #include "nsHTMLDocument.h"
 #include "nsHTMLParts.h"
+#include "nsIContentInlines.h"
 #include "nsIFormControl.h"
 #include "nsIFrameInlines.h"
 #include "nsILayoutHistoryState.h"
@@ -85,13 +93,16 @@
 #include "nsPIDOMWindow.h"
 #include "nsPresContext.h"
 #include "nsQueryObject.h"
-#include "nsRange.h"
 #include "nsString.h"
 #include "nsStyleUtil.h"
 #include "nsTableCellFrame.h"
 #include "nsTextNode.h"
 #include "nsThreadUtils.h"
 #include "nscore.h"
+
+#ifdef ACCESSIBILITY
+#  include "nsAccessibilityService.h"
+#endif
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -195,6 +206,8 @@ static const nsAttrValue::EnumTableEntry* kPopoverTableInvalidValueDefault =
     &kPopoverTable[3];
 }  // namespace
 
+static void MakeContentDescendantsEditable(nsIContent* aContent);
+
 void nsGenericHTMLElement::GetFetchPriority(nsAString& aFetchPriority) const {
   // <https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fetch-priority-attributes>.
   GetEnumAttr(nsGkAtoms::fetchpriority, kFetchPriorityAttributeValueAuto,
@@ -297,7 +310,8 @@ void nsGenericHTMLElement::SetHidden(
 
   // 7. Otherwise, set the hidden attribute to the empty string.
   if (isHidden) {
-    aRv = SetAttr(kNameSpaceID_None, nsGkAtoms::hidden, u""_ns, true);
+    aRv = SetAttr(kNameSpaceID_None, nsGkAtoms::hidden, u""_ns, true,
+                  IsKnownNewAttr::No);
   } else {
     aRv = UnsetAttr(kNameSpaceID_None, nsGkAtoms::hidden, true);
   }
@@ -371,6 +385,14 @@ void nsGenericHTMLElement::SetEditContext(mozilla::dom::EditContext* aContext,
   // 1. If this's local name is neither a valid shadow host name nor "canvas",
   //    then throw a "NotSupportedError" DOMException.
   nsAtom* name = NodeInfo()->NameAtom();
+  if (name == nsGkAtoms::canvas &&
+      !StaticPrefs::dom_editcontext_allow_canvas()) {
+    OwnerDoc()->SetUseCounter(eUseCounter_custom_EditContextCanvas);
+    aRv.ThrowNotSupportedError(
+        "<canvas>-based EditContext is currently disabled in Firefox due to "
+        "accessibility concerns.");
+    return;
+  }
   if (name != nsGkAtoms::canvas &&
       !nsContentUtils::IsValidShadowHostName(name)) {
     aRv.ThrowNotSupportedError(
@@ -394,14 +416,15 @@ void nsGenericHTMLElement::SetEditContext(mozilla::dom::EditContext* aContext,
       return;
     }
   }
+  RefPtr doc = OwnerDoc();
   // 3. Let oldEditContext be the value of this's internal [[EditContext]] slot.
   RefPtr<EditContext> oldEditContext = GetEditContext();
   if (oldEditContext) {
     // 4. If oldEditContext is not null and oldEditContext is this's node
     //    document's active EditContext, then:
-    if (oldEditContext == OwnerDoc()->GetActiveEditContext()) {
+    if (oldEditContext == doc->GetActiveEditContext()) {
       // 1. Run the steps to deactivate an EditContext with oldEditContext.
-      oldEditContext->Deactivate();
+      doc->DeactivateEditContextAndEndComposition();
       // 2. If oldEditContext's associated element is not equal to this, then
       //    terminate these steps.
       if (oldEditContext->GetAssociatedElement() != this) {
@@ -434,12 +457,47 @@ void nsGenericHTMLElement::SetEditContext(mozilla::dom::EditContext* aContext,
   }
   EditContext::SetForElement(*this, aContext);
 
-  int32_t delta = (aContext != nullptr) - (oldEditContext != nullptr);
-  if (delta) {
-    ChangeEditableState(delta);
+  if (!IsInComposedDoc()) {
+    // Don't update editable state if the element is disconnected.
+    return;
   }
-  // Update the active EditContext since it might have changed.
-  OwnerDoc()->UpdateTextEditContext();
+
+  int32_t delta = (aContext != nullptr) - (oldEditContext != nullptr);
+  // First, update the editable state of this element and its descendants.
+  // Computing the active EditContext depends on having the right editable
+  // state, so this needs to happen first.
+  if (delta) {
+    nsAutoScriptBlocker scriptBlocker;
+    MakeContentDescendantsEditable(this);
+  }
+  if (MOZ_UNLIKELY(GetEditContext() != aContext)) {
+    // A script that ran above detached the EditContext.
+    return;
+  }
+  // Update active EditContext.
+  doc->UpdateTextEditContext();
+  if (MOZ_UNLIKELY(GetEditContext() != aContext)) {
+    // A script that ran above detached the EditContext.
+    return;
+  }
+  if (delta) {
+    // Change content editable count for document.
+    // This needs to happen after updating active EditContext, since this may
+    // call HTMLEditor::FocusedElementOrDocumentBecomesEditable which needs to
+    // know the correct active EditContext.
+    doc->ChangeContentEditableCount(this, delta);
+    // Inform HTMLEditor that the editing host might have changed due to
+    // attaching/detaching EditContext. This also needs to have the correct
+    // active EditContext.
+    if (RefPtr<HTMLEditor> editor = doc->GetHTMLEditor()) {
+      editor->NotifyEditingHostMaybeChanged();
+    }
+#ifdef ACCESSIBILITY
+    if (nsAccessibilityService* accService = GetAccService()) {
+      accService->NotifyOfEditContextAttachmentChange(this);
+    }
+#endif
+  }
 }
 
 bool nsGenericHTMLElement::InNavQuirksMode(Document* aDoc) {
@@ -471,30 +529,15 @@ nsresult nsGenericHTMLElement::BindToTree(BindContext& aContext,
     RegUnRegAccessKey(true);
   }
 
-  if (IsInUncomposedDoc()) {
-    Document& doc = aContext.OwnerDoc();
-    if (HasName() && CanHaveName(NodeInfo()->NameAtom())) {
-      doc.AddToNameTable(this, GetParsedAttr(nsGkAtoms::name)->GetAtomValue());
-    }
-
-    nsAtom* id = nullptr;
-    if (ShouldExposeIdAsHTMLDocumentProperty(this)) {
-      id = DoGetID();
-      MOZ_ASSERT(id && id != nsGkAtoms::_empty);
-      doc.AddToDocumentNameTable(this, id);
-    }
-    if (ShouldExposeNameAsHTMLDocumentProperty(this)) {
-      nsAtom* name = GetParsedAttr(nsGkAtoms::name)->GetAtomValue();
-      MOZ_ASSERT(name && name != nsGkAtoms::_empty);
-      // Make sure not to double-add if id and name are the same.
-      if (id != name) {
-        doc.AddToDocumentNameTable(this, name);
-      }
-    }
+  if (HasName() && IsInUncomposedDoc() && CanHaveName(NodeInfo()->NameAtom())) {
+    aContext.OwnerDoc().AddToNameTable(
+        this, GetParsedAttr(nsGkAtoms::name)->GetAtomValue());
   }
 
   if (HasFlag(NODE_IS_EDITABLE) &&
-      HasContentEditableAttrTrueOrPlainTextOnly() && IsInComposedDoc()) {
+      (HasContentEditableAttrTrueOrPlainTextOnly() ||
+       HasFlag(ELEMENT_HAS_EDIT_CONTEXT)) &&
+      IsInComposedDoc()) {
     aContext.OwnerDoc().ChangeContentEditableCount(this, +1);
   }
 
@@ -507,7 +550,8 @@ nsresult nsGenericHTMLElement::BindToTree(BindContext& aContext,
         [self = RefPtr<nsGenericHTMLElement>(this)]() {
           nsAutoString nonce;
           self->GetNonce(nonce);
-          self->SetAttr(kNameSpaceID_None, nsGkAtoms::nonce, u""_ns, true);
+          self->SetAttr(kNameSpaceID_None, nsGkAtoms::nonce, u""_ns, true,
+                        IsKnownNewAttr::No);
           self->SetNonce(nonce);
         }));
   }
@@ -537,24 +581,8 @@ void nsGenericHTMLElement::UnbindFromTree(UnbindContext& aContext) {
 
   RemoveFromNameTable();
 
-  if (Document* doc = GetUncomposedDoc()) {
-    nsAtom* id = nullptr;
-    if (ShouldExposeIdAsHTMLDocumentProperty(this)) {
-      id = DoGetID();
-      MOZ_ASSERT(id && id != nsGkAtoms::_empty);
-      doc->RemoveFromDocumentNameTable(this, id);
-    }
-    if (ShouldExposeNameAsHTMLDocumentProperty(this)) {
-      nsAtom* name = GetParsedAttr(nsGkAtoms::name)->GetAtomValue();
-      MOZ_ASSERT(name && name != nsGkAtoms::_empty);
-      // Make sure not to double-remove if id and name are the same.
-      if (id != name) {
-        doc->RemoveFromDocumentNameTable(this, name);
-      }
-    }
-  }
-
-  if (HasContentEditableAttrTrueOrPlainTextOnly()) {
+  if (HasContentEditableAttrTrueOrPlainTextOnly() ||
+      HasFlag(ELEMENT_HAS_EDIT_CONTEXT)) {
     if (Document* doc = GetComposedDoc()) {
       doc->ChangeContentEditableCount(this, -1);
     }
@@ -678,44 +706,6 @@ void nsGenericHTMLElement::BeforeSetAttr(int32_t aNamespaceID, nsAtom* aName,
     } else if (aName == nsGkAtoms::name) {
       // Have to do this before clearing flag. See RemoveFromNameTable
       RemoveFromNameTable();
-
-      nsAtom* exposedIdOnDocument = nullptr;
-      Document* doc = GetUncomposedDoc();
-      if (doc) {
-        nsAtom* exposedNameOnDocument =
-            ShouldExposeNameAsHTMLDocumentProperty(this)
-                ? GetParsedAttr(nsGkAtoms::name)->GetAtomValue()
-                : nullptr;
-        exposedIdOnDocument =
-            ShouldExposeIdAsHTMLDocumentProperty(this) ? DoGetID() : nullptr;
-        if (exposedNameOnDocument &&
-            exposedNameOnDocument != exposedIdOnDocument) {
-          MOZ_ASSERT(exposedNameOnDocument != nsGkAtoms::_empty);
-          doc->RemoveFromDocumentNameTable(this, exposedNameOnDocument);
-        }
-      }
-      if (!aValue || aValue->IsEmptyString()) {
-        ClearHasName();
-        // The result of ShouldExposeIdAsHTMLDocumentProperty() might change
-        // after clearing the hasName flag.
-        if (doc && exposedIdOnDocument &&
-            !ShouldExposeIdAsHTMLDocumentProperty(this)) {
-          doc->RemoveFromDocumentNameTable(this, exposedIdOnDocument);
-        }
-      }
-    } else if (aName == nsGkAtoms::id) {
-      if (Document* doc = GetUncomposedDoc()) {
-        nsAtom* exposedIdOnDocument =
-            ShouldExposeIdAsHTMLDocumentProperty(this) ? DoGetID() : nullptr;
-        nsAtom* exposedNameOnDocument =
-            ShouldExposeNameAsHTMLDocumentProperty(this)
-                ? GetParsedAttr(nsGkAtoms::name)->GetAtomValue()
-                : nullptr;
-        if (exposedIdOnDocument &&
-            exposedIdOnDocument != exposedNameOnDocument) {
-          doc->RemoveFromDocumentNameTable(this, exposedIdOnDocument);
-        }
-      }
     } else if (aName == nsGkAtoms::contenteditable) {
       if (aValue) {
         // Set this before the attribute is set so that any subclass code that
@@ -803,7 +793,7 @@ void nsGenericHTMLElement::AfterSetPopoverAttr() {
         // the popover attribute is removed as part of the popover focusing
         // steps in https://html.spec.whatwg.org/#show-popover. So we can't
         // clear the popover data in that case.
-        if (popoverData->IsShowingOrHiding()) {
+        if (popoverData->IsPopoverHiding() || OwnerDoc()->IsShowingPopover()) {
           popoverData->SetPopoverAttributeState(newState);
         } else {
           ClearPopoverData();
@@ -843,13 +833,34 @@ void nsGenericHTMLElement::AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,
       SetEventHandler(GetEventNameForAttr(aName),
                       nsAttrValueOrString(aValue).String());
     } else if (aNotify && aName == nsGkAtoms::spellcheck) {
-      SyncEditorsOnSubtree(this);
+      SyncSpellCheckerStateOfExtantEditorsOnSubtree(*this);
     } else if (aName == nsGkAtoms::popover) {
       nsContentUtils::AddScriptRunner(
           NewRunnableMethod("nsGenericHTMLElement::AfterSetPopoverAttr", this,
                             &nsGenericHTMLElement::AfterSetPopoverAttr));
     } else if (aName == nsGkAtoms::popovertarget) {
       ClearExplicitlySetAttrElement(aName);
+    } else if (aName == nsGkAtoms::containertiming ||
+               aName == nsGkAtoms::containerTimingIgnore) {
+      // Changing these attributes changes the cached container-timing root of
+      // this element's entire subtree.
+      if (StaticPrefs::dom_enable_container_timing()) {
+        if (aValue) {
+          OwnerDoc()->SetMayHaveContainerTimingAttributes();
+        }
+        if (IsInUncomposedDoc()) {
+          RecomputeContainerTimingRootForSubtree();
+        }
+        // Removing containertiming unregisters this element as a container
+        // root; drop its accumulated painted region so the record can't
+        // outlive the registration (and dangle), or be inherited if the
+        // attribute is added back later. This must run even when detached or
+        // in a shadow tree, where the record would otherwise linger with a
+        // dangling key until the element is freed.
+        if (aName == nsGkAtoms::containertiming && !aValue) {
+          ContainerTimingHelpers::DropRecordForContainerRoot(this);
+        }
+      }
     } else if (aName == nsGkAtoms::dir) {
       auto dir = Directionality::Ltr;
       // A boolean tracking whether we need to recompute our directionality.
@@ -917,7 +928,7 @@ void nsGenericHTMLElement::AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,
       }
       ChangeEditableState(editableCountDelta);
     } else if (aName == nsGkAtoms::accesskey) {
-      if (aValue && !aValue->Equals(u""_ns, eIgnoreCase)) {
+      if (aValue && !aValue->IsEmptyString()) {
         SetFlags(NODE_HAS_ACCESSKEY);
         RegUnRegAccessKey(true);
       }
@@ -928,39 +939,13 @@ void nsGenericHTMLElement::AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,
         RemoveStates(ElementState::INERT);
       }
     } else if (aName == nsGkAtoms::name) {
-      if (aValue && !aValue->Equals(u""_ns, eIgnoreCase)) {
-        // This may not be quite right because we can have subclass code run
-        // before here. But in practice subclasses don't care about this flag,
-        // and in particular selector matching does not care.  Otherwise we'd
-        // want to handle it like we handle id attributes (in PreIdMaybeChange
-        // and PostIdMaybeChange).
+      if (aValue && !aValue->IsEmptyString()) {
         SetHasName();
         if (CanHaveName(NodeInfo()->NameAtom())) {
           AddToNameTable(aValue->GetAtomValue());
         }
-        if (Document* doc = GetUncomposedDoc()) {
-          if (ShouldExposeNameAsHTMLDocumentProperty(this)) {
-            nsAtom* id = ShouldExposeIdAsHTMLDocumentProperty(this) ? DoGetID()
-                                                                    : nullptr;
-            nsAtom* name = aValue->GetAtomValue();
-            // Make sure not to double-add if id and name are the same
-            if (id != name) {
-              doc->AddToDocumentNameTable(this, name);
-            }
-          }
-        }
-      }
-    } else if (aName == nsGkAtoms::id) {
-      if (Document* doc = GetUncomposedDoc()) {
-        if (ShouldExposeIdAsHTMLDocumentProperty(this)) {
-          nsAtom* id = aValue->GetAtomValue();
-          nsAtom* name = ShouldExposeNameAsHTMLDocumentProperty(this)
-                             ? GetParsedAttr(nsGkAtoms::name)->GetAtomValue()
-                             : nullptr;
-          if (id != name) {
-            doc->AddToDocumentNameTable(this, id);
-          }
-        }
+      } else {
+        ClearHasName();
       }
     } else if (aName == nsGkAtoms::inputmode ||
                aName == nsGkAtoms::enterkeyhint) {
@@ -989,6 +974,11 @@ void nsGenericHTMLElement::AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,
           }
         }
       }
+    } else if (aName == nsGkAtoms::headingreset ||
+               aName == nsGkAtoms::headingoffset) {
+      if (StaticPrefs::dom_headingoffset_enabled()) {
+        UpdateHeadingElementsOffsetChange();
+      }
     }
 
     // The nonce will be copied over to an internal slot and cleared from the
@@ -1011,12 +1001,12 @@ void nsGenericHTMLElement::AfterSetAttr(int32_t aNamespaceID, nsAtom* aName,
 }
 
 EventListenerManager* nsGenericHTMLElement::GetEventListenerManagerForAttr(
-    nsAtom* aAttrName, bool* aDefer) {
+    nsAtom* aAttrName) {
   // Attributes on the body and frameset tags get set on the global object
   if ((mNodeInfo->Equals(nsGkAtoms::body) ||
        mNodeInfo->Equals(nsGkAtoms::frameset)) &&
       // We only forward some event attributes from body/frameset to window
-      (0
+      (false
 #define EVENT(name_, id_, type_, struct_) /* nothing */
 #define FORWARDED_EVENT(name_, id_, type_, struct_) \
   || nsGkAtoms::on##name_ == aAttrName
@@ -1035,7 +1025,6 @@ EventListenerManager* nsGenericHTMLElement::GetEventListenerManagerForAttr(
     // override BindToTree for those classes and munge event listeners there?
     Document* document = OwnerDoc();
 
-    *aDefer = false;
     if ((win = document->GetInnerWindow())) {
       nsCOMPtr<EventTarget> piTarget(do_QueryInterface(win));
 
@@ -1045,8 +1034,7 @@ EventListenerManager* nsGenericHTMLElement::GetEventListenerManagerForAttr(
     return nullptr;
   }
 
-  return nsGenericHTMLElementBase::GetEventListenerManagerForAttr(aAttrName,
-                                                                  aDefer);
+  return nsGenericHTMLElementBase::GetEventListenerManagerForAttr(aAttrName);
 }
 
 #define EVENT(name_, id_, type_, struct_) /* nothing; handled by nsINode */
@@ -1128,7 +1116,7 @@ bool nsGenericHTMLElement::ParseAttribute(int32_t aNamespaceID,
                                           const nsAString& aValue,
                                           nsIPrincipal* aMaybeScriptedPrincipal,
                                           nsAttrValue& aResult) {
-  if (aNamespaceID == kNameSpaceID_None) {
+  if (aAttribute->IsStatic() && aNamespaceID == kNameSpaceID_None) {
     if (aAttribute == nsGkAtoms::dir) {
       return aResult.ParseEnumValue(aValue, kDirTable, false);
     }
@@ -1140,10 +1128,6 @@ bool nsGenericHTMLElement::ParseAttribute(int32_t aNamespaceID,
 
     if (aAttribute == nsGkAtoms::tabindex) {
       return aResult.ParseIntValue(aValue);
-    }
-
-    if (aAttribute == nsGkAtoms::referrerpolicy) {
-      return ParseReferrerAttribute(aValue, aResult);
     }
 
     if (aAttribute == nsGkAtoms::name) {
@@ -1178,6 +1162,13 @@ bool nsGenericHTMLElement::ParseAttribute(int32_t aNamespaceID,
     if (aAttribute == nsGkAtoms::autocapitalize) {
       return aResult.ParseEnumValue(aValue, kAutocapitalizeTable, false);
     }
+
+    if (StaticPrefs::dom_headingoffset_enabled()) {
+      if (aAttribute == nsGkAtoms::headingoffset) {
+        aResult.ParseNonNegativeIntValue(aValue);
+        return true;
+      }
+    }
   }
 
   return nsGenericHTMLElementBase::ParseAttribute(
@@ -1205,7 +1196,8 @@ bool nsGenericHTMLElement::ParseBackgroundAttribute(int32_t aNamespaceID,
   return false;
 }
 
-bool nsGenericHTMLElement::IsAttributeMapped(const nsAtom* aAttribute) const {
+bool nsGenericHTMLElement::IsNoNamespaceAttrMapped(
+    const nsAtom* aAttribute) const {
   static const MappedAttributeEntry* const map[] = {sCommonAttributeMap};
 
   return FindAttributeDependence(aAttribute, map);
@@ -1343,31 +1335,6 @@ bool nsGenericHTMLElement::ParseImageAttribute(nsAtom* aAttribute,
   return false;
 }
 
-static constexpr nsAttrValue::EnumTableEntry kReferrerPolicyTable[] = {
-    {GetEnumString(ReferrerPolicy::No_referrer).get(),
-     static_cast<int16_t>(ReferrerPolicy::No_referrer)},
-    {GetEnumString(ReferrerPolicy::Origin).get(),
-     static_cast<int16_t>(ReferrerPolicy::Origin)},
-    {GetEnumString(ReferrerPolicy::Origin_when_cross_origin).get(),
-     static_cast<int16_t>(ReferrerPolicy::Origin_when_cross_origin)},
-    {GetEnumString(ReferrerPolicy::No_referrer_when_downgrade).get(),
-     static_cast<int16_t>(ReferrerPolicy::No_referrer_when_downgrade)},
-    {GetEnumString(ReferrerPolicy::Unsafe_url).get(),
-     static_cast<int16_t>(ReferrerPolicy::Unsafe_url)},
-    {GetEnumString(ReferrerPolicy::Strict_origin).get(),
-     static_cast<int16_t>(ReferrerPolicy::Strict_origin)},
-    {GetEnumString(ReferrerPolicy::Same_origin).get(),
-     static_cast<int16_t>(ReferrerPolicy::Same_origin)},
-    {GetEnumString(ReferrerPolicy::Strict_origin_when_cross_origin).get(),
-     static_cast<int16_t>(ReferrerPolicy::Strict_origin_when_cross_origin)},
-};
-
-bool nsGenericHTMLElement::ParseReferrerAttribute(const nsAString& aString,
-                                                  nsAttrValue& aResult) {
-  using mozilla::dom::ReferrerInfo;
-  return aResult.ParseEnumValue(aString, kReferrerPolicyTable, false);
-}
-
 bool nsGenericHTMLElement::ParseFrameborderValue(const nsAString& aString,
                                                  nsAttrValue& aResult) {
   return aResult.ParseEnumValue(aString, kFrameborderTable, false);
@@ -1405,8 +1372,10 @@ static inline void MapLangAttributeInto(MappedDeclarationsBuilder& aBuilder) {
   // so that code checking for particular codes can assume canonical casing.
   // Note that in some cases this will also map 3-character ISO 639-3 tags to
   // their corresponding 2-char ISO 639-1 tags.
+  //
+  // FIXME(emilio): We don't bother doing this for xml:lang... Should we?
   RefPtr<nsAtom> lang = langValue->GetAtomValue();
-  nsAtomCString langStr(lang);
+  nsAutoAtomCString langStr(lang);
   intl::Locale loc;
   if (intl::LocaleParser::TryParse(langStr, loc).isOk() &&
       loc.Canonicalize().isOk()) {
@@ -1417,7 +1386,7 @@ static inline void MapLangAttributeInto(MappedDeclarationsBuilder& aBuilder) {
     }
   }
 
-  aBuilder.SetIdentAtomValueIfUnset(eCSSProperty__x_lang, lang);
+  aBuilder.SetIdentAtomValue(eCSSProperty__x_lang, lang);
   if (!aBuilder.PropertyIsSet(eCSSProperty_text_emphasis_position)) {
     if (nsStyleUtil::MatchesLanguagePrefix(lang, u"zh")) {
       aBuilder.SetKeywordValue(eCSSProperty_text_emphasis_position,
@@ -1438,6 +1407,8 @@ static inline void MapLangAttributeInto(MappedDeclarationsBuilder& aBuilder) {
 void nsGenericHTMLElement::MapCommonAttributesIntoExceptHidden(
     MappedDeclarationsBuilder& aBuilder) {
   MapLangAttributeInto(aBuilder);
+  // Intentionally after `lang`, so it overrides if needed.
+  MapXmlLangAttrInto(aBuilder);
 }
 
 void nsGenericHTMLElement::MapCommonAttributesInto(
@@ -1812,7 +1783,7 @@ nsresult nsGenericHTMLElement::SetIntAttr(nsAtom* aAttr, int32_t aValue) {
   nsAutoString value;
   value.AppendInt(aValue);
 
-  return SetAttr(kNameSpaceID_None, aAttr, value, true);
+  return SetAttr(kNameSpaceID_None, aAttr, value, true, IsKnownNewAttr::No);
 }
 
 uint32_t nsGenericHTMLElement::GetUnsignedIntAttr(nsAtom* aAttr,
@@ -1863,73 +1834,6 @@ uint32_t nsGenericHTMLElement::GetDimensionAttrAsUnsignedInt(
   }
 
   return parsedInt;
-}
-
-void nsGenericHTMLElement::GetURIAttr(nsAtom* aAttr, nsAtom* aBaseAttr,
-                                      nsAString& aResult) const {
-  nsCOMPtr<nsIURI> uri;
-  const nsAttrValue* attr = GetURIAttr(aAttr, aBaseAttr, getter_AddRefs(uri));
-  if (!attr) {
-    aResult.Truncate();
-    return;
-  }
-  if (!uri) {
-    // Just return the attr value
-    attr->ToString(aResult);
-    return;
-  }
-  nsAutoCString spec;
-  uri->GetSpec(spec);
-  CopyUTF8toUTF16(spec, aResult);
-}
-
-void nsGenericHTMLElement::GetURIAttr(nsAtom* aAttr, nsAtom* aBaseAttr,
-                                      nsACString& aResult) const {
-  nsCOMPtr<nsIURI> uri;
-  const nsAttrValue* attr = GetURIAttr(aAttr, aBaseAttr, getter_AddRefs(uri));
-  if (!attr) {
-    aResult.Truncate();
-    return;
-  }
-  if (!uri) {
-    // Just return the attr value
-    nsAutoString value;
-    attr->ToString(value);
-    CopyUTF16toUTF8(value, aResult);
-    return;
-  }
-  uri->GetSpec(aResult);
-}
-
-const nsAttrValue* nsGenericHTMLElement::GetURIAttr(nsAtom* aAttr,
-                                                    nsAtom* aBaseAttr,
-                                                    nsIURI** aURI) const {
-  *aURI = nullptr;
-
-  const nsAttrValue* attr = mAttrs.GetAttr(aAttr);
-  if (!attr) {
-    return nullptr;
-  }
-
-  nsCOMPtr<nsIURI> baseURI = GetBaseURI();
-  if (aBaseAttr) {
-    nsAutoString baseAttrValue;
-    if (GetAttr(aBaseAttr, baseAttrValue)) {
-      nsCOMPtr<nsIURI> baseAttrURI;
-      nsresult rv = nsContentUtils::NewURIWithDocumentCharset(
-          getter_AddRefs(baseAttrURI), baseAttrValue, OwnerDoc(), baseURI);
-      if (NS_FAILED(rv)) {
-        return attr;
-      }
-      baseURI.swap(baseAttrURI);
-    }
-  }
-
-  // Don't care about return value.  If it fails, we still want to
-  // return true, and *aURI will be null.
-  nsContentUtils::NewURIWithDocumentCharset(
-      aURI, nsAttrValueOrString(attr).String(), OwnerDoc(), baseURI);
-  return attr;
 }
 
 bool nsGenericHTMLElement::IsContentEditable() const {
@@ -2000,7 +1904,7 @@ bool nsGenericHTMLElement::IsFormControlDefaultFocusable(
 //----------------------------------------------------------------------
 
 nsGenericHTMLFormElement::nsGenericHTMLFormElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo)
     : nsGenericHTMLElement(std::move(aNodeInfo)) {
   // We should add the ElementState::ENABLED bit here as needed, but that
   // depends on our type, which is not initialized yet.  So we have to do this
@@ -2012,9 +1916,6 @@ void nsGenericHTMLFormElement::ClearForm(bool aRemoveFromForm,
   MOZ_ASSERT(IsFormAssociatedElement());
 
   HTMLFormElement* form = GetFormInternal();
-  NS_ASSERTION((form != nullptr) == HasFlag(ADDED_TO_FORM),
-               "Form control should have had flag set correctly");
-
   if (!form) {
     return;
   }
@@ -2054,10 +1955,9 @@ nsresult nsGenericHTMLFormElement::BindToTree(BindContext& aContext,
     if (HasAttr(nsGkAtoms::form) ? IsInComposedDoc() : aParent.IsContent()) {
       UpdateFormOwner(true, nullptr);
     }
+    // Set parent fieldset which should be used for the disabled state.
+    UpdateFieldSet(false);
   }
-
-  // Set parent fieldset which should be used for the disabled state.
-  UpdateFieldSet(false);
   return NS_OK;
 }
 
@@ -2065,7 +1965,8 @@ void nsGenericHTMLFormElement::UnbindFromTree(UnbindContext& aContext) {
   // Save state before doing anything else.
   SaveState();
 
-  if (IsFormAssociatedElement()) {
+  const bool formAssociated = IsFormAssociatedElement();
+  if (formAssociated) {
     if (HTMLFormElement* form = GetFormInternal()) {
       // Might need to unset form
       if (aContext.IsUnbindRoot(this)) {
@@ -2091,8 +1992,10 @@ void nsGenericHTMLFormElement::UnbindFromTree(UnbindContext& aContext) {
 
   nsGenericHTMLElement::UnbindFromTree(aContext);
 
-  // The element might not have a fieldset anymore.
-  UpdateFieldSet(false);
+  if (formAssociated) {
+    // The element might not have a fieldset anymore.
+    UpdateFieldSet(false);
+  }
 }
 
 void nsGenericHTMLFormElement::BeforeSetAttr(int32_t aNameSpaceID,
@@ -2101,7 +2004,7 @@ void nsGenericHTMLFormElement::BeforeSetAttr(int32_t aNameSpaceID,
                                              bool aNotify) {
   if (aNameSpaceID == kNameSpaceID_None && IsFormAssociatedElement()) {
     nsAutoString tmp;
-    HTMLFormElement* form = GetFormInternal();
+    HTMLFormElement* form = GetFormIfRegistered();
 
     // remove the control from the hashtable as needed
 
@@ -2139,35 +2042,6 @@ void nsGenericHTMLFormElement::AfterSetAttr(
     const nsAttrValue* aOldValue, nsIPrincipal* aMaybeScriptedPrincipal,
     bool aNotify) {
   if (aNameSpaceID == kNameSpaceID_None && IsFormAssociatedElement()) {
-    HTMLFormElement* form = GetFormInternal();
-
-    // add the control to the hashtable as needed
-    if (form && (aName == nsGkAtoms::name || aName == nsGkAtoms::id) &&
-        aValue && !aValue->IsEmptyString()) {
-      MOZ_ASSERT(aValue->Type() == nsAttrValue::eAtom,
-                 "Expected atom value for name/id");
-      form->AddElementToTable(this,
-                              nsDependentAtomString(aValue->GetAtomValue()));
-    }
-
-    if (form && aName == nsGkAtoms::type) {
-      nsAutoString tmp;
-
-      GetAttr(nsGkAtoms::name, tmp);
-
-      if (!tmp.IsEmpty()) {
-        form->AddElementToTable(this, tmp);
-      }
-
-      GetAttr(nsGkAtoms::id, tmp);
-
-      if (!tmp.IsEmpty()) {
-        form->AddElementToTable(this, tmp);
-      }
-
-      form->AddElement(this, false, aNotify);
-    }
-
     if (aName == nsGkAtoms::form) {
       bool hadOldValue = aOldValue && !aOldValue->GetAtomValue()->IsEmpty();
       bool hasNewValue = aValue && !aValue->GetAtomValue()->IsEmpty();
@@ -2185,6 +2059,32 @@ void nsGenericHTMLFormElement::AfterSetAttr(
       } else if (aValue && aValue->GetAtomValue()->IsEmpty()) {
         // Ensure that empty @form value clears the form owner.
         ClearForm(true, false);
+      }
+    } else if (HTMLFormElement* form = GetFormIfRegistered()) {
+      // add the control to the hashtable as needed
+      if (aName == nsGkAtoms::type) {
+        nsAutoString tmp;
+
+        GetAttr(nsGkAtoms::name, tmp);
+
+        if (!tmp.IsEmpty()) {
+          form->AddElementToTable(this, tmp);
+        }
+
+        GetAttr(nsGkAtoms::id, tmp);
+
+        if (!tmp.IsEmpty()) {
+          form->AddElementToTable(this, tmp);
+        }
+
+        form->AddElement(this, false, aNotify);
+      } else if (aName == nsGkAtoms::name || aName == nsGkAtoms::id) {
+        if (aValue && !aValue->IsEmptyString()) {
+          MOZ_ASSERT(aValue->Type() == nsAttrValue::eAtom,
+                     "Expected atom value for name/id");
+          form->AddElementToTable(
+              this, nsDependentAtomString(aValue->GetAtomValue()));
+        }
       }
     }
   }
@@ -2371,43 +2271,47 @@ void nsGenericHTMLFormElement::UpdateFormOwner(bool aBindToTree,
 }
 
 void nsGenericHTMLFormElement::UpdateFieldSet(bool aNotify) {
-  if (IsInNativeAnonymousSubtree() || !IsFormAssociatedElement()) {
-    MOZ_ASSERT_IF(IsFormAssociatedElement(), !GetFieldSetInternal());
+  MOZ_ASSERT(IsFormAssociatedElement());
+  if (IsInNativeAnonymousSubtree()) {
+    MOZ_ASSERT(!GetFieldSetInternal());
     return;
   }
+  if (IsFormAssociatedCustomElement() &&
+      GetCustomElementData()->mState != CustomElementData::State::eCustom) {
+    MOZ_ASSERT(!GetFieldSetInternal());
+    return;
+  }
+  auto* oldFieldSet = GetFieldSetInternal();
+  auto* newFieldSet = FirstAncestorOfType<HTMLFieldSetElement>();
+  if (newFieldSet == oldFieldSet) {
+    // We already have the right fieldset;
+    return;
+  }
+  if (oldFieldSet) {
+    oldFieldSet->RemoveElement(this);
+  }
+  SetFieldSetInternal(newFieldSet);
+  if (newFieldSet) {
+    newFieldSet->AddElement(this);
+  }
+  // The disabled state may have changed
+  FieldSetDisabledChanged(aNotify);
+}
 
-  nsIContent* parent = nullptr;
-  nsIContent* prev = nullptr;
-  HTMLFieldSetElement* fieldset = GetFieldSetInternal();
-
-  for (parent = GetParent(); parent;
-       prev = parent, parent = parent->GetParent()) {
-    HTMLFieldSetElement* parentFieldset = HTMLFieldSetElement::FromNode(parent);
-    if (parentFieldset && (!prev || parentFieldset->GetFirstLegend() != prev)) {
-      if (fieldset == parentFieldset) {
-        // We already have the right fieldset;
-        return;
-      }
-
-      if (fieldset) {
-        fieldset->RemoveElement(this);
-      }
-      SetFieldSetInternal(parentFieldset);
-      parentFieldset->AddElement(this);
-
-      // The disabled state may have changed
-      FieldSetDisabledChanged(aNotify);
-      return;
+// https://html.spec.whatwg.org/#concept-fe-disabled
+bool nsGenericHTMLFormElement::IsDisabledByAncestorFieldSet() const {
+  for (auto* fieldset = GetFieldSetInternal(); fieldset;
+       fieldset = fieldset->GetFieldSet()) {
+    if (!fieldset->IsDisabled()) {
+      continue;
     }
+    const nsIContent* legend = fieldset->GetFirstLegend();
+    if (legend && IsInclusiveDescendantOf(legend)) {
+      continue;
+    }
+    return true;
   }
-
-  // No fieldset found.
-  if (fieldset) {
-    fieldset->RemoveElement(this);
-    SetFieldSetInternal(nullptr);
-    // The disabled state may have changed
-    FieldSetDisabledChanged(aNotify);
-  }
+  return false;
 }
 
 void nsGenericHTMLFormElement::UpdateDisabledState(bool aNotify) {
@@ -2415,9 +2319,8 @@ void nsGenericHTMLFormElement::UpdateDisabledState(bool aNotify) {
     return;
   }
 
-  HTMLFieldSetElement* fieldset = GetFieldSetInternal();
   const bool isDisabled =
-      HasAttr(nsGkAtoms::disabled) || (fieldset && fieldset->IsDisabled());
+      HasAttr(nsGkAtoms::disabled) || IsDisabledByAncestorFieldSet();
 
   const ElementState disabledStates =
       isDisabled ? ElementState::DISABLED : ElementState::ENABLED;
@@ -2548,8 +2451,13 @@ bool nsGenericHTMLElement::IsHTMLFocusable(IsFocusableFlags aFlags,
   } else {
     disallowOverridingFocusability = false;
 
-    // Just check for disabled attribute on form controls
-    disabled = IsDisabled();
+    // Just check for disabled attribute on form controls, or on the host of
+    // a UA widget.
+    if (!(aFlags & IsFocusableFlags::IgnoreDisabled)) {
+      ShadowRoot* root = GetContainingShadow();
+      disabled = IsDisabled() ||
+                 (root && root->IsUAWidget() && root->Host()->IsDisabled());
+    }
     if (disabled) {
       *aTabIndex = -1;
     }
@@ -2667,28 +2575,55 @@ nsresult nsGenericHTMLElement::DispatchSimulatedClick(
   return EventDispatcher::Dispatch(aElement, aPresContext, &event);
 }
 
-already_AddRefed<EditorBase> nsGenericHTMLElement::GetAssociatedEditor() {
+EditorBase* nsGenericHTMLElement::GetAssociatedExtantEditor() const {
+  if (IsHTMLElement(nsGkAtoms::body)) {
+    // Make sure this is the actual body of the document
+    if (this != OwnerDoc()->GetBodyElement()) [[unlikely]] {
+      return nullptr;
+    }
+
+    // For designmode, try to get document's editor
+    nsPresContext* const presContext = GetPresContext(eForComposedDoc);
+    if (!presContext) [[unlikely]] {
+      return nullptr;
+    }
+
+    nsIDocShell* const docShell = presContext->GetDocShell();
+    if (!docShell) [[unlikely]] {
+      return nullptr;
+    }
+
+    return docShell->GetHTMLEditor();
+  }
+
   // If contenteditable is ever implemented, it might need to do something
   // different here?
 
-  RefPtr<TextEditor> textEditor = GetTextEditorInternal();
-  return textEditor.forget();
+  auto* const textControlElement = TextControlElement::FromNode(*this);
+  if (!textControlElement) {
+    return nullptr;
+  }
+
+  return textControlElement->GetExtantTextEditor();
 }
 
 // static
-void nsGenericHTMLElement::SyncEditorsOnSubtree(nsIContent* content) {
+void nsGenericHTMLElement::SyncSpellCheckerStateOfExtantEditorsOnSubtree(
+    nsIContent& aContent) {
   /* Sync this node */
-  nsGenericHTMLElement* element = FromNode(content);
-  if (element) {
-    if (RefPtr<EditorBase> editorBase = element->GetAssociatedEditor()) {
+  if (nsGenericHTMLElement* const element = FromNode(aContent)) {
+    // SyncRealTimeSpell may run chrome script (bug 2065014). So, for now, we
+    // should keep using strong pointer.
+    if (const RefPtr<EditorBase> editorBase =
+            element->GetAssociatedExtantEditor()) {
       editorBase->SyncRealTimeSpell();
     }
   }
 
   /* Sync all children */
-  for (nsIContent* child = content->GetFirstChild(); child;
+  for (nsIContent* child = aContent.GetFirstChild(); child;
        child = child->GetNextSibling()) {
-    SyncEditorsOnSubtree(child);
+    SyncSpellCheckerStateOfExtantEditorsOnSubtree(*child);
   }
 }
 
@@ -2753,7 +2688,7 @@ void nsGenericHTMLElement::ChangeEditableState(int32_t aChange) {
 //----------------------------------------------------------------------
 
 nsGenericHTMLFormControlElement::nsGenericHTMLFormControlElement(
-    already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo, FormControlType aType)
+    already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo, FormControlType aType)
     : nsGenericHTMLFormElement(std::move(aNodeInfo)),
       nsIFormControl(aType),
       mForm(nullptr),
@@ -2768,8 +2703,19 @@ nsGenericHTMLFormControlElement::~nsGenericHTMLFormControlElement() {
   NS_ASSERTION(!mForm, "mForm should be null at this point!");
 }
 
-NS_IMPL_ISUPPORTS_INHERITED(nsGenericHTMLFormControlElement,
-                            nsGenericHTMLFormElement, nsIFormControl)
+NS_IMPL_CYCLE_COLLECTION_CLASS(nsGenericHTMLFormControlElement)
+NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN_INHERITED(nsGenericHTMLFormControlElement,
+                                                nsGenericHTMLFormElement)
+  tmp->ClearForm(true, true);
+NS_IMPL_CYCLE_COLLECTION_UNLINK_END
+NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_INHERITED(
+    nsGenericHTMLFormControlElement, nsGenericHTMLFormElement)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mForm)
+NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
+
+NS_IMPL_ISUPPORTS_CYCLE_COLLECTION_INHERITED(nsGenericHTMLFormControlElement,
+                                             nsGenericHTMLFormElement,
+                                             nsIFormControl)
 
 nsINode* nsGenericHTMLFormControlElement::GetScopeChainParent() const {
   return mForm ? mForm : nsGenericHTMLElement::GetScopeChainParent();
@@ -2850,8 +2796,8 @@ mozilla::dom::Element* nsGenericHTMLFormControlElement::GetFormForBindings()
 
 void nsGenericHTMLFormControlElement::SetForm(HTMLFormElement* aForm) {
   MOZ_ASSERT(aForm, "Don't pass null here");
-  NS_ASSERTION(!mForm,
-               "We don't support switching from one non-null form to another.");
+  MOZ_ASSERT(!mForm && !HasFlag(ADDED_TO_FORM),
+             "We don't support switching from one non-null form to another.");
 
   SetFormInternal(aForm, false);
 }
@@ -3034,7 +2980,7 @@ static constexpr const nsAttrValue::EnumTableEntry*
 
 nsGenericHTMLFormControlElementWithState::
     nsGenericHTMLFormControlElementWithState(
-        already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo,
+        already_AddRefed<mozilla::dom::NodeInfo> aNodeInfo,
         FromParser aFromParser, FormControlType aType)
     : nsGenericHTMLFormControlElement(std::move(aNodeInfo), aType),
       mControlNumber(!!(aFromParser & FROM_PARSER_NETWORK)
@@ -3245,12 +3191,13 @@ bool nsGenericHTMLFormControlElementWithState::RestoreFormControlState() {
     return false;
   }
 
-  // Get the pres state for this key
-  PresState* state = history->GetState(mStateKey);
+  // Take ownership of the pres state for this key: RestoreState() can run
+  // script (e.g. by synchronously committing an IME composition), which may
+  // re-enter restoration for the same key and free a table-owned state while
+  // we are still using it.
+  UniquePtr<PresState> state = history->TakeState(mStateKey);
   if (state) {
-    bool result = RestoreState(state);
-    history->RemoveState(mStateKey);
-    return result;
+    return RestoreState(state.get());
   }
 
   return false;
@@ -3358,16 +3305,21 @@ void nsGenericHTMLElement::GetInnerText(mozilla::dom::DOMString& aValue,
     }
   }
 
-  // Check for dirty reflow roots in the subtree from targetFrame; this requires
-  // a reflow flush.
-  bool dirty = frame && frame->PresShell()->FrameIsAncestorOfDirtyRoot(frame);
-
+  // Check for dirty reflow roots in the subtrees of frame and its
+  // continuations; this requires a reflow flush.
+  //
   // The way we do that is by checking whether the element has either of the two
-  // dirty bits (NS_FRAME_IS_DIRTY or NS_FRAME_HAS_DIRTY_DESCENDANTS) or if any
+  // dirty bits (NS_FRAME_IS_DIRTY or NS_FRAME_HAS_DIRTY_CHILDREN) or if any
   // ancestor has NS_FRAME_IS_DIRTY.  We need to check for NS_FRAME_IS_DIRTY on
   // ancestors since that is something that implies NS_FRAME_IS_DIRTY on all
   // descendants.
-  dirty |= frame && frame->HasAnyStateBits(NS_FRAME_HAS_DIRTY_CHILDREN);
+  bool dirty = false;
+  const PresShell* ps = frame ? frame->PresShell() : nullptr;
+  for (nsIFrame* f = frame; f && !dirty;
+       f = nsLayoutUtils::GetNextContinuationOrIBSplitSibling(f)) {
+    dirty = ps->FrameIsAncestorOfDirtyRoot(f) ||
+            f->HasAnyStateBits(NS_FRAME_HAS_DIRTY_CHILDREN);
+  }
   while (!dirty && frame) {
     dirty |= frame->HasAnyStateBits(NS_FRAME_IS_DIRTY);
     frame = frame->GetInFlowParent();
@@ -3381,7 +3333,7 @@ void nsGenericHTMLElement::GetInnerText(mozilla::dom::DOMString& aValue,
   if (!IsRendered()) {
     GetTextContentInternal(aValue, aError);
   } else {
-    nsRange::GetInnerTextNoFlush(aValue, aError, this);
+    dom::Range::GetInnerTextNoFlush(aValue, aError, this);
   }
 }
 
@@ -3520,8 +3472,10 @@ bool nsGenericHTMLElement::CheckPopoverValidity(
   }
 
   // 3. If any of the following are true:
-  //   - element is not connected;
-  if (!IsInComposedDoc()) {
+  //   - expectedToBeShowing is false and element is not connected;
+  const bool expectedToBeShowing =
+      aExpectedState == PopoverVisibilityState::Showing;
+  if (!expectedToBeShowing && !IsInComposedDoc()) {
     // 1. If throwExceptions is true, then throw an "InvalidStateError"
     //    DOMException.
     aRv.ThrowInvalidStateError("Element is not connected");
@@ -3529,8 +3483,9 @@ bool nsGenericHTMLElement::CheckPopoverValidity(
     return false;
   }
 
-  //   - element's node document is not fully active;
-  if (!OwnerDoc()->IsFullyActive()) {
+  //   - expectedToBeShowing is false and element's node document is not fully
+  //     active;
+  if (!expectedToBeShowing && !OwnerDoc()->IsFullyActive()) {
     aRv.ThrowInvalidStateError("Element's document is not fully active");
     return false;
   }
@@ -3652,227 +3607,192 @@ void nsGenericHTMLElement::ShowPopover(const ShowPopoverOptions& aOptions,
 // https://html.spec.whatwg.org/#show-popover
 void nsGenericHTMLElement::ShowPopoverInternal(Element* aSource,
                                                ErrorResult& aRv) {
-  // 1. If the result of running check popover validity given element, false,
-  // throwExceptions, and null is false, then return.
+  // 1. Let document be element's node document.
+  RefPtr<Document> document = OwnerDoc();
+
+  // 2. If document's showing popover is true, or document's hiding popover
+  // nesting count is not 0, then throw an InvalidStateError.
+  if (document->IsShowingPopover() ||
+      document->HidingPopoverNestingCount() != 0) {
+    aRv.ThrowInvalidStateError(
+        "Cannot show a popover during the show or hide of another popover.");
+    return;
+  }
+
+  // 3. Let validityResult be the result of running check popover validity
+  // given element, false, and null.
+  // 4. If validityResult is false, then return.
   if (!CheckPopoverValidity(PopoverVisibilityState::Hidden, nullptr, aRv)) {
     return;
   }
 
-  // 2. Let document be element's node document.
-  RefPtr<Document> document = OwnerDoc();
+  // 5. Set document's showing popover to true.
+  document->SetShowingPopover(true);
 
-  // 3. Assert: element's popover trigger is null.
+  // 6. Assert: element's popover trigger is null.
   MOZ_ASSERT(!GetPopoverData() || !GetPopoverData()->GetInvoker());
 
-  // 4. Assert: element is not in document's top layer.
+  // 7. Assert: element is not in document's top layer.
   MOZ_ASSERT(!OwnerDoc()->TopLayerContains(*this));
 
-  // 5. Let nestedShow be element's popover showing or hiding.
-  bool nestedShow = GetPopoverData()->IsShowingOrHiding();
-
-  // 6. Let fireEvents be the boolean negation of nestedShow.
-  bool fireEvents = !nestedShow;
-
-  // 7. Set element's popover showing or hiding to true.
-  GetPopoverData()->SetIsShowingOrHiding(true);
-
-  // 8. Let cleanupShowingFlag be the following steps:
-  auto cleanupShowingFlag = MakeScopeExit([&]() {
-    // 8.1. If nestedShow is false, then set element's popover showing or hiding
-    // to false.
-    if (auto* popoverData = GetPopoverData()) {
-      popoverData->SetIsShowingOrHiding(nestedShow);
-    }
-  });
+  // 8. Let cleanupShowingSteps be the following steps:
+  auto cleanupShowingSteps =
+      MakeScopeExit([&]() { document->SetShowingPopover(false); });
 
   // 9. If the result of firing an event named beforetoggle, using ToggleEvent,
   // with the cancelable attribute initialized to true, the oldState attribute
   // initialized to "closed", the newState attribute initialized to "open", and
   // the source attribute initialized to source at element is false, then run
-  // cleanupShowingFlag and return.
+  // cleanupShowingSteps and return.
   if (FireToggleEvent(u"closed"_ns, u"open"_ns, u"beforetoggle"_ns, aSource)) {
     return;
   }
 
-  // 10. If the result of running check popover validity given element, false,
-  // throwExceptions, and document is false, then run cleanupShowingFlag and
-  // return.
+  // 10. Set validityResult to the result of running check popover validity
+  // given element, false, and document.
+  // 11. If validityResult is not true, run cleanupShowingSteps and return.
   if (!CheckPopoverValidity(PopoverVisibilityState::Hidden, document, aRv)) {
     return;
   }
 
-  // 11. Let shouldRestoreFocus be false.
+  // 12. Let shouldRestoreFocus be false.
   bool shouldRestoreFocus = false;
 
-  // 12. Let originalType be the current state of element's popover attribute.
+  // 13. Let originalType be the current state of element's popover attribute.
   auto originalType = GetPopoverAttributeState();
 
-  // 13. Let stackToAppendTo be null.
-  PopoverAttributeState stackToAppendTo = PopoverAttributeState::None;
+  // 14. Let ancestor be the result of running topmost popover ancestor given
+  // element, source, and true.
+  RefPtr<Element> ancestor = GetTopmostPopoverAncestor(aSource, true);
 
-  // 14. Let autoAncestor be the result of running the topmost popover ancestor
-  // algorithm given element, document's showing auto popover list, source, and
-  // true.
-  RefPtr<nsINode> autoAncestor =
-      GetTopmostPopoverAncestor(PopoverAttributeState::Auto, aSource, true);
+  // 15. Let effectiveType be originalType.
+  auto effectiveType = originalType;
 
-  // 15. Let hintAncestor be the result of running the topmost popover ancestor
-  // algorithm given element, document's showing hint popover list, source, and
-  // true.
-  RefPtr<nsINode> hintAncestor =
-      GetTopmostPopoverAncestor(PopoverAttributeState::Hint, aSource, true);
-
-  nsWeakPtr originallyFocusedElement;
-
-  // 16. If originalType is the Auto state, then:
-  if (originalType == PopoverAttributeState::Auto) {
-    // 16.1. Run close entire popover list given document's showing hint popover
-    // list, shouldRestoreFocus, and fireEvents.
-    document->CloseEntirePopoverList(PopoverAttributeState::Hint,
-                                     shouldRestoreFocus, fireEvents);
-
-    // 16.2. Let ancestor be the result of running the topmost popover ancestor
-    // algorithm given element, document's showing auto popover list, source,
-    // and true.
-    RefPtr<nsINode> ancestor =
-        GetTopmostPopoverAncestor(PopoverAttributeState::Auto, aSource, true);
-
-    // 16.3. If ancestor is null, then set ancestor to document.
-    if (!ancestor) {
-      ancestor = document;
-    }
-
-    // 16.4. Run hide all popovers until given ancestor, shouldRestoreFocus, and
-    // fireEvents.
-    document->HideAllPopoversUntil(*ancestor, false, fireEvents);
-
-    // 16.5. Set stackToAppendTo to "auto".
-    stackToAppendTo = PopoverAttributeState::Auto;
-  }
-
-  // 17. If originalType is the Hint state, then:
-  if (originalType == PopoverAttributeState::Hint) {
-    // 17.1. If hintAncestor is not null, then:
-    if (hintAncestor) {
-      MOZ_ASSERT(StaticPrefs::dom_element_popoverhint_enabled());
-      // 17.1.1. Run hide all popovers until given hintAncestor,
-      // shouldRestoreFocus, and fireEvents.
-      document->HideAllPopoversUntil(*hintAncestor, shouldRestoreFocus,
-                                     fireEvents);
-      // 17.1.2. Set stackToAppendTo to "hint".
-      stackToAppendTo = PopoverAttributeState::Hint;
-    } else {
-      // 17.2. Otherwise:
-      // 17.2.1. Run close entire popover list given document's showing hint
-      // popover list, shouldRestoreFocus, and fireEvents.
-      document->CloseEntirePopoverList(PopoverAttributeState::Hint,
-                                       shouldRestoreFocus, fireEvents);
-      // 17.2.2. If autoAncestor is not null, then:
-      if (autoAncestor) {
-        // 17.2.2.1 Run hide all popovers until given autoAncestor,
-        // shouldRestoreFocus, and fireEvents.
-        document->HideAllPopoversUntil(*autoAncestor, shouldRestoreFocus,
-                                       fireEvents);
-        // 17.2.2.2 Set stackToAppendTo to "auto".
-        stackToAppendTo = PopoverAttributeState::Auto;
-      } else {
-        // 17.2.3. Otherwise, set stackToAppendTo to "hint".
-        stackToAppendTo = PopoverAttributeState::Hint;
-      }
+  // 16. If ancestor is not null, ancestor's opened in popover mode is "hint",
+  // and effectiveType is Auto, then set effectiveType to Hint.
+  if (ancestor && effectiveType == PopoverAttributeState::Auto) {
+    auto* ancestorHTML = nsGenericHTMLElement::FromNode(ancestor);
+    if (ancestorHTML && ancestorHTML->GetPopoverData() &&
+        ancestorHTML->GetPopoverData()->GetOpenedInMode() ==
+            PopoverAttributeState::Hint) {
+      effectiveType = PopoverAttributeState::Hint;
     }
   }
 
-  // 18. If originalType is Auto or Hint, then:
-  if (originalType == PopoverAttributeState::Auto ||
-      originalType == PopoverAttributeState::Hint) {
-    // 18.1. Assert: stackToAppendTo is not null.
-    MOZ_ASSERT(stackToAppendTo != PopoverAttributeState::None);
+  // 17. If effectiveType is Auto or Hint, run hide popover stack until given
+  // document, ancestor, Hint, shouldRestoreFocus, and true.
+  if (effectiveType == PopoverAttributeState::Auto ||
+      effectiveType == PopoverAttributeState::Hint) {
+    document->HidePopoverStackUntil(ancestor, PopoverAttributeState::Hint,
+                                    shouldRestoreFocus, true);
+  }
 
-    // 18.2. If originalType is not equal to the value of element's popover
-    // attribute, then:
+  // 18. If effectiveType is Auto, run hide popover stack until given document,
+  // ancestor, Auto, shouldRestoreFocus, and true.
+  if (effectiveType == PopoverAttributeState::Auto) {
+    document->HidePopoverStackUntil(ancestor, PopoverAttributeState::Auto,
+                                    shouldRestoreFocus, true);
+  }
+
+  // 19. If effectiveType is Auto or Hint, then:
+  if (effectiveType == PopoverAttributeState::Auto ||
+      effectiveType == PopoverAttributeState::Hint) {
+    // 19.1. If originalType is not equal to element's popover attribute state,
+    // run cleanupShowingSteps and throw InvalidStateError.
     if (originalType != GetPopoverAttributeState()) {
-      // 18.2.1. If throwExceptions is true, then throw an
-      // "InvalidStateError" DOMException.
       aRv.ThrowInvalidStateError(
           "The value of the popover attribute was changed while hiding the "
           "popover.");
-      // 18.2.2. Return.
       return;
     }
-
-    // 18.3. If the result of running check popover validity given element,
-    // false, throwExceptions, and document is false, then run
-    // cleanupShowingFlag and return.
+    // 19.2. Set validityResult to the result of running check popover validity
+    // given element, false, and document.
+    // 19.3. If validityResult is not true, run cleanupShowingSteps and return.
     if (!CheckPopoverValidity(PopoverVisibilityState::Hidden, document, aRv)) {
       return;
     }
-
-    // 18.4. If the result of running topmost
-    // auto or hint popover on document is null, then set shouldRestoreFocus to
-    // true.
+    // Re-compute ancestor after hiding.
+    ancestor = GetTopmostPopoverAncestor(aSource, true);
+    // 19.4. If topmost auto or hint popover on document is null, set
+    // shouldRestoreFocus to true.
     shouldRestoreFocus =
-        !document->GetTopmostPopoverOf(PopoverAttributeState::Auto);
+        !document->GetTopmostPopoverOf(PopoverAttributeState::Auto) &&
+        !document->GetTopmostPopoverOf(PopoverAttributeState::Hint);
 
-    // 18.5. If stackToAppendTo is "auto":
-    if (stackToAppendTo == PopoverAttributeState::Auto) {
-      // 18.5.1. Assert: document's showing auto popover list does not contain
+    // 19.5. If effectiveType is Auto:
+    if (effectiveType == PopoverAttributeState::Auto) {
+      // 19.5.1. Assert: document's showing auto popover list does not contain
       // element.
       MOZ_ASSERT(
           !document->PopoverListOf(PopoverAttributeState::Auto).Contains(this));
-
-      // 18.5.2. Set element's opened in popover mode to "auto".
+      // 19.5.2. Set element's opened in popover mode to "auto".
       GetPopoverData()->SetOpenedInMode(PopoverAttributeState::Auto);
     } else {
-      MOZ_ASSERT(StaticPrefs::dom_element_popoverhint_enabled());
-      // 18.5.- Otherwise:
-      // 18.5.-.1. Assert: stackToAppendTo is "hint".
-      MOZ_ASSERT(stackToAppendTo == PopoverAttributeState::Hint);
-      // 18.5.-.2. Assert: document's showing hint popover list does not contain
+      // Otherwise:
+      // 19.5.1. Assert: effectiveType is Hint.
+      MOZ_ASSERT(effectiveType == PopoverAttributeState::Hint);
+      // 19.5.2. Assert: document's showing hint popover list does not contain
       // element.
       MOZ_ASSERT(
           !document->PopoverListOf(PopoverAttributeState::Hint).Contains(this));
-      // 18.5.-.3. Set element's opened in popover mode to "hint".
+      // 19.5.3. Set element's opened in popover mode to "hint".
       GetPopoverData()->SetOpenedInMode(PopoverAttributeState::Hint);
     }
-    // 18.6. Set element's popover close watcher to the result of establishing a
-    // close watcher given element's relevant global object, with:
-    //       - cancelAction being to return true.
-    //       - closeAction being to hide a popover given element, true, true,
-    //       false, and null.
-    //       - getEnabledState being to return true.
+    // 19.6. Set element's popover close watcher.
     if (StaticPrefs::dom_closewatcher_enabled()) {
       GetPopoverData()->EnsureCloseWatcher(this);
     }
   }
 
-  // 20. Let originallyFocusedElement be document's focused area of the
+  // 20. Set element's previously focused element to null.
+  // 21. Let originallyFocusedElement be document's focused area of the
   // document's DOM anchor.
+  if (auto* popoverData = GetPopoverData()) {
+    popoverData->SetPreviouslyFocusedElement(nullptr);
+  }
+
+  nsWeakPtr originallyFocusedElement;
   if (nsIContent* unretargetedFocus =
           document->GetUnretargetedFocusedContent()) {
     originallyFocusedElement =
         do_GetWeakReference(unretargetedFocus->AsElement());
   }
 
-  // 21. Add an element to the top layer given element.
+  // 22. Add an element to the top layer given element.
   document->AddPopoverToTopLayer(*this);
 
   PopoverPseudoStateUpdate(true, true);
 
-  {
-    auto* popoverData = GetPopoverData();
-    // 22. Set element's popover visibility state to showing.
-    popoverData->SetPopoverVisibilityState(PopoverVisibilityState::Showing);
-    // 23. Set element's popover trigger to source.
-    popoverData->SetInvoker(aSource);
-    if (aSource && aSource->IsHTMLElement()) {
-      aSource->SetAssociatedPopover(*this);
+  // 23. If effectiveType is Hint and ancestor's opened in popover mode is
+  // "auto", set document's hint stack parent to ancestor.
+  if (effectiveType == PopoverAttributeState::Hint && ancestor) {
+    auto* ancestorHTML = nsGenericHTMLElement::FromNode(ancestor);
+    if (ancestorHTML && ancestorHTML->GetPopoverData() &&
+        ancestorHTML->GetPopoverData()->GetOpenedInMode() ==
+            PopoverAttributeState::Auto) {
+      document->SetPopoverHintStackParent(ancestor);
     }
   }
 
-  // 25. Run the popover focusing steps given element.
+  {
+    auto* popoverData = GetPopoverData();
+    // 24. Set element's popover visibility state to showing.
+    popoverData->SetPopoverVisibilityState(PopoverVisibilityState::Showing);
+    // 25. Set element's popover trigger to source.
+    popoverData->SetInvoker(aSource);
+    // 26. Set element's implicit anchor element to source.
+    if (aSource && aSource->IsHTMLElement()) {
+      aSource->SetAssociatedPopover(*this);
+      if (auto* select = HTMLSelectElement::FromNode(aSource)) {
+        select->OnPopoverStateChanged(true);
+      }
+    }
+  }
+
+  // 27. Run the popover focusing steps given element.
   FocusPopover();
 
-  // 26. If shouldRestoreFocus is true and element's popover attribute is not
+  // 28. If shouldRestoreFocus is true and element's popover attribute is not
   // in the No Popover state, then set element's previously focused element to
   // originallyFocusedElement.
   if (shouldRestoreFocus &&
@@ -3880,12 +3800,13 @@ void nsGenericHTMLElement::ShowPopoverInternal(Element* aSource,
     GetPopoverData()->SetPreviouslyFocusedElement(originallyFocusedElement);
   }
 
-  // 27. Queue a popover toggle event task given element, "closed", "open",
-  // and source.
-  QueuePopoverEventTask(PopoverVisibilityState::Hidden, aSource);
+  // 29. Run cleanupShowingSteps.
+  cleanupShowingSteps.release();
+  document->SetShowingPopover(false);
 
-  // 28. Run cleanupShowingFlag.
-  // XXX (see MakeScopeExit above).
+  // 30. Queue a popover toggle event task given element, "closed", "open", and
+  // source.
+  QueuePopoverEventTask(PopoverVisibilityState::Hidden, aSource);
 }
 
 void nsGenericHTMLElement::HidePopoverWithoutRunningScript() {
@@ -3905,8 +3826,9 @@ void nsGenericHTMLElement::HidePopoverInternal(bool aFocusPreviousElement,
                                                bool aFireEvents,
                                                mozilla::dom::Element* aSource,
                                                ErrorResult& aRv) {
-  OwnerDoc()->HidePopover(*this, aFocusPreviousElement, aFireEvents, aSource,
-                          aRv);
+  RefPtr<Document> document = OwnerDoc();
+  document->HidePopover(*this, aFocusPreviousElement, aFireEvents, aSource,
+                        aRv);
 }
 
 void nsGenericHTMLElement::ForgetPreviouslyFocusedElementAfterHidingPopover() {
@@ -4026,6 +3948,26 @@ void nsGenericHTMLElement::FocusCandidate(Element* aControl,
       }
     }
   }
+}
+
+Element* nsGenericHTMLElement::FindShadowPseudo(
+    mozilla::PseudoStyleType aType) const {
+  MOZ_ASSERT(TextControlElement::FromNodeOrNull(this) ||
+             HTMLSelectElement::FromNodeOrNull(this));
+  auto* sr = GetShadowRoot();
+  if (!sr) {
+    return nullptr;
+  }
+  MOZ_ASSERT(sr->IsUAWidget(),
+             "Why are we looking for a pseudo on an author shadow tree?");
+  for (auto* child = sr->GetFirstChild(); child;
+       child = child->GetNextSibling()) {
+    auto* el = Element::FromNodeOrNull(child);
+    if (el && el->GetPseudoElementType() == aType) {
+      return el;
+    }
+  }
+  return nullptr;
 }
 
 already_AddRefed<ElementInternals> nsGenericHTMLElement::AttachInternals(

@@ -8,9 +8,9 @@
 #![deny(missing_docs)]
 
 use crate::applicable_declarations::ApplicableDeclarationBlock;
-use crate::context::SharedStyleContext;
 #[cfg(feature = "gecko")]
 use crate::context::UpdateAnimationsTasks;
+use crate::context::{SharedStyleContext, TreeCountingCaches};
 use crate::data::{ElementData, ElementDataMut, ElementDataRef};
 use crate::device::Device;
 use crate::properties::{AnimationDeclarations, ComputedValues, PropertyDeclarationBlock};
@@ -19,8 +19,8 @@ use crate::selector_parser::{AttrValue, Lang, PseudoElement, RestyleDamage, Sele
 use crate::shared_lock::{Locked, SharedRwLock};
 use crate::stylesheets::scope_rule::ImplicitScopeRoot;
 use crate::stylist::CascadeData;
-use crate::values::computed::Display;
 use crate::values::AtomIdent;
+use crate::values::computed::{Display, TreeCountingResult};
 use crate::{LocalName, Namespace, WeakAtom};
 use dom::ElementState;
 use selectors::matching::{ElementSelectorFlags, QuirksMode, VisitedHandlingMode};
@@ -352,7 +352,7 @@ where
     stringify(f, n)?;
     if let Some(e) = n.as_element() {
         for kid in e.traversal_children() {
-            writeln!(f, "")?;
+            writeln!(f)?;
             fmt_subtree(f, stringify, kid, indent + 1)?;
         }
     }
@@ -415,7 +415,7 @@ pub trait TElement:
     + Copy
     + Clone
     + SelectorsElement<Impl = SelectorImpl>
-    + AttributeProvider
+    + ElementContext
 {
     /// The concrete node type.
     type ConcreteNode: TNode<ConcreteElement = Self>;
@@ -489,41 +489,6 @@ pub trait TElement:
     /// Return whether this element is an HTML <video> or <audio> element.
     fn is_html_media_element(&self) -> bool {
         false
-    }
-
-    /// Returns the bloom filter for this element's subtree, used for fast
-    /// querySelector optimization by allowing subtrees to be skipped.
-    /// Each element's filter includes hashes for all of it's class names and
-    /// attribute names (not values), along with the names for all descendent
-    /// elements.
-    ///
-    /// The default implementation returns all bits set, meaning the bloom filter
-    /// never filters anything.
-    fn subtree_bloom_filter(&self) -> u64 {
-        u64::MAX
-    }
-
-    /// Check if this element's subtree may contain elements with the given bloom hash.
-    fn bloom_may_have_hash(&self, bloom_hash: u64) -> bool {
-        let bloom = self.subtree_bloom_filter();
-        (bloom & bloom_hash) == bloom_hash
-    }
-
-    /// Convert a 32-bit atom hash to a bloom filter value using k=2 hash functions.
-    /// This must match the C++ implementation of HashForBloomFilter in Element.cpp
-    fn hash_for_bloom_filter(hash: u32) -> u64 {
-        // On 32-bit platforms, we have 31 bits available + 1 tag bit.
-        // On 64-bit platforms, we have 63 bits available + 1 tag bit.
-        #[cfg(target_pointer_width = "32")]
-        const BLOOM_BITS: u32 = 31;
-
-        #[cfg(target_pointer_width = "64")]
-        const BLOOM_BITS: u32 = 63;
-
-        let mut filter = 1u64;
-        filter |= 1u64 << (1 + (hash % BLOOM_BITS));
-        filter |= 1u64 << (1 + ((hash >> 6) % BLOOM_BITS));
-        filter
     }
 
     /// Return the list of slotted nodes of this node.
@@ -647,6 +612,13 @@ pub trait TElement:
     /// Flags this element as having handled already its snapshot.
     unsafe fn set_handled_snapshot(&self);
 
+    /// A unique value for the element to use in the generation of random base values
+    /// for element-scoped CSS `random()` functions.
+    fn random_seed(&self) -> u64 {
+        // By default, use the element's own address as the random-influencing value.
+        self.opaque().to_ptr().as_ptr() as u64
+    }
+
     /// Returns whether the element's styles are up-to-date after traversal
     /// (i.e. in post traversal).
     fn has_current_styles(&self, data: &ElementData) -> bool {
@@ -702,7 +674,9 @@ pub trait TElement:
     /// animation-only dirty descendants bit, and the lazy frame construction
     /// descendants bit.
     unsafe fn clear_descendant_bits(&self) {
-        self.unset_dirty_descendants();
+        unsafe {
+            self.unset_dirty_descendants();
+        }
     }
 
     /// Returns true if this element is a visited link.
@@ -799,7 +773,7 @@ pub trait TElement:
             Some(d) => d,
             None => return false,
         };
-        return data.hint.has_animation_hint();
+        data.hint.has_animation_hint()
     }
 
     /// Called when a highlight pseudo-element (::selection, ::highlight,
@@ -857,49 +831,49 @@ pub trait TElement:
             }
         }
 
-        if let Some(shadow) = target.shadow_root() {
-            if let Some(data) = shadow.style_data() {
-                f(data, shadow.host());
-            }
+        if let Some(shadow) = target.shadow_root()
+            && let Some(data) = shadow.style_data()
+        {
+            f(data, shadow.host());
         }
 
         let mut current = target.assigned_slot();
         while let Some(slot) = current {
             // Slots can only have assigned nodes when in a shadow tree.
             let shadow = slot.containing_shadow().unwrap();
-            if let Some(data) = shadow.style_data() {
-                if data.any_slotted_rule() {
-                    f(data, shadow.host());
-                }
+            if let Some(data) = shadow.style_data()
+                && data.any_slotted_rule()
+            {
+                f(data, shadow.host());
             }
             current = slot.assigned_slot();
         }
 
-        if target.has_part_attr() {
-            if let Some(mut inner_shadow) = target.containing_shadow() {
-                loop {
-                    let inner_shadow_host = inner_shadow.host();
-                    match inner_shadow_host.containing_shadow() {
-                        Some(shadow) => {
-                            if let Some(data) = shadow.style_data() {
-                                if data.any_part_rule() {
-                                    f(data, shadow.host())
-                                }
-                            }
-                            // TODO: Could be more granular.
-                            if !inner_shadow_host.exports_any_part() {
-                                break;
-                            }
-                            inner_shadow = shadow;
-                        },
-                        None => {
-                            // TODO(emilio): Should probably distinguish with
-                            // MatchesDocumentRules::{No,Yes,IfPart} or something so that we could
-                            // skip some work.
-                            doc_rules_apply = matches_user_and_content_rules;
+        if target.has_part_attr()
+            && let Some(mut inner_shadow) = target.containing_shadow()
+        {
+            loop {
+                let inner_shadow_host = inner_shadow.host();
+                match inner_shadow_host.containing_shadow() {
+                    Some(shadow) => {
+                        if let Some(data) = shadow.style_data()
+                            && data.any_part_rule()
+                        {
+                            f(data, shadow.host())
+                        }
+                        // TODO: Could be more granular.
+                        if !inner_shadow_host.exports_any_part() {
                             break;
-                        },
-                    }
+                        }
+                        inner_shadow = shadow;
+                    },
+                    None => {
+                        // TODO(emilio): Should probably distinguish with
+                        // MatchesDocumentRules::{No,Yes,IfPart} or something so that we could
+                        // skip some work.
+                        doc_rules_apply = matches_user_and_content_rules;
+                        break;
+                    },
                 }
             }
         }
@@ -933,21 +907,28 @@ pub trait TElement:
     /// document it is on.
     fn is_html_document_body_element(&self) -> bool;
 
+    /// Whether this element's presentational hints prevent style sharing.
+    fn has_unique_presentational_hints(&self) -> bool {
+        false
+    }
+
     /// Generate the proper applicable declarations due to presentational hints,
     /// and insert them into `hints`.
-    fn synthesize_presentational_hints_for_legacy_attributes<V>(
+    fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
         visited_handling: VisitedHandlingMode,
         hints: &mut V,
     ) where
-        V: Push<ApplicableDeclarationBlock>;
+        V: Push<ApplicableDeclarationBlock<'a>>,
+        Self: 'a;
 
     /// Generate the proper applicable declarations due to view transition dynamic rules, and
     /// insert them into `rules`.
     /// https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet
-    fn synthesize_view_transition_dynamic_rules<V>(&self, _rules: &mut V)
+    fn synthesize_view_transition_dynamic_rules<'a, V>(&self, _rules: &mut V)
     where
-        V: Push<ApplicableDeclarationBlock>,
+        V: Push<ApplicableDeclarationBlock<'a>>,
+        Self: 'a,
     {
     }
 
@@ -956,7 +937,7 @@ pub trait TElement:
 
     /// Returns element's namespace.
     fn namespace(&self)
-        -> &<SelectorImpl as selectors::parser::SelectorImpl>::BorrowedNamespaceUrl;
+    -> &<SelectorImpl as selectors::parser::SelectorImpl>::BorrowedNamespaceUrl;
 
     /// Returns the size of the element to be used in container size queries.
     /// This will usually be the size of the content area of the primary box,
@@ -984,38 +965,104 @@ pub trait TElement:
     fn compute_layout_damage(_old: &ComputedValues, _new: &ComputedValues) -> RestyleDamage {
         Default::default()
     }
+
+    /// Return the value of the given custom attribute if it exists.
+    fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
+
+    /// Traverse the siblings of the element, returning the element's sibling-index()
+    /// and sibling-count(). Also populates `caches` with the sibling-index() and
+    /// sibling-count() values for all siblings of this element.
+    fn get_tree_counting_result(&self, caches: &mut TreeCountingCaches) -> TreeCountingResult {
+        let Some(parent) = self.as_node().parent_node() else {
+            return TreeCountingResult::default();
+        };
+
+        let mut curr = parent.first_child();
+        let mut index = 0u32;
+        let mut count = 0u32;
+        while let Some(node) = curr {
+            if let Some(element) = node.as_element() {
+                count += 1;
+                if *self == element {
+                    index = count;
+                }
+                caches.sibling_index.insert(element.opaque(), count);
+            }
+            curr = node.next_sibling();
+        }
+        caches.sibling_count.insert(parent.opaque(), count);
+
+        TreeCountingResult::new(index, count)
+    }
 }
 
-/// The attribute provider trait
-pub trait AttributeProvider {
-    /// Return the value of the given custom attibute if it exists.
+/// Provides element-level context needed during style computation.
+pub trait ElementContext {
+    /// Opaque handle to the element.
+    fn opaque_element(&self) -> Option<OpaqueElement>;
+
+    /// Opaque handle to the element's parent node.
+    fn opaque_parent(&self) -> Option<OpaqueNode>;
+
+    /// A unique value for the element to use in the generation of random base values
+    /// for element-scoped `random()` functions.
+    fn random_seed(&self) -> Option<u64>;
+
+    /// Return the value of the given custom attribute if it exists.
     fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
+
+    /// Traverse the siblings of the element, returning the element's sibling-index()
+    /// and sibling-count(). Also populates `caches` with the sibling-index() and
+    /// sibling-count() values for all siblings of this element.
+    fn get_tree_counting_result(&self, caches: &mut TreeCountingCaches) -> TreeCountingResult;
+}
+
+impl<T: TElement> ElementContext for T {
+    fn opaque_element(&self) -> Option<OpaqueElement> {
+        Some(self.opaque())
+    }
+
+    fn opaque_parent(&self) -> Option<OpaqueNode> {
+        self.as_node().parent_node().map(|n| n.opaque())
+    }
+
+    fn random_seed(&self) -> Option<u64> {
+        Some(TElement::random_seed(self))
+    }
+
+    fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String> {
+        TElement::get_attr(self, attr, namespace)
+    }
+
+    fn get_tree_counting_result(&self, caches: &mut TreeCountingCaches) -> TreeCountingResult {
+        TElement::get_tree_counting_result(self, caches)
+    }
 }
 
 /// A set of the attributes used to compute a style that uses `attr()`
 pub type AttributeReferences = Option<Box<PrecomputedHashMap<LocalName, SmallVec<[Namespace; 1]>>>>;
 
-/// A data structure to keep track of the names queried from a provider.
+/// A data structure to keep track of the names queried from an element.
 pub struct AttributeTracker<'a> {
     /// The element that queries for attributes.
-    pub provider: &'a dyn AttributeProvider,
+    pub context: &'a dyn ElementContext,
     /// The set of attributes we have queried.
     pub references: AttributeReferences,
 }
 
 impl<'a> AttributeTracker<'a> {
     /// Construct a new attribute tracker trivially.
-    pub fn new(provider: &'a dyn AttributeProvider) -> Self {
+    pub fn new(context: &'a dyn ElementContext) -> Self {
         Self {
-            provider,
+            context,
             references: None,
         }
     }
 
-    /// Consstruct a new dummy attribute tracker
+    /// Construct a new dummy attribute tracker
     pub fn new_dummy() -> Self {
         Self {
-            provider: &DummyAttributeProvider {},
+            context: &DummyElementContext {},
             references: None,
         }
     }
@@ -1034,20 +1081,36 @@ impl<'a> AttributeTracker<'a> {
         // a and b can only share style if ns1 and ns2 resolve to the same namespace.
         self.references
             .get_or_insert_default()
-            .entry(name.clone())
+            .entry_ref(name)
             .or_default()
             .push(namespace.clone());
-        self.provider.get_attr(name, namespace)
+        self.context.get_attr(name, namespace)
     }
 }
 
-/// A dummy AttributeProvider that returns none to any attribute query.
+/// A dummy ElementContext that returns default values to any query.
 #[derive(Clone, Debug, PartialEq)]
-struct DummyAttributeProvider;
+pub struct DummyElementContext;
 
-impl AttributeProvider for DummyAttributeProvider {
+impl ElementContext for DummyElementContext {
     fn get_attr(&self, _attr: &LocalName, _namespace: &Namespace) -> Option<String> {
         None
+    }
+
+    fn opaque_element(&self) -> Option<OpaqueElement> {
+        None
+    }
+
+    fn opaque_parent(&self) -> Option<OpaqueNode> {
+        None
+    }
+
+    fn random_seed(&self) -> Option<u64> {
+        None
+    }
+
+    fn get_tree_counting_result(&self, _: &mut TreeCountingCaches) -> TreeCountingResult {
+        TreeCountingResult::default()
     }
 }
 

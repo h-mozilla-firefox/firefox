@@ -30,6 +30,7 @@ UNIFIED_SOURCES += [
     "ExtensionBrowserSettingsColorManagement.cpp",
     "ExtensionDns.cpp",
     "ExtensionProxy.cpp",
+    "ExtensionPublicSuffix.cpp",
     "ExtensionRuntime.cpp",
     "ExtensionScripting.cpp",
     "ExtensionSetting.cpp",
@@ -42,6 +43,7 @@ EXPORTS.mozilla.extensions += [
     "ExtensionBrowserSettingsColorManagement.h",
     "ExtensionDns.h",
     "ExtensionProxy.h",
+    "ExtensionPublicSuffix.h",
     "ExtensionRuntime.h",
     "ExtensionScripting.h",
     "ExtensionSetting.h",
@@ -74,3 +76,14 @@ FINAL_LIBRARY = "xul"
 PYTHON_UNITTEST_MANIFESTS += ["test/python.toml"]
 
 include("/tools/fuzzing/libfuzzer-config.mozbuild")
+
+SOURCE_HEADERS += [
+    "ExtensionAPIAddRemoveListener.h",
+    "ExtensionAPICallAsyncFunction.h",
+    "ExtensionAPICallFunctionNoReturn.h",
+    "ExtensionAPICallSyncFunction.h",
+    "ExtensionAPIGetProperty.h",
+    "ExtensionAPIRequest.h",
+    "ExtensionAPIRequestForwarder.h",
+    "ExtensionEventListener.h",
+]

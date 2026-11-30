@@ -130,6 +130,7 @@
   MACRO(Async, "'async'")                                              \
   MACRO(Await, "'await'")                                              \
   MACRO(Each, "'each'")                                                \
+  MACRO(Defer, "'defer'")                                              \
   MACRO(From, "'from'")                                                \
   MACRO(Get, "'get'")                                                  \
   MACRO(Let, "'let'")                                                  \
@@ -137,9 +138,9 @@
   MACRO(Of, "'of'")                                                    \
   MACRO(Set, "'set'")                                                  \
   MACRO(Static, "'static'")                                            \
-  IF_SOURCE_PHASE_IMPORTS(MACRO(Source, "'source'"))                   \
+  MACRO(Source, "'source'")                                            \
   MACRO(Target, "'target'")                                            \
-  IF_EXPLICIT_RESOURCE_MANAGEMENT(MACRO(Using, "'using'"))             \
+  MACRO(Using, "'using'")                                              \
   MACRO(Yield, "'yield'")                                              \
   RANGE(ContextualKeywordLast, Yield)                                  \
                                                                        \

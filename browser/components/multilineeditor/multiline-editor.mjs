@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { html } from "chrome://global/content/vendor/lit.all.mjs";
+import { css, html } from "chrome://global/content/vendor/lit.all.mjs";
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
 import {
   Decoration,
@@ -23,6 +23,52 @@ import {
   redo as historyRedo,
   undo as historyUndo,
 } from "chrome://browser/content/multilineeditor/prosemirror.bundle.mjs";
+
+function generatePlaceholderKeyframeStyles(placeholderCount) {
+  const segmentDuration = 100 / placeholderCount;
+  const transitionDuration = segmentDuration * 0.2;
+  const exitStart = Math.round(segmentDuration - transitionDuration);
+  const exitEnd = Math.round(segmentDuration);
+  const enterStart = Math.round(100 - transitionDuration);
+
+  return css`
+    @keyframes multiline-editor-placeholder-animation {
+      0% {
+        opacity: 1;
+        transform: translateY(0);
+        visibility: visible;
+      }
+      ${exitStart}% {
+        opacity: 1;
+        transform: translateY(0);
+        visibility: visible;
+      }
+      ${exitEnd}% {
+        opacity: 0;
+        transform: translateY(-100%);
+        visibility: hidden;
+      }
+      ${enterStart}% {
+        opacity: 0;
+        transform: translateY(100%);
+        visibility: hidden;
+      }
+      100% {
+        opacity: 1;
+        transform: translateY(0);
+        visibility: visible;
+      }
+    }
+  `;
+}
+
+/**
+ * A ProseMirror transaction.
+ *
+ * TODO (Bug 2052510): Export and use `Transaction` from the ProseMirror bundle.
+ *
+ * @typedef {EditorState["tr"]} Transaction
+ */
 
 /**
  * @typedef {object} MultilineEditorPlugin
@@ -51,6 +97,7 @@ export class MultilineEditor extends MozLitElement {
 
   static properties = {
     placeholder: { type: String, reflect: true, fluent: true },
+    placeholderHints: { type: Array, attribute: false },
     readOnly: { type: Boolean, reflect: true, attribute: "readonly" },
     plugins: { type: Array, attribute: false },
     maxLength: { type: Number, attribute: "maxlength" },
@@ -69,6 +116,11 @@ export class MultilineEditor extends MozLitElement {
       reflect: false,
     },
     ariaHasPopup: { type: String, attribute: "aria-haspopup", reflect: false },
+    showPlaceholderAnimation: {
+      type: Boolean,
+      reflect: true,
+      attribute: "show-placeholder-animation",
+    },
   };
 
   static schema = new Schema({
@@ -92,6 +144,9 @@ export class MultilineEditor extends MozLitElement {
     { prop: "ariaHasPopup", attr: "aria-haspopup" },
   ];
 
+  #instanceId = crypto.randomUUID();
+  #placeholderVersion = 0;
+  #placeholderKeyframeStyles = null;
   #pendingValue = "";
   #placeholderPlugin;
   #plugins;
@@ -99,14 +154,18 @@ export class MultilineEditor extends MozLitElement {
   #view;
   #markdownSerializer;
   #innerRole = null;
+  #valueCacheDoc = null;
+  #valueCacheStr = "";
 
   constructor() {
     super();
 
     this.placeholder = "";
+    this.placeholderHints = [];
     this.plugins = [];
     this.readOnly = false;
     this.maxLength = 0;
+    this.showPlaceholderAnimation = false;
     this.#placeholderPlugin = this.#createPlaceholderPlugin();
     const plugins = [
       historyPlugin(),
@@ -156,15 +215,15 @@ export class MultilineEditor extends MozLitElement {
     if (!this.#view) {
       return this.#pendingValue;
     }
-    if (this.#markdownSerializer) {
-      return this.#markdownSerializer.serialize(this.#view.state.doc);
+    const doc = this.#view.state.doc;
+    if (this.#valueCacheDoc == doc) {
+      return this.#valueCacheStr;
     }
-    return this.#view.state.doc.textBetween(
-      0,
-      this.#view.state.doc.content.size,
-      "\n",
-      "\n"
-    );
+    this.#valueCacheDoc = doc;
+    this.#valueCacheStr = this.#markdownSerializer
+      ? this.#markdownSerializer.serialize(doc)
+      : doc.textBetween(0, doc.content.size, "\n", "\n");
+    return this.#valueCacheStr;
   }
 
   /**
@@ -186,20 +245,77 @@ export class MultilineEditor extends MozLitElement {
     const doc = this.#textToDoc(val, state.schema);
 
     const tr = state.tr.replaceWith(0, state.doc.content.size, doc.content);
-    tr.setMeta("addToHistory", false);
-
     const cursorPos = this.#posFromTextOffset(val.length, tr.doc);
-    // Suppress input events when updating only the text selection.
+    tr.setSelection(
+      TextSelection.between(
+        tr.doc.resolve(cursorPos),
+        tr.doc.resolve(cursorPos)
+      )
+    );
+    this.#dispatchSilently(tr);
+  }
+
+  /**
+   * Set a range of text and selection.
+   *
+   * @param {string} replacement - The string to insert.
+   * @param {number} [start] - Index of the first character to replace.
+   * @param {number} [end] - Index of the after the last character to replace.
+   * @param {SelectionMode} [selectionMode] - Selection after the replacement.
+   */
+  setRangeText(replacement, start, end, selectionMode) {
+    if (!this.#view) {
+      return;
+    }
+
+    const state = this.#view.state;
+    const from = this.#posFromTextOffset(
+      start ?? this.selectionStart,
+      state.doc
+    );
+    const to = this.#posFromTextOffset(end ?? this.selectionEnd, state.doc);
+    const tr = state.tr.insertText(replacement, from, to);
+
+    let selectionStart;
+    let selectionEnd;
+    switch (selectionMode) {
+      case "select":
+        selectionStart = from;
+        selectionEnd = tr.mapping.map(to);
+        break;
+      case "start":
+        selectionStart = from;
+        selectionEnd = from;
+        break;
+      case "end":
+        selectionStart = selectionEnd = tr.mapping.map(to);
+        break;
+      case "preserve":
+      default:
+        selectionStart = tr.mapping.map(state.selection.from);
+        selectionEnd = tr.mapping.map(state.selection.to);
+    }
+
+    tr.setSelection(
+      TextSelection.between(
+        tr.doc.resolve(selectionStart),
+        tr.doc.resolve(selectionEnd)
+      )
+    );
+    this.#dispatchSilently(tr);
+  }
+
+  /**
+   * Dispatch a transaction for programmatic updates without adding it to the
+   * history and firing an input event.
+   *
+   * @param {Transaction} tr - The transaction to dispatch.
+   */
+  #dispatchSilently(tr) {
+    tr.setMeta("addToHistory", false);
     this.#suppressInputEvent = true;
     try {
-      this.#view.dispatch(
-        tr.setSelection(
-          TextSelection.between(
-            tr.doc.resolve(cursorPos),
-            tr.doc.resolve(cursorPos)
-          )
-        )
-      );
+      this.#view.dispatch(tr);
     } finally {
       this.#suppressInputEvent = false;
     }
@@ -301,17 +417,13 @@ export class MultilineEditor extends MozLitElement {
 
     const doc = this.#view.state.doc;
     const docSize = doc.content.size;
-    const maxOffset = this.#textLength(doc);
-    const fromOffset = Math.max(0, Math.min(start ?? 0, maxOffset));
-    const toOffset = Math.max(0, Math.min(end ?? fromOffset, maxOffset));
-    const from = Math.max(
-      0,
-      Math.min(this.#posFromTextOffset(fromOffset, doc), docSize)
+    const fromOffset = start ?? 0;
+    const [resolvedFrom, resolvedTo] = this.#posFromTextOffsets(
+      [fromOffset, end ?? fromOffset],
+      doc
     );
-    const to = Math.max(
-      0,
-      Math.min(this.#posFromTextOffset(toOffset, doc), docSize)
-    );
+    const from = Math.max(0, Math.min(resolvedFrom, docSize));
+    const to = Math.max(0, Math.min(resolvedTo, docSize));
 
     if (
       this.#view.state.selection.from === from &&
@@ -330,7 +442,6 @@ export class MultilineEditor extends MozLitElement {
     this.#view.dispatch(
       this.#view.state.tr.setSelection(selection).scrollIntoView()
     );
-    this.#dispatchSelectionChange();
   }
 
   /**
@@ -347,6 +458,37 @@ export class MultilineEditor extends MozLitElement {
   focus() {
     this.#view?.focus();
     super.focus();
+  }
+
+  /**
+   * Run ProseMirror's normal paste pipeline with the given DataTransfer's
+   * contents. Used by the context-menu cmd_paste route, which on some
+   * platforms (e.g. Windows) does not reliably reach a contenteditable
+   * inside a shadow DOM — TODO(Bug 2047067), remove once that is fixed.
+   *
+   * `new ClipboardEvent("paste", { clipboardData })` can't be used because
+   * Firefox's ClipboardEventInit dictionary has no clipboardData member, so
+   * the field is dropped and the event arrives at ProseMirror with null
+   * clipboardData. EditorView.pasteText / pasteHTML invoke the same paste
+   * machinery (plugins, history entry) directly.
+   *
+   * @param {DataTransfer} dataTransfer - Clipboard data to paste.
+   */
+  paste(dataTransfer) {
+    if (!this.#view || !dataTransfer) {
+      return;
+    }
+    const htmlData = dataTransfer.getData("text/html");
+    const textData = dataTransfer.getData("text/plain");
+    if (!htmlData && !textData) {
+      return;
+    }
+    this.#view.focus();
+    if (htmlData) {
+      this.#view.pasteHTML(htmlData);
+    } else {
+      this.#view.pasteText(textData);
+    }
   }
 
   /**
@@ -369,6 +511,7 @@ export class MultilineEditor extends MozLitElement {
    * Called when the element is removed from the DOM.
    */
   disconnectedCallback() {
+    this.#cancelPlaceholderAnimations();
     this.#destroyView();
     this.#pendingValue = "";
     super.disconnectedCallback();
@@ -378,6 +521,7 @@ export class MultilineEditor extends MozLitElement {
    * Called after the element’s DOM has been rendered for the first time.
    */
   firstUpdated() {
+    this.#updatePlaceholderKeyframeStyles();
     this.#createView();
   }
 
@@ -389,11 +533,20 @@ export class MultilineEditor extends MozLitElement {
   updated(changedProps) {
     if (
       changedProps.has("placeholder") ||
+      changedProps.has("placeholderHints") ||
       changedProps.has("plugins") ||
-      changedProps.has("readOnly") ||
-      MultilineEditor.FORWARDED_ARIA.some(({ prop }) => changedProps.has(prop))
+      changedProps.has("readOnly")
     ) {
       this.#refreshView();
+    }
+    this.#applyForwardedAria(changedProps);
+    if (changedProps.has("showPlaceholderAnimation")) {
+      // Restart or cancel placeholder animation.
+      if (this.showPlaceholderAnimation) {
+        this.#resetPlaceholderAnimation();
+      } else {
+        this.#cancelPlaceholderAnimations();
+      }
     }
   }
 
@@ -509,10 +662,34 @@ export class MultilineEditor extends MozLitElement {
       attributes: this.#viewAttributes(),
       editable: () => !this.readOnly,
       dispatchTransaction: this.#dispatchTransaction,
+      handleDOMEvents: {
+        contextmenu: (view, event) => {
+          if (this.readOnly) {
+            return false;
+          }
+          // TODO(Bug 2047067): right-clicks on the inner contenteditable show
+          // a native context menu on Windows whose Paste command does not
+          // reach ProseMirror. Forward the event to the host so it can show
+          // its own menu. Remove this workaround once the platform bug is
+          // fixed.
+          event.preventDefault();
+          const host = view.dom.getRootNode().host;
+          if (host && host != view.dom) {
+            host.dispatchEvent(new PointerEvent("contextmenu", event));
+          }
+          return true;
+        },
+      },
       nodeViews: Object.assign(
         {},
         ...this.plugins.map(plugin => plugin.nodeViews).filter(Boolean)
       ),
+    });
+
+    // An `input` event is already dispatched from #dispatchTransaction:
+    // Stop the contenteditable’s duplicate event from propagating.
+    this.#view.dom.addEventListener("input", event => event.stopPropagation(), {
+      capture: true,
     });
 
     if (this.#pendingValue) {
@@ -548,7 +725,11 @@ export class MultilineEditor extends MozLitElement {
       }
     }
 
-    const prevText = this.value;
+    // Reading `this.value` serializes the whole document, so only do it when an
+    // input event will actually be dispatched (i.e. the doc changed). Capture
+    // the previous text before updating the state.
+    const willDispatchInput = tr.docChanged && !this.#suppressInputEvent;
+    const prevText = willDispatchInput ? this.value : null;
     const prevSelection = this.#view.state.selection;
     const nextState = this.#view.state.apply(tr);
     this.#view.updateState(nextState);
@@ -562,7 +743,7 @@ export class MultilineEditor extends MozLitElement {
       this.#dispatchSelectionChange();
     }
 
-    if (tr.docChanged && !this.#suppressInputEvent) {
+    if (willDispatchInput) {
       const nextText = this.value;
       let insertedText = "";
       for (const step of tr.steps) {
@@ -608,6 +789,36 @@ export class MultilineEditor extends MozLitElement {
     return true;
   }
 
+  #createPlaceholderHints() {
+    const placeholderCount = this.placeholderHints.length + 1;
+
+    const hints = document.createElement("ul");
+    hints.id = `placeholder-hints-${this.#instanceId}-${this.#placeholderVersion}`;
+    hints.className = "placeholder-hints";
+    hints.setAttribute("role", "presentation");
+    hints.style.setProperty(
+      "--multiline-editor-placeholder-count",
+      placeholderCount
+    );
+
+    const placeholder = document.createElement("li");
+    placeholder.textContent = this.placeholder;
+    placeholder.style.setProperty("--multiline-editor-placeholder-index", 0);
+    hints.appendChild(placeholder);
+
+    for (const [index, hint] of this.placeholderHints.entries()) {
+      const hintItem = document.createElement("li");
+      hintItem.textContent = hint;
+      hintItem.style.setProperty(
+        "--multiline-editor-placeholder-index",
+        index + 1
+      );
+      hints.appendChild(hintItem);
+    }
+
+    return hints;
+  }
+
   /**
    * Creates a plugin that shows a placeholder when the editor is empty.
    *
@@ -620,9 +831,22 @@ export class MultilineEditor extends MozLitElement {
           if (
             doc.childCount !== 1 ||
             !doc.firstChild.isTextblock ||
-            doc.firstChild.content.size !== 0 ||
-            !this.placeholder
+            doc.firstChild.content.size !== 0
           ) {
+            return null;
+          }
+
+          if (this.placeholderHints.length) {
+            return DecorationSet.create(doc, [
+              Decoration.widget(1, () => this.#createPlaceholderHints(), {
+                key: `placeholder-hints-${this.#instanceId}-${this.#placeholderVersion}`,
+                side: -1,
+                ignoreSelection: true,
+              }),
+            ]);
+          }
+
+          if (!this.placeholder) {
             return null;
           }
 
@@ -688,16 +912,85 @@ export class MultilineEditor extends MozLitElement {
     });
   }
 
+  #applyForwardedAria(changedProps) {
+    if (!this.#view) {
+      return;
+    }
+    for (const { prop, attr } of MultilineEditor.FORWARDED_ARIA) {
+      if (!changedProps.has(prop)) {
+        continue;
+      }
+      if (this[prop] == null) {
+        this.#view.dom.removeAttribute(attr);
+      } else {
+        this.#view.dom.setAttribute(attr, this[prop]);
+      }
+    }
+  }
+
   #refreshView() {
     if (!this.#view) {
       return;
     }
 
+    this.#placeholderVersion++;
+    this.#updatePlaceholderKeyframeStyles();
     this.#view.setProps({
       attributes: this.#viewAttributes(),
       editable: () => !this.readOnly,
     });
     this.#view.dispatch(this.#view.state.tr);
+  }
+
+  /**
+   * Resets placeholder animations to their starting position.
+   *
+   * When the placeholder animation is re-enabled the cached placeholder
+   * elements retain animation state and must be reset.
+   */
+  #resetPlaceholderAnimation() {
+    const animations = this.#getPlaceholderAnimations();
+    // The `ready` promise rejects with an AbortError if the animation is
+    // cancelled before it becomes ready.
+    Promise.all(animations.map(animation => animation.ready))
+      .then(() => {
+        for (const animation of animations) {
+          animation.currentTime = 0;
+        }
+      })
+      .catch(() => {});
+  }
+
+  #cancelPlaceholderAnimations() {
+    const animations = this.#getPlaceholderAnimations();
+    for (const animation of animations) {
+      animation.cancel();
+    }
+  }
+
+  #getPlaceholderAnimations() {
+    const placeholderHints =
+      this.renderRoot.querySelector(".placeholder-hints");
+    if (!placeholderHints) {
+      return [];
+    }
+    return [...placeholderHints.querySelectorAll("li")].flatMap(
+      placeholderHint => placeholderHint.getAnimations()
+    );
+  }
+
+  #updatePlaceholderKeyframeStyles() {
+    if (!this.placeholderHints.length) {
+      return;
+    }
+    if (!this.#placeholderKeyframeStyles) {
+      this.#placeholderKeyframeStyles = new CSSStyleSheet();
+      this.renderRoot.adoptedStyleSheets.push(this.#placeholderKeyframeStyles);
+    }
+    const keyframeStyles = generatePlaceholderKeyframeStyles(
+      this.placeholderHints.length + 1
+    );
+    this.#placeholderKeyframeStyles.replaceSync(keyframeStyles.cssText);
   }
 
   #textToDoc(text, schema) {
@@ -720,6 +1013,85 @@ export class MultilineEditor extends MozLitElement {
     return doc.textBetween(0, pos, blockSeparator, leafText).length;
   }
 
+  /**
+   * Resolve several text-character offsets to ProseMirror document positions in
+   * a single traversal. Counts every leaf node (mentions, hard breaks) as one
+   * character to match `selectionStart`/`selectionEnd` (which use `textBetween`
+   * with a one-char leaf separator); `setSelectionRange` pairs with this.
+   *
+   * This intentionally differs from the singular `#posFromTextOffset`, which
+   * counts mentions as zero to match `posToTextOffset` and the save/restore
+   * flow -- don't collapse the two without preserving that difference.
+   *
+   * Offsets are clamped to `[0, textLength]`; an offset past the end resolves to
+   * the position of the final character. Used on hot paths (e.g. selection
+   * updates) to avoid walking the document once per offset plus a separate
+   * `#textLength` walk.
+   *
+   * @param {number[]} offsets
+   * @param {object} [doc]
+   * @returns {number[]} Positions parallel to `offsets`.
+   */
+  #posFromTextOffsets(offsets, doc = this.#view?.state.doc) {
+    if (!doc) {
+      return offsets.map(() => 0);
+    }
+    const targets = offsets.map(offset => Math.max(0, offset ?? 0));
+    const results = new Array(targets.length).fill(-1);
+    let remaining = targets.length;
+    let seen = 0;
+    let paragraphCount = 0;
+    let lastPos = doc.content.size;
+
+    const resolveReached = (charCount, posAt) => {
+      const limit = seen + charCount;
+      for (let i = 0; i < targets.length; i++) {
+        if (results[i] == -1 && targets[i] <= limit) {
+          results[i] = posAt(targets[i]);
+          remaining--;
+        }
+      }
+      seen = limit;
+    };
+
+    doc.descendants((node, nodePos) => {
+      if (!remaining) {
+        return false;
+      }
+      if (node.type.name === "paragraph") {
+        if (paragraphCount > 0) {
+          resolveReached(1, () => nodePos);
+          lastPos = nodePos;
+        }
+        paragraphCount++;
+      } else if (node.isText) {
+        const start = nodePos;
+        resolveReached(node.text.length, target => start + (target - seen));
+        lastPos = nodePos + node.text.length;
+      } else if (node.isLeaf) {
+        // Atoms/leaves (mentions, hard breaks) count as one character, matching
+        // how `textBetween` serializes them with a one-char leaf separator.
+        const start = nodePos;
+        resolveReached(1, target => start + (target - seen));
+        lastPos = nodePos + node.nodeSize;
+      }
+      return true;
+    });
+
+    return results.map(pos => (pos == -1 ? lastPos : pos));
+  }
+
+  /**
+   * Resolve a single text-character offset to a ProseMirror document position.
+   * Counts mentions as zero characters (only text, paragraph breaks, and hard
+   * breaks advance the offset) to match `posToTextOffset`; `textOffsetToPos`
+   * and the save/restore-input flow pair with this. See `#posFromTextOffsets`
+   * for the selection variant, which counts every leaf as one character.
+   *
+   * @param {number} offset
+   * @param {object} [doc]
+   * @returns {number}
+   */
   #posFromTextOffset(offset, doc = this.#view?.state.doc) {
     if (!doc) {
       return 0;
@@ -788,13 +1160,10 @@ export class MultilineEditor extends MozLitElement {
       attrs["aria-multiline"] = "true";
     }
 
-    for (const { prop, attr } of MultilineEditor.FORWARDED_ARIA) {
-      const value = this[prop];
-      if (value != null) {
-        attrs[attr] = value;
-      }
+    if (this.placeholderHints.length) {
+      attrs["aria-describedby"] =
+        `placeholder-hints-${this.#instanceId}-${this.#placeholderVersion}`;
     }
-
     return attrs;
   }
 

@@ -4,6 +4,7 @@
 
 #include "GroupInfo.h"
 
+#include "GroupInfoPair.h"
 #include "OriginInfo.h"
 #include "mozilla/dom/quota/AssertionsImpl.h"
 
@@ -23,22 +24,52 @@ already_AddRefed<OriginInfo> GroupInfo::LockedGetOriginInfo(
   return nullptr;
 }
 
+const nsCString& GroupInfo::GetGroup() const {
+  MOZ_ASSERT(mGroupInfoPair);
+  return mGroupInfoPair->Group();
+}
+
 void GroupInfo::LockedAddOriginInfo(NotNull<RefPtr<OriginInfo>>&& aOriginInfo) {
   AssertCurrentThreadOwnsQuotaMutex();
 
-  NS_ASSERTION(!mOriginInfos.Contains(aOriginInfo),
-               "Replacing an existing entry!");
-  const auto& back = *mOriginInfos.AppendElement(std::move(aOriginInfo));
+  QuotaManager* quotaManager = QuotaManager::Get();
+  MOZ_ASSERT(quotaManager);
 
-  uint64_t usage = back->LockedUsage();
+  const int64_t usage = aOriginInfo->LockedUsage();
+  const bool persisted = aOriginInfo->LockedPersisted();
 
-  if (!back->LockedPersisted()) {
+  const auto foundIt =
+      std::find_if(mOriginInfos.begin(), mOriginInfos.end(),
+                   [&aOriginInfo](const auto& originInfo) {
+                     return originInfo->mOrigin == aOriginInfo->mOrigin;
+                   });
+
+  if (foundIt != mOriginInfos.end()) {
+    const auto& oldOriginInfo = *foundIt;
+    const int64_t oldUsage = oldOriginInfo->LockedUsage();
+
+    // The persisted flag may differ between old and new, so subtract and
+    // re-add mUsage conditionally rather than using a simple delta.
+    if (!oldOriginInfo->LockedPersisted()) {
+      mUsage -= oldUsage;
+      QM_ASSERT_NOT_NEGATIVE(mUsage);
+    }
+
+    quotaManager->mTemporaryStorageUsage -= oldUsage;
+    QM_ASSERT_NOT_NEGATIVE(quotaManager->mTemporaryStorageUsage);
+    quotaManager->LockedMaybeRecordTemporaryStorageUsageUnderflow(__func__);
+
+    oldOriginInfo->mGroupInfo = nullptr;
+
+    *foundIt = std::move(aOriginInfo);
+  } else {
+    mOriginInfos.AppendElement(std::move(aOriginInfo));
+  }
+
+  if (!persisted) {
     AssertNoOverflow(mUsage, usage);
     mUsage += usage;
   }
-
-  QuotaManager* quotaManager = QuotaManager::Get();
-  MOZ_ASSERT(quotaManager);
 
   AssertNoOverflow(quotaManager->mTemporaryStorageUsage, usage);
   quotaManager->mTemporaryStorageUsage += usage;
@@ -46,18 +77,19 @@ void GroupInfo::LockedAddOriginInfo(NotNull<RefPtr<OriginInfo>>&& aOriginInfo) {
 
 void GroupInfo::LockedAdjustUsageForRemovedOriginInfo(
     const OriginInfo& aOriginInfo) {
-  const uint64_t usage = aOriginInfo.LockedUsage();
+  const int64_t usage = aOriginInfo.LockedUsage();
 
   if (!aOriginInfo.LockedPersisted()) {
-    AssertNoUnderflow(mUsage, usage);
     mUsage -= usage;
+    QM_ASSERT_NOT_NEGATIVE(mUsage);
   }
 
   QuotaManager* const quotaManager = QuotaManager::Get();
   MOZ_ASSERT(quotaManager);
 
-  AssertNoUnderflow(quotaManager->mTemporaryStorageUsage, usage);
   quotaManager->mTemporaryStorageUsage -= usage;
+  QM_ASSERT_NOT_NEGATIVE(quotaManager->mTemporaryStorageUsage);
+  quotaManager->LockedMaybeRecordTemporaryStorageUsageUnderflow(__func__);
 }
 
 void GroupInfo::LockedRemoveOriginInfo(const nsACString& aOrigin) {
@@ -72,6 +104,12 @@ void GroupInfo::LockedRemoveOriginInfo(const nsACString& aOrigin) {
   if (foundIt != mOriginInfos.cend()) {
     LockedAdjustUsageForRemovedOriginInfo(**foundIt);
 
+    // The OriginInfo may still be referenced by mDirtyOriginInfos (which
+    // holds RefPtr<OriginInfo>). Nulling mGroupInfo lets
+    // FlushDirtyOriginInfos detect and skip it via its existing null check.
+    // The dirty flag persists on disk, so the origin will be rescanned on
+    // next initialization.
+    foundIt->get()->mGroupInfo = nullptr;
     mOriginInfos.RemoveElementAt(foundIt);
   }
 }
@@ -81,6 +119,7 @@ void GroupInfo::LockedRemoveOriginInfos() {
 
   for (const auto& originInfo : std::exchange(mOriginInfos, {})) {
     LockedAdjustUsageForRemovedOriginInfo(*originInfo);
+    originInfo->mGroupInfo = nullptr;
   }
 }
 

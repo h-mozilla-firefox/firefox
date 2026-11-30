@@ -78,6 +78,7 @@ config = {
                 "--sandbox-read-whitelist=%(abs_work_dir)s",
             ],
             "run_filename": "runtests.py",
+            "test_summary": True,
             "testsdir": "mochitest",
         },
         "reftest": {
@@ -102,6 +103,7 @@ config = {
                 "--utility-path=tests/bin",
             ],
             "run_filename": "runxpcshelltests.py",
+            "test_summary": True,
             "testsdir": "xpcshell",
         },
         "gtest": {
@@ -120,6 +122,7 @@ config = {
         "mochitest-plain": [],
         "mochitest-plain-gpu": ["--subsuite=gpu"],
         "mochitest-media": ["--subsuite=media"],
+        "mochitest-speech-recognition": ["--subsuite=speech-recognition"],
         "mochitest-chrome": ["--flavor=chrome", "--disable-e10s"],
         "mochitest-chrome-gpu": ["--flavor=chrome", "--subsuite=gpu", "--disable-e10s"],
         "mochitest-browser-chrome": ["--flavor=browser"],
@@ -142,6 +145,10 @@ config = {
         "mochitest-browser-translations": [
             "--flavor=browser",
             "--subsuite=translations",
+        ],
+        "mochitest-browser-chrome-ml-models": [
+            "--flavor=browser",
+            "--subsuite=ml-models",
         ],
         "mochitest-a11y": ["--flavor=a11y", "--disable-e10s"],
         "mochitest-remote": ["--flavor=browser", "--subsuite=remote"],

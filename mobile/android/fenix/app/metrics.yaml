@@ -58,6 +58,7 @@ events:
       - https://github.com/mozilla-mobile/fenix/pull/18143
       - https://github.com/mozilla-mobile/fenix/pull/19924#issuecomment-861423789
       - https://github.com/mozilla-mobile/fenix/pull/21038#issuecomment-906757301
+      - https://phabricator.services.mozilla.com/D338354
     data_sensitivity:
       - interaction
     notification_emails:
@@ -141,7 +142,7 @@ events:
           add_bookmark, add_to_homescreen, add_to_top_sites, addon_details, addons_manager,
           back, back_long_press, bookmark, bookmarks, custom_back, custom_back_long_press,
           custom_desktop_view_off, custom_desktop_view_on, custom_find_in_page,
-          custom_forward, custom_forward_long_press, custom_share, desktop_view_off,
+          custom_forward, custom_forward_long_press, custom_share, customize_homepage, desktop_view_off,
           desktop_view_on, discover_more_extensions, dismiss_menu_banner, downloads,
           edit_bookmark, find_in_page, forward, forward_long_press, history, install_addon,
           installed_addon_details, menu_banner, new_tab, open_in_app, open_in_fenix, print_content,
@@ -154,6 +155,7 @@ events:
       - https://github.com/mozilla-mobile/fenix/issues/19923
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1808689
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1836780
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2042794
     data_reviews:
       - https://github.com/mozilla-mobile/fenix/pull/1214#issue-264756708
       - https://github.com/mozilla-mobile/fenix/pull/5098#issuecomment-529658996
@@ -165,6 +167,7 @@ events:
       - https://github.com/mozilla-mobile/fenix/pull/27295
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1837517#c3
       - https://github.com/mozilla-mobile/firefox-android/pull/4039
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2042794
     data_sensitivity:
       - interaction
     notification_emails:
@@ -269,7 +272,7 @@ events:
           open_links_in_a_private_tab, pref_key_sync_logins,
           pref_key_sync_bookmarks, pref_key_sync_history, pref_key_show_voice_search,
           pref_key_show_search_suggestions_in_private, pref_key_show_trending_search_suggestions,
-          pref_key_show_recent_search_suggestions.
+          pref_key_show_recent_search_suggestions, privacy_report.
         type: string
       enabled:
         description: "Whether or not the preference is *now* enabled"
@@ -284,6 +287,7 @@ events:
       - https://github.com/mozilla-mobile/fenix/issues/19923
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1945634
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1950208
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2044067
     data_reviews:
       - https://github.com/mozilla-mobile/fenix/pull/1896
       - https://github.com/mozilla-mobile/fenix/pull/5704
@@ -297,6 +301,7 @@ events:
       - https://github.com/mozilla-mobile/fenix/pull/21038#issuecomment-906757301
       - https://phabricator.services.mozilla.com/D239200
       - https://phabricator.services.mozilla.com/D240680
+      - https://phabricator.services.mozilla.com/D304862
     data_sensitivity:
       - technical
       - interaction
@@ -1572,48 +1577,6 @@ onboarding:
     send_in_pings:
       - onboarding
       - events
-  toolbar_placement_card:
-    type: event
-    description: |
-      User viewed the toolbar placement onboarding card.
-    extra_keys:
-      element_type:
-        type: string
-        description: |
-          Type of element that was viewed.
-      action:
-        type: string
-        description: |
-          Type of action taken by the user.
-      sequence_position:
-        type: string
-        description: |
-          Position of the onboarding card in the onboarding flow.
-      sequence_id:
-        type: string
-        description: |
-          Identifier for the sequence.
-      onboarding_reason:
-        type: string
-        description: The reason the user is being onboarded.
-      install_source:
-        type: string
-        description: The source of installation.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1926956
-    data_sensitivity:
-      - interaction
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D230299
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Onboarding
-    send_in_pings:
-      - onboarding
-      - events
   set_to_default:
     type: event
     description: |
@@ -1861,181 +1824,6 @@ onboarding:
     data_reviews:
       - https://github.com/mozilla-mobile/firefox-android/pull/1554
       - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Onboarding
-    send_in_pings:
-      - onboarding
-      - events
-  add_search_widget_card:
-    type: event
-    description: |
-      User viewed onboarding add search widget card.
-    extra_keys:
-      element_type:
-        type: string
-        description: |
-          Type of element that was viewed.
-      action:
-        type: string
-        description: |
-          Type of action taken by the user.
-      sequence_position:
-        type: string
-        description: |
-          Position of the onboarding card in the onboarding flow.
-      sequence_id:
-        type: string
-        description: |
-          Identifier for the sequence.
-      onboarding_reason:
-        type: string
-        description: The reason the user is being onboarded.
-      install_source:
-        type: string
-        description: The source of installation.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1848960
-    data_reviews:
-      - https://github.com/mozilla-mobile/firefox-android/pull/3310
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Onboarding
-    send_in_pings:
-      - onboarding
-      - events
-  add_search_widget:
-    type: event
-    description: |
-      User tapped on Add Firefox Widget in onboarding.
-    extra_keys:
-      element_type:
-        type: string
-        description: |
-          Type of element that was viewed.
-      action:
-        type: string
-        description: |
-          Type of action taken by the user.
-      sequence_position:
-        type: string
-        description: |
-          Position of the onboarding card in the onboarding flow.
-      sequence_id:
-        type: string
-        description: |
-          Identifier for the sequence.
-      onboarding_reason:
-        type: string
-        description: The reason the user is being onboarded.
-      install_source:
-        type: string
-        description: The source of installation.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1848960
-    data_reviews:
-      - https://github.com/mozilla-mobile/firefox-android/pull/3310
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Onboarding
-    send_in_pings:
-      - onboarding
-      - events
-  skip_add_search_widget:
-    type: event
-    description: |
-      User tapped on skip add search widget button in onboarding.
-    extra_keys:
-      element_type:
-        type: string
-        description: |
-          Type of element that was viewed.
-      action:
-        type: string
-        description: |
-          Type of action taken by the user.
-      sequence_position:
-        type: string
-        description: |
-          Position of the onboarding card in the onboarding flow.
-      sequence_id:
-        type: string
-        description: |
-          Identifier for the sequence.
-      onboarding_reason:
-        type: string
-        description: The reason the user is being onboarded.
-      install_source:
-        type: string
-        description: The source of installation.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1848960
-    data_reviews:
-      - https://github.com/mozilla-mobile/firefox-android/pull/3310
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Onboarding
-    send_in_pings:
-      - onboarding
-      - events
-  select_toolbar_placement:
-    type: event
-    description: |
-      User selected a toolbar placement option and tapped on save button for picking toolbar placement in onboarding.
-    extra_keys:
-      toolbar_placement:
-        type: string
-        description: |
-          The type of toolbar placement selected (ie. top or bottom).
-      element_type:
-        type: string
-        description: |
-          Type of element that was viewed.
-      action:
-        type: string
-        description: |
-          Type of action taken by the user.
-      sequence_position:
-        type: string
-        description: |
-          Position of the onboarding card in the onboarding flow.
-      sequence_id:
-        type: string
-        description: |
-          Identifier for the sequence.
-      onboarding_reason:
-        type: string
-        description: The reason the user is being onboarded.
-      install_source:
-        type: string
-        description: The source of installation.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1926956
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D230299
     data_sensitivity:
       - interaction
     notification_emails:
@@ -2338,6 +2126,107 @@ onboarding:
         - Onboarding
     send_in_pings:
       - onboarding
+      - events
+  completion_state_migration_started:
+    type: event
+    description: |
+      Recorded only when an existing user's stored onboarding state needs a one-time migration.
+      The event fires before any changes are made, so its extras capture the original state.
+
+      Continuous onboarding introduced follow-up prompts on days 2, 3, 5 and 7 in
+      Firefox 155 (2026-09-01). Earlier users may have incomplete stored state, causing prompts to
+      appear long after installation. The migration marks initial onboarding and all follow-up
+      stages complete.
+
+      This event does not confirm that the migration finished or persisted to disk. Compare its
+      count with completion_state_migration_completed to see how often the migration is interrupted
+      before it completes. Multiple started events from the same client indicate that an earlier
+      migration did not persist.
+
+      The event is sent only in the events ping, not the onboarding ping, because it is not a user
+      interaction with onboarding.
+
+      How this data relates to the cohorts in the linked document:
+      - Cohorts 1.a and 1.b (no initial completion date): migration_reason is unset_timestamp
+        and progress_predates_cutoff is false.
+      - Cohort 2 (onboarded with the feature off): migration_reason is predates_rollout and
+        progress_predates_cutoff is false.
+      - Users who had the feature early (Nightly, Beta, or the Release experiment) with prompts
+        still remaining: migration_reason is predates_rollout and progress_predates_cutoff is true.
+      - Cohort 3 (onboarded with the feature on, from version 155) records no event.
+
+      Details: https://searchfox.org/firefox-main/source/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/onboarding/Onboarding-state-migration-and-reconciliation.md
+    extra_keys:
+      migration_reason:
+        type: string
+        description: |
+          unset_timestamp: No record of when the user finished initial onboarding, either because
+          they completed onboarding before version 150 (2026-04-21) or bypassed onboarding
+          completely. The two states cannot be distinguished.
+
+          predates_rollout: The user finished initial onboarding before version 155 shipped
+          (2026-09-01) and has not completed the day 7 prompt. This covers users who onboarded
+          with the feature off, and users who had it on early (Nightly from version 151, Beta from
+          version 155, or the Release experiment) with prompts still remaining. Use
+          progress_predates_cutoff to tell them apart.
+
+          Users who onboarded on or after version 155, or who have already completed the day 7
+          prompt, are not migrated and do not record this event.
+      last_completed_stage:
+        type: quantity
+        description: |
+          The last of the day 2, 3, 5 and 7 prompts the user had already completed, as 2, 3, 5 or
+          7. Prompts complete in strict day order, so this also implies every earlier prompt was
+          completed. Omitted when no prompt had been completed.
+      progress_predates_cutoff:
+        type: boolean
+        description: |
+          Whether the user completed any of the day 2 to day 7 prompts before version 155 shipped
+          (2026-09-01). Prompts are only shown while the feature is on, so this is only possible
+          for users who had it early: Nightly from version 151, Beta from version 155, or the
+          Release experiment. False for users who onboarded with the feature off, since any prompts
+          they completed came after updating to 155. Always false when last_completed_stage is
+          omitted.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2072667
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D328105
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: 170
+    metadata:
+      tags:
+        - Onboarding
+    send_in_pings:
+      - events
+  completion_state_migration_completed:
+    type: event
+    description: |
+      Recorded immediately after the migration described by completion_state_migration_started
+      has backfilled the onboarding state.
+
+      Comparing the number of clients recording this event with the number recording
+      completion_state_migration_started shows how often the migration is interrupted between
+      capturing the state and completing. This event does not confirm that the writes persisted to
+      disk.
+
+      The event is sent only in the events ping, not the onboarding ping, because it is not a user
+      interaction with onboarding.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2072667
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D328105
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: 170
+    metadata:
+      tags:
+        - Onboarding
+    send_in_pings:
       - events
 
 terms_of_use:
@@ -2897,13 +2786,15 @@ context_menu:
 
           ```
           open_in_new_tab, open_in_private_tab, open_image_in_new_tab,
-          save_image, share_link, copy_link, copy_image_location, share_image
+          save_image, share_link, copy_link, copy_image_location, share_image,
+          open_with_google_lens
           ```
         type: string
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/957
       - https://github.com/mozilla-mobile/fenix/issues/16076
       - https://github.com/mozilla-mobile/fenix/issues/19923
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2053250
     data_reviews:
       - https://github.com/mozilla-mobile/fenix/pull/1344#issuecomment-479285010
       - https://github.com/mozilla-mobile/fenix/pull/13958#issuecomment-676857877
@@ -2911,6 +2802,7 @@ context_menu:
       - https://github.com/mozilla-mobile/fenix/pull/18143
       - https://github.com/mozilla-mobile/fenix/pull/19924#issuecomment-861423789
       - https://github.com/mozilla-mobile/fenix/pull/21038#issuecomment-906757301
+      - https://phabricator.services.mozilla.com/D310944
     data_sensitivity:
       - interaction
     notification_emails:
@@ -3444,9 +3336,10 @@ metrics:
       https://github.com/mozilla-mobile/fenix/issues/1607) the value will be
       `custom`.
 
-      `source` will be: `action`, `suggestion`, `widget`, `shortcut`, `topsite`
-      (depending on the source from which the search started). Also added the
-      `other` option for the source but it should never enter on this case.
+      `source` will be: `action`, `suggestion`, `widget`, `shortcut`, `topsite`,
+      `context` (depending on the source from which the search started). Also
+      added the `other` option for the source but it should never enter on this
+      case.
     send_in_pings:
       - metrics
       - baseline
@@ -3960,6 +3853,25 @@ metrics:
     metadata:
       tags:
         - Experiments
+  is_android_automotive:
+    type: boolean
+    lifetime: application
+    description: |
+      True if the device reports the `android.hardware.type.automotive`
+      system feature, i.e. the app is running on Android Automotive OS
+      (a car's built-in infotainment system). This is not set for
+      Android Auto, where a phone projects apps onto the car's display.
+    send_in_pings:
+      - metrics
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2076859
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D330041
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
   tab_group_creation_mode:
     type: labeled_counter
     description: |
@@ -3967,10 +3879,16 @@ metrics:
     labels:
       - drag_and_drop
       - menu
+      - fab
+      - browser_menu
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2029221
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047039
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061543
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2029221
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047039
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061543
     data_sensitivity:
       - interaction
     notification_emails:
@@ -4132,8 +4050,9 @@ customize_home:
           toggled.
 
           We currently track: most_visited_sites, jump_back_in,
-          recently_visited, bookmarks, pocket, contile, privacy_report, and world_cup.
-          We previously tracked bookmarks as recently_saved.
+          recently_visited, bookmarks, pocket, contile, privacy_report,
+          weather, and wrexham_widget. We previously tracked bookmarks as
+          recently_saved.
       enabled:
         type: boolean
         description: "Whether or not the preference is *now* enabled"
@@ -4143,6 +4062,7 @@ customize_home:
       - https://github.com/mozilla-mobile/fenix/pull/1896
       - https://github.com/mozilla-mobile/fenix/pull/26123#issuecomment-1190794469
       - https://github.com/mozilla-mobile/firefox-android/pull/2597
+      - https://phabricator.services.mozilla.com/D337007
     data_sensitivity:
       - technical
       - interaction
@@ -4170,6 +4090,26 @@ customize_home:
     expires: never
 
 preferences:
+  google_lens_enabled:
+    type: boolean
+    lifetime: application
+    description: |
+      Whether the Google Lens search feature is both available to the user and
+      enabled by them in the settings.
+    send_in_pings:
+      - metrics
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2053250
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D310944
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Search
   studies_enabled:
     type: boolean
     lifetime: application
@@ -4632,6 +4572,26 @@ preferences:
       tags:
         - Toolbar
         - Settings
+  toolbar_tab_strip_shortcut:
+    type: string
+    description: |
+      The toolbar shortcut used when the tab strip is enabled.
+      Possible values are: share, bookmark, translate, homepage, back, summarize or none.
+    send_in_pings:
+      - metrics
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2019946
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2019946
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Toolbar
+        - Settings
 
   accessibility_services:
     type: string_list
@@ -4683,8 +4643,8 @@ preferences:
     type: string
     lifetime: application
     description: |
-      The theme the user has enabled. "light," "dark," "system," or "battery"
-      default: "system" for API 28+, else "light"
+      The theme the user has enabled. "light," "dark," "oled," "system," or
+      "battery" default: "system" for API 28+, else "light"
     send_in_pings:
       - metrics
     bugs:
@@ -5442,10 +5402,10 @@ bookmarks_management:
     metadata:
       tags:
         - Bookmarks
-  import_from_file_button_click:
+  import_from_file_menu_click:
     type: event
     description: |
-      The user clicks the button entry point to import bookmarks from a file
+      The user clicks the menu entry point to import bookmarks from a file
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2037185
     data_reviews:
@@ -5458,14 +5418,14 @@ bookmarks_management:
     metadata:
       tags:
         - Bookmarks
-  import_from_file_menu_click:
+  import_started:
     type: event
     description: |
-      The user clicks the menu entry point to import bookmarks from a file
+      The bookmarks import started
     bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037185
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2040323
     data_reviews:
-      - https://phabricator.services.mozilla.com/D299395
+      - https://phabricator.services.mozilla.com/D306161
     data_sensitivity:
       - interaction
     notification_emails:
@@ -5494,6 +5454,22 @@ bookmarks_management:
     metadata:
       tags:
         - Bookmarks
+  import_cancelled:
+    type: event
+    description: |
+      The user cancelled an import operation
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2048941
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D307770
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Bookmarks
   import_failed:
     type: event
     description: |
@@ -5507,6 +5483,26 @@ bookmarks_management:
     notification_emails:
       - android-probes@mozilla.com
     expires: never
+    extra_keys:
+      error_code:
+        description: |
+          The error code describing what occurred during import.
+          Current values are:
+            1xxx - errors imply a file reading error
+            1001 - file read error
+
+            2xxx - errors imply an error encountered during parsing
+            2001 - parsing error - unsupported content type (like an html file that is not netscape
+          format)
+            2002 - parsing error - invalid format (content type is supported, but has a bad format)
+            2003 - parsing error - an unexpected error related to parsing
+
+            3xxx - errors imply an error encountered during bookmark insertion
+            3001 - bookmarks save error
+
+            4xxx - other errors not yet handled/classified
+            4001 - general unknown error
+        type: string
     metadata:
       tags:
         - Bookmarks
@@ -5583,6 +5579,58 @@ error_page:
       - https://github.com/mozilla-mobile/fenix/pull/21316#issuecomment-944615938
       - https://github.com/mozilla-mobile/fenix/pull/27295
       - https://github.com/mozilla-mobile/firefox-android/pull/4039
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - ErrorMessages
+  archived_version_opened:
+    type: event
+    description: |
+      Recorded when a user opens an archived version of an unreachable page from
+      an error page, via the Wayback Machine "View archived version" action.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2049844
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D308394
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - ErrorMessages
+  archive_search_web_selected:
+    type: event
+    description: |
+      Recorded when a user chooses to search the web for an unreachable page from
+      an error page, after no archived version of it was found.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2049844
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D308394
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - ErrorMessages
+  archive_button_clicked:
+    type: event
+    description: |
+      Recorded when a user clicks the "View archived version" button on an error
+      page to look up an archived copy, regardless of the lookup outcome. Measures
+      overall usage of the archive action.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2049844
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D308394
     data_sensitivity:
       - interaction
     notification_emails:
@@ -5841,6 +5889,29 @@ sync_auth:
     metadata:
       tags:
         - Sync
+  pairing_link_opened:
+    type: event
+    description: |
+      A Firefox Accounts pairing link was opened in the app. This happens during the desktop to
+      mobile pairing flow when Firefox is already installed.
+    extra_keys:
+      campaign_attributed:
+        description: |
+          Whether this install was attributed to the pairing campaign marker
+          (`pairing-signin-prompt.campaign-utm-content`).
+        type: boolean
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2068232
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D334605
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Sync
 
 sync_account:
   opened:
@@ -6000,6 +6071,204 @@ settings:
     metadata:
       tags:
         - Settings
+  firefox_labs:
+    type: event
+    description: |
+      User has tapped Firefox Labs in settings menu.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2032172
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D305371
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Settings
+firefox_labs:
+  toggle_button_pressed:
+    type: event
+    description: |
+      The user toggled a Firefox Labs item switch. Recorded after Nimbus
+      processes the toggle.
+    extra_keys:
+      slug_id:
+        type: string
+        description: |
+          The Nimbus slug identifying the Labs item whose switch was tapped,
+          e.g., "homepage-as-new-tab". This is defined in the experimenter
+          setup and is not unique on a user basis.
+      enabled:
+        type: boolean
+        description: |
+          The new enabled state the user attempted to set.
+      status:
+        type: string
+        description: |
+          The Nimbus enroll/unenroll status, lowercased. One of: "enrolled",
+          "already_enrolled", "unenrolled", "already_unenrolled", "no_experiment",
+          "not_firefox_labs_opt_in", "feature_conflict", "error", or "exception"
+          when the Nimbus call threw.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035830
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046556
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D305929
+      - https://phabricator.services.mozilla.com/D309436
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  toggled_dialog:
+    type: event
+    description: |
+      The user resolved the requires restart confirmation dialog for a Firefox Labs item (by confirming or cancelling).
+    extra_keys:
+      slug_id:
+        type: string
+        description: |
+          The Nimbus slug identifying the Labs item for the dialog,
+          e.g., "homepage-as-new-tab". This is defined in the experimenter
+          setup and is not unique on a user basis.
+      did_user_confirm:
+        type: boolean
+        description: |
+          True if the user confirmed the dialog to restart, false if the user dismissed it without restarting.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035830
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D305929
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  share_feedback_opened:
+    type: event
+    description: |
+      The user opened the share feedback link for a Firefox Labs item.
+    extra_keys:
+      slug_id:
+        type: string
+        description: |
+          The Nimbus slug identifying the Labs item whose feedback link
+          was tapped, e.g., "homepage-as-new-tab". This is defined in the experimenter
+          setup and is not unique on a user basis.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035830
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D305730
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  restore_defaults_button_pressed:
+    type: event
+    description: |
+      The user pressed the restore defaults button on the Firefox Labs screen.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035830
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D305929
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  restore_defaults_dialog:
+    type: event
+    description: |
+      The user resolved the restore defaults dialog on the Firefox Labs screen (by confirming or cancelling).
+      When confirmed, recorded after Nimbus processes the request.
+    extra_keys:
+      slug_ids:
+        type: string
+        description: |
+          Comma delimited Nimbus slugs of the Labs items that were enrolled when
+          defaults were restored (and so were toggled off), e.g.
+          "homepage-as-new-tab,reader-view". Empty if the user cancelled the dialog.
+      count:
+        type: quantity
+        description: |
+          Number of items flipped from on to off. Zero if the user cancelled the dialog.
+        unit: items
+      did_user_confirm:
+        type: boolean
+        description: |
+          True if the user confirmed the dialog to restore defaults, false if the user dismissed it without restoring.
+      succeeded:
+        type: boolean
+        description: |
+          Whether unenrolling from all Firefox Labs completed without error. False
+          when the user cancelled the dialog without restoring or an issue occurred.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035830
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046556
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D305929
+      - https://phabricator.services.mozilla.com/D309436
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  empty_state_shown:
+    type: event
+    description: |
+      The Firefox Labs screen showed the empty state (no items available).
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035830
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D305730
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  initial_labs_fetch:
+    type: event
+    description: |
+      Recorded when the Firefox Labs screen is populated with the available Labs
+      fetched from Nimbus.
+    extra_keys:
+      slug_ids:
+        type: string
+        description: |
+          Comma delimited Nimbus slugs of the available Labs, e.g.
+          "homepage-as-new-tab,reader-view". These are defined in the experimenter
+          setup and are not unique on a user basis.
+      count:
+        type: quantity
+        description: |
+          The number of available Labs fetched from Nimbus.
+        unit: labs
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046556
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D309436
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  fetch_failed:
+    type: event
+    description: |
+      Fetching the available Firefox Labs from Nimbus threw an error, so the
+      Firefox Labs screen could not load or refresh its list of features.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046556
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D309436
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
 settings_search:
   opened:
     type: event
@@ -6215,9 +6484,7 @@ history:
       time_group:
         type: string
         description: |
-          What time group does the history item belongs to.
-          Possible values: [Today], [Yesterday], [ThisWeek], [ThisMonth],
-          [Older].
+          The exact date of the history item in ISO 8601 format (YYYY-MM-DD).
       is_private:
         type: boolean
         description: |
@@ -6928,6 +7195,23 @@ tabs_tray:
       tags:
         - Tabs
         - Collections
+  select_all_normal_tabs:
+    type: event
+    description: |
+      A user tapped the select all normal tabs button in the
+      three dot menu within the tabs tray
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1812735
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D300739
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Tabs
   share_all_tabs:
     type: event
     description: |
@@ -6999,6 +7283,37 @@ tabs_tray:
       - android-probes@mozilla.com
     expires: never
 
+  tab_group_ungrouped:
+    type: event
+    description: |
+      Fired when a user confirms ungrouping a tab group, which deletes the
+      group but keeps its tabs.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064425
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064425
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  ungroup_confirmation_disabled:
+    type: event
+    description: |
+      Fired when a user checks "Don't ask again" in the ungroup confirmation
+      dialog. Only fires for the interaction in which the user opts out, not for
+      later ungroup actions that skip the dialog as a result.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064425
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064425
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
   tab_group_closed:
     type: event
     description: |
@@ -7007,6 +7322,37 @@ tabs_tray:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2029226
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2029226
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  tab_group_onboarding_shown:
+    type: event
+    description: |
+      Fired each time the tab group onboarding card is scrolled into view in the
+      tabs tray, including repeat impressions within a session.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2069464
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2069464
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  tab_group_onboarding_dismissed:
+    type: event
+    description: |
+      Fired when a user dismisses the tab group onboarding card in the tabs
+      tray with its close button. Does NOT fire when the card is auto dismissed
+      for users who already have a tab group.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2069464
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2069464
     data_sensitivity:
       - interaction
     notification_emails:
@@ -7043,6 +7389,84 @@ tabs_tray:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2029221
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2029221
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  tab_group_named:
+    type: event
+    description: |
+      Fired when a user assigns a name to a tab group.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2029227
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D301300
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  tab_group_name_changed:
+    type: event
+    description: |
+      Fired when a user changes an existing tab group's name.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2029227
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D301300
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  tab_group_color_assigned:
+    type: event
+    description: |
+      Fired when a user assigns a color to a tab group.
+    extra_keys:
+      color:
+        description: The color name of the tab group.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2029221
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D301300
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  tab_group_color_changed:
+    type: event
+    description: |
+      Fired when a user changes an existing tab group's color.
+    extra_keys:
+      tab_group_color_changed:
+        description: The new color name of the tab group.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2029221
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D301300
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+
+  tab_group_edited:
+    type: event
+    description: |
+      Fired when a user clicks on the edit button of an existing tab group.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2029221
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D301300
     data_sensitivity:
       - interaction
     notification_emails:
@@ -7313,6 +7737,26 @@ tabs_tray:
     extra_keys:
       tab_count:
         description: The number of selected tabs shared.
+        type: quantity
+  share_tab_group:
+    type: event
+    description: |
+      User has chosen to share a tab group from the tabs tray.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047731
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D314984
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Tabs
+    extra_keys:
+      tab_count:
+        description: The number of tabs in the shared tab group.
         type: quantity
   bookmark_selected_tabs:
     type: event
@@ -7864,14 +8308,84 @@ collections:
       tags:
         - Collections
 
+collections_migration:
+  promo_impression:
+    type: event
+    description: |
+      The Collections to Tab Groups migration promo card was shown to the user.
+    extra_keys:
+      source:
+        description: |
+          Where the promo card was shown. Possible values are: `homepage` or
+          `tabs_tray`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2078663
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2078663
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: 163
+    metadata:
+      tags:
+        - Collections
+  promo_click:
+    type: event
+    description: |
+      The user clicked the "View my tab groups" link on the Collections to Tab
+      Groups migration promo card on the homepage.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2078663
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2078663
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: 163
+    metadata:
+      tags:
+        - Collections
+
 search_widget:
+  widget_added:
+    type: event
+    description: |
+      A user added one of the search widget variants to their home screen.
+    extra_keys:
+      widget_type:
+        description: |
+          The search widget variant the user added. Possible values are:
+          `search_bar`, `search_bar_actions`, `bar_compact` or `legacy`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2080937
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333901
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Search
   new_tab_button:
     type: event
     description: |
       A user pressed anywhere from the Firefox logo until the start of the
       microphone icon, opening a new tab search screen.
+    extra_keys:
+      widget_type:
+        description: |
+          The search widget variant the user tapped. Possible values are:
+          `search_bar`, `search_bar_actions`, `bar_compact` or `legacy`.
+        type: string
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/4457
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2080937
     data_reviews:
       - https://github.com/mozilla-mobile/fenix/pull/4714
       - https://github.com/mozilla-mobile/fenix/pull/15713#issuecomment-703972068
@@ -7880,6 +8394,7 @@ search_widget:
       - https://github.com/mozilla-mobile/fenix/pull/23453#issuecomment-1024694220
       - https://github.com/mozilla-mobile/fenix/pull/28502
       - https://github.com/mozilla-mobile/firefox-android/pull/4039
+      - https://phabricator.services.mozilla.com/D333901
     data_sensitivity:
       - interaction
     notification_emails:
@@ -7892,8 +8407,15 @@ search_widget:
     type: event
     description: |
       A user pressed the microphone icon, opening a new voice search screen.
+    extra_keys:
+      widget_type:
+        description: |
+          The search widget variant the user tapped. Possible values are:
+          `search_bar`, `search_bar_actions`, `bar_compact` or `legacy`.
+        type: string
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/4457
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2080937
     data_reviews:
       - https://github.com/mozilla-mobile/fenix/pull/4714
       - https://github.com/mozilla-mobile/fenix/pull/15713#issuecomment-703972068
@@ -7902,6 +8424,31 @@ search_widget:
       - https://github.com/mozilla-mobile/fenix/pull/23453#issuecomment-1024694220
       - https://github.com/mozilla-mobile/fenix/pull/28502
       - https://github.com/mozilla-mobile/firefox-android/pull/4039
+      - https://phabricator.services.mozilla.com/D333901
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Search
+  lens_button:
+    type: event
+    description: |
+      A user pressed the Google Lens icon, opening the Google Lens image search flow.
+    extra_keys:
+      widget_type:
+        description: |
+          The search widget variant the user tapped. Possible values are:
+          `search_bar`, `search_bar_actions`, `bar_compact` or `legacy`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2048722
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2080937
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D308320
+      - https://phabricator.services.mozilla.com/D333901
     data_sensitivity:
       - interaction
     notification_emails:
@@ -7912,6 +8459,260 @@ search_widget:
         - Search
 
 tracking_protection:
+  privacy_report_tapped:
+    type: event
+    description: |
+      A user tapped the privacy report / trackers blocked card to open the
+      privacy dashboard.
+    extra_keys:
+      source:
+        description: |
+          The surface the user opened the privacy dashboard from. Possible
+          values are: `home`, `tabs_tray`, `trust_panel`, `deeplink` or
+          `privacy_report_notification`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2044067
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2051483
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D304862
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_tracking_cookies_tapped:
+    type: event
+    description: |
+      A user tapped the tracking cookies category row in the privacy dashboard.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2044067
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D304862
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_social_tapped:
+    type: event
+    description: |
+      A user tapped the social media trackers category row in the privacy
+      dashboard.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2044067
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D304862
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_fingerprints_tapped:
+    type: event
+    description: |
+      A user tapped the fingerprinters category row in the privacy dashboard.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2044067
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D304862
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_tracking_content_tapped:
+    type: event
+    description: |
+      A user tapped the tracking content category row in the privacy dashboard.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2044067
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D304862
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_sent:
+    type: event
+    description: |
+      The weekly privacy report notification was sent to the user. Only recorded when the user
+      allows app notifications.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323756
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    send_in_pings:
+      - events
+      - privacy-report-notification
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_dismissed:
+    type: event
+    description: |
+      A user dismissed the weekly privacy report notification without tapping
+      it.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323756
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    send_in_pings:
+      - events
+      - privacy-report-notification
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_not_sent:
+    type: event
+    description: |
+      The weekly privacy report notification worker ran but did not result in a notification.
+      The `reason` extra records the reason it was not sent.
+    extra_keys:
+      reason:
+        description: |
+          The reason for why the notification was prevented from being sent. Possible values are:
+          `tracking_protection_disabled`, `app_notifications_disabled`, `channel_disabled` and
+          `channel_missing` which indicates an unexpected state caused by a programmer error.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323764
+      - https://phabricator.services.mozilla.com/D323768
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    send_in_pings:
+      - events
+      - privacy-report-notification
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_availability:
+    type: string
+    lifetime: application
+    description: |
+      Whether the weekly privacy report notification can currently be sent
+      and if not, which notification setting stops it. Possible values
+      are: `available`, `app_notifications_disabled`, `channel_disabled`,
+      and `channel_missing`. `channel_missing` indicates an unexpected state
+      caused by a programmer error.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323764
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_worker_ran:
+    type: event
+    description: |
+      The background worker for the weekly privacy report notification ran.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323768
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    send_in_pings:
+      - events
+      - privacy-report-notification
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_worker_scheduled:
+    type: boolean
+    lifetime: user
+    description: |
+      Whether the worker for the weekly privacy report notification is currently scheduled.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323768
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_worker_run_count:
+    type: counter
+    lifetime: user
+    description: |
+      How many times the worker for the weekly privacy report notification has run
+      since it was first scheduled, including the runs that did not end in a notification.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323768
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    send_in_pings:
+      - privacy-report-notification
+    metadata:
+      tags:
+        - TrackingProtection
+  privacy_report_notification_scheduled_at:
+    type: datetime
+    lifetime: user
+    time_unit: day
+    description: |
+      The most recent day on which the app confirmed that the worker for the weekly privacy
+      report notification is scheduled.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2065488
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323768
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - TrackingProtection
   exception_added:
     type: event
     description: |
@@ -8138,8 +8939,6 @@ tab:
     notification_emails:
       - android-probes@mozilla.com
     expires: never
-    no_lint:
-      - COMMON_PREFIX
     metadata:
       tags:
         - Media
@@ -8203,6 +9002,38 @@ media_notification:
       - https://github.com/mozilla-mobile/fenix/pull/23453#issuecomment-1024694220
       - https://github.com/mozilla-mobile/fenix/pull/28502
       - https://github.com/mozilla-mobile/firefox-android/pull/4039
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Media
+  next:
+    type: event
+    description: |
+      A user pressed the next track icon on the media notification
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047284
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047284
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Media
+  previous:
+    type: event
+    description: |
+      A user pressed the previous track icon on the media notification
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047284
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047284
     data_sensitivity:
       - interaction
     notification_emails:
@@ -8321,6 +9152,562 @@ media_state:
     metadata:
       tags:
         - Media
+
+listen_to_page:
+  play_pressed:
+    type: event
+    description: |
+      The user pressed the play button to resume. Playback starts on its own
+      when the audio icon is tapped, which `requested` records.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  pause_pressed:
+    type: event
+    description: |
+      The user pressed the pause button.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  skip_back_pressed:
+    type: event
+    description: |
+      The user pressed the skip-back button to jump backward.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  skip_forward_pressed:
+    type: event
+    description: |
+      The user pressed the skip-forward button to jump forward.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  seek_performed:
+    type: event
+    description: |
+      The user dragged the progress bar to a different position.
+    extra_keys:
+      direction:
+        description: |
+          Whether the seek moved the position `forward` or `backward`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  voice_list_opened:
+    type: event
+    description: |
+      The user opened the voice list.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  voice_list_dismissed:
+    type: event
+    description: |
+      The user dismissed the voice list without picking a voice.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  voice_selected:
+    type: event
+    description: |
+      A voice was selected.
+    extra_keys:
+      is_default:
+        description: |
+          Whether the picked voice is the default voice.
+        type: boolean
+      source:
+        description: |
+          Source for the voice selection, either `user_selected` or `fallback`
+          (it was chosen automatically after the saved voice became unavailable).
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  speed_list_opened:
+    type: event
+    description: |
+      The user opened the playback speed list.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  speed_list_dismissed:
+    type: event
+    description: |
+      The user dismissed the playback speed list without picking a speed.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  speed_selected:
+    type: event
+    description: |
+      A playback speed was selected.
+    extra_keys:
+      speed:
+        description: |
+          The selected speed as a multiple of the normal reading speed.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  requested:
+    type: event
+    description: |
+      The user requested to listen to the page.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  content_ready:
+    type: event
+    description: |
+      The page was extracted and is ready to read.
+    extra_keys:
+      language:
+        description: |
+          The BCP 47 language the page is read in.
+        type: string
+      language_source:
+        description: |
+          Where the language came from: `page` when the page declares a usable language,
+          or `device` when it declares none and the device language is used instead.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  playback_started:
+    type: event
+    description: |
+      Audio playback started.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  playback_ended:
+    type: event
+    description: |
+      Audio playback ended.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  stopped:
+    type: event
+    description: |
+      The listening session was stopped.
+    extra_keys:
+      source:
+        description: |
+          Session ended due to either the `close_button`, `tab_closed`
+          (the listened tab was closed or user navigated elsewhere),
+          `reader_mode_closed` when the user left reader mode on the listened tab,
+          `media_session_ended_outside_app` when the media session ended
+          outside the app, such as when the app was removed from the recent apps
+          or the notification was dismissed, or `feature_disabled` when the user
+          turned the feature off in AI Controls.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  no_offline_voice:
+    type: event
+    description: |
+      No offline voice is available for the page's language.
+    extra_keys:
+      language:
+        description: |
+          The BCP 47 language of the page.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  content_unavailable:
+    type: event
+    description: |
+      The page had no readable content.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  synthesis_failed:
+    type: event
+    description: |
+      The speech engine failed to produce audio.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  playback_failed:
+    type: event
+    description: |
+      The player failed to read the page.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D331404
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  time_to_first_audio:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The time between the user asking to listen to a page and the player
+      starting to read it out. Sessions that are stopped or fail before any
+      audio plays are not recorded.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333059
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  extraction_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The time taken to extract the article text and language from the page.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333064
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  preparation_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The phase of time_to_first_audio from the article text being ready
+      until the speech engine starts to make the opening audio. It covers
+      loading the voices and binding the speech engine.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333064
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  opening_synthesis_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The phase of time_to_first_audio in which the speech engine makes the
+      audio of the opening sentence.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333064
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  playback_start_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The last phase of time_to_first_audio, from the opening audio being made
+      until the player reports reading it out. It covers chunking the rest of
+      the article and starting the player.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333064
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  chunk_synthesis_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The time the speech engine took to make the audio of one chunk of a
+      page. The first chunk, the opening sentence, is left out every time it
+      is made, because it is far shorter than the chunks after it. It is made
+      again after a voice change or a seek back to the start of the article.
+      See opening_synthesis_duration.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333060
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  tts_engine:
+    type: string
+    lifetime: application
+    description: |
+      The package name of the speech engine the last listening session bound,
+      for example com.google.android.tts.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333065
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  opening_chunk_audio_size:
+    type: memory_distribution
+    memory_unit: kilobyte
+    description: |
+      The size on disk of the audio the speech engine made for the opening
+      chunk of a page, which is a single sentence. It is recorded each time
+      the opening is made, which includes after a voice change or a seek back
+      to the start of the article.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333066
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  chunk_audio_size:
+    type: memory_distribution
+    memory_unit: kilobyte
+    description: |
+      The size on disk of the audio the speech engine made for each chunk of a
+      page after the opening.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333066
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  chunk_gap_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The time playback was silent between two chunks of a page. Counted from
+      when the player ran out of audio or started to buffer until it played
+      again. Gaps caused by the user seeking, skipping, changing voice or
+      pausing are not recorded.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333061
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  audio_ran_out:
+    type: counter
+    description: |
+      The number of times the listen player finished reading every chunk that
+      had been synthesized before the next chunk was ready, indicating that
+      playback had to wait for new synthesis. Not impacted by user seeks, skips,
+      or changes to the currently selected voice.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333062
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  seek_latency:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The time between a user seeking until audio played again, for seeks
+      whose chunk had to be synthesized. A seek interrupted by another seek,
+      a voice change or a pause is not recorded.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D334356
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  seek_latency_queued:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      The same as seek_latency, for seeks to audio the player already had
+      queued, which need no synthesis.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D334356
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  session_max_thermal_status:
+    type: labeled_counter
+    description: |
+      The number of listening sessions grouped by the hottest thermal status
+      the device reported while audio was playing, from the first audio until
+      the article ends, fails or the player is closed. Time spent paused is
+      not observed. Only recorded on Android 11 and later on devices whose
+      thermal HAL can forecast thermal headroom, which indicates devices
+      advanced enough to give accurate measurements.
+    labels:
+      - none
+      - light
+      - moderate
+      - severe
+      - critical
+      - emergency
+      - shutdown
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333063
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  thermal_throttling_entered:
+    type: counter
+    description: |
+      The number of times the device's thermal status rose to moderate or
+      hotter while a page was being read out, on the same devices and over
+      the same part of the session as session_max_thermal_status.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2064878
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D333063
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
 
 logins:
   password_detected:
@@ -8832,6 +10219,12 @@ top_sites:
     type: event
     description: |
       A user opened a default top site
+    extra_keys:
+      source: &top_sites_source
+        type: string
+        description: |
+          The surface where the top site interaction occurred.
+          One of "homepage" or "shortcuts_library".
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/8125
     data_reviews:
@@ -8848,10 +10241,46 @@ top_sites:
     metadata:
       tags:
         - Shortcuts
+  show_more:
+    type: event
+    description: |
+      A user tapped the control that expands the shortcuts section to show all
+      of their shortcuts on the homepage.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2063302
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2063302
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Shortcuts
+  show_less:
+    type: event
+    description: |
+      A user tapped the control that collapses the shortcuts section back to the
+      default number of shortcuts on the homepage.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2063302
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2063302
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Shortcuts
   open_google_search_attribution:
     type: event
     description: |
       A user opened the google top site
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/17418
     data_reviews:
@@ -8892,6 +10321,8 @@ top_sites:
     type: event
     description: |
       A user opened a frecency top site
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/14565
     data_reviews:
@@ -8912,6 +10343,8 @@ top_sites:
     type: event
     description: |
       A user opened a pinned top site
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/14565
     data_reviews:
@@ -8961,11 +10394,13 @@ top_sites:
       type:
         type: string
         description: |
-          The type of top site. Options are: "FRECENCY", "DEFAULT",
-          "PINNED", or "PROVIDED"
+          The type of top site. Options are: "FRECENT", "DEFAULT",
+          "DEFAULT_PINNED", "PINNED", or "PROVIDED"
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/14565
       - https://github.com/mozilla-mobile/fenix/issues/23526
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2075027
     data_reviews:
       - https://github.com/mozilla-mobile/fenix/pull/15136
       - https://github.com/mozilla-mobile/fenix/pull/15713#issuecomment-703972068
@@ -8973,6 +10408,7 @@ top_sites:
       - https://github.com/mozilla-mobile/fenix/pull/20517#pullrequestreview-718069041
       - https://github.com/mozilla-mobile/fenix/pull/21038#issuecomment-906757301
       - https://github.com/mozilla-mobile/fenix/pull/23541
+      - https://phabricator.services.mozilla.com/D328679
     data_sensitivity:
       - interaction
     notification_emails:
@@ -8985,6 +10421,8 @@ top_sites:
     type: event
     description: |
       A user opens a new tab based on a top site item
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/6757
     data_reviews:
@@ -9005,6 +10443,8 @@ top_sites:
     type: event
     description: |
       A user opens a new private tab based on a top site item
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/6757
     data_reviews:
@@ -9025,6 +10465,8 @@ top_sites:
     type: event
     description: |
       A user removes a top site item
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/6757
     data_reviews:
@@ -9041,10 +10483,78 @@ top_sites:
     metadata:
       tags:
         - Shortcuts
+  add:
+    type: event
+    description: |
+      A user added a top site.
+    extra_keys:
+      source:
+        type: string
+        description: |
+          The source of where the shortcut was added. Options are: "popular" (chosen from the
+          popular sites list), "manual" (added directly by the user), or "frecency_promote"
+          (a frecenct top site was pinned by the user).
+      entry_point:
+        type: string
+        description: |
+          Where the add flow was started from. Options are: "homepage",
+          "shortcuts_library", or "page_menu".
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2050288
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2050288
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Shortcuts
+  add_sheet_shown:
+    type: event
+    description: |
+      The add shortcut bottom sheet for adding a shortcut was opened.
+    extra_keys:
+      entry_point:
+        type: string
+        description: |
+          Where the add shortcut bottom sheet was opened from. Options are: "homepage" or
+          "shortcuts_library".
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2050288
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2050288
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Shortcuts
+  add_url_shown:
+    type: event
+    description: |
+      The add website modal for adding a shortcut was opened.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2050288
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2050288
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Shortcuts
   google_top_site_removed:
     type: event
     description: |
       A user removed the default Google top site
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/21841
     data_reviews:
@@ -9077,6 +10587,8 @@ top_sites:
     type: event
     description: |
       A user has opened a contile top site.
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/23526
     data_reviews:
@@ -9093,6 +10605,8 @@ top_sites:
     description: |
       A user has opened a contile top site in a private tab via the long
       press context menu.
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/23526
     data_reviews:
@@ -9109,6 +10623,8 @@ top_sites:
     description: |
       A user has selected "Settings" via the contile top sites
       longpress context menu.
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/23526
     data_reviews:
@@ -9125,6 +10641,8 @@ top_sites:
     description: |
       A user has selected "Our sponsors & your privacy" via the
       contile top sites longpress context menu.
+    extra_keys:
+      source: *top_sites_source
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/23526
     data_reviews:
@@ -9229,7 +10747,9 @@ top_sites:
       A user saw a Contile top site
     extra_keys:
       source:
-        description: The source of the event, example "newtab", "urlbar"
+        description: |
+          The surface where the Contile top site was shown.
+          One of "homepage" or "shortcuts_library".
         type: string
       position:
         description: The tile placement (1-based)
@@ -9256,7 +10776,9 @@ top_sites:
       A user clicked a Contile top site
     extra_keys:
       source:
-        description: The source of the event, example "newtab", "urlbar"
+        description: |
+          The surface where the Contile top site was clicked.
+          One of "homepage" or "shortcuts_library".
         type: string
       position:
         description: The tile placement (1-based)
@@ -9342,11 +10864,39 @@ app_theme:
     metadata:
       tags:
         - Themes
+  oled_theme_selected:
+    type: event
+    description: |
+      A user selected the Darkest ("OLED") theme
+    extra_keys:
+      source:
+        type: string
+        description: |
+          The source from where the Darkest theme was selected. The source can be
+          'SETTINGS'
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067019
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067019
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Themes
 pocket:
   home_recs_shown:
     type: event
     description: |
       The Pocket recommended stories are shown on the home screen.
+    extra_keys:
+      source:
+        type: string
+        description: |
+          Where the stories impression was recorded.
+          One of "homepage" or "stories_screen".
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/21593
     data_reviews:
@@ -9375,6 +10925,11 @@ pocket:
         description: |
           Position of the clicked story in the list shown.
           Uses the [row x column] matrix notation.
+      source:
+        type: string
+        description: |
+          Where the clicked story was shown.
+          One of "homepage" or "stories_screen".
     bugs:
       - https://github.com/mozilla-mobile/fenix/issues/21593
     data_reviews:
@@ -9574,6 +11129,43 @@ stories_library:
     metadata:
       tags:
         - PocketIntegration
+installation:
+  install_counter:
+    type: quantity
+    unit: integer
+    description: |
+      The number of times the app has been installed on this device,
+      including the current install, across reinstalls. Recorded per install.
+    send_in_pings:
+      - installation
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2084346
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2084346
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  last_seen_date:
+    type: datetime
+    time_unit: day
+    description: |
+      The date (YYYY-MM-DD, local time) the app was last opened before the
+      current install. The stored date is updated on the first app open of each
+      app process. Not set on the first install. Recorded once per
+      install.
+    send_in_pings:
+      - installation
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2084346
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2084346
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
 first_session:
   distribution_id:
     type: string
@@ -9818,6 +11410,25 @@ play_store_attribution:
       tags:
         - Attribution
         - Performance
+  pairing_campaign:
+    type: boolean
+    send_in_pings:
+      - play-store-attribution
+    description: |
+      Whether the install referrer's utm_content matched the pairing campaign marker (`pairing-signin-prompt.campaign-utm-content`).
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2068232
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D334605
+    data_sensitivity:
+      - technical
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Attribution
 meta_attribution:
   app:
     type: string
@@ -10767,180 +12378,6 @@ autoplay:
       tags:
         - SitePermissions
 
-cookie_banners:
-  setting_changed_pmb:
-    type: event
-    description: |
-      A user changed their setting in private mode.
-    extra_keys:
-      cookie_banner_setting:
-        description: |
-          The new setting for cookie banners: disabled,reject_all,
-          or reject_or_accept_all.
-        type: string
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1796146
-    data_reviews:
-      - https://github.com/mozilla-mobile/fenix/pull/27561
-      - https://github.com/mozilla-mobile/firefox-android/pull/2597
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  exception_added:
-    type: event
-    description: |
-      A user added a cookie banner handling exception through
-      the toggle in the protections panel.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1797577
-    data_reviews:
-      - https://github.com/mozilla-mobile/fenix/pull/28044#issuecomment-1334548056
-      - https://github.com/mozilla-mobile/firefox-android/pull/2597
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  exception_removed:
-    type: event
-    description: |
-      A user removed a cookie banner handling
-      exception through the toggle in the protections panel.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1797577
-    data_reviews:
-      - https://github.com/mozilla-mobile/fenix/pull/28044#issuecomment-1334548056
-      - https://github.com/mozilla-mobile/firefox-android/pull/2597
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  visited_panel:
-    type: event
-    description: A user visited the cookie banner toolbar panel
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1797577
-    data_reviews:
-      - https://github.com/mozilla-mobile/fenix/pull/28044#issuecomment-1334548056
-      - https://github.com/mozilla-mobile/firefox-android/pull/2597
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  report_site_domain:
-    type: url
-    description: |
-      A user can report a site domain(Ex. for https://edition.cnn.com/
-      site domain will be cnn.com) when the cookie banner reducer is not
-      working from the cookie banner details panel.
-    lifetime: ping
-    send_in_pings:
-      - cookie-banner-report-site
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1805450
-    data_reviews:
-      - https://github.com/mozilla-mobile/firefox-android/pull/1298#pullrequestreview-1350344223
-      - https://github.com/mozilla-mobile/firefox-android/pull/3319
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - technical
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  report_site_cancel_button:
-    type: event
-    description: |
-      The user has pressed the report site domain cancel button
-      from the cookie banner reducer details panel.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1805450
-    data_reviews:
-      - https://github.com/mozilla-mobile/firefox-android/pull/1298#pullrequestreview-1350344223
-      - https://github.com/mozilla-mobile/firefox-android/pull/3319
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  report_domain_site_button:
-    type: event
-    description: |
-      The user has pressed the report site domain button
-      from the cookie banner reducer details panel.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1805450
-    data_reviews:
-      - https://github.com/mozilla-mobile/firefox-android/pull/1298#pullrequestreview-1350344223
-      - https://github.com/mozilla-mobile/firefox-android/pull/3319
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  cfr_shown:
-    type: event
-    description: The cookie banner cfr has been shown
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1859393
-    data_reviews:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1859393#c2
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
-  cfr_dismissal:
-    type: event
-    description: |
-      The cookie banners CFR was dismissed by the user by interacting
-      with the outside of the popup
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1859393
-    data_reviews:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1859393#c2
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - Privacy&Security
 site_permissions:
   prompt_shown:
     type: event
@@ -11156,24 +12593,6 @@ progressive_web_app:
       - https://github.com/mozilla-mobile/fenix/pull/23783#issuecomment-1041863879
       - https://github.com/mozilla-mobile/fenix/pull/28709#issuecomment-1410276888
       - https://github.com/mozilla-mobile/firefox-android/pull/2597
-      - https://github.com/mozilla-mobile/firefox-android/pull/4039
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - PWA
-  onboarding_cancel:
-    type: event
-    description: |
-      User interacts with the onboarding PWA dialog cancel button which takes
-      them to the website.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1821030
-    data_reviews:
-      - https://github.com/mozilla-mobile/firefox-android/pull/1164
       - https://github.com/mozilla-mobile/firefox-android/pull/4039
     data_sensitivity:
       - interaction
@@ -12047,34 +13466,6 @@ home_menu:
         - Settings
         - MainMenu
 
-menu:
-  show_cfr:
-    type: event
-    description: |
-      Menu CFR was shown to the user.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1885640
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D216600
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  dismiss_cfr:
-    type: event
-    description: |
-      A user has dismissed the Menu CFR.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=1885640
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D216600
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-
 home_screen:
   home_screen_displayed:
     type: event
@@ -12145,22 +13536,6 @@ homepage:
     metadata:
       tags:
         - Tabs
-  privacy_report_tapped:
-    type: event
-    description: |
-      A user tapped the privacy report / trackers blocked card on the homepage.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2025368
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D289791
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-    metadata:
-      tags:
-        - TrackingProtection
 
 start_on_home:
   enter_home_screen:
@@ -12792,6 +14167,70 @@ addresses:
     metadata:
       tags:
         - Autofill
+  save_prompt_shown:
+    type: event
+    description: |
+      The address autofill save prompt is shown.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Autofill
+  save_prompt_create:
+    type: event
+    description: |
+      User saved an address using the autofill save prompt.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Autofill
+  save_prompt_update:
+    type: event
+    description: |
+      User updated an address using the autofill save prompt.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Autofill
+  save_prompt_dismissed:
+    type: event
+    description: |
+      User dismissed the address autofill save prompt without saving.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061457
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Autofill
   management_add_tapped:
     type: event
     description: |
@@ -12845,8 +14284,6 @@ wallpapers:
     data_sensitivity:
       - interaction
     expires: never
-    no_lint:
-      - COMMON_PREFIX
     metadata:
       tags:
         - Wallpapers
@@ -12878,8 +14315,6 @@ wallpapers:
     data_sensitivity:
       - interaction
     expires: never
-    no_lint:
-      - COMMON_PREFIX
     metadata:
       tags:
         - Wallpapers
@@ -13390,6 +14825,21 @@ fx_suggest:
     send_in_pings:
       - fx-suggest-api
     unit: integer
+  suggestion_id:
+    type: uuid
+    description: |
+      The suggestion ID from MARS/Merino
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2070953
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D325460
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    send_in_pings:
+      - fx-suggest
 debug_drawer:
   debug_drawer_enabled:
     type: boolean
@@ -13817,18 +15267,20 @@ customization_settings:
     extra_keys:
       toolbar_type:
         description: |
-          Where the interaction occurred. One of: simple, expanded.
+          Where the interaction occurred. One of: simple, expanded, tab_strip.
         type: string
       item:
         description: |
           A string containing the name of the shortcut the user selected. These items include:
-          new_tab, share, bookmark, translate, homepage, back, none.
+          new_tab, share, bookmark, translate, homepage, back, summarize, none.
         type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2002636
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2020026
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2019946
     data_reviews:
       - https://phabricator.services.mozilla.com/D274607
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2019946
     data_sensitivity:
       - interaction
     notification_emails:
@@ -13935,6 +15387,10 @@ nimbus_system:
             type: string
         tou_points:
           type: number
+        are_notifications_enabled:
+          type: boolean
+        are_marketing_notifications_enabled:
+          type: boolean
     description: |
       The Nimbus context object that is recorded to Glean
     bugs:
@@ -13947,6 +15403,7 @@ nimbus_system:
       - 'https://bugzilla.mozilla.org/show_bug.cgi?id=1993034'
       - 'https://bugzilla.mozilla.org/show_bug.cgi?id=1992306'
       - 'https://bugzilla.mozilla.org/show_bug.cgi?id=2028993'
+      - 'https://bugzilla.mozilla.org/show_bug.cgi?id=2036418'
     data_reviews:
       - 'https://bugzilla.mozilla.org/show_bug.cgi?id=1898552#c3'
       - 'https://phabricator.services.mozilla.com/D258942'
@@ -14364,6 +15821,40 @@ broken_site_report.tab_info.antitracking:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1925088
     data_reviews:
       - https://phabricator.services.mozilla.com/D230555
+    notification_emails:
+      - twisniewski@mozilla.com
+      - webcompat-reporting-tool-telemetry@mozilla.com
+    send_in_pings:
+      - broken-site-report
+  btp_purge_history:
+    type: object
+    structure:
+      type: array
+      items:
+        type: object
+        properties:
+          purgedHost:
+            type: string
+          initialHost:
+            type: string
+          finalHost:
+            type: string
+          bounceHosts:
+            type: array
+            items:
+              type: string
+    expires: never
+    data_sensitivity:
+      - web_activity
+    description: >
+      List of recently purged bounce chain entries where the reported site
+      appears in the chain (as the purged site, initial host, final host,
+      or a bounce host). Each entry contains the purged host and the
+      bounce chain context (initial host, final host, bounce hosts).
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2019300
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2019300
     notification_emails:
       - twisniewski@mozilla.com
       - webcompat-reporting-tool-telemetry@mozilla.com
@@ -15007,6 +16498,11 @@ home.content.article:
       topic: &topic
         description: The topic of the recommendation. Like "entertainment".
         type: string
+      source: &source_pocket
+        description: >
+          The surface where the article was shown.
+          One of "homepage" or "stories_screen".
+        type: string
     send_in_pings:
       - home
 
@@ -15032,6 +16528,7 @@ home.content.article:
       received_rank: *received_rank
       recommended_at: *recommended_at
       topic: *topic
+      source: *source_pocket
     send_in_pings:
       - home
 
@@ -15274,7 +16771,7 @@ toolbar:
     extra_keys:
       source:
         description: |
-          Where the interaction occurred. One of: url_bar, navigation_bar, custom_bar.
+          Where the interaction occurred. One of: url_bar, navigation_bar.
         type: string
       item:
         description: |
@@ -15283,47 +16780,98 @@ toolbar:
           add_new_tab, add_new_tab_long_press, add_new_private_tab, tab_counter, tab_counter_long_press,
           menu, share, clear, refresh, stop, add_bookmark, edit_bookmark, security_indicator, qr_code,
           home, reader_mode, microphone, open_in_fenix, close, site_custom, search_engine_selector,
-          search_engine_selected, translate.
+          search_engine_selected, translate, summarize, lens, lens_qr, shortcut_long_press,
+          shortcut_edit_clicked.
         type: string
       extra:
         description: |
-          Any extra information about the button that was tapped.
+          Sub-position on the bar. Populated only for `source = url_bar` on the home and browser
+          surfaces, where it is one of: browser_start, page_start, page_end, browser_end.
+          For the `search_engine_selected` item it instead holds the telemetry name of the chosen
+          search engine: the engine name for regular engines (e.g. Google, Bing, DuckDuckGo), or one
+          of the fixed values `custom`, `history`, `bookmarks`, `tabs`, or `application` for custom
+          and application search engines.
+        type: string
+      surface:
+        description: |
+          The app surface where the toolbar lives. One of: home, browser, custom_tab.
+          Distinguishes the Home fragment toolbar, the Browser fragment toolbar,
+          and the custom tab toolbar.
         type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1971857
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2043252
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2075000
     data_reviews:
       - https://phabricator.services.mozilla.com/D264134
+      - https://phabricator.services.mozilla.com/D303181
+      - https://phabricator.services.mozilla.com/D328944
     data_sensitivity:
       - interaction
     notification_emails:
       - android-probes@mozilla.com
     expires: never
 
-integrity:
-  warmed_up:
+toolbar.google_lens_button:
+  tapped:
     type: event
     description: |
-      Records when the Play Integrity client has completed its warm-up.
-    extra_keys:
-      success:
-        description: |
-          Whether the request succeeded.
-        type: boolean
-      duration_ms:
-        description: |
-          Time in milliseconds between requesting warmup and warmup completion.
-        type: quantity
+      Recorded the instant the user initiates the Google Lens flow by tapping
+      the Google Lens icon on the toolbar.
     bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2026727
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2033110
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2053250
     data_reviews:
-      - https://phabricator.services.mozilla.com/D290217
-      - https://phabricator.services.mozilla.com/D295065
+      - https://phabricator.services.mozilla.com/D310944
     data_sensitivity:
-      - technical
+      - interaction
     notification_emails:
       - android-probes@mozilla.com
     expires: never
+    metadata:
+      tags:
+        - Toolbar
+
+google_lens:
+  search_completed:
+    type: event
+    description: |
+      Recorded when a Google Lens search runs to completion, whether a result is
+      displayed to the user or the search fails to produce one. Not recorded when
+      the search is intentionally skipped, such as in private browsing when the
+      client-side upload fails and the by-URL fallback is deliberately not used.
+    extra_keys:
+      succeeded:
+        description: |
+          Whether the Google Lens search produced a result that was shown to
+          the user.
+        type: boolean
+      http_status_code:
+        description: |
+          The HTTP status code of the Google Lens image upload request, when
+          available. Null when no such request was made, or when the shown
+          result came from the by-URL fallback rather than the client-side
+          upload.
+        type: quantity
+      source:
+        description: |
+          The upload method that initiated the Lens search: `camera` (photo
+          captured with the in-app camera), `photo_picker` (image chosen from
+          the system photo picker), `context_menu` (image opened from the
+          "Open with Google Lens" image context menu item), or `unknown` if the
+          source could not be determined.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2053250
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D310944
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Search
 
 ai_summarize:
   closed:
@@ -15331,6 +16879,11 @@ ai_summarize:
     description: |
       Recorded when the user cancels or closes the summarization at any point.
     extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
       model:
         description: The name of the model used for summarization.
         type: string
@@ -15343,6 +16896,7 @@ ai_summarize:
     data_reviews:
       - https://phabricator.services.mozilla.com/D289882
       - https://phabricator.services.mozilla.com/D300181
+      - https://phabricator.services.mozilla.com/D306313
     data_sensitivity:
       - interaction
     notification_emails:
@@ -15353,6 +16907,11 @@ ai_summarize:
     description: |
       Recorded when the summarizer service returns the summary or errors out.
     extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
       success:
         description: True for success, false for failure.
         type: boolean
@@ -15374,10 +16933,17 @@ ai_summarize:
         type: string
       error_type:
         description: |
-          If an error occurred, the resulting error code. Examples include:
+          If an error occurred, a human-readable name for the failure
+          (typically the exception class name, e.g. "RateLimited",
+          "RequestTooLarge").
+        type: string
+      error_code:
+        description: |
+          If an error occurred, the integer error code associated with the
+          failure. Examples include:
           1005 (meaning content was too large to summarize)
           1007 (meaning LLM service has rate-limited the user)
-        type: string
+        type: quantity
       summarize_duration_ms:
         description: |
           Time in milliseconds between request and completion.
@@ -15389,8 +16955,11 @@ ai_summarize:
         type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2025523
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2036474
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046968
     data_reviews:
       - https://phabricator.services.mozilla.com/D289882
+      - https://phabricator.services.mozilla.com/D306313
     data_sensitivity:
       - interaction
     notification_emails:
@@ -15402,13 +16971,20 @@ ai_summarize:
       Recorded when the consent flow concludes, either by the user
       accepting, declining, or dismissing the dialogue.
     extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
       agreed:
         description: Whether the user accepted the consent.
         type: boolean
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2025523
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046968
     data_reviews:
       - https://phabricator.services.mozilla.com/D289882
+      - https://phabricator.services.mozilla.com/D306313
     data_sensitivity:
       - interaction
     notification_emails:
@@ -15419,10 +16995,24 @@ ai_summarize:
     description: |
       Records when the user initiates summarization.
       (e.g. taps menu button, toolbar icon or shakes the device).
+    extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
+      trigger:
+        description: |
+          How the user initiated summarization. Possible values:
+          "shake", "menu".
+        type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2025523
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2036474
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046968
     data_reviews:
       - https://phabricator.services.mozilla.com/D289882
+      - https://phabricator.services.mozilla.com/D306313
     data_sensitivity:
       - interaction
     notification_emails:
@@ -15433,6 +17023,11 @@ ai_summarize:
     description: |
       Recorded when the summarizer service starts processing the page's text content.
     extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
       trigger:
         description: |
           How the user initiated summarization. Possible values:
@@ -15454,8 +17049,86 @@ ai_summarize:
         type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2025523
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046968
     data_reviews:
       - https://phabricator.services.mozilla.com/D289882
+      - https://phabricator.services.mozilla.com/D306313
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  provider_initialized:
+    type: event
+    description: |
+      Recorded when the LLM provider finishes initializing and is ready to
+      receive a prompt.
+    extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
+      model:
+        description: The name of the model used for summarization.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046968
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D306314
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  first_response:
+    type: event
+    description: |
+      Recorded when the first chunk of the response is received back from the
+      LLM after the prompt is sent.
+    extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
+      model:
+        description: The name of the model used for summarization.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2046968
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D306314
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  feedback:
+    type: event
+    description: |
+      Recorded each time the user taps the thumbs up/down feedback control on
+      a generated summary. The user can change their rating while the summary
+      is on screen, so this can be recorded more than once per summarization
+      session; consumers should take the last event for a given session_id.
+    extra_keys:
+      session_id:
+        description: |
+          A UUID identifying a single summarization session, shared across all
+          events recorded during that session.
+        type: string
+      rating:
+        description: |
+          The user's rating of the summary. Possible values:
+          "good", "bad".
+        type: string
+      model:
+        description: The name of the model used for summarization.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047013
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2047013
     data_sensitivity:
       - interaction
     notification_emails:
@@ -15657,179 +17330,29 @@ browser:
       - android-probes@mozilla.com
     expires: never
 
-world_cup:
-  view_schedule_on_countdown_clicked:
-    type: event
+referrals:
+  code:
+    type: string
+    lifetime: ping
+    send_in_pings:
+      - referrals
     description: |
-      A user has clicked on the view schedule button
+      The referral code extracted from the install referrer's `utm_content`
+      parameter on first run. Recorded and submitted via the separate `referrals`
+      ping so that the referral code is kept out of regular attribution data
+      (bug 2062793; desktop equivalent bug 2055255).
     bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035767
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2062793
     data_reviews:
-      - https://phabricator.services.mozilla.com/D297350
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2062793
     data_sensitivity:
-      - interaction
+      - highly_sensitive
     notification_emails:
       - android-probes@mozilla.com
     expires: never
-  countdown_cross_action_clicked:
-    type: event
-    description: |
-      A user has clicked on the cross action
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2035767
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D297350
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  country_selected:
-    type: event
-    description: |
-      A user has selected a country from the country selector bottom sheet
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  skip_follow_team_clicked:
-    type: event
-    description: |
-      A user has tapped the "Skip" button and decided not to follow a team
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  sports_widget_card_shown:
-    type: event
-    description: |
-      A card is shown in the sports widget. Fires once per widget mount as an impression
-      and once per subsequent swipe to a different page.
-    extra_keys:
-      source:
-        description: |
-          How the card became visible. One of: impression, swipe.
-          `impression` fires once per widget mount for the first card seen; `swipe` fires
-          when the user lands on a different page in the sports pager.
-        type: string
-      card_type:
-        description: |
-          Which card variant was shown. One of: error_load_failed,
-          error_connection_interrupted, countdown_promo, follow_team_promo,
-          following_promo, champions_winner, champions_third_place, match_group_stage,
-          match_round_of_32, match_round_of_16, match_quarter_final, match_semi_final,
-          match_third_place_playoff, match_final.
-        type: string
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  sports_widget_dismissed:
-    type: event
-    description: |
-      A user has dismissed the sports widget from the sports widget menu
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  sports_widget_shared:
-    type: event
-    description: |
-      A user has tapped the "Share" menu item to share the World Cup schedule
-      from the sports widget menu.
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2044743
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D305179
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  refresh_clicked:
-    type: event
-    description: |
-      A user has clicked the refresh button
-    extra_keys:
-      source:
-        description: |
-          Where the interaction occurred. One of: live_match_header,
-          live_match_card_error_button (inside a match card),
-          sports_widget_card_error_button (standalone SportsWidgetErrorCard).
-        type: string
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  get_custom_wallpaper_clicked:
-    type: event
-    description: |
-      A user has clicked the "Get custom wallpaper" menu item
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  match_clicked:
-    type: event
-    description: |
-      A user has clicked on a match
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
-  country_selector_displayed:
-    type: event
-    description: |
-      The country selector bottom sheet is displayed
-    extra_keys:
-      source:
-        description: |
-          Where the interaction occurred. One of: sports_logo, countdown_card_follow_team_button, keep_tabs_card_follow_team_button, sports_widget_menu.
-        type: string
-    bugs:
-      - https://bugzilla.mozilla.org/show_bug.cgi?id=2037817
-    data_reviews:
-      - https://phabricator.services.mozilla.com/D300279
-    data_sensitivity:
-      - interaction
-    notification_emails:
-      - android-probes@mozilla.com
-    expires: never
+    metadata:
+      tags:
+        - Attribution
 
 vpn:
   onboarding_shown:
@@ -15958,7 +17481,7 @@ vpn:
       entrypoint:
         description: >
           The surface from which the user started the flow.
-          Possible values: Homepage, Browser.
+          Possible values: Homepage, Browser, Settings.
         type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2031198
@@ -15978,6 +17501,12 @@ vpn:
     type: event
     description:
       Triggered when the user taps on the VPN settings page.
+    extra_keys:
+      entrypoint:
+        description: >
+          The surface from which the user entered the VPN settings page.
+          Possible values: Settings, Menu, Trust Panel.
+        type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2031198
     data_reviews:
@@ -16038,14 +17567,16 @@ vpn:
     metadata:
       tags:
         - Settings
-  menu_try_now_tapped:
+  menu_try_it_tapped:
     type: event
     description:
-      Triggered when the user taps "Try Now" for VPN from the menu option.
+      Triggered when the user taps "Try it" for VPN from the menu option.
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2031198
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2032561
     data_reviews:
       - https://phabricator.services.mozilla.com/D293774
+      - https://phabricator.services.mozilla.com/D306452
     data_sensitivity:
       - interaction
     notification_emails:
@@ -16086,10 +17617,72 @@ vpn:
         description:
           The error code or number associated with the error, if available.
         type: string
+      operation:
+        description: >
+          Which engine request failed: "activate" or "deactivate". Both are
+          reported through the same action, so error_code alone cannot tell
+          them apart.
+        type: string
+      service_state:
+        description: >
+          Service state when the engine reported the failure. Not the state that
+          issued the request: the reply is asynchronous, so the two can differ.
+          One of "uninitialized", "unavailable", "unauthenticated", "ready".
+        type: string
+      proxy_state:
+        description: >
+          Proxy state when the engine reported the failure. Not the state that
+          issued the request: the reply is asynchronous, so the two can differ.
+          One of "uninitialized", "idle", "activating", "active",
+          "data_limit_reached", "connection_error".
+        type: string
+      account_state:
+        description: >
+          Account status when the engine reported the failure. Not the status
+          that issued the request: the reply is asynchronous, so the two can
+          differ. One of "uninitialized", "warming_up", "no_account",
+          "needs_authentication", "requesting_authentication",
+          "needs_authorization", "requesting_authorization",
+          "awaiting_authentication", "awaiting_authorization",
+          "awaiting_enrollment", "auth_failed", "authenticated",
+          "enrolled_and_entitled", "try_again".
+        type: string
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2031198
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2068852
     data_reviews:
       - https://phabricator.services.mozilla.com/D293774
+      - https://phabricator.services.mozilla.com/D323162
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  entitled_account_unauthenticated:
+    type: event
+    description:
+      Triggered when a VPN toggle fails while the account is enrolled and
+      entitled but the IP protection service is still unauthenticated. This
+      indicates a race between the FxA auth flow and account-manager warm-up.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2054812
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D312137
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  proxy_unavailable:
+    type: event
+    description: >
+      Triggered when the VPN is unavailable due to an unrecoverable error,
+      leaving IP protection unable to function. This results in a blocking warning dialog which
+      requires a user action.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2048642
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D308910
     data_sensitivity:
       - technical
     notification_emails:
@@ -16108,6 +17701,187 @@ vpn:
     notification_emails:
       - android-probes@mozilla.com
     expires: never
+  location_switch_error:
+    type: event
+    description:
+      Triggered when switching the location fails.
+    extra_keys:
+      error_code:
+        description:
+          The error code or number associated with the error, if available.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2049041
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D318300
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  location_update_error:
+    type: event
+    description:
+      Triggered when updating the list of available locations fails.
+    extra_keys:
+      error_code:
+        description:
+          The class name of the error associated with the failure, if available.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2059858
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D319380
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  location_selector_tapped:
+    type: event
+    description:
+      Triggered when the user taps the location row in VPN settings.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2049043
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D326740
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Settings
+  location_changed:
+    type: event
+    description:
+      Triggered when a location is selected, restored, or reverted after a
+      failed switch.
+    extra_keys:
+      to:
+        description: >
+          The newly selected country code, or "recommended" for the automatic
+          location.
+        type: string
+      operation:
+        description: >
+          "user_action" when the user tapped a location in the location list, "restore" when a
+          saved location was applied at startup, "reset" when the previous location was put back
+          after a failed switch.
+        type: string
+      proxy_state:
+        description: >
+          Proxy state when the change happened. One of "uninitialized", "idle", "activating",
+          "active", "data_limit_reached", "connection_error".
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2049043
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D326740
+    data_sensitivity:
+      - interaction
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Settings
+  location_reset:
+    type: event
+    description:
+      Triggered when a selection in effect is removed from a refreshed country list, or when a
+      saved selection is unavailable before it is applied.
+    extra_keys:
+      location:
+        description:
+          The country code of the selection that could not be honoured.
+        type: string
+      reason:
+        description: >
+          "missing" if the country left the list, "unavailable" if it is listed but not selectable.
+        type: string
+      operation:
+        description: >
+          "refresh" if a selection in effect vanished from a refreshed list, or "restore" if a
+          saved selection was unavailable before it was applied.
+        type: string
+      list_size:
+        description:
+          How many countries the refreshed list contained.
+        type: quantity
+      available_count:
+        description:
+          How many of those countries were selectable.
+        type: quantity
+      service_state:
+        description: >
+          Service state when the reset was recorded. One of "uninitialized", "unavailable",
+          "unauthenticated", "ready".
+        type: string
+      proxy_state:
+        description: >
+          Proxy state when the reset was recorded. One of "uninitialized", "idle", "activating",
+          "active", "data_limit_reached", "connection_error".
+        type: string
+      account_state:
+        description: >
+          Account status when the reset was recorded. One of "uninitialized", "warming_up",
+          "no_account", "needs_authentication", "requesting_authentication", "needs_authorization",
+          "requesting_authorization", "awaiting_authentication", "awaiting_authorization",
+          "awaiting_enrollment", "auth_failed", "authenticated", "enrolled_and_entitled",
+          "try_again".
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2049043
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D326740
+    data_sensitivity:
+      - interaction
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  trust_panel_try_it_tapped:
+    type: event
+    description:
+      Triggered when the user taps "Try it" from the trust panel.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2032561
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D306489
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  trust_panel_turned_on:
+    type: event
+    description:
+      Triggered when the user turns the VPN on from the trust panel.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2032561
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D306489
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+  trust_panel_turned_off:
+    type: event
+    description:
+      Triggered when the user turns the VPN off from the trust panel.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2032561
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D306489
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
 
 native_share_sheet:
   shown:
@@ -16121,7 +17895,7 @@ native_share_sheet:
           The surface from which the native share sheet was opened.
           Current values: browser_menu, custom_tab_menu, browser_toolbar,
           tabs_tray, home, bookmarks, history, history_metadata_group,
-          recently_closed.
+          recently_closed, deep_link, web_share, context_menu_link.
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=2010859
     data_reviews:
@@ -16150,3 +17924,488 @@ native_share_sheet:
     metadata:
       tags:
         - Sharing
+share_sheet:
+  share_file_resource_success:
+    type: event
+    description: |
+      Firefox showed the share sheet for a resource that required obtaining resource bytes to share.
+      Unsuccessful shares will be recorded in the share_file_resource_fail metric.
+    extra_keys:
+      share_type:
+        type: string
+        description: |
+          The way the bytes for the shared item was obtained. Possible values are: `direct` when the bytes
+          were already available (such as from the PDF viewer), `internet` when the bytes were
+          downloaded from a URL, and `local` when the bytes were available on device.
+      content_type:
+        type: string
+        description: |
+          The content type of the resource shared. Possible values are: `pdf` and `other`.
+      duration_ms:
+        type: quantity
+        description: |
+          The duration of time from when the resource began sharing until the share sheet was ready to appear.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2075336
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D332123
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+    metadata:
+      tags:
+        - Sharing
+  share_file_resource_fail:
+    type: event
+    description: |
+      Firefox could not show the share sheet for a resource that required obtaining resource bytes to share.
+    extra_keys:
+      share_type:
+        type: string
+        description: |
+          The way the bytes for the shared item was obtained. Possible values are: `direct` when the bytes
+          were already available (such as from the PDF viewer), `internet` when the bytes were
+          downloaded from a URL, and `local` when the bytes were available on device.
+      content_type:
+        type: string
+        description: |
+          The content type of the resource shared. Possible values are: `pdf` and `other`.
+      failure_reason:
+        type: string
+        description: |
+          Why sharing did not complete. Possible reasons are: `timeout` when obtaining the bytes took longer
+          than allowed, `cancelled` when sharing was cancelled, and `error`
+          when sharing failed with an error.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2075336
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D332123
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+    metadata:
+      tags:
+        - Sharing
+pdf_viewer:
+  download_tapped:
+    type: event
+    description: |
+      A user tapped the download button in the PDF viewer tools.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2054916
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D319233
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+    metadata:
+      tags:
+        - Download
+  print_tapped:
+    type: event
+    description: |
+      A user tapped the print button in the PDF viewer tools.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2054917
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D319739
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+  share_tapped:
+    type: event
+    description: |
+      A user tapped the share button in the PDF viewer tools.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2054918
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D319812
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+    metadata:
+      tags:
+        - Sharing
+  sign_tapped:
+    type: event
+    description: |
+      A user tapped the sign button in the PDF viewer tools, opening the dialog for
+      adding a signature.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061281
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D321102
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+  sign_dialog_clear_tapped:
+    type: event
+    description: |
+      A user tapped the clear button in the PDF viewer's add a signature dialog.
+    extra_keys:
+      signature_type:
+        description: |
+          How the signature was created. Possible values are: `typed`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061281
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D321102
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+  sign_dialog_add_tapped:
+    type: event
+    description: |
+      A user tapped the add button in the PDF viewer's add a signature dialog.
+    extra_keys:
+      signature_type:
+        description: |
+          How the signature was created. Possible values are: `typed`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061281
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D321102
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+  sign_dialog_add_completed:
+    type: event
+    description: |
+      A signature the user typed in the PDF viewer's "add a signature" dialog was
+      passed to the PDF viewer successfully.
+    extra_keys:
+      signature_type:
+        description: |
+          How the signature was created. Possible values are: `typed`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2069504
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D325530
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+  sign_dialog_add_failure:
+    type: event
+    description: |
+      A signature the user typed in the PDF viewer's "add a signature" dialog could
+      not be passed to the PDF viewer, so it was not placed on the document. An unexpected
+      error occured.
+    extra_keys:
+      signature_type:
+        description: |
+          How the signature was created. Possible values are: `typed`.
+        type: string
+      reason:
+        description: |
+          Why the signature could not be handed to the PDF viewer. Possible values
+          are: `no_engine_session`, `engine_error` and `timeout`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2069504
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2086088
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D325530
+      - https://phabricator.services.mozilla.com/D338066
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+  sign_dialog_close_tapped:
+    type: event
+    description: |
+      A user dismissed the PDF viewer's add a signature dialog without adding a
+      signature, either with the close button or by going back.
+    extra_keys:
+      signature_type:
+        description: |
+          How the signature was created. Possible values are: `typed`.
+        type: string
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2061281
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D321102
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+
+browser_engine:
+  full_page_capture_attempted:
+    type: counter
+    description: |
+      Increments on every EngineView.captureFullPage() call, emitted from
+      GeckoEngineView in engine-gecko. Serves as the denominator for the
+      full-page screenshot failure rate.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2057685
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D327498
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+  full_page_capture_result:
+    type: labeled_counter
+    description: |
+      Outcome of each full-page screenshot capture. `succeeded` = the engine
+      returned a bitmap; `failed` = the capture was rejected or returned no
+      bitmap. Combined with full_page_capture_attempted this gives the
+      full-page screenshot failure rate.
+    labels:
+      - succeeded
+      - failed
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2057685
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D327498
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+
+browser_thumbnails:
+  capture_attempted:
+    type: labeled_counter
+    description: |
+      Increments on every BrowserThumbnails.requestScreenshot() call,
+      labeled by the trigger that fired it. Total gives the per-session
+      capture rate; the label breakdown shows where the pressure originates
+      so regressions can be attributed to a specific trigger source.
+    labels:
+      - load_completed
+      - tab_counter_click
+      - swipe_to_switch_tabs
+      - tab_backgrounded
+      - external_request
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+    metadata:
+      tags:
+        - Tabs
+  capture_result:
+    type: labeled_counter
+    description: |
+      Outcome of each capture attempt that reached the request path.
+      `succeeded` = engine returned a bitmap and the ContentAction.UpdateThumbnailAction
+      was dispatched. `null_bitmap` = engine returned no bitmap (typically the
+      compositor detach race). `low_memory` = the isLowOnMemory() gate skipped
+      the request before it reached the engine.
+    labels:
+      - succeeded
+      - null_bitmap
+      - low_memory
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+    metadata:
+      tags:
+        - Tabs
+  capture_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      Wall-clock time from EngineView.captureThumbnail(...) call to its
+      onFinish callback. Includes engine compositor readback but not the
+      subsequent disk write. Long tails typically indicate the compositor
+      is struggling or the surface is mid-teardown.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+    metadata:
+      tags:
+        - Tabs
+  disk_write_duration:
+    type: timing_distribution
+    time_unit: millisecond
+    description: |
+      Wall-clock time from ThumbnailsMiddleware dispatching a
+      ThumbnailStorage.saveThumbnail(...) job to that job's completion.
+      Includes any queue-wait on ThumbnailStorage's worker pool plus the
+      actual disk write. Reveals disk pressure and I/O queue length.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2067066
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - technical
+    expires: never
+    metadata:
+      tags:
+        - Tabs
+
+tab_reload_cover:
+  shown:
+    type: counter
+    description: |
+      Number of times the tab reload cover was actually placed over the
+      engine view (a cached thumbnail was found and the cover ImageView
+      flipped to VISIBLE). Baseline for the feature's engagement, and
+      a cross-check against `exited` event count — a gap would indicate
+      the process died while a cover was up.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2066678
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2066678
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+    metadata:
+      tags:
+        - Tabs
+  exited:
+    type: event
+    description: |
+      Emitted once each time a tab reload cover was torn down after
+      being shown. Carries the exit-path reason and the wall-clock
+      duration in one signal, so slicing duration by reason is a
+      single group-by query. Event count should equal the `shown`
+      counter (any gap indicates the process died mid-cover). Query
+      patterns: `COUNT(*) GROUP BY extras.hide_reason` for the exit-
+      path breakdown; `APPROX_QUANTILES(CAST(extras.visible_duration_ms
+      AS INT64), 100) GROUP BY extras.hide_reason` for per-reason
+      p50/p95.
+    extra_keys:
+      hide_reason:
+        description: |
+          Terminal exit path for the cover. One of: `fcp` (natural
+          reveal after FCP + post-FCP hold), `safety_timeout` (pre-FCP
+          safety fired without an FCP), `stopped` (fragment lifecycle
+          tore down), `user_dismissed` (user tapped before FCP fired —
+          gave up on a still-loading page; low duration here means the
+          cover isn't providing value), `user_dismissed_after_fcp`
+          (user tapped during the post-FCP hold — page is effectively
+          live and they skipped the fade; low duration here means the
+          hold is too long), `offline` (device had no validated internet
+          connection at reveal time; the paint is likely an error page
+          or cached content, so the "live page" toast is suppressed).
+        type: string
+      visible_duration_ms:
+        description: |
+          Wall-clock milliseconds the cover was on screen, from the
+          moment the ImageView flipped to VISIBLE to the moment the
+          exit path ran.
+        type: quantity
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2066678
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2066678
+    notification_emails:
+      - android-probes@mozilla.com
+    data_sensitivity:
+      - interaction
+    expires: never
+    metadata:
+      tags:
+        - Tabs
+
+power_saving_mode:
+  active_at_startup:
+    type: boolean
+    lifetime: application
+    description: |
+      Whether the device had the OS power saving (battery saver) mode active
+      when Firefox started. Read once during startup, so it is sent in every
+      metrics ping for that run.
+    send_in_pings:
+      - metrics
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2068693
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323021
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Battery
+  changed:
+    type: event
+    description: |
+      The OS power saving (battery saver) mode was turned on or off while
+      Firefox was running. Also recorded when Firefox returns to the foreground
+      and finds the mode differs from the last observed value.
+    extra_keys:
+      enabled:
+        type: boolean
+        description: Whether power saving mode is now enabled.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2068693
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D323021
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Battery
+  reader_view_forced:
+    type: event
+    description: |
+      Power Saving Mode was active and the page loaded in the selected tab
+      could be displayed in reader view, so reader view was turned on for it
+      with a dark color scheme. Not recorded when the user turns reader view on
+      themselves.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=2069110
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D325964
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - android-probes@mozilla.com
+    expires: never
+    metadata:
+      tags:
+        - Battery

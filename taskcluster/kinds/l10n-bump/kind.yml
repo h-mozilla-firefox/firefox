@@ -9,7 +9,6 @@ transforms:
     - gecko_taskgraph.transforms.task:transforms
 
 task-defaults:
-    run-on-repo-type: [hg]
     worker-type: lando
     worker:
         implementation: scriptworker-lando
@@ -27,6 +26,7 @@ task-defaults:
                 mozilla-beta: firefox-beta
                 mozilla-release: firefox-release
                 mozilla-esr140: firefox-esr140
+                mozilla-esr153: firefox-esr153
                 autoland: firefox-autoland
                 # change this if you want to test esr bumps against other
                 # branches on try; there's rarely a need though.
@@ -96,7 +96,7 @@ task-defaults:
                                         "path": "mobile/android/locales/all-locales",
                                     },
                                 ]
-                release:
+                (release|esr153):
                     - l10n-bump:
                           - name: Firefox l10n changesets
                             path: browser/locales/l10n-changesets.json

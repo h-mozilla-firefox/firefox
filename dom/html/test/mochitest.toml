@@ -189,10 +189,6 @@ support-files = [
 ["test_a_text.html"]
 
 ["test_allowMedia.html"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && arch == 'x86_64' && opt",
-  "os == 'win' && os_version == '10.2009' && arch == 'x86_64' && debug", # Bug 1434744
-]
 
 ["test_anchor_href_cache_invalidation.html"]
 
@@ -209,6 +205,8 @@ skip-if = [
 ["test_details_handle_command_internal.html"]
 
 ["test_dir_attributes_reflection.html"]
+
+["test_disabled_focus.html"]
 
 ["test_dl_attributes_reflection.html"]
 
@@ -241,6 +239,9 @@ skip-if = [
 ]
 
 ["test_formelements.html"]
+
+["test_forms_submit_async_navigation_pref.html"]
+support-files = ["file_forms_submit_async_navigation_pref.html"]
 
 ["test_fragment_form_pointer.html"]
 
@@ -302,6 +303,8 @@ skip-if = [
 
 ["test_input_modify_by_wheel.html"]
 
+["test_input_value_set_preserve_undo.html"]
+
 ["test_inputmode.html"]
 
 ["test_li_attributes_reflection.html"]
@@ -346,8 +349,6 @@ skip-if = [
 
 ["test_restore_from_parser_fragment.html"]
 
-["test_select_innerHTML_noInSelectMode.html"]
-
 ["test_rowscollection.html"]
 
 ["test_script_module.html"]
@@ -371,7 +372,6 @@ support-files = ["file_script_module.html"]
 tags = "openwindow"
 skip-if = [
   "os == 'android' && debug",
-  "os == 'win' && os_version == '10.2009' && arch == 'x86_64' && debug", # Bug 1533759
 ]
 
 ["test_window_open_from_closing.html"]

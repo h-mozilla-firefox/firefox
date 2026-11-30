@@ -21,10 +21,10 @@ class MediaError final : public nsISupports, public nsWrapperCache {
              const nsACString& aMessage = nsCString());
 
   // nsISupports
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(MediaError)
 
-  HTMLMediaElement* GetParentObject() const { return mParent; }
+  nsISupports* GetParentObject() const;
 
   virtual JSObject* WrapObject(JSContext* aCx,
                                JS::Handle<JSObject*> aGivenProto) override;

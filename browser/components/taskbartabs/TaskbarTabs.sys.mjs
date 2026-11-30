@@ -8,21 +8,17 @@
  * the Taskbar Tabs systems should interact with it through this interface.
  */
 
-import {
-  TaskbarTabsRegistry,
-  TaskbarTabsRegistryStorage,
-  kTaskbarTabsRegistryEvents,
-} from "resource:///modules/taskbartabs/TaskbarTabsRegistry.sys.mjs";
-import { TaskbarTabsWindowManager } from "resource:///modules/taskbartabs/TaskbarTabsWindowManager.sys.mjs";
-import { TaskbarTabsPin } from "resource:///modules/taskbartabs/TaskbarTabsPin.sys.mjs";
-import { TaskbarTabsUtils } from "resource:///modules/taskbartabs/TaskbarTabsUtils.sys.mjs";
+import { TaskbarTabsRegistryStorage } from "moz-src:///browser/components/taskbartabs/TaskbarTabsRegistry.sys.mjs";
+import { TaskbarTabsWindowManager } from "moz-src:///browser/components/taskbartabs/TaskbarTabsWindowManager.sys.mjs";
+import { TaskbarTabsPin } from "moz-src:///browser/components/taskbartabs/TaskbarTabsPin.sys.mjs";
+import { TaskbarTabsUtils } from "moz-src:///browser/components/taskbartabs/TaskbarTabsUtils.sys.mjs";
 
 let lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  ManifestIcons: "resource://gre/modules/ManifestIcons.sys.mjs",
-  ManifestObtainer: "resource://gre/modules/ManifestObtainer.sys.mjs",
-  ManifestProcessor: "resource://gre/modules/ManifestProcessor.sys.mjs",
+  ManifestIcons: "moz-src:///dom/manifest/ManifestIcons.sys.mjs",
+  ManifestObtainer: "moz-src:///dom/manifest/ManifestObtainer.sys.mjs",
+  ManifestProcessor: "moz-src:///dom/manifest/ManifestProcessor.sys.mjs",
   ShellService: "moz-src:///browser/components/shell/ShellService.sys.mjs",
 });
 
@@ -69,17 +65,24 @@ export const TaskbarTabs = new (class {
    * Finds an existing Taskbar Tab that matches aUrl within aUserContextId. If
    * one does not exist, it is created.
    *
-   * Additionally, this will register the Taskbar Tab with the system and (on
-   * Windows) request to pin the shortcut.
+   * Additionally, this will register the Taskbar Tab with the system and
+   * request to create/pin the shortcut as applicable.
    *
    * @param {nsIURL} aUrl - The URL to create a Taskbar Tab for.
    * @param {number} aUserContextId - The container to create the Taskbar Tab
    * in.
    * @param {object} aDetails - Additional parameters for the Taskbar Tab. See
    * TaskbarTabsRegistry.findOrCreateTaskbarTab for other members.
-   * @param {nsIURL} [aDetails.createdForUrl] - The page that the Taskbar Tab
+   * @param {nsIURL} [aDetails.creatingForUrl] - The page that the Taskbar Tab
    * was created on. This allows getting the favicon of that page if there
    * isn't a better option.
+   * @param {boolean} [aDetails.ensurePinned] - Whether pinning should be
+   * attempted even if the Taskbar Tab already exists.
+   * @param {DOMWindow?} [aDetails.window] - The window to associate any UI
+   * with, if applicable.
+   * @returns {Promise<{created: boolean, taskbarTab: TaskbarTab,
+   * pin: ?Promise<{rejected: boolean}>}>} `pin` settles once the pin attempt,
+   * including any OS prompt, completes, or is null if no pin was attempted.
    */
   async findOrCreateTaskbarTab(aUrl, aUserContextId, aDetails = {}) {
     if (aDetails.manifest) {
@@ -102,16 +105,33 @@ export const TaskbarTabs = new (class {
       aUserContextId,
       aDetails
     );
+
+    let pin = null;
+    if (result.created || aDetails.ensurePinned) {
+      // Don't wait for the pinning to complete.
+      pin = this.#pinTaskbarTab(result.taskbarTab, result.icon, {
+        window: aDetails.window ?? null,
+      });
+    }
+
     return {
       created: result.created,
       taskbarTab: result.taskbarTab,
-      window: result.window,
+      pin,
     };
   }
 
   // Used internally; can expose non-public members in its result.
   async #findOrCreateTaskbarTab(aUrl, aUserContextId, aDetails = {}) {
     await this.#ready;
+
+    if (!aDetails.manifest?.name && aUrl.scheme === "moz-extension") {
+      aDetails.manifest = {
+        ...aDetails.manifest,
+        name: WebExtensionPolicy.getByURI(aUrl)?.name,
+      };
+    }
+
     let result = this.#registry.findOrCreateTaskbarTab(
       aUrl,
       aUserContextId,
@@ -123,13 +143,22 @@ export const TaskbarTabs = new (class {
 
       let icon = await fetchIconForTaskbarTab(result.taskbarTab, aDetails);
       result.icon = icon;
-
-      // Don't wait for the pinning to complete.
-      TaskbarTabsPin.pinTaskbarTab(result.taskbarTab, this.#registry, icon);
     } else {
       result.icon = await loadSavedTaskbarTabIcon(result.taskbarTab.id);
     }
 
+    return result;
+  }
+
+  async #pinTaskbarTab(aTaskbarTab, aIcon, aDetails) {
+    let result = await TaskbarTabsPin.pinTaskbarTab(
+      aTaskbarTab,
+      aIcon,
+      aDetails
+    );
+    this.#registry.patchTaskbarTab(aTaskbarTab, {
+      shortcutRelativePath: result.shortcut,
+    });
     return result;
   }
 
@@ -166,7 +195,7 @@ export const TaskbarTabs = new (class {
       }),
     ]);
 
-    let { taskbarTab, icon } = await this.#findOrCreateTaskbarTab(
+    let { taskbarTab, icon, created } = await this.#findOrCreateTaskbarTab(
       url,
       userContextId,
       {
@@ -182,9 +211,17 @@ export const TaskbarTabs = new (class {
       aTab,
       icon
     );
+
+    if (created) {
+      // Don't wait for pinning to complete. (This is separate so we can call
+      // it with the newly-created window.)
+      this.#pinTaskbarTab(taskbarTab, icon, win);
+    }
+
     return {
-      window: win,
+      created,
       taskbarTab,
+      window: win,
     };
   }
 
@@ -200,7 +237,7 @@ export const TaskbarTabs = new (class {
     this.#updateMetrics();
 
     // Don't wait for unpinning to finish.
-    TaskbarTabsPin.unpinTaskbarTab(taskbarTab, this.#registry);
+    TaskbarTabsPin.unpinTaskbarTab(taskbarTab);
   }
 
   async openWindow(aTaskbarTab) {
@@ -239,26 +276,7 @@ async function initRegistry() {
   let registryFile = TaskbarTabsUtils.getTaskbarTabsFolder();
   registryFile.append(kRegistryFilename);
 
-  let init = {};
-  if (registryFile.exists()) {
-    init.loadFile = registryFile;
-  }
-
-  let registry = await TaskbarTabsRegistry.create(init);
-
-  // Initialize persistent storage.
-  let storage = new TaskbarTabsRegistryStorage(registry, registryFile);
-  registry.on(kTaskbarTabsRegistryEvents.created, () => {
-    storage.save();
-  });
-  registry.on(kTaskbarTabsRegistryEvents.patched, () => {
-    storage.save();
-  });
-  registry.on(kTaskbarTabsRegistryEvents.removed, () => {
-    storage.save();
-  });
-
-  return registry;
+  return await new TaskbarTabsRegistryStorage(registryFile).load();
 }
 
 /**

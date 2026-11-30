@@ -43,6 +43,8 @@ loader.lazyRequireGetter(
 ChromeUtils.defineESModuleGetters(lazy, {
   FileUtils: "resource://gre/modules/FileUtils.sys.mjs",
   NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
+  LocalModeMappings:
+    "resource://devtools/client/framework/LocalModeMappings.sys.mjs",
 });
 loader.lazyRequireGetter(
   lazy,
@@ -343,9 +345,7 @@ export class StyleEditorUI extends EventEmitter {
       eventListenersConfig
     );
 
-    this.#shortcuts = new KeyShortcuts({
-      window: this.#window,
-    });
+    this.#shortcuts = new KeyShortcuts(this.#window);
     this.#shortcuts.on(
       `CmdOrCtrl+${getString("focusFilterInput.commandkey")}`,
       this.#onFocusFilterInputKeyboardShortcut
@@ -737,17 +737,7 @@ export class StyleEditorUI extends EventEmitter {
 
     this.editors.push(editor);
 
-    try {
-      await editor.fetchSource();
-    } catch (e) {
-      // if the editor was destroyed while fetching dependencies, we don't want to go further.
-      if (!this.editors.includes(editor)) {
-        return null;
-      }
-      throw e;
-    }
-
-    this.#sourceLoaded(editor);
+    this.#addEditorToUI(editor);
 
     if (resource.fileName) {
       this.emit("test:editor-updated", editor);
@@ -851,11 +841,11 @@ export class StyleEditorUI extends EventEmitter {
     this.#copyUrlItem.hidden = !this.#contextMenuStyleSheet;
 
     if (this.#contextMenuStyleSheet) {
-      this.#openLinkNewTabItem.setAttribute(
+      this.#openLinkNewTabItem.toggleAttribute(
         "disabled",
         !this.#contextMenuStyleSheet.href
       );
-      this.#copyUrlItem.setAttribute(
+      this.#copyUrlItem.toggleAttribute(
         "disabled",
         !this.#contextMenuStyleSheet.href
       );
@@ -914,13 +904,14 @@ export class StyleEditorUI extends EventEmitter {
   }
 
   /**
-   * Called when a StyleSheetEditor's source has been fetched.
-   * Add new sidebar item and editor to the UI
+   * Add new sidebar item and editor to the UI.
+   *  - summary is the entry in the left sidebar
+   *  - details contains the editor + at rules
    *
    * @param  {StyleSheetEditor} editor
    *         Editor to create UI for.
    */
-  #sourceLoaded(editor) {
+  #addEditorToUI(editor) {
     // Create the detail and summary nodes from the templates node (declared in index.xhtml)
     const details = this.#tplDetails.cloneNode(true);
     details.id = "";
@@ -1618,6 +1609,13 @@ export class StyleEditorUI extends EventEmitter {
     this.emit("reloaded");
   }
 
+  /**
+   * Handle new non-original stylesheet ressource.
+   * (Original stylesheets are going to be created from #tryAddingOriginalStyleSheets)
+   *
+   * @param  {Resource} resource
+   *         The STYLESHEET resource which is received from resource command.
+   */
   async #handleStyleSheetResource(resource) {
     try {
       // The fileName is in resource means this stylesheet was imported from file by user.
@@ -1630,6 +1628,25 @@ export class StyleEditorUI extends EventEmitter {
         const savedFile = this.savedLocations[identifier];
         if (savedFile) {
           file = savedFile;
+        }
+      }
+
+      // As this method only processes actual stylesheet running on the page
+      // (and not the original stylesheet, which may have a forged URL which is different from the displayed content),
+      // trust the file URL and automatically allow saving to matching local file.
+      // (This may change if we start supporting `//# sourceURL` for stylesheets.)
+      if (!file && resource.href?.startsWith("file://")) {
+        const uri = Services.io.newURI(resource.href);
+        uri.QueryInterface(Ci.nsIFileURL);
+        file = uri.file;
+      }
+
+      // Check if this file relates to a Local Mode mapping
+      // so that we can save directly to the local file
+      if (!file && resource.href) {
+        const path = lazy.LocalModeMappings.getLocalFileForURL(resource.href);
+        if (path) {
+          file = new lazy.FileUtils.File(path);
         }
       }
       resource.file = file;
@@ -1816,7 +1833,7 @@ export class StyleEditorUI extends EventEmitter {
       editor.onShow(options);
 
       this.#updatePrettyPrintButton();
-
+      Glean.devtoolsStyleeditorStylesheets.stylesheetsOpenedCount.add(1);
       this.emit("editor-selected", editor);
     } catch (e) {
       console.error(e);

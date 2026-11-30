@@ -7,10 +7,10 @@
 
 #include "nsCOMPtr.h"
 #include "nsDOMNavigationTiming.h"
+#include "nsITimedChannel.h"
 #include "nsString.h"
 #include "nsWrapperCache.h"
 
-class nsIServerTiming;
 class nsISupports;
 
 namespace mozilla::dom {
@@ -23,7 +23,7 @@ class PerformanceServerTiming final : public nsISupports,
     MOZ_ASSERT(mServerTiming);
   }
 
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
+  NS_DECL_CYCLE_COLLECTING_ISUPPORTS_FINAL
   NS_DECL_CYCLE_COLLECTION_WRAPPERCACHE_CLASS(PerformanceServerTiming)
 
   JSObject* WrapObject(JSContext* aCx,

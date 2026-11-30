@@ -13,7 +13,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
 });
 
 /**
- * @import { UrlbarUtils } from "moz-src:///browser/components/urlbar/UrlbarUtils.sys.mjs"
+ * @import { UrlbarShared } from "chrome://browser/content/urlbar/UrlbarShared.mjs"
  * @import { SearchEngine } from "moz-src:///toolkit/components/search/SearchEngine.sys.mjs"
  */
 
@@ -21,7 +21,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
  * @typedef {object} LegacySearchButton
  * @property {boolean} open
  *   Whether the button is in an open state.
- * @property {Values<typeof UrlbarUtils.RESULT_SOURCE>} [source]
+ * @property {Values<typeof UrlbarShared.RESULT_SOURCE>} [source]
  *   The result source of the button. Only appropriate for one-off buttons
  *   on the urlbar.
  * @property {SearchEngine} engine
@@ -97,6 +97,12 @@ export class SearchOneOffs {
      * there is a potential for a race when it's called multiple times in succession.
      */
     this._rebuilding = false;
+
+    /**
+     * Set when `invalidateCache()` is called during `_rebuild()`, so the cache
+     * is dropped once the rebuild, which still uses it, has finished.
+     */
+    this._invalidateCacheAfterRebuild = false;
 
     this.addEventListener("mousedown", this);
     this.addEventListener("click", this);
@@ -192,7 +198,9 @@ export class SearchOneOffs {
    * will be rebuilt the next time they are shown.
    */
   invalidateCache() {
-    if (!this._rebuilding) {
+    if (this._rebuilding) {
+      this._invalidateCacheAfterRebuild = true;
+    } else {
       this._engineInfo = null;
     }
   }
@@ -427,6 +435,10 @@ export class SearchOneOffs {
       console.error("Search-one-offs::_rebuild() error:", ex);
     } finally {
       this._rebuilding = false;
+      if (this._invalidateCacheAfterRebuild) {
+        this._invalidateCacheAfterRebuild = false;
+        this._engineInfo = null;
+      }
       this.dispatchEvent(new Event("rebuild"));
     }
   }
@@ -440,7 +452,7 @@ export class SearchOneOffs {
       return;
     }
 
-    const addEngines = lazy.OpenSearchManager.getEngines(
+    const addEngines = lazy.OpenSearchManager.getInstallableEngines(
       this.window.gBrowser.selectedBrowser
     );
 
@@ -1140,10 +1152,13 @@ export class SearchOneOffs {
 
     if (
       Services.prefs.getBoolPref(
-        "browser.search.separatePrivateDefault.ui.enabled",
+        "browser.search.separatePrivateDefault.featureGate",
         false
       ) &&
-      Services.prefs.getBoolPref("browser.search.separatePrivateDefault", false)
+      Services.prefs.getBoolPref(
+        "browser.search.separatePrivateDefault.enabled",
+        false
+      )
     ) {
       privateDefaultItem.hidden = false;
       privateDefaultItem.setAttribute(

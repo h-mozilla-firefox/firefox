@@ -27,6 +27,8 @@ class IdType {
 
   operator uint64_t() const { return mId; }
 
+  friend uint64_t format_as(const IdType& aId) { return aId.mId; }
+
   IdType& operator=(uint64_t aId) {
     mId = aId;
     return *this;
@@ -44,18 +46,8 @@ using ContentParentId = IdType<ContentParent>;
 
 namespace IPC {
 
-template <typename T>
-struct ParamTraits<mozilla::dom::IdType<T>> {
-  using paramType = mozilla::dom::IdType<T>;
-
-  static void Write(MessageWriter* aWriter, const paramType& aParam) {
-    WriteParam(aWriter, aParam.mId);
-  }
-
-  static bool Read(MessageReader* aReader, paramType* aResult) {
-    return ReadParam(aReader, &aResult->mId);
-  }
-};
+DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::dom::TabId, mId);
+DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::dom::ContentParentId, mId);
 
 }  // namespace IPC
 

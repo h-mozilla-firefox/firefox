@@ -80,6 +80,10 @@
   background-size: cover;
   -moz-context-properties: fill;
   fill: var(--identity-icon-color);
+
+  @media -moz-pref("browser.nova.enabled") {
+    fill: var(--identity-color);
+  }
 }
 
 .fxview-tab-row-main {

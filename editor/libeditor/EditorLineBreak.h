@@ -34,15 +34,53 @@ enum class PaddingForEmptyBlock {
   Significant,
 };
 
-inline std::ostream& operator<<(std::ostream& aStream,
-                                const PaddingForEmptyBlock& aValue) {
-  return aStream << (aValue == PaddingForEmptyBlock::Significant
-                         ? "PaddingForEmptyBlock::Significant"
-                         : "PaddingForEmptyBlock::Unnecessary");
+inline std::string format_as(const PaddingForEmptyBlock& aValue) {
+  return aValue == PaddingForEmptyBlock::Significant
+             ? "PaddingForEmptyBlock::Significant"
+             : "PaddingForEmptyBlock::Unnecessary";
 }
 
-inline auto format_as(const PaddingForEmptyBlock& aValue) {
-  return ToString(aValue);
+inline std::ostream& operator<<(std::ostream& aStream,
+                                const PaddingForEmptyBlock& aValue) {
+  return aStream << format_as(aValue);
+}
+
+enum class LineBreakFor {
+  // Like the <br> in <p><br></p>
+  PaddingForEmptyBlock,
+  // - Like the latter <br> of <p>abc<br><br></p> or
+  // <div>abc<br><br><div>div</div></p>
+  // - Or the <br> between blocks like <p>p1</p><br><p>p2</p>.
+  EmptyLineBeforeBlockBoundary,
+};
+
+inline std::string format_as(const LineBreakFor& aValue) {
+  return aValue == LineBreakFor::PaddingForEmptyBlock
+             ? "PaddingForEmptyBlock"
+             : "EmptyLineBeforeBlockBoundary";
+}
+
+inline std::ostream& operator<<(std::ostream& aStream,
+                                const LineBreakFor& aValue) {
+  return aStream << format_as(aValue);
+}
+
+using TreatAsUnnecessaryLineBreak = EnumSet<LineBreakFor>;
+
+inline std::string format_as(const TreatAsUnnecessaryLineBreak& aValues) {
+  std::string ret = "{";
+  for (const LineBreakFor value : aValues) {
+    if (ret != "{") {
+      ret += ", ";
+    }
+    ret += format_as(value);
+  }
+  return ret + "}";
+}
+
+inline std::ostream& operator<<(std::ostream& aStream,
+                                const TreatAsUnnecessaryLineBreak& aValues) {
+  return aStream << format_as(aValues);
 }
 
 /******************************************************************************
@@ -144,14 +182,14 @@ class EditorLineBreakBase {
     MOZ_RELEASE_ASSERT(aText);
     MOZ_RELEASE_ASSERT(aText->TextDataLength());
     const uint32_t lastCharIndex = aText->TextDataLength() - 1u;
-    return SelfType(std::forward<RefPtr<Text>>(aText), lastCharIndex);
+    return SelfType(std::move(aText), lastCharIndex);
   }
   [[nodiscard]] static SelfType AtLastChar(nsCOMPtr<nsIContent>&& aText) {
     MOZ_RELEASE_ASSERT(aText);
     MOZ_RELEASE_ASSERT(aText->IsText());
     MOZ_RELEASE_ASSERT(aText->AsText()->TextDataLength());
     const uint32_t lastCharIndex = aText->AsText()->TextDataLength() - 1u;
-    return SelfType(std::forward<nsCOMPtr<nsIContent>>(aText), lastCharIndex);
+    return SelfType(std::move(aText), lastCharIndex);
   }
 
   [[nodiscard]] bool IsInComposedDoc() const {
@@ -274,10 +312,10 @@ class EditorLineBreakBase {
   [[nodiscard]] bool IsPaddingForEmptyBlock(
       const dom::Element* aAncestorLimiter = nullptr) const;
   [[nodiscard]] bool IsUnnecessary(
-      PaddingForEmptyBlock aPaddingForEmptyBlock,
+      TreatAsUnnecessaryLineBreak,
       const dom::Element* aAncestorLimiter = nullptr) const;
   [[nodiscard]] bool IsSignificant(
-      PaddingForEmptyBlock aPaddingForEmptyBlock,
+      TreatAsUnnecessaryLineBreak,
       const dom::Element* aAncestorLimiter = nullptr) const;
 
   [[nodiscard]] dom::Element* GetBlockElementIfFollowedByBlockBoundary(
@@ -287,15 +325,28 @@ class EditorLineBreakBase {
   [[nodiscard]] dom::Element* GetBlockElementIfFollowedByOtherBlockBoundary(
       const dom::Element* aAncestorLimiter = nullptr) const;
 
-  friend inline std::ostream& operator<<(
-      std::ostream& aStream, const EditorLineBreakBase& aLineBreak) {
-    return aStream << "{ mContent="
-                   << ToString(nsCOMPtr<nsIContent>(aLineBreak.mContent))
-                   << ", mOffsetInText=" << aLineBreak.mOffsetInText << " }";
+  template <typename CT>
+  bool operator==(const EditorLineBreakBase<CT>& aOther) const {
+    if (mContent != aOther.mContent) {
+      return false;
+    }
+    if (IsHTMLBRElement()) {
+      return true;
+    }
+    return mOffsetInText == mOffsetInText;
+  }
+  template <typename CT>
+  bool operator!=(const EditorLineBreakBase<CT>& aOther) const {
+    return !operator==(aOther);
   }
 
-  auto format_as(const EditorLineBreakBase& aLineBreak) {
-    return ToString(aLineBreak);
+  friend inline std::ostream& operator<<(
+      std::ostream& aStream, const EditorLineBreakBase& aLineBreak) {
+    return aStream << fmt::format("{{ mContent={}, mOffsetInText={} }}",
+                                  nsCOMPtr<nsIContent>(aLineBreak.mContent),
+                                  // XXX Oddly, cannot make Maybe<uint32>
+                                  // formattable. Maybe a bug of {fmt}.
+                                  ToString(aLineBreak.mOffsetInText));
   }
 
  private:
@@ -431,7 +482,7 @@ class CreateLineBreakResult final : public CaretPoint {
         mLineBreak(Some(aCreateElementResult.UnwrapNewNode())) {}
   explicit CreateLineBreakResult(CreateElementResult&& aCreateElementResult,
                                  EditorDOMPoint&& aCaretPoint)
-      : CaretPoint(std::forward<EditorDOMPoint>(aCaretPoint)),
+      : CaretPoint(std::move(aCaretPoint)),
         mLineBreak(Some(aCreateElementResult.UnwrapNewNode())) {
     aCreateElementResult.IgnoreCaretPointSuggestion();
   }
@@ -477,5 +528,9 @@ class CreateLineBreakResult final : public CaretPoint {
 };
 
 }  // namespace mozilla
+
+template <typename CT>
+struct fmt::formatter<mozilla::EditorLineBreakBase<CT>>
+    : fmt::ostream_formatter {};
 
 #endif  // #ifndef EditorLineBreak_h

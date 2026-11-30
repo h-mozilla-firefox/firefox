@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from __future__ import annotations
+
 import concurrent.futures
 import lzma
 import plistlib
@@ -17,6 +19,13 @@ from mozbuild.util import cpu_count
 
 TEMPLATE_DIRECTORY = Path(__file__).parent / "apple_pkg"
 PBZX_CHUNK_SIZE = 16 * 1024 * 1024  # 16MB chunks
+
+
+def chmod(dir):
+    "Set permissions of contents"
+    perms = "a+rX,a-st,ug+w,o-w"
+    print(f"Setting app permissions to: {perms}")
+    subprocess.check_call(["chmod", "-R", perms, dir])
 
 
 def get_apple_template(name: str) -> Template:
@@ -286,6 +295,8 @@ def create_pkg(
         distribution_tmp = get_apple_template("Distribution.template")
         distribution = distribution_tmp.substitute(app_info)
         save_text_file(distribution, flat_path / "Distribution")
+
+        chmod(root_path)
 
         payload_path = flat_path / f"{app_name}.pkg/Payload"
         create_payload(payload_path, root_path, cpio_tool)

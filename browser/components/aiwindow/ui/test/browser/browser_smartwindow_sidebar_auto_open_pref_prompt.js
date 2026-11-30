@@ -22,6 +22,9 @@ describe("sidebar auto-open pref prompt", () => {
   let win, askButton;
 
   beforeEach(async () => {
+    Services.prefs.clearUserPref("browser.smartwindow.sidebar.emptyCloseCount");
+    await lazy.ASRouter.resetMessageState();
+
     win = await openAIWindow();
     askButton = win.document.getElementById("smartwindow-ask-button-inner");
 
@@ -190,6 +193,7 @@ describe("sidebar auto-open pref prompt", () => {
       );
       Assert.ok(currentAutoOpen, "openByDefault should start as true");
 
+      Services.fog.testResetFOG();
       const primaryButton = callout.querySelector("button.primary");
       primaryButton.click();
 
@@ -200,6 +204,24 @@ describe("sidebar auto-open pref prompt", () => {
       Assert.ok(
         !currentAutoOpen,
         "openByDefault should switch to false if user accepts prompt"
+      );
+
+      const changeEvents =
+        Glean.smartWindow.sidebarOpenByDefaultChange.testGetValue();
+      Assert.equal(
+        changeEvents.length,
+        1,
+        "One sidebarOpenByDefaultChange event was recorded"
+      );
+      Assert.equal(
+        changeEvents[0].extra.enabled,
+        "false",
+        "The event records the sidebar no longer opening by default"
+      );
+      Assert.equal(
+        Glean.smartWindow.sidebarOpenByDefault.testGetValue(),
+        false,
+        "sidebarOpenByDefault metric is false after accepting the prompt"
       );
     });
 
@@ -251,12 +273,6 @@ describe("sidebar auto-open pref prompt", () => {
     let callout, newTab;
 
     beforeEach(async () => {
-      Services.prefs.clearUserPref(
-        "browser.smartwindow.sidebar.emptyCloseCount"
-      );
-
-      await lazy.ASRouter.resetMessageState();
-
       await triggerAutoOpenPrompt(win, askButton);
 
       callout = await waitForCallout(win, promptShowingSelector);

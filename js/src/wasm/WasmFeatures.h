@@ -5,8 +5,8 @@
 #ifndef js_wasm_WasmFeatures_h
 #define js_wasm_WasmFeatures_h
 
-#include "js/WasmFeatures.h"
 #include "js/TypeDecls.h"
+#include "js/WasmFeatures.h"
 
 namespace js {
 
@@ -48,11 +48,6 @@ bool IonAvailable(JSContext* cx);
 // Test all three.
 
 bool AnyCompilerAvailable(JSContext* cx);
-
-// Asm.JS is translated to wasm and then compiled using the wasm optimizing
-// compiler; test whether this compiler is available.
-
-bool WasmCompilerForAsmJSAvailable(JSContext* cx);
 
 // Predicates for white-box compiler disablement testing.
 //
@@ -98,7 +93,7 @@ bool SimdAvailable(JSContext* cx);
 // Privileged content that can access experimental features.
 bool IsPrivilegedContext(JSContext* cx);
 
-#if defined(ENABLE_WASM_SIMD) && defined(DEBUG)
+#if defined(ENABLE_JIT_SIMD) && defined(DEBUG)
 // Report the result of a Simd simplification to the testing infrastructure.
 void ReportSimdAnalysis(const char* data);
 #endif

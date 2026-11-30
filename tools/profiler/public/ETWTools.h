@@ -6,33 +6,18 @@
 #define ETWTools_h
 
 #include "mozilla/BaseProfilerMarkers.h"
+#include "mozilla/BaseProfilerMarkersPrerequisites.h"
 #include "mozilla/Flow.h"
 #include "mozilla/TimeStamp.h"
 #include "nsString.h"
 
 namespace ETW {
 
-// Allows checking for the presence of T::PayloadFields.
-template <typename T, typename = void>
-struct MarkerHasPayload : std::false_type {};
-template <typename T>
-struct MarkerHasPayload<T, std::void_t<decltype(T::PayloadFields),
-                                       decltype(std::size(T::PayloadFields))>>
-    : std::true_type {};
-
 // Allows checking for the presence of T::Name.
 template <typename T, typename = void>
 struct MarkerSupportsETW : std::false_type {};
 template <typename T>
 struct MarkerSupportsETW<T, std::void_t<decltype(T::Name)>> : std::true_type {};
-
-// Allows checking for the presence of T::TranslateMarkerInputToSchema.
-template <typename T, typename = void>
-struct MarkerHasTranslator : std::false_type {};
-template <typename T>
-struct MarkerHasTranslator<
-    T, std::void_t<decltype(T::TranslateMarkerInputToSchema)>>
-    : std::true_type {};
 
 }  // namespace ETW
 
@@ -62,7 +47,7 @@ static inline bool IsProfilingGroup(
 // This describes the base fields for all markers (information extracted from
 // MarkerOptions.
 struct BaseMarkerDescription {
-  static constexpr bool StoreName = false;
+  static constexpr bool ETWStoreName = false;
   using MS = mozilla::MarkerSchema;
   static constexpr MS::PayloadField PayloadFields[] = {
       {"StartTime", MS::InputType::TimeStamp, "Start Time"},
@@ -78,20 +63,20 @@ struct SimpleMarkerType : public mozilla::BaseMarkerType<SimpleMarkerType> {
   using MS = mozilla::MarkerSchema;
 
   static constexpr const char* Name = "SimpleMarker";
-  static constexpr bool StoreName = true;
+  static constexpr bool ETWStoreName = true;
 };
 
 // This gets the space required in the Tlg static struct to pack the fields.
 template <typename T>
 constexpr std::size_t GetPackingSpace() {
   size_t length = 0;
-  if constexpr (MarkerHasPayload<T>::value) {
+  if constexpr (mozilla::MarkerHasPayloadFields<T>::value) {
     for (size_t i = 0; i < std::extent_v<decltype(T::PayloadFields)>; i++) {
       length += std::string_view{T::PayloadFields[i].Key}.size() + 1;
       length += sizeof(uint8_t);
     }
   }
-  if (T::StoreName) {
+  if constexpr (T::ETWStoreName) {
     length += std::string_view{kNameKey}.size() + 1;
     length += sizeof(uint8_t);
   }
@@ -162,13 +147,13 @@ struct StaticMetaData {
       fieldStorage[pos++] =
           GetTlgInputType(BaseMarkerDescription::PayloadFields[i].InputTy);
     }
-    if (T::StoreName) {
+    if constexpr (T::ETWStoreName) {
       for (size_t c = 0; c < std::string_view{kNameKey}.size() + 1; c++) {
         fieldStorage[pos++] = kNameKey[c];
       }
       fieldStorage[pos++] = TlgInANSISTRING;
     }
-    if constexpr (MarkerHasPayload<T>::value) {
+    if constexpr (mozilla::MarkerHasPayloadFields<T>::value) {
       for (uint32_t i = 0; i < std::extent_v<decltype(T::PayloadFields)>; i++) {
         for (size_t c = 0;
              c < std::string_view{T::PayloadFields[i].Key}.size() + 1; c++) {
@@ -200,7 +185,7 @@ template <typename T>
 void CreateDataDescForPayloadPOD(PayloadBuffer& aBuffer,
                                  EVENT_DATA_DESCRIPTOR& aDescriptor,
                                  const T& aPayload) {
-  static_assert(std::is_pod<T>::value,
+  static_assert(std::is_trivial<T>::value && std::is_standard_layout<T>::value,
                 "Writing a non-POD payload requires template specialization.");
 
   // Ensure we never overflow our stack buffer.
@@ -260,7 +245,8 @@ template <typename T>
 static inline void CreateDataDescForPayload(PayloadBuffer& aBuffer,
                                             EVENT_DATA_DESCRIPTOR& aDescriptor,
                                             const T& aPayload) {
-  if constexpr (std::is_pod<T>::value) {
+  if constexpr (std::is_trivial<T>::value &&
+                std::is_standard_layout<T>::value) {
     CreateDataDescForPayloadPOD(aBuffer, aDescriptor, aPayload);
   } else {
     CreateDataDescForPayloadNonPOD(aBuffer, aDescriptor, aPayload);
@@ -284,7 +270,8 @@ template <size_t N>
 void CreateDataDescForPayload(PayloadBuffer& aBuffer,
                               EVENT_DATA_DESCRIPTOR& aDescriptor,
                               const char (&aPayload)[N]) {
-  EventDataDescCreate(&aDescriptor, aPayload, N + 1);
+  // N already counts the null terminator.
+  EventDataDescCreate(&aDescriptor, aPayload, N);
 }
 
 struct BaseEventStorage {
@@ -326,10 +313,10 @@ template <typename MarkerType>
 constexpr size_t GetETWDescriptorCount() {
   size_t count =
       2 + std::extent_v<decltype(BaseMarkerDescription::PayloadFields)>;
-  if (MarkerType::StoreName) {
+  if constexpr (MarkerType::ETWStoreName) {
     count++;
   }
-  if constexpr (MarkerHasPayload<MarkerType>::value) {
+  if constexpr (mozilla::MarkerHasPayloadFields<MarkerType>::value) {
     count += std::extent_v<decltype(MarkerType::PayloadFields)>;
   }
   return count;
@@ -346,7 +333,7 @@ static inline void EmitETWMarker(const mozilla::ProfilerString8View& aName,
   if constexpr (!MarkerSupportsETW<MarkerType>::value) {
     return EmitETWMarker(aName, aCategory, aOptions, SimpleMarkerType{});
   } else {
-    if (!(gETWCollectionMask & uint64_t(MarkerType::Group))) {
+    if (!IsProfilingGroup(MarkerType::Group)) {
       return;
     }
 
@@ -365,20 +352,20 @@ static inline void EmitETWMarker(const mozilla::ProfilerString8View& aName,
     StoreBaseEventDataDesc(dataStorage, descriptors.data(), aCategory,
                            aOptions);
 
-    if constexpr (MarkerType::StoreName) {
+    if constexpr (MarkerType::ETWStoreName) {
       EventDataDescCreate(&descriptors[7], aName.StringView().data(),
                           aName.StringView().size() + 1);
     }
 
-    if constexpr (MarkerHasPayload<MarkerType>::value) {
-      if constexpr (MarkerHasTranslator<MarkerType>::value) {
+    if constexpr (mozilla::MarkerHasPayloadFields<MarkerType>::value) {
+      if constexpr (mozilla::MarkerHasTranslator<MarkerType>::value) {
         // When this function is implemented the arguments are passed back to
         // the MarkerType object which is expected to call OutputMarkerSchema
         // with the correct argument format.
         buffer.mDescriptors =
             descriptors.data() + 2 +
             std::extent_v<decltype(BaseMarkerDescription::PayloadFields)> +
-            (MarkerType::StoreName ? 1 : 0);
+            (MarkerType::ETWStoreName ? 1 : 0);
 
         MarkerType::TranslateMarkerInputToSchema(&buffer, aPayloadArguments...);
       } else {
@@ -390,7 +377,7 @@ static inline void EmitETWMarker(const mozilla::ProfilerString8View& aName,
             "TranslateMarkerInputToSchema function must be defined.");
         size_t i =
             2 + std::extent_v<decltype(BaseMarkerDescription::PayloadFields)> +
-            (MarkerType::StoreName ? 1 : 0);
+            (MarkerType::ETWStoreName ? 1 : 0);
         (CreateDataDescForPayload(buffer, descriptors[i++], aPayloadArguments),
          ...);
       }
@@ -437,8 +424,12 @@ static inline void EmitETWMarker(const mozilla::ProfilerString8View& aName,
   // Do some static checks in this function. We don't actually emit any ETW
   // markers because this code is only compiled on non-Windows. The idea is that
   // we want to catch mistakes on all platforms.
-  if constexpr (MarkerHasPayload<MarkerType>::value) {
-    if constexpr (MarkerHasTranslator<MarkerType>::value) {
+  if constexpr (MarkerSupportsETW<MarkerType>::value) {
+    // Only the Windows code above reads ETWStoreName, keep it referenced here.
+    (void)MarkerType::ETWStoreName;
+  }
+  if constexpr (mozilla::MarkerHasPayloadFields<MarkerType>::value) {
+    if constexpr (mozilla::MarkerHasTranslator<MarkerType>::value) {
       // Call TranslateMarkerInputToSchema, which we expect to be a no-op on
       // non-Windows.
       MarkerType::TranslateMarkerInputToSchema(nullptr, aPayloadArguments...);

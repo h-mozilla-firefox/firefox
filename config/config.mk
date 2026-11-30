@@ -63,15 +63,11 @@ __depth :=
 endif
 $(foreach __d,$(__depth) .,$(eval __depth = $(wordlist 2,$(words $(__depth)),$(__depth))$(eval -include $(subst $(space),/,$(strip $(srcdir) $(__depth) defs.mk)))))
 
-COMMA = ,
-
 # Sanity check some variables
 CHECK_VARS := \
- XPI_NAME \
  LIBRARY_NAME \
  MODULE \
  DEPTH \
- XPI_PKGNAME \
  SHARED_LIBRARY_NAME \
  SONAME \
  STATIC_LIBRARY_NAME \
@@ -93,20 +89,13 @@ RM = rm -f
 # build products (typelibs, components, chrome). It may already be specified by
 # a moz.build file.
 #
-# If XPI_NAME is set, the files will be shipped to $(DIST)/xpi-stage/$(XPI_NAME)
-# instead of $(DIST)/bin. In both cases, if DIST_SUBDIR is set, the files will be
-# shipped to a $(DIST_SUBDIR) subdirectory.
-FINAL_TARGET ?= $(if $(XPI_NAME),$(DIST)/xpi-stage/$(XPI_NAME),$(DIST)/bin)$(DIST_SUBDIR:%=/%)
+# If DIST_SUBDIR is set, the files will be shipped to a $(DIST_SUBDIR)
+# subdirectory of $(DIST)/bin.
+FINAL_TARGET ?= $(DIST)/bin$(DIST_SUBDIR:%=/%)
 # Override the stored value for the check to make sure that the variable is not
 # redefined in the Makefile.in value.
 FINAL_TARGET_FROZEN := '$(FINAL_TARGET)'
 
-ifdef XPI_NAME
-ACDEFINES += -DXPI_NAME=$(XPI_NAME)
-endif
-
-CC := $(CC_WRAPPER) $(CC)
-CXX := $(CXX_WRAPPER) $(CXX)
 MKDIR ?= mkdir
 SLEEP ?= sleep
 TOUCH ?= touch
@@ -141,14 +130,6 @@ endif # MOZ_PROFILE_USE
 # Overloaded by comm builds to refer to $(commtopsrcdir), so that
 # `mail` resolves in en-US builds and in repacks.
 LOCALE_TOPDIR ?= $(topsrcdir)
-MAKE_JARS_FLAGS = \
-	-t $(LOCALE_TOPDIR) \
-	-f $(MOZ_JAR_MAKER_FILE_FORMAT) \
-	$(NULL)
-
-ifdef USE_EXTENSION_MANIFEST
-MAKE_JARS_FLAGS += -e
-endif
 
 TAR_CREATE_FLAGS = -chf
 
@@ -173,10 +154,10 @@ endif
 
 LDFLAGS		= $(MOZ_LTO_LDFLAGS) $(COMPUTED_LDFLAGS) $(PGO_LDFLAGS)
 
-COMPILE_CFLAGS	= $(MOZ_LTO_CFLAGS) $(COMPUTED_CFLAGS) $(PGO_CFLAGS) $(_DEPEND_CFLAGS) $(MK_COMPILE_DEFINES)
-COMPILE_CXXFLAGS = $(MOZ_LTO_CFLAGS) $(COMPUTED_CXXFLAGS) $(PGO_CFLAGS) $(_DEPEND_CFLAGS) $(MK_COMPILE_DEFINES)
-COMPILE_CMFLAGS = $(MOZ_LTO_CFLAGS) $(OS_COMPILE_CMFLAGS) $(MOZBUILD_CMFLAGS)
-COMPILE_CMMFLAGS = $(MOZ_LTO_CFLAGS) $(OS_COMPILE_CMMFLAGS) $(MOZBUILD_CMMFLAGS)
+COMPILE_CFLAGS	= $(MOZ_LTO_CFLAGS) $(COMPUTED_CFLAGS) $(PGO_CFLAGS) $(_DEPEND_CFLAGS)
+COMPILE_CXXFLAGS = $(MOZ_LTO_CFLAGS) $(COMPUTED_CXXFLAGS) $(PGO_CFLAGS) $(_DEPEND_CFLAGS)
+COMPILE_CMFLAGS = $(MOZ_LTO_CFLAGS) $(COMPUTED_CMFLAGS)
+COMPILE_CMMFLAGS = $(MOZ_LTO_CFLAGS) $(COMPUTED_CMMFLAGS)
 ASFLAGS = $(COMPUTED_ASFLAGS)
 SFLAGS = $(COMPUTED_SFLAGS)
 
@@ -185,11 +166,10 @@ HOST_CXXFLAGS = $(COMPUTED_HOST_CXXFLAGS) $(_HOST_DEPEND_CFLAGS)
 HOST_C_LDFLAGS = $(COMPUTED_HOST_LDFLAGS) $(COMPUTED_HOST_C_LDFLAGS)
 HOST_CXX_LDFLAGS = $(COMPUTED_HOST_LDFLAGS) $(COMPUTED_HOST_CXX_LDFLAGS)
 
-WASM_CFLAGS = $(COMPUTED_WASM_CFLAGS) $(_DEPEND_CFLAGS) $(MK_COMPILE_DEFINES)
-WASM_CXXFLAGS = $(COMPUTED_WASM_CXXFLAGS) $(_DEPEND_CFLAGS) $(MK_COMPILE_DEFINES)
+WASM_CFLAGS = $(COMPUTED_WASM_CFLAGS) $(_DEPEND_CFLAGS)
+WASM_CXXFLAGS = $(COMPUTED_WASM_CXXFLAGS) $(_DEPEND_CFLAGS)
 
-ifdef MOZ_LTO
-ifeq (Darwin,$(OS_TARGET))
+ifdef MOZ_LTO_OBJECT_PATH
 # When linking on macOS, debug info is not linked along with the final binary,
 # and the dwarf data stays in object files until they are "linked" with the
 # dsymutil tool.
@@ -205,7 +185,6 @@ ifeq (Darwin,$(OS_TARGET))
 # last linked binary. So we use a subdirectory containing the name of the
 # linked binary.
 LDFLAGS += -Wl,-object_path_lto,$(@F).lto.o/
-endif
 endif
 
 # We only add color flags if neither the flag to disable color
@@ -244,51 +223,24 @@ endif
 
 DEPENDENCIES	= .md
 
-# Export to propagate to cl and submake for third-party code.
-# Eventually, we'll want to just use -I.
-ifdef INCLUDE
-export INCLUDE
-endif
-
 # Export to propagate to link.exe and submake for third-party code.
 # Eventually, we'll want to just use -LIBPATH.
 ifdef LIB
 export LIB
 endif
 
-ifeq ($(OS_ARCH),WINNT)
-ifneq (,$(filter msvc clang-cl,$(CC_TYPE)))
-ifneq ($(TARGET_CPU),x86)
-# Normal operation on 64-bit Windows needs 2 MB of stack. (Bug 582910)
-# ASAN requires 6 MB of stack.
-# Setting the stack to 8 MB to match the capability of other systems
-# to deal with frame construction for unreasonably deep DOM trees
-# with worst-case styling. This uses address space unnecessarily for
-# non-main threads, but that should be tolerable on 64-bit systems.
-# (Bug 256180)
-WIN32_EXE_LDFLAGS      += -STACK:8388608
-else
-# Since this setting affects the default stack size for non-main
-# threads, too, to avoid burning the address space, increase only
-# 512 KB over the default. Just enough to be able to deal with
-# reasonable styling applied to DOM trees whose depth is near what
-# Blink's HTML parser can output, esp.
-# layout/base/crashtests/507119.html (Bug 256180)
-ifndef MOZ_DEBUG
-WIN32_EXE_LDFLAGS      += -STACK:1572864
-else
-# In debug builds, layout code has extra logging helpers on the stack,
-# which can go over the 1.5MB limit on some deeply-nested crashtests.
-WIN32_EXE_LDFLAGS      += -STACK:2097152
+# Export so sccache (used as a compiler wrapper) rewrites paths under these
+# base directories to relative ones, sharing cache hits across worktrees.
+ifdef SCCACHE_BASEDIRS
+export SCCACHE_BASEDIRS
 endif
+
+ifdef SCCACHE_MAX_FRAME_LENGTH
+export SCCACHE_MAX_FRAME_LENGTH
 endif
-else
-ifneq ($(TARGET_CPU),x86)
-MOZ_PROGRAM_LDFLAGS += -Wl,-Xlink=-STACK:8388608
-else
-MOZ_PROGRAM_LDFLAGS += -Wl,-Xlink=-STACK:1572864
-endif
-endif
+
+ifdef SCCACHE_CLIENT_SIDE
+export SCCACHE_CLIENT_SIDE
 endif
 
 -include $(topsrcdir)/$(MOZ_BUILD_APP)/app-config.mk
@@ -296,9 +248,6 @@ endif
 ######################################################################
 
 ifeq ($(OS_ARCH),Darwin)
-ifndef NSDISTMODE
-NSDISTMODE=absolute_symlink
-endif
 PWD := $(CURDIR)
 endif
 
@@ -313,13 +262,13 @@ endif # WINNT
 ifeq (,$(CROSS_COMPILE)$(filter-out WINNT, $(OS_ARCH)))
 INSTALL = $(NSINSTALL) -t
 
+else ifeq ($(OS_ARCH),Darwin)
+INSTALL = $(NSINSTALL) -L $(PWD)
+
 else
+INSTALL = $(NSINSTALL) -R
 
-# This isn't laid out as conditional directives so that NSDISTMODE can be
-# target-specific.
-INSTALL         = $(if $(filter copy, $(NSDISTMODE)), $(NSINSTALL) -t, $(if $(filter absolute_symlink, $(NSDISTMODE)), $(NSINSTALL) -L $(PWD), $(NSINSTALL) -R))
-
-endif # WINNT
+endif
 
 # The default for install_cmd is simply INSTALL
 install_cmd ?= $(INSTALL) $(1)
@@ -353,20 +302,6 @@ ifdef LOCALE_RELATIVEDIR
 LOCALE_SRCDIR ?= $(call EXPAND_LOCALE_SRCDIR,$(LOCALE_RELATIVEDIR))
 endif
 
-ifdef relativesrcdir
-MAKE_JARS_FLAGS += --relativesrcdir=$(LOCALE_RELATIVEDIR)
-ifneq (en-US,$(AB_CD))
-ifdef IS_LANGUAGE_REPACK
-MAKE_JARS_FLAGS += --l10n-base=$(REAL_LOCALE_MERGEDIR)
-endif
-else
-MAKE_JARS_FLAGS += -c $(LOCALE_SRCDIR)
-endif # en-US
-else
-MAKE_JARS_FLAGS += -c $(LOCALE_SRCDIR)
-endif # ! relativesrcdir
-
-MERGE_FILE = $(LOCALE_SRCDIR)/$(1)
 MERGE_RELATIVE_FILE = $(call EXPAND_LOCALE_SRCDIR,$(2))/$(1)
 
 # Enable verbose logs when not using `make -s`

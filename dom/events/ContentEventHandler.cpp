@@ -22,9 +22,11 @@
 #include "mozilla/TextEvents.h"
 #include "mozilla/ViewportUtils.h"
 #include "mozilla/dom/CharacterDataBuffer.h"
+#include "mozilla/dom/EditContext.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/HTMLBRElement.h"
 #include "mozilla/dom/HTMLUnknownElement.h"
+#include "mozilla/dom/Range.h"
 #include "mozilla/dom/Selection.h"
 #include "mozilla/dom/StaticRange.h"
 #include "mozilla/dom/Text.h"
@@ -41,7 +43,6 @@
 #include "nsLayoutUtils.h"
 #include "nsPresContext.h"
 #include "nsQueryObject.h"
-#include "nsRange.h"
 #include "nsTextFrame.h"
 
 // Work around conflicting define in rpcndr.h
@@ -129,7 +130,8 @@ ContentEventHandler::SimpleRangeBase<nsINode*,
 template <typename NodeType, typename RangeBoundaryType>
 void ContentEventHandler::SimpleRangeBase<
     NodeType, RangeBoundaryType>::AssertStartIsBeforeOrEqualToEnd() {
-  MOZ_ASSERT(*nsContentUtils::ComparePoints(mStart, mEnd) <= 0);
+  MOZ_ASSERT(*nsContentUtils::ComparePoints<TreeKind::ShadowIncludingDOM>(
+                 mStart, mEnd) <= 0);
 }
 
 template <typename NodeType, typename RangeBoundaryType>
@@ -193,7 +195,7 @@ ContentEventHandler::SimpleRangeBase<NodeType, RangeBoundaryType>::SetEndAfter(
 
 template <typename NodeType, typename RangeBoundaryType>
 void ContentEventHandler::SimpleRangeBase<
-    NodeType, RangeBoundaryType>::SetStartAndEnd(const nsRange* aRange) {
+    NodeType, RangeBoundaryType>::SetStartAndEnd(const dom::Range* aRange) {
   DebugOnly<nsresult> rv =
       SetStartAndEnd(aRange->StartRef().AsRaw(), aRange->EndRef().AsRaw());
   MOZ_ASSERT(!aRange->IsPositioned() || NS_SUCCEEDED(rv));
@@ -339,7 +341,7 @@ nsresult ContentEventHandler::InitBasic(bool aRequireFlush) {
   return NS_OK;
 }
 
-nsresult ContentEventHandler::InitRootContent(
+Result<dom::Range*, nsresult> ContentEventHandler::InitRootContent(
     const Selection& aNormalSelection) {
   // Root content should be computed with normal selection because normal
   // selection is typically has at least one range but the other selections
@@ -347,22 +349,70 @@ nsresult ContentEventHandler::InitRootContent(
   // there are no ranges, we need to use ancestor limit instead.
   MOZ_ASSERT(aNormalSelection.Type() == SelectionType::eNormal);
 
-  if (!aNormalSelection.RangeCount()) {
+  EditContext* editContext = mDocument->GetActiveEditContext();
+
+  auto getRangeInRootElement = [&]() MOZ_NEVER_INLINE_DEBUG -> dom::Range* {
+    nsFrameSelection* const fs = aNormalSelection.GetFrameSelection();
+    if (NS_WARN_IF(!fs)) {
+      return nullptr;
+    }
+    for (const uint32_t i : IntegerRange(aNormalSelection.RangeCount())) {
+      dom::Range* const range = aNormalSelection.GetRangeAt(i);
+      MOZ_ASSERT(range);
+      if (fs->RangeInLimiters(*range)) {
+        return range;
+      }
+      // For EditContext, it's acceptable to have the selection outside the
+      // host element.
+      if (!editContext) {
+        NS_WARNING(fmt::format("{} (index: {}) is not in the limiters {}",
+                               RefPtr{range}, i, fs->LimitersRef())
+                       .c_str());
+      }
+    }
+    return nullptr;
+  };
+
+  // Always use the active EditContext if there is one, regardless of the
+  // selection.
+  if (editContext) {
+    MOZ_ASSERT(editContext->GetAssociatedElement(),
+               "Should always have an associated element if active.");
+    mRootElement = editContext->GetAssociatedElement();
+    return getRangeInRootElement();
+  }
+
+  const auto SetRootElementWithNoRanges =
+      [&]() -> Result<dom::Range*, nsresult> {
     // If there is no selection range, we should compute the selection root
     // from ancestor limiter or root content of the document.
     mRootElement = aNormalSelection.GetAncestorLimiter();
     if (!mRootElement) {
       mRootElement = mDocument->GetRootElement();
       if (NS_WARN_IF(!mRootElement)) {
-        return NS_ERROR_NOT_AVAILABLE;
+        return Err(NS_ERROR_NOT_AVAILABLE);
       }
     }
-    return NS_OK;
+    // See bug 2046677. If the ancestor limiter is moved to another document, we
+    // cannot handle it.
+    if (mRootElement->IsInComposedDoc() &&
+        NS_WARN_IF(mRootElement->GetComposedDoc() !=
+                   aNormalSelection.GetDocument())) [[unlikely]] {
+      mRootElement = nullptr;
+      return Err(NS_ERROR_FAILURE);
+    }
+    return nullptr;
+  };
+
+  if (!aNormalSelection.RangeCount()) {
+    return SetRootElementWithNoRanges();
   }
 
-  RefPtr<const nsRange> range(aNormalSelection.GetRangeAt(0));
-  if (NS_WARN_IF(!range)) {
-    return NS_ERROR_UNEXPECTED;
+  // See bug 2046677. The range may be outside the ancestor limiter if it was
+  // removed from the DOM. Therefore, we should ignore "invalid" ranges.
+  dom::Range* const rangeInRootElement = getRangeInRootElement();
+  if (!rangeInRootElement) {
+    return SetRootElementWithNoRanges();
   }
 
   // If there is a selection, we should retrieve the selection root from
@@ -371,29 +421,27 @@ nsresult ContentEventHandler::InitRootContent(
   // selection range still keeps storing the nodes.  If the active element of
   // the deactive window is <input> or <textarea>, we can compute the
   // selection root from them.
-  nsCOMPtr<nsINode> startNode = range->GetStartContainer();
-  nsINode* endNode = range->GetEndContainer();
+  nsINode* const startNode = rangeInRootElement->GetStartContainer();
+  nsINode* const endNode = rangeInRootElement->GetEndContainer();
   if (NS_WARN_IF(!startNode) || NS_WARN_IF(!endNode)) {
-    return NS_ERROR_FAILURE;
+    return Err(NS_ERROR_FAILURE);
   }
 
   // See bug 537041 comment 5, the range could have removed node.
   if (NS_WARN_IF(startNode->GetComposedDoc() != mDocument)) {
-    return NS_ERROR_FAILURE;
+    return Err(NS_ERROR_FAILURE);
   }
 
   NS_ASSERTION(startNode->GetComposedDoc() == endNode->GetComposedDoc(),
                "firstNormalSelectionRange crosses the document boundary");
 
-  RefPtr<PresShell> presShell = mDocument->GetPresShell();
   mRootElement = Element::FromNodeOrNull(startNode->GetSelectionRootContent(
-      presShell, nsINode::IgnoreOwnIndependentSelection::Yes,
+      mDocument->GetPresShell(), nsINode::IgnoreOwnIndependentSelection::Yes,
       nsINode::AllowCrossShadowBoundary::No));
   if (NS_WARN_IF(!mRootElement)) {
-    return NS_ERROR_FAILURE;
+    return Err(NS_ERROR_FAILURE);
   }
-
-  return NS_OK;
+  return rangeInRootElement;
 }
 
 nsresult ContentEventHandler::InitCommon(EventMessage aEventMessage,
@@ -431,21 +479,28 @@ nsresult ContentEventHandler::InitCommon(EventMessage aEventMessage,
     MOZ_ASSERT(normalSelection);
   }
 
-  rv = InitRootContent(*normalSelection);
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
+  Result<RefPtr<dom::Range>, nsresult> firstRangeOrError =
+      InitRootContent(*normalSelection);
+  if (NS_WARN_IF(firstRangeOrError.isErr())) {
+    return firstRangeOrError.unwrapErr();
   }
 
-  if (mSelection->RangeCount()) {
-    mFirstSelectedSimpleRange.SetStartAndEnd(mSelection->GetRangeAt(0));
-    return NS_OK;
-  }
-
-  // Even if there are no selection ranges, it's usual case if aSelectionType
-  // is a special selection or we're handling eQuerySelectedText.
-  if (aSelectionType != SelectionType::eNormal ||
-      aEventMessage == eQuerySelectedText) {
-    MOZ_ASSERT(!mFirstSelectedSimpleRange.IsPositioned());
+  if (mSelection->Type() == SelectionType::eNormal) {
+    if (firstRangeOrError.inspect()) {
+      mFirstSelectedSimpleRange.SetStartAndEnd(firstRangeOrError.inspect());
+      return NS_OK;
+    }
+    // Let's return no-range case if we're handling a selection range.
+    if (aEventMessage == eQuerySelectedText) {
+      return NS_OK;
+    }
+  } else {
+    if (mSelection->RangeCount()) {
+      mFirstSelectedSimpleRange.SetStartAndEnd(mSelection->GetRangeAt(0));
+      return NS_OK;
+    }
+    // Even if there is no selection range, it's usual case if aSelectionType
+    // is a special selection.
     return NS_OK;
   }
 
@@ -496,12 +551,13 @@ nsresult ContentEventHandler::Init(WidgetQueryContentEvent* aEvent) {
         return NS_ERROR_FAILURE;
       }
     } else {
-      uint32_t selectionStart = 0;
-      rv = GetStartOffset(mFirstSelectedSimpleRange, &selectionStart);
-      if (NS_WARN_IF(NS_FAILED(rv))) {
+      const Result<uint32_t, nsresult> selectionStartOrError =
+          GetStartOffset(mFirstSelectedSimpleRange);
+      if (NS_WARN_IF(selectionStartOrError.isErr())) {
         return NS_ERROR_FAILURE;
       }
-      if (NS_WARN_IF(!aEvent->mInput.MakeOffsetAbsolute(selectionStart))) {
+      if (NS_WARN_IF(!aEvent->mInput.MakeOffsetAbsolute(
+              selectionStartOrError.inspect()))) {
         return NS_ERROR_FAILURE;
       }
     }
@@ -657,8 +713,7 @@ bool ContentEventHandler::ShouldBreakLineBefore(const nsIContent& aContent,
     return false;
   }
 
-  switch (
-      nsHTMLTags::CaseSensitiveAtomTagToId(aContent.NodeInfo()->NameAtom())) {
+  switch (aContent.NodeInfo()->HTMLTag().valueOr(eHTMLTag_unknown)) {
     case eHTMLTag_br:
       // If the element is <br>, we need to check if the <br> is caused by web
       // content.  Otherwise, i.e., it's caused by internal reason of Gecko,
@@ -721,7 +776,7 @@ nsresult ContentEventHandler::GenerateFlatTextContent(const Element* aElement,
   return GenerateFlatTextContent(rawRange, aString);
 }
 
-nsresult ContentEventHandler::GenerateFlatTextContent(const nsRange* aRange,
+nsresult ContentEventHandler::GenerateFlatTextContent(const dom::Range* aRange,
                                                       nsString& aString) {
   MOZ_ASSERT(aString.IsEmpty());
 
@@ -1027,7 +1082,7 @@ nsresult ContentEventHandler::ExpandToClusterBoundary(
   return NS_OK;
 }
 
-already_AddRefed<nsRange> ContentEventHandler::GetRangeFromFlatTextOffset(
+already_AddRefed<dom::Range> ContentEventHandler::GetRangeFromFlatTextOffset(
     WidgetContentCommandEvent* aEvent, uint32_t aOffset, uint32_t aLength) {
   nsresult rv = InitCommon(aEvent->mMessage);
   if (NS_WARN_IF(NS_FAILED(rv))) {
@@ -1043,8 +1098,9 @@ already_AddRefed<nsRange> ContentEventHandler::GetRangeFromFlatTextOffset(
   DOMRangeAndAdjustedOffsetInFlattenedText domRangeAndAdjustOffset =
       result.unwrap();
 
-  return nsRange::Create(domRangeAndAdjustOffset.mRange.Start(),
-                         domRangeAndAdjustOffset.mRange.End(), IgnoreErrors());
+  return dom::Range::Create(domRangeAndAdjustOffset.mRange.Start(),
+                            domRangeAndAdjustOffset.mRange.End(),
+                            IgnoreErrors());
 }
 
 template <typename RangeType, typename TextNodeType>
@@ -1348,9 +1404,31 @@ nsresult ContentEventHandler::OnQuerySelectedText(
 
   MOZ_ASSERT(aEvent->mReply->mOffsetAndData.isNothing());
 
+  if (RefPtr<EditContext> editContext = GetEditContext()) {
+    // Get text directly from EditContext, instead of trying to get it from
+    // the DOM.
+    uint32_t selectionStart;
+    uint32_t selectionEnd;
+    if (aEvent->mInput.mSelectionType == SelectionType::eNormal) {
+      selectionStart = editContext->SelectionStartClamped();
+      selectionEnd = editContext->SelectionEndClamped();
+    } else {
+      selectionStart = mSelection->AnchorOffset();
+      selectionEnd = mSelection->FocusOffset();
+    }
+    uint32_t selectionMin = std::min(selectionStart, selectionEnd);
+    uint32_t selectionMax = std::max(selectionStart, selectionEnd);
+    nsAutoString selectedText;
+    editContext->GetTextSubstring(selectionMin, selectionMax, selectedText);
+    aEvent->mReply->mOffsetAndData.emplace(selectionMin, selectedText,
+                                           OffsetAndDataFor::SelectedString);
+    aEvent->mReply->mWritingMode = editContext->WritingMode();
+    aEvent->mReply->mReversed = selectionEnd < selectionStart;
+    return NS_OK;
+  }
+
   if (!mFirstSelectedSimpleRange.IsPositioned()) {
     MOZ_ASSERT(aEvent->mReply->mOffsetAndData.isNothing());
-    MOZ_ASSERT_IF(mSelection, !mSelection->RangeCount());
     // This is special case that `mReply` is emplaced, but mOffsetAndData is
     // not emplaced but treated as succeeded because of no selection ranges
     // is a usual case.
@@ -1367,9 +1445,9 @@ nsresult ContentEventHandler::OnQuerySelectedText(
     return NS_ERROR_NOT_AVAILABLE;
   }
 
-  uint32_t startOffset = 0;
-  if (NS_WARN_IF(
-          NS_FAILED(GetStartOffset(firstSelectedSimpleRange, &startOffset)))) {
+  const Result<uint32_t, nsresult> startOffsetOrError =
+      GetStartOffset(firstSelectedSimpleRange);
+  if (NS_WARN_IF(startOffsetOrError.isErr())) {
     return NS_ERROR_FAILURE;
   }
 
@@ -1391,7 +1469,8 @@ nsresult ContentEventHandler::OnQuerySelectedText(
       // The selection's points should always be comparable, independent of the
       // selection (see nsISelectionController.idl).
       Maybe<int32_t> compare =
-          nsContentUtils::ComparePoints(anchorRef, focusRef);
+          nsContentUtils::ComparePoints<TreeKind::ShadowIncludingDOM>(anchorRef,
+                                                                      focusRef);
       if (compare.isNothing()) {
         return NS_ERROR_FAILURE;
       }
@@ -1410,7 +1489,8 @@ nsresult ContentEventHandler::OnQuerySelectedText(
                                                      selectedString)))) {
       return NS_ERROR_FAILURE;
     }
-    aEvent->mReply->mOffsetAndData.emplace(startOffset, selectedString,
+    aEvent->mReply->mOffsetAndData.emplace(startOffsetOrError.inspect(),
+                                           selectedString,
                                            OffsetAndDataFor::SelectedString);
   } else {
     NS_ASSERTION(anchorRef == focusRef,
@@ -1418,7 +1498,8 @@ nsresult ContentEventHandler::OnQuerySelectedText(
                  "mFirstSelectedRawRange must be collapsed");
 
     aEvent->mReply->mReversed = false;
-    aEvent->mReply->mOffsetAndData.emplace(startOffset, EmptyString(),
+    aEvent->mReply->mOffsetAndData.emplace(startOffsetOrError.inspect(),
+                                           EmptyString(),
                                            OffsetAndDataFor::SelectedString);
   }
 
@@ -1450,6 +1531,26 @@ nsresult ContentEventHandler::OnQueryTextContent(
   Result<UnsafeDOMRangeAndAdjustedOffsetInFlattenedText, nsresult>
       domRangeAndAdjustedOffsetOrError = ConvertFlatTextOffsetToUnsafeDOMRange(
           aEvent->mInput.mOffset, aEvent->mInput.mLength, false);
+
+  if (EditContext* editContext = GetEditContext()) {
+    // Get text directly from EditContext, instead of trying to get it
+    // from the DOM.
+    nsAutoString text;
+    uint32_t start = aEvent->mInput.mOffset;
+    uint32_t end = aEvent->mInput.EndOffset();
+    editContext->GetTextSubstring(start, end, text);
+    aEvent->mReply->mOffsetAndData.emplace(start, text);
+    // Get mFontRanges from the DOM. For canvas-based EditContext we don't know
+    // what the font is.
+    if (!mRootElement->IsHTMLElement(nsGkAtoms::canvas) &&
+        domRangeAndAdjustedOffsetOrError.isOk()) {
+      uint32_t fontRangeLength;
+      GenerateFlatFontRanges(domRangeAndAdjustedOffsetOrError.unwrap().mRange,
+                             aEvent->mReply->mFontRanges, fontRangeLength);
+    }
+    return NS_OK;
+  }
+
   if (MOZ_UNLIKELY(domRangeAndAdjustedOffsetOrError.isErr())) {
     NS_WARNING(
         "ContentEventHandler::ConvertFlatTextOffsetToDOMRangeBase() failed");
@@ -1925,6 +2026,48 @@ nsresult ContentEventHandler::OnQueryTextRectArray(
   uint32_t offset = aEvent->mInput.mOffset;
   const uint32_t kEndOffset = aEvent->mInput.EndOffset();
   bool wasLineBreaker = false;
+  if (EditContext* editContext = GetEditContext()) {
+    MOZ_ASSERT(offset <= kEndOffset);
+    // Let's not overflow if somehow offset > kEndOffset
+    const uint32_t endOffset = std::max(kEndOffset, offset);
+    // Get rectangles from EditContext character bounds
+    nsTArray<LayoutDeviceIntRect>& rects = aEvent->mReply->mRectArray;
+    Maybe<LayoutDeviceIntRect> selectionBounds =
+        editContext->GetSelectionBounds();
+    if (selectionBounds && offset == endOffset &&
+        offset == editContext->SelectionStartClamped() &&
+        editContext->SelectionIsCollapsed()) {
+      // Use selection bounds for caret rect
+      rects.AppendElement(*selectionBounds);
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+    rv = editContext->GetCharacterBounds(offset, endOffset, rects);
+    if (NS_SUCCEEDED(rv) && !rects.IsEmpty()) {
+      LayoutDeviceIntRect lastRect = rects.LastElement();
+      // If a range that goes past the end of the text content was requested,
+      // just add more copies of the last rect to match the expected length.
+      while (rects.Length() < endOffset - offset) {
+        rects.AppendElement(lastRect);
+      }
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+    // If failed (e.g. web app does not call updateCharacterBounds()), try
+    // to get the text from the DOM instead. But for canvas, that certainly
+    // won't work, so just use the fallback bounds.
+    if (mRootElement->IsHTMLElement(nsGkAtoms::canvas)) {
+      nsTArray<LayoutDeviceIntRect>& rects = aEvent->mReply->mRectArray;
+      LayoutDeviceIntRect fallbackBounds = editContext->FallbackBounds();
+      const uint32_t rectCount = std::max(1u, endOffset - offset);
+      rects.SetCapacity(rectCount);
+      for ([[maybe_unused]] uint32_t i : IntegerRange(rectCount)) {
+        rects.AppendElement(fallbackBounds);
+      }
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+  }
   // lastCharRect stores the last charRect value (see below for the detail of
   // charRect).
   nsRect lastCharRect;
@@ -2333,6 +2476,47 @@ nsresult ContentEventHandler::OnQueryTextRect(WidgetQueryContentEvent* aEvent) {
   }
 
   MOZ_ASSERT(aEvent->mReply->mOffsetAndData.isNothing());
+  EditContext* editContext = GetEditContext();
+  if (editContext) {
+    // Get rectangle using EditContext character bounds
+    const uint32_t start = aEvent->mInput.mOffset;
+    const uint32_t end = start + aEvent->mInput.mLength;
+    AutoTArray<LayoutDeviceIntRect, 8> rects;
+    aEvent->mReply->mWritingMode = editContext->WritingMode();
+    nsAutoString data;
+    editContext->GetTextSubstring(start, end, data);
+    aEvent->mReply->mOffsetAndData.emplace(start, data,
+                                           OffsetAndDataFor::EditorString);
+    Maybe<LayoutDeviceIntRect> selectionBounds =
+        editContext->GetSelectionBounds();
+    if (selectionBounds && start == editContext->SelectionMinClamped() &&
+        end == editContext->SelectionMaxClamped()) {
+      // Queried range is EditContext selection, so use selection bounds.
+      aEvent->mReply->mRect = *selectionBounds;
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+    rv = editContext->GetCharacterBounds(start, end, rects);
+    // rects will be empty if start >= TextLength()
+    if (NS_SUCCEEDED(rv) && !rects.IsEmpty()) {
+      // Return union of the character rects.
+      LayoutDeviceIntRect boundingRect = rects[0];
+      for (size_t i : IntegerRange(1u, rects.Length())) {
+        boundingRect = boundingRect.Union(rects[i]);
+      }
+      aEvent->mReply->mRect = boundingRect;
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+    // If failed (e.g. web app does not call updateCharacterBounds()), try
+    // to get the text from the DOM instead. But for canvas, that certainly
+    // won't work, so just use the fallback bounds.
+    if (mRootElement->IsHTMLElement(nsGkAtoms::canvas)) {
+      aEvent->mReply->mRect = editContext->FallbackBounds();
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+  }
 
   Result<DOMRangeAndAdjustedOffsetInFlattenedText, nsresult>
       domRangeAndAdjustedOffsetOrError = ConvertFlatTextOffsetToDOMRange(
@@ -2348,9 +2532,14 @@ nsresult ContentEventHandler::OnQueryTextRect(WidgetQueryContentEvent* aEvent) {
           GenerateFlatTextContent(domRangeAndAdjustedOffset.mRange, string)))) {
     return NS_ERROR_FAILURE;
   }
-  aEvent->mReply->mOffsetAndData.emplace(
-      domRangeAndAdjustedOffset.mAdjustedOffset, string,
-      OffsetAndDataFor::EditorString);
+  if (!editContext) {
+    aEvent->mReply->mOffsetAndData.emplace(
+        domRangeAndAdjustedOffset.mAdjustedOffset, string,
+        OffsetAndDataFor::EditorString);
+  } else {
+    MOZ_ASSERT(aEvent->mReply->mOffsetAndData.isSome(),
+               "Should have been initialized above.");
+  }
 
   // used to iterate over all contents and their frames
   PostContentIterator postOrderIter;
@@ -2467,10 +2656,6 @@ nsresult ContentEventHandler::OnQueryTextRect(WidgetQueryContentEvent* aEvent) {
   // queried range.
   if (firstFrame->IsTextFrame()) {
     rect.SetRect(nsPoint(0, 0), firstFrame->GetRect().Size());
-    rv = ConvertToRootRelativeOffset(firstFrame, rect);
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      return rv;
-    }
     frameRect = rect;
     // Exclude the rect before start point of the queried range.
     firstFrame->GetPointFromOffset(firstFrame.mOffsetInNode, &ptOffset);
@@ -2480,6 +2665,18 @@ nsresult ContentEventHandler::OnQueryTextRect(WidgetQueryContentEvent* aEvent) {
     } else {
       rect.x += ptOffset.x;
       rect.width -= ptOffset.x;
+    }
+    // The character offset is relative to the untransformed text frame, so
+    // clip the frame before converting it through CSS transforms.  Mixing a
+    // transformed frame rect with an untransformed offset shifts ranges in
+    // scaled text and gives them the wrong width.
+    rv = ConvertToRootRelativeOffset(firstFrame, rect);
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return rv;
+    }
+    rv = ConvertToRootRelativeOffset(firstFrame, frameRect);
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return rv;
     }
   }
   // If first frame causes a line breaker but it's not a <br> frame, we cannot
@@ -2607,33 +2804,29 @@ nsresult ContentEventHandler::OnQueryTextRect(WidgetQueryContentEvent* aEvent) {
     }
   }
 
-  // Get the ending frame rect.
-  // FYI: If first frame and last frame are same, frameRect is already set
-  //      to the rect excluding the text before the query range.
-  if (firstFrame.mFrame != lastFrame.mFrame) {
-    frameRect.SetRect(nsPoint(0, 0), lastFrame->GetRect().Size());
-    rv = ConvertToRootRelativeOffset(lastFrame, frameRect);
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      return rv;
-    }
-  }
-
   // Shrink the last frame for cutting off the text after the query range.
   if (lastFrame->IsTextFrame()) {
+    nsRect lastFrameRect(nsPoint(0, 0), lastFrame->GetRect().Size());
     lastFrame->GetPointFromOffset(lastFrame.mOffsetInNode, &ptOffset);
     if (lastFrame->GetWritingMode().IsVertical()) {
-      frameRect.height -= lastFrame->GetRect().height - ptOffset.y;
+      lastFrameRect.height -= lastFrame->GetRect().height - ptOffset.y;
     } else {
-      frameRect.width -= lastFrame->GetRect().width - ptOffset.x;
+      lastFrameRect.width -= lastFrame->GetRect().width - ptOffset.x;
     }
     // UnionRect() requires non-empty rect.  So, let's make sure to get
     // non-empty rect from the last frame.
-    EnsureNonEmptyRect(frameRect);
+    EnsureNonEmptyRect(lastFrameRect);
+    // As with the start offset above, apply the end offset in frame-local
+    // coordinates before converting through CSS transforms.
+    rv = ConvertToRootRelativeOffset(lastFrame, lastFrameRect);
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return rv;
+    }
 
     if (firstFrame.mFrame == lastFrame.mFrame) {
-      rect.IntersectRect(rect, frameRect);
+      rect.IntersectRect(rect, lastFrameRect);
     } else {
-      rect.UnionRect(rect, frameRect);
+      rect.UnionRect(rect, lastFrameRect);
     }
   }
 
@@ -2662,6 +2855,15 @@ nsresult ContentEventHandler::OnQueryEditorRect(
     return rv;
   }
 
+  if (EditContext* editContext = GetEditContext()) {
+    if (Maybe<LayoutDeviceIntRect> controlBounds =
+            editContext->GetControlBounds()) {
+      aEvent->mReply->mRect = *controlBounds;
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+  }
+
   if (NS_WARN_IF(NS_FAILED(QueryContentRect(mRootElement, aEvent)))) {
     return NS_ERROR_FAILURE;
   }
@@ -2677,16 +2879,36 @@ nsresult ContentEventHandler::OnQueryCaretRect(
     return rv;
   }
 
+  EditContext* editContext = GetEditContext();
+  if (editContext && mSelection->GetType() == SelectionType::eNormal &&
+      editContext->SelectionIsCollapsed() &&
+      editContext->SelectionStartClamped() == aEvent->mInput.mOffset) {
+    if (Maybe<LayoutDeviceIntRect> selectionBounds =
+            editContext->GetSelectionBounds()) {
+      // Query is for the "real" caret rect, so we can use
+      // the EditContext's selection bounds.
+      aEvent->mReply->mRect = *selectionBounds;
+      aEvent->mReply->mOffsetAndData.emplace(aEvent->mInput.mOffset,
+                                             EmptyString(),
+                                             OffsetAndDataFor::SelectedString);
+      aEvent->mReply->mWritingMode = editContext->WritingMode();
+      MOZ_ASSERT(aEvent->Succeeded());
+      return NS_OK;
+    }
+  }
+
   // When the selection is collapsed and the queried offset is current caret
   // position, we should return the "real" caret rect.
   if (mSelection->IsCollapsed()) {
     nsRect caretRect;
     nsIFrame* caretFrame = nsCaret::GetGeometry(mSelection, &caretRect);
     if (caretFrame) {
-      uint32_t offset;
-      rv = GetStartOffset(mFirstSelectedSimpleRange, &offset);
-      NS_ENSURE_SUCCESS(rv, rv);
-      if (offset == aEvent->mInput.mOffset) {
+      Result<uint32_t, nsresult> offsetOrError =
+          GetStartOffset(mFirstSelectedSimpleRange);
+      if (NS_WARN_IF(offsetOrError.isErr())) {
+        return offsetOrError.unwrapErr();
+      }
+      if (offsetOrError.inspect() == aEvent->mInput.mOffset) {
         rv = ConvertToRootRelativeOffset(caretFrame, caretRect);
         NS_ENSURE_SUCCESS(rv, rv);
         nsPresContext* presContext = caretFrame->PresContext();
@@ -2776,6 +2998,42 @@ nsresult ContentEventHandler::OnQueryCharacterAtPoint(
   MOZ_ASSERT(aEvent->mReply->mOffsetAndData.isNothing());
   MOZ_ASSERT(aEvent->mReply->mTentativeCaretOffset.isNothing());
 
+  if (EditContext* editContext = GetEditContext()) {
+    AutoTArray<LayoutDeviceIntRect, 8> rects;
+    // The character bounds offset/length can be set to anything,
+    // so we have to be careful and clamp to the text length.
+    const uint32_t start = std::min(editContext->TextLength(),
+                                    editContext->CharacterBoundsRangeStart());
+    const CheckedUint32 checkedEnd =
+        CheckedUint32(start) + editContext->CharacterBoundsLength();
+    const uint32_t end =
+        std::min(checkedEnd.isValid() ? checkedEnd.value() : UINT32_MAX,
+                 editContext->TextLength());
+    rv = editContext->GetCharacterBounds(start, end, rects);
+    if (NS_SUCCEEDED(rv)) {
+      for (uint32_t i : IntegerRange(start, end)) {
+        const LayoutDeviceIntRect rect = rects[i - start];
+        if (rect.Contains(aEvent->mRefPoint)) {
+          nsAutoString string;
+          editContext->GetTextSubstring(i, i + 1, string);
+          aEvent->mReply->mOffsetAndData.emplace(i, string);
+          aEvent->mReply->mRect = rect;
+          // XXX: Should we adjust this based on where in the rect the point is
+          //      and the directionality of the text?
+          aEvent->mReply->mTentativeCaretOffset = Some(i);
+          return NS_OK;
+        }
+      }
+      return NS_OK;
+    }
+    // If failed (e.g. web app does not call updateCharacterBounds()), try
+    // to get the text from the DOM instead. But for canvas, that certainly
+    // won't work, so there's nothing we can do.
+    if (mRootElement->IsHTMLElement(nsGkAtoms::canvas)) {
+      return NS_ERROR_FAILURE;
+    }
+  }
+
   PresShell* presShell = mDocument->GetPresShell();
   NS_ENSURE_TRUE(presShell, NS_ERROR_FAILURE);
   nsIFrame* rootFrame = presShell->GetRootFrame();
@@ -2812,10 +3070,16 @@ nsresult ContentEventHandler::OnQueryCharacterAtPoint(
     MOZ_ASSERT(aEvent->Succeeded());
     return NS_OK;
   }
-  nsPoint ptInTarget = ptInRoot + rootFrame->GetOffsetToCrossDoc(targetFrame);
-  int32_t rootAPD = rootFrame->PresContext()->AppUnitsPerDevPixel();
-  int32_t targetAPD = targetFrame->PresContext()->AppUnitsPerDevPixel();
-  ptInTarget = ptInTarget.ScaleToOtherAppUnits(rootAPD, targetAPD);
+  // GetFrameForPoint() takes CSS transforms into account when choosing the
+  // target frame. Convert the point through the same transform chain before
+  // asking that frame for a character offset.
+  nsPoint ptInTarget = ptInRoot;
+  if (NS_WARN_IF(nsLayoutUtils::TransformPoint(
+                     RelativeTo{rootFrame}, RelativeTo{targetFrame},
+                     ptInTarget) != nsLayoutUtils::TRANSFORM_SUCCEEDED)) {
+    MOZ_ASSERT(aEvent->Succeeded());
+    return NS_OK;
+  }
 
   nsIFrame::ContentOffsets tentativeCaretOffsets =
       targetFrame->GetContentOffsetsFromPoint(ptInTarget);
@@ -2826,15 +3090,16 @@ nsresult ContentEventHandler::OnQueryCharacterAtPoint(
     return NS_OK;
   }
 
-  uint32_t tentativeCaretOffset = 0;
-  if (NS_WARN_IF(NS_FAILED(
-          GetFlatTextLengthInRange(RawNodePosition(mRootElement, 0u),
-                                   RawNodePosition(tentativeCaretOffsets),
-                                   mRootElement, &tentativeCaretOffset)))) {
-    return NS_ERROR_FAILURE;
+  Result<uint32_t, nsresult> tentativeCaretOffsetOrError =
+      GetFlatTextLengthInRange(RawNodePosition(mRootElement, 0u),
+                               RawNodePosition(tentativeCaretOffsets),
+                               mRootElement);
+  if (NS_WARN_IF(tentativeCaretOffsetOrError.isErr())) {
+    return tentativeCaretOffsetOrError.unwrapErr();
   }
 
-  aEvent->mReply->mTentativeCaretOffset.emplace(tentativeCaretOffset);
+  aEvent->mReply->mTentativeCaretOffset.emplace(
+      tentativeCaretOffsetOrError.inspect());
   if (!targetFrame->IsTextFrame()) {
     // There is no character at the point but there is tentative caret point.
     MOZ_ASSERT(aEvent->Succeeded());
@@ -2845,17 +3110,17 @@ nsresult ContentEventHandler::OnQueryCharacterAtPoint(
   nsIFrame::ContentOffsets contentOffsets =
       textframe->GetCharacterOffsetAtFramePoint(ptInTarget);
   NS_ENSURE_TRUE(contentOffsets.content, NS_ERROR_FAILURE);
-  uint32_t offset = 0;
-  if (NS_WARN_IF(NS_FAILED(GetFlatTextLengthInRange(
-          RawNodePosition(mRootElement, 0u), RawNodePosition(contentOffsets),
-          mRootElement, &offset)))) {
-    return NS_ERROR_FAILURE;
+  Result<uint32_t, nsresult> offsetOrError =
+      GetFlatTextLengthInRange(RawNodePosition(mRootElement, 0u),
+                               RawNodePosition(contentOffsets), mRootElement);
+  if (NS_WARN_IF(offsetOrError.isErr())) {
+    return offsetOrError.unwrapErr();
   }
 
   WidgetQueryContentEvent queryTextRectEvent(true, eQueryTextRect,
                                              aEvent->mWidget);
   WidgetQueryContentEvent::Options options(*aEvent);
-  queryTextRectEvent.InitForQueryTextRect(offset, 1, options);
+  queryTextRectEvent.InitForQueryTextRect(offsetOrError.inspect(), 1, options);
   if (NS_WARN_IF(NS_FAILED(OnQueryTextRect(&queryTextRectEvent))) ||
       NS_WARN_IF(queryTextRectEvent.Failed())) {
     return NS_ERROR_FAILURE;
@@ -2938,19 +3203,20 @@ nsresult ContentEventHandler::OnQueryDropTargetHittest(
 }
 
 /* static */
-nsresult ContentEventHandler::GetFlatTextLengthInRange(
+Result<uint32_t, nsresult> ContentEventHandler::GetFlatTextLengthInRange(
     const RawNodePosition& aStartPosition, const RawNodePosition& aEndPosition,
-    const Element* aRootElement, uint32_t* aLength,
-    bool aIsRemovingNode /* = false */) {
+    const Element* aRootElement) {
   if (NS_WARN_IF(!aRootElement) || NS_WARN_IF(!aStartPosition.IsSet()) ||
-      NS_WARN_IF(!aEndPosition.IsSet()) || NS_WARN_IF(!aLength)) {
-    return NS_ERROR_INVALID_ARG;
+      NS_WARN_IF(!aEndPosition.IsSet())) {
+    return Err(NS_ERROR_INVALID_ARG);
   }
 
   if (aStartPosition == aEndPosition) {
-    *aLength = 0;
-    return NS_OK;
+    return 0u;
   }
+
+  MOZ_ASSERT(!aStartPosition.GetContainer()->IsBeingRemoved());
+  MOZ_ASSERT(!aEndPosition.GetContainer()->IsBeingRemoved());
 
   UnsafePreContentIterator preOrderIter;
 
@@ -2958,134 +3224,111 @@ nsresult ContentEventHandler::GetFlatTextLengthInRange(
   // including it forcibly.
   RawNodePosition endPosition(aEndPosition);
 
-  // This may be called for retrieving the text of removed nodes. So, be careful
-  // to handle this case. FIXME: Do we need this special-case now?
-  if (aIsRemovingNode) {
-    MOZ_ASSERT(aStartPosition.GetContainer() == endPosition.GetContainer(),
-               "At removing the node, start and end node should be same");
-    MOZ_ASSERT(*aStartPosition.Offset(
-                   RawNodePosition::OffsetFilter::kValidOrInvalidOffsets) == 0,
-               "When the node is being removed, the start offset should be 0");
-    MOZ_ASSERT(
-        static_cast<uint32_t>(*endPosition.Offset(
-            RawNodePosition::OffsetFilter::kValidOrInvalidOffsets)) ==
-            endPosition.GetContainer()->GetChildCount(),
-        "When the node is being removed, the end offset should be child count");
-    nsresult rv = preOrderIter.Init(aStartPosition.GetContainer());
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      return rv;
-    }
-  } else {
-    SimpleRange prevSimpleRange;
-    nsresult rv = prevSimpleRange.SetStart(aStartPosition.AsRaw());
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      return rv;
-    }
+  SimpleRange prevSimpleRange;
+  nsresult rv = prevSimpleRange.SetStart(aStartPosition.AsRaw());
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return Err(rv);
+  }
 
-    // When the end position is immediately after non-root element's open tag,
-    // we need to include a line break caused by the open tag.
-    if (endPosition.GetContainer() != aRootElement &&
-        endPosition.IsImmediatelyAfterOpenTag()) {
-      if (endPosition.GetContainer()->HasChildren()) {
-        // When the end node has some children, move the end position to before
-        // the open tag of its first child.
-        nsIContent* const firstChild =
-            endPosition.GetContainer()->GetFirstChild();
-        if (NS_WARN_IF(!firstChild)) {
-          return NS_ERROR_FAILURE;
-        }
-        endPosition = RawNodePosition::Before(*firstChild);
-      } else {
-        // When the end node is empty, move the end position after the node.
-        if (NS_WARN_IF(!endPosition.GetContainer()->IsContent())) {
-          return NS_ERROR_FAILURE;
-        }
-        nsIContent* const parentContent =
-            endPosition.GetContainer()->GetParent();
-        if (NS_WARN_IF(!parentContent)) {
-          return NS_ERROR_FAILURE;
-        }
-        endPosition =
-            RawNodePosition::After(*endPosition.GetContainer()->AsContent());
+  // When the end position is immediately after non-root element's open tag,
+  // we need to include a line break caused by the open tag.
+  if (endPosition.GetContainer() != aRootElement &&
+      endPosition.IsImmediatelyAfterOpenTag()) {
+    if (endPosition.GetContainer()->HasChildren()) {
+      // When the end node has some children, move the end position to before
+      // the open tag of its first child.
+      nsIContent* const firstChild =
+          endPosition.GetContainer()->GetFirstChild();
+      if (NS_WARN_IF(!firstChild)) {
+        return Err(NS_ERROR_FAILURE);
       }
-    }
-
-    if (endPosition.IsSetAndValid()) {
-      // Offset is within node's length; set end of range to that offset
-      rv = prevSimpleRange.SetEnd(endPosition.AsRaw());
-      if (NS_WARN_IF(NS_FAILED(rv))) {
-        return rv;
-      }
-      rv = preOrderIter.Init(prevSimpleRange.Start().AsRaw(),
-                             prevSimpleRange.End().AsRaw());
-      if (NS_WARN_IF(NS_FAILED(rv))) {
-        return rv;
-      }
-    } else if (endPosition.GetContainer() != aRootElement) {
-      // Offset is past node's length; set end of range to end of node
-      rv = prevSimpleRange.SetEndAfter(
-          nsIContent::FromNode(endPosition.GetContainer()));
-      if (NS_WARN_IF(NS_FAILED(rv))) {
-        return rv;
-      }
-      rv = preOrderIter.Init(prevSimpleRange.Start().AsRaw(),
-                             prevSimpleRange.End().AsRaw());
-      if (NS_WARN_IF(NS_FAILED(rv))) {
-        return rv;
-      }
+      endPosition = RawNodePosition::Before(*firstChild);
     } else {
-      // Offset is past the root node; set end of range to end of root node
-      rv = preOrderIter.Init(const_cast<Element*>(aRootElement));
-      if (NS_WARN_IF(NS_FAILED(rv))) {
-        return rv;
+      // When the end node is empty, move the end position after the node.
+      if (NS_WARN_IF(!endPosition.GetContainer()->IsContent())) {
+        return Err(NS_ERROR_FAILURE);
       }
+      nsIContent* const parentContent = endPosition.GetContainer()->GetParent();
+      if (NS_WARN_IF(!parentContent)) {
+        return Err(NS_ERROR_FAILURE);
+      }
+      endPosition =
+          RawNodePosition::After(*endPosition.GetContainer()->AsContent());
     }
   }
 
-  *aLength = 0;
-  for (; !preOrderIter.IsDone(); preOrderIter.Next()) {
-    nsINode* node = preOrderIter.GetCurrentNode();
-    if (NS_WARN_IF(!node)) {
-      break;
+  if (endPosition.IsSetAndValid()) {
+    // Offset is within node's length; set end of range to that offset
+    nsresult rv = prevSimpleRange.SetEnd(endPosition.AsRaw());
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return Err(rv);
     }
-    if (!node->IsContent()) {
+    rv = preOrderIter.Init(prevSimpleRange.Start().AsRaw(),
+                           prevSimpleRange.End().AsRaw());
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return Err(rv);
+    }
+  } else if (endPosition.GetContainer() != aRootElement) {
+    // Offset is past node's length; set end of range to end of node
+    nsresult rv = prevSimpleRange.SetEndAfter(
+        nsIContent::FromNode(endPosition.GetContainer()));
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return Err(rv);
+    }
+    rv = preOrderIter.Init(prevSimpleRange.Start().AsRaw(),
+                           prevSimpleRange.End().AsRaw());
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return Err(rv);
+    }
+  } else {
+    // Offset is past the root node; set end of range to end of root node
+    nsresult rv = preOrderIter.Init(const_cast<Element*>(aRootElement));
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      return Err(rv);
+    }
+  }
+
+  uint32_t length = 0;
+  for (; !preOrderIter.IsDone(); preOrderIter.Next()) {
+    nsIContent* const content =
+        nsIContent::FromNode(preOrderIter.GetCurrentNode());
+    if (!content) [[unlikely]] {
       continue;
     }
-    nsIContent* content = node->AsContent();
-
     if (const Text* textNode = Text::FromNode(content)) {
       // Note: our range always starts from offset 0
-      if (node == endPosition.GetContainer()) {
+      if (content == endPosition.GetContainer()) {
         // NOTE: We should have an offset here, as endPosition.GetContainer() is
         // a nsINode::eTEXT, which always has an offset.
-        *aLength += GetTextLength(
+        length += GetTextLength(
             *textNode,
             *endPosition.Offset(
                 RawNodePosition::OffsetFilter::kValidOrInvalidOffsets));
       } else {
-        *aLength += GetTextLength(*textNode);
+        length += GetTextLength(*textNode);
       }
     } else if (ShouldBreakLineBefore(*content, aRootElement)) {
       // If the start position is start of this node but doesn't include the
       // open tag, don't append the line break length.
-      if (node == aStartPosition.GetContainer() &&
+      if (content == aStartPosition.GetContainer() &&
           !aStartPosition.IsBeforeOpenTag()) {
         continue;
       }
       // If the end position is before the open tag, don't append the line
       // break length.
-      if (node == endPosition.GetContainer() && endPosition.IsBeforeOpenTag()) {
+      if (content == endPosition.GetContainer() &&
+          endPosition.IsBeforeOpenTag()) {
         continue;
       }
-      *aLength += kBRLength;
+      length += kBRLength;
     }
   }
-  return NS_OK;
+  return length;
 }
 
 template <typename SimpleRangeType>
-nsresult ContentEventHandler::GetStartOffset(
-    const SimpleRangeType& aSimpleRange, uint32_t* aOffset) {
+Result<uint32_t, nsresult> ContentEventHandler::GetStartOffset(
+    const SimpleRangeType& aSimpleRange) const {
   // To match the "no skip start" hack in ContentIterator::Init, when range
   // offset is 0 and the range node is not a container, we have to assume the
   // range _includes_ the node, which means the start offset should _not_
@@ -3109,7 +3352,7 @@ nsresult ContentEventHandler::GetStartOffset(
   RawNodePosition startPos(startNode, aSimpleRange.StartOffset());
   startPos.mAfterOpenTag = startIsContainer;
   return GetFlatTextLengthInRange(RawNodePosition(mRootElement, 0u), startPos,
-                                  mRootElement, aOffset);
+                                  mRootElement);
 }
 
 nsresult ContentEventHandler::AdjustCollapsedRangeMaybeIntoTextNode(
@@ -3255,6 +3498,12 @@ nsresult ContentEventHandler::OnSelectionEvent(WidgetSelectionEvent* aEvent) {
     NS_ENSURE_SUCCESS(rv, rv);
   }
 
+  if (RefPtr<EditContext> editContext = GetEditContext()) {
+    editContext->DoSetSelection(*aEvent);
+    aEvent->mSucceeded = true;
+    return NS_OK;
+  }
+
   // Get range from offset and length
   nsINode* startNode = nullptr;
   nsINode* endNode = nullptr;
@@ -3265,7 +3514,7 @@ nsresult ContentEventHandler::OnSelectionEvent(WidgetSelectionEvent* aEvent) {
         domRangeAndAdjustedOffsetOrError =
             ConvertFlatTextOffsetToUnsafeDOMRange(
                 aEvent->mOffset, aEvent->mLength,
-                aEvent->mExpandToClusterBoundary);
+                aEvent->ShouldExpandToClusterBoundary());
     if (MOZ_UNLIKELY(domRangeAndAdjustedOffsetOrError.isErr())) {
       NS_WARNING(
           "ContentEventHandler::ConvertFlatTextOffsetToDOMRangeBase() failed");
@@ -3286,7 +3535,7 @@ nsresult ContentEventHandler::OnSelectionEvent(WidgetSelectionEvent* aEvent) {
     }
   }
 
-  if (aEvent->mReversed) {
+  if (aEvent->IsReversed()) {
     nsCOMPtr<nsINode> startNodeStrong(startNode);
     nsCOMPtr<nsINode> endNodeStrong(endNode);
     ErrorResult error;

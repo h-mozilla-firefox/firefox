@@ -5,13 +5,13 @@
 
 add_task(async function test_filtering_disable_only_source() {
   let match = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-    source: UrlbarUtils.RESULT_SOURCE.TABS,
+    type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+    source: UrlbarShared.RESULT_SOURCE.TABS,
     payload: { url: "http://mozilla.org/foo/" },
   });
   let provider = registerBasicTestProvider([match]);
   let context = createContext(undefined, { providers: [provider.name] });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   info("Disable the only available source, should get no matches");
   Services.prefs.setBoolPref("browser.urlbar.suggest.openpage", false);
@@ -30,19 +30,19 @@ add_task(async function test_filtering_disable_only_source() {
 add_task(async function test_filtering_disable_one_source() {
   let matches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.TABS,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.TABS,
       payload: { url: "http://mozilla.org/foo/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/foo/" },
     }),
   ];
   let provider = registerBasicTestProvider(matches);
   let context = createContext(undefined, { providers: [provider.name] });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   info("Disable one of the sources, should get a single match");
   Services.prefs.setBoolPref("browser.urlbar.suggest.history", false);
@@ -60,21 +60,21 @@ add_task(async function test_filtering_disable_one_source() {
 add_task(async function test_filtering_restriction_token() {
   let matches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.TABS,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.TABS,
       payload: { url: "http://mozilla.org/foo/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/foo/" },
     }),
   ];
   let provider = registerBasicTestProvider(matches);
-  let context = createContext(`foo ${UrlbarTokenizer.RESTRICT.OPENPAGE}`, {
+  let context = createContext(`foo ${UrlbarShared.RESTRICT_TOKENS.OPENPAGE}`, {
     providers: [provider.name],
   });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   info("Use a restriction character, should get a single match");
   let promise = Promise.all([
@@ -89,18 +89,18 @@ add_task(async function test_filtering_restriction_token() {
 
 add_task(async function test_filter_javascript() {
   let match = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-    source: UrlbarUtils.RESULT_SOURCE.TABS,
+    type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+    source: UrlbarShared.RESULT_SOURCE.TABS,
     payload: { url: "http://mozilla.org/foo/" },
   });
   let jsMatch = new UrlbarResult({
-    type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-    source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+    type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+    source: UrlbarShared.RESULT_SOURCE.HISTORY,
     payload: { url: "javascript:foo" },
   });
   let provider = registerBasicTestProvider([match, jsMatch]);
   let context = createContext(undefined, { providers: [provider.name] });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   info("By default javascript should be filtered out");
   let promise = promiseControllerNotification(controller, "onQueryResults");
@@ -109,9 +109,10 @@ add_task(async function test_filter_javascript() {
   Assert.deepEqual(context.results, [match]);
 
   info("Except when the user explicitly starts the search with javascript:");
-  context = createContext(`javascript: ${UrlbarTokenizer.RESTRICT.HISTORY}`, {
-    providers: [provider.name],
-  });
+  context = createContext(
+    `javascript: ${UrlbarShared.RESTRICT_TOKENS.HISTORY}`,
+    { providers: [provider.name] }
+  );
   promise = promiseControllerNotification(controller, "onQueryResults");
   await controller.startQuery(context, controller);
   await promise;
@@ -131,13 +132,13 @@ add_task(async function test_filter_javascript() {
 add_task(async function test_filter_isActive() {
   let goodMatches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.TABS,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.TABS,
       payload: { url: "http://mozilla.org/foo/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/foo/" },
     }),
   ];
@@ -145,8 +146,8 @@ add_task(async function test_filter_isActive() {
 
   let badMatches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.BOOKMARKS,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.BOOKMARKS,
       payload: { url: "http://mozilla.org/foo/" },
     }),
   ];
@@ -158,11 +159,11 @@ add_task(async function test_filter_isActive() {
       return "BadProvider";
     }
     get type() {
-      return UrlbarUtils.PROVIDER_TYPE.PROFILE;
+      return UrlbarShared.PROVIDER_TYPE.PROFILE;
     }
     async isActive(context) {
       info("Acceptable sources: " + context.sources);
-      return context.sources.includes(UrlbarUtils.RESULT_SOURCE.BOOKMARKS);
+      return context.sources.includes(UrlbarShared.RESULT_SOURCE.BOOKMARKS);
     }
     async startQuery(context, add) {
       Assert.ok(false, "Provider should no be invoked");
@@ -176,10 +177,10 @@ add_task(async function test_filter_isActive() {
   providersManager.registerProvider(badProvider);
 
   let context = createContext(undefined, {
-    sources: [UrlbarUtils.RESULT_SOURCE.TABS],
+    sources: [UrlbarShared.RESULT_SOURCE.TABS],
     providers: [provider.name, "BadProvider"],
   });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   info("Only tabs should be returned");
   let promise = promiseControllerNotification(controller, "onQueryResults");
@@ -188,7 +189,7 @@ add_task(async function test_filter_isActive() {
   Assert.deepEqual(context.results.length, 1, "Should find only one match");
   Assert.deepEqual(
     context.results[0].source,
-    UrlbarUtils.RESULT_SOURCE.TABS,
+    UrlbarShared.RESULT_SOURCE.TABS,
     "Should find only a tab match"
   );
   providersManager.unregisterProvider(provider);
@@ -206,7 +207,7 @@ add_task(async function test_filter_queryContext() {
       return "BadProvider";
     }
     get type() {
-      return UrlbarUtils.PROVIDER_TYPE.PROFILE;
+      return UrlbarShared.PROVIDER_TYPE.PROFILE;
     }
     async isActive(_context) {
       return true;
@@ -222,7 +223,7 @@ add_task(async function test_filter_queryContext() {
   let context = createContext(undefined, {
     providers: [provider.name],
   });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   await controller.startQuery(context, controller);
   providersManager.unregisterProvider(provider);
@@ -235,28 +236,28 @@ add_task(async function test_nofilter_heuristic() {
   // result is returned.
   let matches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.TABS,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.TABS,
       heuristic: true,
       payload: { url: "http://mozilla.org/foo/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.TABS,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.TABS,
       payload: { url: "http://mozilla.org/foo2/" },
     }),
   ];
   let provider = registerBasicTestProvider(
     matches,
     undefined,
-    UrlbarUtils.PROVIDER_TYPE.HEURISTIC
+    UrlbarShared.PROVIDER_TYPE.HEURISTIC
   );
 
   let context = createContext(undefined, {
-    sources: [UrlbarUtils.RESULT_SOURCE.SEARCH],
+    sources: [UrlbarShared.RESULT_SOURCE.SEARCH],
     providers: [provider.name],
   });
-  let controller = UrlbarTestUtils.newMockController();
+  let controller = UrlbarTestUtils.mockChildController();
 
   // Disable search matches through prefs.
   Services.prefs.setBoolPref("browser.urlbar.suggest.openpage", false);
@@ -268,7 +269,7 @@ add_task(async function test_nofilter_heuristic() {
   Assert.deepEqual(context.results.length, 1, "Should find only one match");
   Assert.deepEqual(
     context.results[0].source,
-    UrlbarUtils.RESULT_SOURCE.TABS,
+    UrlbarShared.RESULT_SOURCE.TABS,
     "Should find only a tab match"
   );
   ProvidersManager.getInstanceForSap("urlbar").unregisterProvider(provider);
@@ -279,23 +280,23 @@ add_task(async function test_nofilter_restrict() {
   // restriction token.
   let matches = [
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
-      source: UrlbarUtils.RESULT_SOURCE.TABS,
+      type: UrlbarShared.RESULT_TYPE.TAB_SWITCH,
+      source: UrlbarShared.RESULT_SOURCE.TABS,
       payload: { url: "http://mozilla.org/foo_tab/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.BOOKMARKS,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.BOOKMARKS,
       payload: { url: "http://mozilla.org/foo_bookmark/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.URL,
-      source: UrlbarUtils.RESULT_SOURCE.HISTORY,
+      type: UrlbarShared.RESULT_TYPE.URL,
+      source: UrlbarShared.RESULT_SOURCE.HISTORY,
       payload: { url: "http://mozilla.org/foo_history/" },
     }),
     new UrlbarResult({
-      type: UrlbarUtils.RESULT_TYPE.SEARCH,
-      source: UrlbarUtils.RESULT_SOURCE.SEARCH,
+      type: UrlbarShared.RESULT_TYPE.SEARCH,
+      source: UrlbarShared.RESULT_SOURCE.SEARCH,
       payload: { engine: "noengine" },
     }),
   ];
@@ -326,7 +327,7 @@ add_task(async function test_nofilter_restrict() {
     ["OPENPAGE", { source: "TABS", pref: "openpage" }],
     ["SEARCH", { source: "SEARCH", pref: "searches" }],
   ]);
-  for (let [type, token] of Object.entries(UrlbarTokenizer.RESTRICT)) {
+  for (let [type, token] of Object.entries(UrlbarShared.RESTRICT_TOKENS)) {
     let properties = typeToPropertiesMap.get(type);
     if (!properties) {
       continue;
@@ -335,7 +336,7 @@ add_task(async function test_nofilter_restrict() {
     let context = createContext(token + " foo", {
       providers: ["MyProvider"],
     });
-    let controller = UrlbarTestUtils.newMockController();
+    let controller = UrlbarTestUtils.mockChildController();
     // Disable the corresponding pref.
     const pref = "browser.urlbar.suggest." + properties.pref;
     info("Disabling " + pref);
@@ -344,7 +345,7 @@ add_task(async function test_nofilter_restrict() {
     Assert.equal(context.results.length, 1, "Should find one result");
     Assert.equal(
       context.results[0].source,
-      UrlbarUtils.RESULT_SOURCE[properties.source],
+      UrlbarShared.RESULT_SOURCE[properties.source],
       "Check result source"
     );
     Services.prefs.clearUserPref(pref);
@@ -381,7 +382,7 @@ add_task(async function test_filter_priority() {
     }
     let providerNames = providers.map(p => p.name);
     let context = createContext(undefined, { providers: providerNames });
-    let controller = UrlbarTestUtils.newMockController();
+    let controller = UrlbarTestUtils.mockChildController();
     await controller.startQuery(context, controller);
     for (let name of providerNames) {
       providersManager.unregisterProvider({ name });

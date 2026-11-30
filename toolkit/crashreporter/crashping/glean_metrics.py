@@ -16,6 +16,7 @@ header = """
 
 """
 source_path = path.join(path.dirname(__file__), "generated_metrics.yaml")
+static_metrics_path = path.join(path.dirname(__file__), "static_metrics.yaml")
 
 
 def make_bugzilla_url(bug):
@@ -32,10 +33,8 @@ def remove_non_glean_fields(glean):
 
 
 def generate_string(annotations):
-    output = {
-        "$schema": "moz://mozilla.org/schemas/glean/metrics/2-0-0",
-        "$tags": ["Toolkit :: Crash Reporting"],
-    }
+    with open(static_metrics_path) as static_metrics_file:
+        output = yaml.safe_load(static_metrics_file)
 
     for name, definition in annotations:
         glean = definition.get("glean")
@@ -49,6 +48,7 @@ def generate_string(annotations):
         bug_urls = [
             make_bugzilla_url(bug) for bug in definition.get("bugs", ["1950749"])
         ]
+        expires = glean.pop("expires", "never")
 
         glean.update({
             "description": definition["description"].strip(),
@@ -59,7 +59,7 @@ def generate_string(annotations):
             "bugs": bug_urls,
             "data_reviews": bug_urls.copy(),  # Copy so the produced yaml doesn't use anchors
             "data_sensitivity": ["technical"],
-            "expires": "never",
+            "expires": expires,
             "send_in_pings": ["crash"],
         })
 

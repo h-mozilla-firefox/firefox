@@ -125,7 +125,7 @@ static void EnsureAppLockerCacheIsWarm(const wchar_t* aWidePath) {
       aWidePath, FILE_READ_DATA | FILE_EXECUTE | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
   if (fileHandle.get() == INVALID_HANDLE_VALUE) {
-    GMP_LOG_WARNING("EnsureAppLockerCacheIsWarm: CreateFileW failed (%lu)",
+    GMP_LOG_WARNING("EnsureAppLockerCacheIsWarm: CreateFileW failed ({})",
                     GetLastError());
     return;
   }
@@ -136,7 +136,7 @@ static void EnsureAppLockerCacheIsWarm(const wchar_t* aWidePath) {
   }
 
   DWORD ioctlSize = kSrpHeaderSize + ntPath.LengthInBytes();
-  auto buf = MakeUnique<uint8_t[]>(ioctlSize);
+  auto buf = std::make_unique<uint8_t[]>(ioctlSize);
   auto* srp = reinterpret_cast<SrpIoctlBuffer*>(buf.get());
 
   // ULONG_PTR is pointer-sized (4 bytes on x86, 8 on x64). Casting to uint64_t
@@ -155,9 +155,8 @@ static void EnsureAppLockerCacheIsWarm(const wchar_t* aWidePath) {
                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                   nullptr, OPEN_EXISTING, 0, nullptr));
   if (srpDevice.get() == INVALID_HANDLE_VALUE) {
-    GMP_LOG_WARNING(
-        "EnsureAppLockerCacheIsWarm: opening SrpDevice failed (%lu)",
-        GetLastError());
+    GMP_LOG_WARNING("EnsureAppLockerCacheIsWarm: opening SrpDevice failed ({})",
+                    GetLastError());
     return;
   }
 
@@ -166,7 +165,7 @@ static void EnsureAppLockerCacheIsWarm(const wchar_t* aWidePath) {
   if (!DeviceIoControl(srpDevice.get(), IOCTL_SRP_VERIFY_DLL, srp, ioctlSize,
                        &outBuf, sizeof(outBuf), &bytesReturned, nullptr)) {
     GMP_LOG_DEBUG(
-        "EnsureAppLockerCacheIsWarm: DeviceIoControl failed (%lu), "
+        "EnsureAppLockerCacheIsWarm: DeviceIoControl failed ({}), "
         "AppLocker may not be enabled",
         GetLastError());
   }
@@ -188,7 +187,7 @@ bool GMPLoader::Load(const char* aUTF8LibPath, uint32_t aUTF8LibPathLen,
     return false;
   }
 
-  auto widePath = MakeUnique<wchar_t[]>(pathLen);
+  auto widePath = std::make_unique<wchar_t[]>(pathLen);
   if (MultiByteToWideChar(CP_UTF8, 0, aUTF8LibPath, -1, widePath.get(),
                           pathLen) == 0) {
     MOZ_CRASH("Cannot convert path to wide char!");
@@ -271,7 +270,7 @@ class LinuxSandboxStarter : public mozilla::gmp::SandboxStarter {
  public:
   static UniquePtr<SandboxStarter> Make() {
     if (mozilla::SandboxInfo::Get().CanSandboxMedia()) {
-      return MakeUnique<LinuxSandboxStarter>();
+      return std::make_unique<LinuxSandboxStarter>();
     }
     // Sandboxing isn't possible, but the parent has already
     // checked that this plugin doesn't require it.  (Bug 1074561)
@@ -288,7 +287,7 @@ class LinuxSandboxStarter : public mozilla::gmp::SandboxStarter {
 
 static UniquePtr<SandboxStarter> MakeSandboxStarter() {
 #if defined(XP_WIN) && defined(MOZ_SANDBOX)
-  return mozilla::MakeUnique<WinSandboxStarter>();
+  return std::make_unique<WinSandboxStarter>();
 #elif defined(XP_LINUX) && defined(MOZ_SANDBOX)
   return LinuxSandboxStarter::Make();
 #else

@@ -25,7 +25,6 @@
 #include "api/crypto/crypto_options.h"
 #include "api/dtls_transport_interface.h"
 #include "api/environment/environment.h"
-#include "api/field_trials_view.h"
 #include "api/ice_transport_interface.h"
 #include "api/rtc_error.h"
 #include "api/scoped_refptr.h"
@@ -144,9 +143,9 @@ class DtlsTransportInternalImpl : public DtlsTransportInternal {
 
   // For testing purposes only.
   using SslStreamFactory = std::function<std::unique_ptr<SSLStreamAdapter>(
+      const Environment&,
       std::unique_ptr<StreamInterface>,
-      absl::AnyInvocable<void(SSLHandshakeError)> handshake_error_callback,
-      const FieldTrialsView* field_trials)>;
+      absl::AnyInvocable<void(SSLHandshakeError)> handshake_error_callback)>;
 
   // `ice_transport` is the ICE transport this DTLS transport is wrapping.  It
   // must outlive this DTLS transport.
@@ -156,15 +155,6 @@ class DtlsTransportInternalImpl : public DtlsTransportInternal {
   DtlsTransportInternalImpl(
       const Environment& env,
       scoped_refptr<IceTransportInterface> ice_transport,
-      const CryptoOptions& crypto_options,
-      SSLProtocolVersion max_version = SSL_PROTOCOL_DTLS_12,
-      SslStreamFactory ssl_stream_factory = nullptr);
-
-  // This is only here while there is code outside of webrtc that calls it.
-  [[deprecated("Using internal webrtc code from outside webrtc?")]]
-  DtlsTransportInternalImpl(
-      const Environment& env,
-      IceTransportInternal* ice_transport,
       const CryptoOptions& crypto_options,
       SSLProtocolVersion max_version = SSL_PROTOCOL_DTLS_12,
       SslStreamFactory ssl_stream_factory = nullptr);
@@ -241,6 +231,8 @@ class DtlsTransportInternalImpl : public DtlsTransportInternal {
   bool AppendSrtpKeyingMaterial(
       ZeroOnFreeBuffer<uint8_t>& keying_material) override;
 
+  void MaybeStartDtlsInStun() override;
+
   IceTransportInternal* ice_transport() override;
 
   // For informational purposes. Tells if the DTLS handshake has finished.
@@ -307,7 +299,7 @@ class DtlsTransportInternalImpl : public DtlsTransportInternal {
   void SetPiggybackDtlsDataCallback(
       absl::AnyInvocable<void(PacketTransportInternal* transport,
                               const ReceivedIpPacket& packet)> callback);
-  void PeriodicRetransmitDtlsPacketUntilDtlsConnected();
+  void FlushPendingDtlsPacket();
 
   // SetRemoteFingerprint must be called after SetLocalCertificate, and any
   // other methods like SetDtlsRole. It's what triggers the actual DTLS setup.
@@ -353,10 +345,10 @@ class DtlsTransportInternalImpl : public DtlsTransportInternal {
   // of the stack.
   bool ice_has_been_writable_ = false;
 
-  // Initialized in constructor based on WebRTC-IceHandshakeDtls,
-  // (so that we return PIGGYBACK_ACK to client if we get STUN_BINDING_REQUEST
-  // directly). Maybe disabled in SetupDtls has been called.
-  bool dtls_in_stun_ = false;
+  // Whether SPED was configured locally.
+  bool dtls_in_stun_configured_ = false;
+  // Whether the remote negotiated or used SPED.
+  bool dtls_in_stun_negotiated_ = false;
   // Has DtlsInStun Complete been run?
   // This variable is used to prevent reinitializing after dtls-restart.
   bool dtls_in_stun_complete_ = false;
@@ -367,11 +359,6 @@ class DtlsTransportInternalImpl : public DtlsTransportInternal {
   absl::AnyInvocable<void(PacketTransportInternal*, const ReceivedIpPacket&)>
       piggybacked_dtls_callback_;
 
-  // When ICE get writable during dtls piggybacked handshake
-  // there is currently no safe way of updating the timeout
-  // in boringssl (that is work in progress). Therefore
-  // DtlsTransportInternalImpl has a "hack" to periodically retransmit.
-  bool pending_periodic_retransmit_dtls_packet_ = false;
   ScopedTaskSafetyDetached safety_flag_;
 
   // We reuse this class also in tests that pretend to be ice-lite.
@@ -379,6 +366,5 @@ class DtlsTransportInternalImpl : public DtlsTransportInternal {
 };
 
 }  // namespace webrtc
-
 
 #endif  // P2P_DTLS_DTLS_TRANSPORT_H_

@@ -6,6 +6,7 @@
 
 #include "ActiveLayerTracker.h"
 #include "ScrollSnap.h"
+#include "ServoStyleSet.h"
 #include "StickyScrollContainer.h"
 #include "mozilla/AnimationUtils.h"
 #include "mozilla/Assertions.h"
@@ -151,6 +152,38 @@ void RestyleManager::ContentAppended(nsIContent* aFirstNewContent) {
       }
     }
   }
+
+  if (selectorFlags & NodeSelectorFlags::MayHaveTreeCountingFunction) {
+    RecascadeForTreeCountingFunctions(container);
+  }
+}
+
+/**
+ * Runs the given function on the provided element, its generated content
+ * pseudo elements, and any UA widget pseudo elements.
+ */
+template <typename Func>
+static void ForEachElementAndPseudo(Element* aElement, Func&& aFunc) {
+  // TODO(Bug 2037724): this method covers a limited number of
+  // pseudos (i.e. ::selection is not handled).
+  aFunc(aElement);
+
+  AutoTArray<nsIContent*, 4> pseudos;
+  nsLayoutUtils::AppendGeneratedContentPseudos(aElement, pseudos);
+  for (nsIContent* pseudo : pseudos) {
+    aFunc(Element::FromNode(pseudo));
+  }
+
+  auto* shadow = aElement->GetShadowRoot();
+  if (shadow && shadow->IsUAWidget()) {
+    for (nsIContent* node = shadow->GetFirstChild(); node;
+         node = node->GetNextNode(shadow)) {
+      if (node->IsElement() && node->AsElement()->GetPseudoElementType() !=
+                                   PseudoStyleType::NotPseudo) {
+        aFunc(node->AsElement());
+      }
+    }
+  }
 }
 
 void RestyleManager::RestylePreviousSiblings(nsIContent* aStartingSibling) {
@@ -168,6 +201,26 @@ void RestyleManager::RestyleSiblingsStartingWith(nsIContent* aStartingSibling) {
     if (auto* element = Element::FromNode(sibling)) {
       PostRestyleEvent(element, RestyleHint::RestyleSubtree(), nsChangeHint(0));
     }
+  }
+}
+
+void RestyleManager::RecascadeForTreeCountingFunctions(nsINode* aContainer) {
+  MOZ_ASSERT(aContainer->GetSelectorFlags() &
+             NodeSelectorFlags::MayHaveTreeCountingFunction);
+
+  for (nsIContent* child = aContainer->GetFirstChild(); child;
+       child = child->GetNextSibling()) {
+    auto* element = Element::FromNode(child);
+    if (!element) {
+      continue;
+    }
+
+    ForEachElementAndPseudo(element, [&](Element* aTargetElement) {
+      if (Servo_Element_UsesTreeCountingFunction(aTargetElement)) {
+        PostRestyleEvent(aTargetElement, RestyleHint::RECASCADE_SELF,
+                         nsChangeHint(0));
+      }
+    });
   }
 }
 
@@ -421,22 +474,35 @@ void RestyleManager::RestyleForInsertOrChange(nsIContent* aChild) {
   if (selectorFlags & NodeSelectorFlags::HasEdgeChildSelector) {
     MaybeRestyleForEdgeChildChange(container, aChild);
   }
+
+  if (selectorFlags & NodeSelectorFlags::MayHaveTreeCountingFunction) {
+    RecascadeForTreeCountingFunctions(container);
+  }
 }
 
-void RestyleManager::ContentWillBeRemoved(nsIContent* aOldChild) {
+void RestyleManager::ContentWillBeRemoved(nsIContent* aOldChild,
+                                          const ContentRemoveInfo& aInfo) {
   auto* container = aOldChild->GetParentNode();
   MOZ_ASSERT(container);
 
   // Computed style data isn't useful for detached nodes, and we'll need to
-  // recompute it anyway if we ever insert the nodes back into a document.
+  // recompute it anyway if we ever insert the nodes back into a document. We do
+  // need to keep our data for moveBefore().
   if (auto* element = Element::FromNode(aOldChild)) {
-    RestyleManager::ClearServoDataFromSubtree(element);
+    const bool preserveRootData =
+        aInfo.mNewParent && aInfo.mNewParent->IsElement() &&
+        aInfo.mNewParent->AsElement()->HasServoData() &&
+        !Servo_Element_IsDisplayNone(aInfo.mNewParent->AsElement());
+    ClearServoDataFromSubtree(element, IncludeRoot(!preserveRootData));
     // If this element is undisplayed or may have undisplayed descendants, we
     // need to invalidate the cache, since there's the unlikely event of those
     // elements getting destroyed and their addresses reused in a way that we
     // look up the cache with their address for a different element before it's
     // invalidated.
     IncrementUndisplayedRestyleGeneration();
+    if (preserveRootData) {
+      PostRestyleEvent(element, RestyleHint::RestyleSubtree(), nsChangeHint(0));
+    }
   }
 
   // This is called with anonymous nodes explicitly by editor and view
@@ -478,7 +544,7 @@ void RestyleManager::ContentWillBeRemoved(nsIContent* aOldChild) {
         break;
       }
     }
-    if (isEmpty && containerIsElement) {
+    if (isEmpty) {
       RestyleForEmptyChange(container->AsElement());
       return;
     }
@@ -560,6 +626,10 @@ void RestyleManager::ContentWillBeRemoved(nsIContent* aOldChild) {
         reachedFollowingSibling = true;
       }
     }
+  }
+
+  if (selectorFlags & NodeSelectorFlags::MayHaveTreeCountingFunction) {
+    RecascadeForTreeCountingFunctions(container);
   }
 }
 
@@ -799,7 +869,8 @@ static bool RecomputePosition(nsIFrame* aFrame) {
   // are dirty (i.e. they will be reflowed), or aren't affected by position
   // styles.
   if (aFrame->HasAnyStateBits(NS_FRAME_FIRST_REFLOW | NS_FRAME_IS_DIRTY |
-                              NS_FRAME_SVG_LAYOUT)) {
+                              NS_FRAME_SVG_LAYOUT) ||
+      aFrame->IsInSVGTextSubtree()) {
     return true;
   }
 
@@ -928,7 +999,7 @@ static bool RecomputePosition(nsIFrame* aFrame) {
   nsFrameState savedState = parentFrame->GetStateBits();
   ReflowInput parentReflowInput(aFrame->PresContext(), parentFrame, rc.get(),
                                 parentSize);
-  parentFrame->RemoveStateBits(~nsFrameState(0));
+  parentFrame->RemoveStateBits(~NS_FRAME_STATE_NONE);
   parentFrame->AddStateBits(savedState);
 
   // The bogus parent state here was created with no parent state of its own,
@@ -1055,9 +1126,17 @@ static bool ContainingBlockChangeAffectsDescendants(
   MOZ_ASSERT_IF(aIsFixedPosContainingBlock, aIsAbsPosContainingBlock);
 
   for (const auto& childList : aFrame->ChildLists()) {
+    // Floats are reachable by diving into their real frame from the placeholder
+    // below, so skip the float list to avoid visiting them twice.
+    if (childList.mID == FrameChildListID::Float) {
+      continue;
+    }
     for (nsIFrame* f : childList.mList) {
       if (f->IsPlaceholderFrame()) {
         nsIFrame* outOfFlow = nsPlaceholderFrame::GetRealFrameForPlaceholder(f);
+        if (!outOfFlow) {
+          continue;
+        }
         // If SVG text frames could appear here, they could confuse us since
         // they ignore their position style ... but they can't.
         NS_ASSERTION(!outOfFlow->IsInSVGTextSubtree(),
@@ -1090,6 +1169,22 @@ static bool ContainingBlockChangeAffectsDescendants(
             }
           }
         }
+
+        // For a float, since it may be reparented under an ancestor block
+        // outside |aFrame|, dive into its real frame and continuations to reach
+        // any abspos placeholder inside it. For other out-of-flows, we don't
+        // recurse since the placeholder |f| has no children.
+        if (outOfFlow->IsFloating()) {
+          for (nsIFrame* cont = outOfFlow; cont;
+               cont = cont->GetNextContinuation()) {
+            if (ContainingBlockChangeAffectsDescendants(
+                    aPossiblyChangingContainingBlock, cont,
+                    aIsAbsPosContainingBlock, aIsFixedPosContainingBlock)) {
+              return true;
+            }
+          }
+        }
+        continue;
       }
       // NOTE:  It's tempting to check f->IsAbsPosContainingBlock() or
       // f->IsFixedPosContainingBlock() here.  However, that would only
@@ -1346,7 +1441,7 @@ static void StyleChangeReflow(nsIFrame* aFrame, nsChangeHint aHint) {
 
   nsFrameState dirtyBits;
   if (aFrame->HasAnyStateBits(NS_FRAME_FIRST_REFLOW)) {
-    dirtyBits = nsFrameState(0);
+    dirtyBits = NS_FRAME_STATE_NONE;
   } else if ((aHint & nsChangeHint_NeedDirtyReflow) ||
              dirtyType == IntrinsicDirty::FrameAncestorsAndDescendants) {
     dirtyBits = NS_FRAME_IS_DIRTY;
@@ -1585,7 +1680,7 @@ void RestyleManager::ProcessRestyledFrames(nsStyleChangeList& aChangeList) {
 
   MaybeClearDestroyedFrames maybeClear(mDestroyedFrames);
   if (!mDestroyedFrames) {
-    mDestroyedFrames = MakeUnique<nsTHashSet<const nsIFrame*>>();
+    mDestroyedFrames = std::make_unique<nsTHashSet<const nsIFrame*>>();
   }
 
   AUTO_PROFILER_LABEL("RestyleManager::ProcessRestyledFrames", LAYOUT);
@@ -1642,15 +1737,6 @@ void RestyleManager::ProcessRestyledFrames(nsStyleChangeList& aChangeList) {
     // skip any frame that has been destroyed due to a ripple effect
     if (frame && mDestroyedFrames->Contains(frame)) {
       continue;
-    }
-
-    if (frame && frame->GetContent() != content) {
-      // XXXbz this is due to image maps messing with the primary frame of
-      // <area>s.  See bug 135040.  Remove this block once that's fixed.
-      frame = nullptr;
-      if (!(hint & nsChangeHint_ReconstructFrame)) {
-        continue;
-      }
     }
 
     TryToDealWithScrollbarChange(hint, content, frame, presContext);
@@ -2037,6 +2123,22 @@ void RestyleManager::AnimationsWithDestroyedFrame::Put(
   mContents.AppendElement(std::make_pair(target->AsElement(), pseudoType));
 }
 
+/**
+ * Returns true if the element is the root of its own display:none subtree,
+ * rather than being hidden by an ancestor. Descendants of a display:none
+ * element are not styled, so they have no style data here.
+ */
+static bool IsDisplayNoneRoot(const Element* aElement,
+                              const PseudoStyleRequest& aPseudoRequest) {
+  MOZ_ASSERT(aElement);
+  // TODO(Bug 2061595): support pseudo-element cases.
+  if (!aPseudoRequest.IsNotPseudo() ||
+      !StaticPrefs::layout_css_display_animations_enabled()) {
+    return false;
+  }
+  return aElement->HasServoData() && Servo_Element_IsDisplayNone(aElement);
+}
+
 void RestyleManager::AnimationsWithDestroyedFrame::
     StopAnimationsForElementsWithoutFrames() {
   nsPresContext* context = mRestyleManager->PresContext();
@@ -2067,8 +2169,12 @@ void RestyleManager::AnimationsWithDestroyedFrame::
       continue;
     }
 
-    animationManager->StopAnimationsForElement(element, request);
-    transitionManager->StopAnimationsForElement(element, request);
+    // An element animating its own display to none should keep its animation
+    // running.
+    if (!IsDisplayNoneRoot(element, request)) {
+      animationManager->StopAnimationsForElement(element, request);
+      transitionManager->StopAnimationsForElement(element, request);
+    }
 
     // All other animations should keep running but not running on the
     // *compositor* at this point.
@@ -2177,25 +2283,6 @@ static const nsIFrame* ExpectedOwnerForChild(const nsIFrame* aFrame) {
   return parent;
 }
 
-// FIXME(emilio, bug 1633685): We should ideally figure out how to properly
-// restyle replicated fixed pos frames... We seem to assume everywhere that they
-// can't get restyled at the moment...
-static bool IsInReplicatedFixedPosTree(const nsIFrame* aFrame) {
-  if (!aFrame->PresContext()->IsPaginated()) {
-    return false;
-  }
-
-  for (; aFrame; aFrame = aFrame->GetParent()) {
-    if (aFrame->StyleDisplay()->mPosition == StylePositionProperty::Fixed &&
-        !aFrame->FirstContinuation()->IsPrimaryFrame() &&
-        nsLayoutUtils::IsReallyFixedPos(aFrame)) {
-      return true;
-    }
-  }
-
-  return true;
-}
-
 void ServoRestyleState::AssertOwner(const ServoRestyleState& aParent) const {
   MOZ_ASSERT(mOwner);
   MOZ_ASSERT(CanUseHandledHintsFromAncestors(mOwner));
@@ -2205,7 +2292,7 @@ void ServoRestyleState::AssertOwner(const ServoRestyleState& aParent) const {
   // chains of ServoRestyleStates in some cases where it's just not worth it.
   if (aParent.mOwner) {
     const nsIFrame* owner = ExpectedOwnerForChild(mOwner);
-    if (owner != aParent.mOwner && !IsInReplicatedFixedPosTree(mOwner)) {
+    if (owner != aParent.mOwner && !mOwner->IsInReplicatedFixedPosTree()) {
       MOZ_ASSERT(IsAnonBox(owner),
                  "Should only have expected owner weirdness when anon boxes "
                  "are involved");
@@ -2229,7 +2316,7 @@ nsChangeHint ServoRestyleState::ChangesHandledFor(
   }
 
   MOZ_ASSERT(mOwner == ExpectedOwnerForChild(aFrame) ||
-                 IsInReplicatedFixedPosTree(aFrame),
+                 aFrame->IsInReplicatedFixedPosTree(),
              "Missed some frame in the hierarchy?");
   return mChangesHandled;
 }
@@ -2740,6 +2827,24 @@ static bool NeedsToReframeForConditionallyCreatedPseudoElement(
       return true;
     }
   }
+  if (aElement->IsHTMLElement(nsGkAtoms::option) && !aStyleFrame->IsLeaf() &&
+      !nsLayoutUtils::GetCheckmarkPseudo(aElement)) {
+    RefPtr<ComputedStyle> pseudoStyle =
+        aRestyleState.StyleSet().ProbePseudoElementStyle(
+            *aElement, PseudoStyleType::Checkmark, nullptr, aNewStyle);
+    if (pseudoStyle) {
+      return true;
+    }
+  }
+  if (aElement->IsHTMLElement(nsGkAtoms::select) && !aStyleFrame->IsLeaf() &&
+      !nsLayoutUtils::GetPickerIconPseudo(aElement)) {
+    RefPtr<ComputedStyle> pseudoStyle =
+        aRestyleState.StyleSet().ProbePseudoElementStyle(
+            *aElement, PseudoStyleType::PickerIcon, nullptr, aNewStyle);
+    if (pseudoStyle) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -2796,13 +2901,6 @@ bool RestyleManager::ProcessPostTraversal(Element* aElement,
 
   RefPtr<ComputedStyle> upToDateStyleIfRestyled =
       wasRestyled ? ServoStyleSet::ResolveServoStyle(*aElement) : nullptr;
-
-  // We should really fix the weird primary frame mapping for image maps
-  // (bug 135040)...
-  if (styleFrame && styleFrame->GetContent() != aElement) {
-    MOZ_ASSERT(styleFrame->IsImageFrameOrSubclass());
-    styleFrame = nullptr;
-  }
 
   // Handle lazy frame construction by posting a reconstruct for any lazily-
   // constructed roots.
@@ -3518,36 +3616,12 @@ static inline bool NeedToRecordAttrChange(
 
 void RestyleManager::MaybeRecascadeForAttrFunction(Element* aElement,
                                                    nsAtom* aAttribute) {
-  // TODO(Bug 2037724): this method covers a limited number of
-  // pseudos (i.e. ::selection is not handled).
-  if (Servo_Element_ReferencesAttribute(aElement, aAttribute)) {
-    PostRestyleEvent(aElement, RestyleHint::RECASCADE_SELF, nsChangeHint(0));
-  }
-
-  AutoTArray<nsIContent*, 4> pseudos;
-  nsLayoutUtils::AppendGeneratedContentPseudos(aElement, pseudos);
-  for (nsIContent* pseudo : pseudos) {
-    Element* pseudoElement = Element::FromNode(pseudo);
-    if (Servo_Element_ReferencesAttribute(pseudoElement, aAttribute)) {
-      PostRestyleEvent(pseudoElement, RestyleHint::RECASCADE_SELF,
+  ForEachElementAndPseudo(aElement, [&](Element* aTargetElement) {
+    if (Servo_Element_ReferencesAttribute(aTargetElement, aAttribute)) {
+      PostRestyleEvent(aTargetElement, RestyleHint::RECASCADE_SELF,
                        nsChangeHint(0));
     }
-  }
-
-  auto* shadow = aElement->GetShadowRoot();
-  if (shadow && shadow->IsUAWidget()) {
-    for (nsIContent* node = shadow->GetFirstChild(); node;
-         node = node->GetNextNode(shadow)) {
-      if (!node->IsElement() || node->AsElement()->GetPseudoElementType() ==
-                                    PseudoStyleType::NotPseudo) {
-        continue;
-      }
-      if (Servo_Element_ReferencesAttribute(node->AsElement(), aAttribute)) {
-        PostRestyleEvent(node->AsElement(), RestyleHint::RECASCADE_SELF,
-                         nsChangeHint(0));
-      }
-    }
-  }
+  });
 }
 
 void RestyleManager::AttributeWillChange(Element* aElement,
@@ -3637,6 +3711,27 @@ void RestyleManager::AttributeChanged(Element* aElement, int32_t aNameSpaceID,
     // TODO(emilio, bug 1598094): Maybe finer-grained invalidation for part
     // attribute changes?
     restyleHint |= RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_PSEUDOS;
+  }
+
+  // If we match/unmatch a named container we have to restyle at least all our
+  // descendants that are affected by rules in style container queries.
+  // Ideally we could be more discerning by adding another Computed Value Flag
+  // for elements that are affected specifically by named container queries and
+  // thus require us to possibly restyle distant descendants.
+  switch (StyleSet()->MightHaveAttributeDependencyInContainer(*aElement,
+                                                              aAttribute)) {
+    case StyleContainerAttributeDependencyKind::NamedContainer:
+      /// Note that this unnecessarily restyles self if self also happens to
+      /// be affected by a style container query. This may be acceptable but...
+      /// TODO(descalante, bug 2050532): It's also worth looking into whether
+      /// or not we can rework the flags to avoid this extra restyle.
+      restyleHint |= RestyleHint::RESTYLE_IF_AFFECTED_BY_NAMED_STYLE_CONTAINER;
+      break;
+    case StyleContainerAttributeDependencyKind::UnnamedContainer:
+      restyleHint |= RestyleHint::RESTYLE_CHILD_IF_AFFECTED_BY_STYLE_QUERIES;
+      break;
+    case StyleContainerAttributeDependencyKind::None:
+      break;
   }
 
   if (nsIFrame* primaryFrame = aElement->GetPrimaryFrame()) {

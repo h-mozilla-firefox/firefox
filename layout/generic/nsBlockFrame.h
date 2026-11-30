@@ -51,8 +51,8 @@ class ServoStyleSet;
 
 /**
  * Some invariants:
- * -- The overflow out-of-flows list contains the out-of-
- * flow frames whose placeholders are in the overflow list.
+ * -- The overflow floats list contains the float frames
+ * whose placeholders are in the overflow list.
  * -- A given piece of content has at most one placeholder
  * frame in a block's normal child list.
  * -- While a block is being reflowed, and from then until
@@ -339,7 +339,7 @@ class nsBlockFrame : public nsContainerFrame {
   /**
    * Determine if this block is a margin root at the top/bottom edges.
    */
-  void IsMarginRoot(bool* aBStartMarginRoot, bool* aBEndMarginRoot);
+  void IsMarginRoot(bool* aBStartMarginRoot, bool* aBEndMarginRoot) const;
 
   static bool BlockNeedsFloatManager(nsIFrame* aBlock);
 
@@ -444,11 +444,11 @@ class nsBlockFrame : public nsContainerFrame {
   }
 
   nsLineBox* NewLineBox(nsIFrame* aFrame, bool aIsBlock) {
-    return NS_NewLineBox(PresShell(), aFrame, aIsBlock);
+    return NS_NewLineBox(aFrame, aIsBlock);
   }
   nsLineBox* NewLineBox(nsLineBox* aFromLine, nsIFrame* aFrame,
                         int32_t aCount) {
-    return NS_NewLineBox(PresShell(), aFromLine, aFrame, aCount);
+    return NS_NewLineBox(aFromLine, aFrame, aCount);
   }
   void FreeLineBox(nsLineBox* aLine) {
     if (aLine == GetLineCursorForDisplay()) {
@@ -457,7 +457,7 @@ class nsBlockFrame : public nsContainerFrame {
     if (aLine == GetLineCursorForQuery()) {
       ClearLineCursorForQuery();
     }
-    aLine->Destroy(PresShell());
+    aLine->Destroy();
   }
   /**
    * Helper method for StealFrame.
@@ -493,6 +493,7 @@ class nsBlockFrame : public nsContainerFrame {
                     nscoord aBEndEdgeOfChildren);
   // Stash the effective align-content shift value between reflows
   NS_DECLARE_FRAME_PROPERTY_SMALL_VALUE(AlignContentShift, nscoord)
+  NS_DECLARE_FRAME_PROPERTY_SMALL_VALUE(InheritedBEndMarginTrim, bool)
 
   /**
    * Helper method for Reflow(). Computes the overflow areas created by our
@@ -557,14 +558,19 @@ class nsBlockFrame : public nsContainerFrame {
 
   /** Returns the effective align-content of this frame */
   mozilla::StyleAlignFlags EffectiveAlignContent() const {
-    if (IsButtonLike()) {
-      return mozilla::StyleAlignFlags::CENTER;
+    auto alignContent = StylePosition()->mAlignContent.primary;
+    if (alignContent == mozilla::StyleAlignFlags::NORMAL ||
+        !mozilla::StaticPrefs::
+            layout_forms_button_input_align_content_block_enabled()) {
+      if (IsButtonLike()) {
+        return mozilla::StyleAlignFlags::CENTER;
+      }
+      if (IsSingleLineTextInput()) {
+        return mozilla::StyleAlignFlags::CENTER |
+               mozilla::StyleAlignFlags::UNSAFE;
+      }
     }
-    if (IsSingleLineTextInput()) {
-      return mozilla::StyleAlignFlags::CENTER |
-             mozilla::StyleAlignFlags::UNSAFE;
-    }
-    return StylePosition()->mAlignContent.primary;
+    return alignContent;
   }
 
   bool IsContentAligned() const {
@@ -580,6 +586,15 @@ class nsBlockFrame : public nsContainerFrame {
    * For text-wrap:balance, we iteratively try reflowing with adjusted inline
    * size to find the "best" result (the tightest size that can be applied
    * without increasing the total line count of the block).
+   *
+   * For text-box-trim, if requested by the previous trial of the frame,
+   * we perform a single retry in order to correctly apply trim-end at a
+   * fragment boundary.
+   *
+   * For inherited margin-trim, a completed untrimmed reflow determines whether
+   * descendant block-end margins collapse out of the block. If they do, we
+   * retry with trimming enabled for those margins.
+   *
    * This record is used to manage the state of these "trial reflows", and
    * return results from the final trial.
    */
@@ -592,6 +607,10 @@ class nsBlockFrame : public nsContainerFrame {
     bool mUsedOverflowWrap = false;
     // Settings for the current trial.
     bool mBalancing = false;
+    // Set when we are auto line clamping, driven by
+    // ReflowInput::mFlags::mDimensionsReadyForLineClampAuto
+    bool mLineClamping = false;
+    bool mShouldTrimInheritedBEndMargins = false;
     nscoord mInset = 0;
     // Results computed during the trial reflow. Values from the final trial
     // will be used by the remainder of Reflow().
@@ -607,6 +626,15 @@ class nsBlockFrame : public nsContainerFrame {
           mEffectiveContentBoxBSize(aEffectiveContentBoxBSize),
           mNeedFloatManager(aNeedFloatManager) {}
 
+    // Re-initialize state that the reflow loop will compute.
+    void Reset() {
+      mOcBounds.Clear();
+      mFcBounds.Clear();
+      mBlockEndEdgeOfChildren = 0;
+      mContainerWidth = 0;
+      mUsedOverflowWrap = false;
+    }
+
     // Adjust the inset amount, and reset state for a new trial.
     void ResetForBalance(nscoord aInsetDelta) {
       // Tells the reflow-lines loop we must consider all lines "dirty" (as we
@@ -614,20 +642,22 @@ class nsBlockFrame : public nsContainerFrame {
       mBalancing = true;
       // Adjust inset to apply.
       mInset += aInsetDelta;
-      // Re-initialize state that the reflow loop will compute.
-      mOcBounds.Clear();
-      mFcBounds.Clear();
-      mBlockEndEdgeOfChildren = 0;
-      mContainerWidth = 0;
-      mUsedOverflowWrap = false;
+      Reset();
     }
   };
 
   /**
    * Internal helper for Reflow(); may be called repeatedly during a single
-   * Reflow() in order to implement text-wrap:balance.
-   * This method applies aTrialState.mInset during line-breaking to reduce
-   * the effective available inline-size (without affecting alignment).
+   * Reflow() in order to implement text-wrap:balance and text-box-trim on
+   * fragmented boxes.
+   *
+   * For text-wrap: balance, this method applies aTrialState.mInset during
+   * line-breaking to reduce the effective available inline-size (without
+   * affecting alignment).
+   *
+   * For text-box-trim, this method performs an additional trial if
+   * requested by the frame if it requires trimming on the block end side
+   * of the current fragment of the frame.
    */
   nsReflowStatus TrialReflow(nsPresContext* aPresContext,
                              ReflowOutput& aMetrics,
@@ -686,7 +716,7 @@ class nsBlockFrame : public nsContainerFrame {
    * Clears any -webkit-line-clamp ellipsis on a line in this block or one
    * of its descendants.
    */
-  void ClearLineClampEllipsis();
+  bool ClearLineClampEllipsis();
 
   /**
    * Returns whether this block is in a -webkit-line-clamp context. That is,
@@ -695,11 +725,14 @@ class nsBlockFrame : public nsContainerFrame {
    */
   bool IsInLineClampContext() const { return !!GetLineClampRoot(); }
 
+  const mozilla::StyleBlockEllipsis* GetLineClampBlockEllipsis() const;
+
   /**
    * @return false iff this block does not have a float on any child list.
    * This function is O(1).
    */
-  bool MaybeHasFloats() const;
+  bool HasAnyFloats() const;
+
   /**
    * This indicates that exactly one line in this block has the
    * LineClampEllipsis flag set, and that such a line must be found
@@ -724,8 +757,83 @@ class nsBlockFrame : public nsContainerFrame {
   }
 
  protected:
+  struct LineClampTarget {
+    nsBlockFrame* targetFrame;
+    nsLineBox* targetLine;
+    nscoord clampedBSize;
+
+    bool IsFullyClampedOut(nsBlockFrame* aRootFrame, nsBlockFrame* aThisFrame) {
+      MOZ_ASSERT(aRootFrame);
+      if (aThisFrame != aRootFrame) {
+        return false;
+      }
+      return !clampedBSize && !targetFrame && !targetLine;
+    }
+  };
   nsBlockFrame* GetLineClampRoot() const;
-  nscoord ApplyLineClamp(nscoord aContentBlockEndEdge);
+  Maybe<LineClampTarget> FindLineClampAutoTarget(
+      const ReflowInput& aReflowInput, nsBlockFrame* aLineClampRoot);
+  Maybe<LineClampTarget> FindLineClampNumberedTarget(
+      nscoord aCollapsingBEndMargin, nsBlockFrame* aLineClampRoot) const;
+  void ApplyLineClamp(LineClampTarget aLineClampTarget,
+                      nsBlockFrame* aLineClampRoot);
+  // Helper for calling ApplyLineClamp with automatic and line-based sizing.
+  Maybe<nscoord> ApplySmallestLineClamp(
+      Maybe<nsBlockFrame::LineClampTarget> aLineClampAutoTarget,
+      Maybe<nsBlockFrame::LineClampTarget> aLineClampNumberedTarget,
+      nsBlockFrame* aLineClampRoot);
+
+  struct LineClampAutoInfo {
+    Maybe<nscoord> lineClampRootMaxHeight = Nothing();
+    bool blockIsFullyClampedOut = false;
+  };
+
+  NS_DECLARE_FRAME_PROPERTY_DELETABLE(LineClampAutoData, LineClampAutoInfo);
+  void SetLineClampAutoClampedToZero() {
+    GetOrCreateDeletableProperty(LineClampAutoData())->blockIsFullyClampedOut =
+        true;
+  }
+  bool LineClampIsClampedToZero() {
+    bool found = false;
+    const LineClampAutoInfo* prop = GetProperty(LineClampAutoData(), &found);
+    return found && prop->blockIsFullyClampedOut;
+  }
+  void ClearLineClampAutoClampedToZero() {
+    bool found = false;
+    LineClampAutoInfo* currentInfo = GetProperty(LineClampAutoData(), &found);
+    if (!found) {
+      return;
+    }
+    if (!currentInfo->lineClampRootMaxHeight) {
+      RemoveProperty(LineClampAutoData());
+      return;
+    }
+    currentInfo->blockIsFullyClampedOut = false;
+  }
+  void SetLineClampRootMaxHeight(nscoord aHeight) {
+    GetOrCreateDeletableProperty(LineClampAutoData())->lineClampRootMaxHeight =
+        mozilla::Some(aHeight);
+  }
+  Maybe<nscoord> GetLineClampRootMaxHeight() {
+    bool found = false;
+    LineClampAutoInfo* prop = GetProperty(LineClampAutoData(), &found);
+    if (!found) {
+      return Nothing();
+    }
+    return prop->lineClampRootMaxHeight;
+  }
+  void ClearLineClampRootMaxHeight() {
+    bool found = false;
+    LineClampAutoInfo* info = GetProperty(LineClampAutoData(), &found);
+    if (!found) {
+      return;
+    }
+    if (!info->blockIsFullyClampedOut) {
+      RemoveProperty(LineClampAutoData());
+      return;
+    }
+    info->lineClampRootMaxHeight = Nothing();
+  }
 
   /** grab overflow lines from this block's prevInFlow, and make them
    * part of this block's mLines list.
@@ -756,6 +864,52 @@ class nsBlockFrame : public nsContainerFrame {
                           mozilla::OverflowAreas& aOverflowAreas);
 
   /**
+   * Reflow absolutely positioned descendants of inline frames that serve as
+   * absolute containing blocks in our lines. Must be called after we reflow all
+   * the lines.
+   */
+  void ReflowAbsoluteDescendantsInInlineFrame(nsPresContext* aPresContext,
+                                              const ReflowInput& aReflowInput,
+                                              ReflowOutput& aReflowOutput,
+                                              nsReflowStatus& aStatus);
+
+  /**
+   * Helper for ReflowAbsoluteDescendantsInInlineFrame(). Recursively visit
+   * every inline frame reachable from aFrame via its principal child list, and
+   * call ReflowAbsoluteFramesInInlineFrame() on each. Update aFrame's overflow
+   * areas with the accumulated overflow areas.
+   *
+   * @return accumulated overflow areas from abspos descendants visited under
+   *         aFrame, in aFrame's coordinate space. Or if no abspos descendants
+   *         were visited, return Nothing().
+   */
+  mozilla::Maybe<mozilla::OverflowAreas>
+  WalkInlineDescendantsToReflowAbsoluteFrames(nsIFrame* aFrame,
+                                              nsPresContext* aPresContext,
+                                              const ReflowInput& aReflowInput,
+                                              const ReflowOutput& aReflowOutput,
+                                              nsReflowStatus& aStatus);
+
+  /**
+   * Helper for WalkInlineDescendantsToReflowAbsoluteFrames(). Reflow the
+   * absolutely positioned frames if aInlineFrame is an absolute containing
+   * block.
+   *
+   * @param aInlineFrame inline-level frame that forms the absolute containing
+   *        block.
+   * @param aReflowOutput this block frame's reflow output, used to get the
+   *        container size for logical coordinate conversions (the block frame's
+   *        own size is not yet set at this point in its reflow).
+   * @return overflow areas from aInlineFrame's abspos kids, in
+   *         aInlineFrame's coordinate space. Or if no abspos descendants were
+   *         visited, return Nothing().
+   */
+  mozilla::Maybe<mozilla::OverflowAreas> ReflowAbsoluteFramesInInlineFrame(
+      nsInlineFrame* aInlineFrame, nsPresContext* aPresContext,
+      const ReflowInput& aReflowInput, const ReflowOutput& aReflowOutput,
+      nsReflowStatus& aStatus);
+
+  /**
    * Find any trailing BR clear from the last line of this block (or from its
    * prev-in-flows).
    */
@@ -772,7 +926,7 @@ class nsBlockFrame : public nsContainerFrame {
 
   void CollectFloats(nsIFrame* aFrame, nsFrameList& aList,
                      bool aCollectFromSiblings) {
-    if (MaybeHasFloats()) {
+    if (HasAnyFloats()) {
       DoCollectFloats(aFrame, aList, aCollectFromSiblings);
     }
   }
@@ -840,8 +994,23 @@ class nsBlockFrame : public nsContainerFrame {
    */
   void MarkLineDirty(LineIterator aLine, const nsLineList* aLineList);
 
-  // XXX where to go
-  bool IsLastLine(BlockReflowState& aState, LineIterator aLine);
+  // Determines if the given line is the last line in a run of inline lines.
+  // Used for text-align-last.
+  bool IsLastInlineLine(LineIterator aLine);
+
+  // Determines if the given line is the last formatted line of the block.
+  // Used for text-box-trim.
+  bool IsLastFormattedLine(LineIterator aLine);
+
+  /**
+   * Determines whether a block-level child's margin adjoins our block-start
+   * or block-end content edge. For block-start, the current line is being
+   * reflowed and for block-end, aLine is the candidate line.
+   *
+   * These are used to decide which children `margin-trim` applies to.
+   */
+  bool IsLineAdjacentToBStart(BlockReflowState& aState);
+  bool IsLineAdjacentToBEnd(LineIterator aLine);
 
   void DeleteLine(BlockReflowState& aState, nsLineList::iterator aLine,
                   nsLineList::iterator aLineEnd);
@@ -978,34 +1147,36 @@ class nsBlockFrame : public nsContainerFrame {
   void DestroyOverflowLines();
 
   /**
-   * This class is useful for efficiently modifying the out of flow
-   * overflow list. It gives the client direct writable access to
-   * the frame list temporarily but ensures that property is only
-   * written back if absolutely necessary.
+   * This class is useful for efficiently modifying the overflow floats list. It
+   * gives the client direct writable access to the frame list temporarily but
+   * ensures that property is only written back if absolutely necessary.
    */
-  struct nsAutoOOFFrameList {
+  struct AutoOverflowFloatsList {
     nsFrameList mList;
 
-    explicit nsAutoOOFFrameList(nsBlockFrame* aBlock)
-        : mPropValue(aBlock->GetOverflowOutOfFlows()), mBlock(aBlock) {
+    explicit AutoOverflowFloatsList(nsBlockFrame* aBlock)
+        : mPropValue(aBlock->GetOverflowFloats()), mBlock(aBlock) {
       if (mPropValue) {
         mList = std::move(*mPropValue);
       }
     }
-    ~nsAutoOOFFrameList() {
-      mBlock->SetOverflowOutOfFlows(std::move(mList), mPropValue);
+    ~AutoOverflowFloatsList() {
+      mBlock->SetOverflowFloats(std::move(mList), mPropValue);
     }
 
    protected:
     nsFrameList* const mPropValue;
     nsBlockFrame* const mBlock;
   };
-  friend struct nsAutoOOFFrameList;
+  friend struct AutoOverflowFloatsList;
 
-  nsFrameList* GetOverflowOutOfFlows() const;
+  // Return true if this frame has overflow floats.
+  bool HasOverflowFloats() const;
+
+  nsFrameList* GetOverflowFloats() const;
 
   // This takes ownership of the frames in aList.
-  void SetOverflowOutOfFlows(nsFrameList&& aList, nsFrameList* aPropValue);
+  void SetOverflowFloats(nsFrameList&& aList, nsFrameList* aPropValue);
 
   // Return the ::marker frame or nullptr if we don't have one.
   nsIFrame* GetMarker() const {

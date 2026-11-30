@@ -33,6 +33,20 @@ export const FeatureManifest: {
             };
         };
     };
+    testPlatformExposureFeature: {
+        description: string;
+        owner: string;
+        applications: string[];
+        hasExposure: boolean;
+        exposureDescription: string;
+        isEarlyStartup: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                description: string;
+            };
+        };
+    };
     "nimbus-qa-1": {
         description: string;
         owner: string;
@@ -79,29 +93,6 @@ export const FeatureManifest: {
             path: string;
         };
     };
-    nimbusStore: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            dbEnabled: {
-                type: string;
-                description: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-            dbSyncEnabled: {
-                type: string;
-                description: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-        };
-    };
     search: {
         description: string;
         owner: string;
@@ -137,6 +128,14 @@ export const FeatureManifest: {
                 description: string;
             };
             visualSearchEnabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            highlightToSearchEnabled: {
                 type: string;
                 setPref: {
                     branch: string;
@@ -218,26 +217,62 @@ export const FeatureManifest: {
             };
             autoFillAdaptiveHistoryEnabled: {
                 type: string;
-                fallbackPref: string;
+                setPref: {
+                    pref: string;
+                    branch: string;
+                };
                 description: string;
             };
             autoFillAdaptiveHistoryMinCharsThreshold: {
                 type: string;
-                fallbackPref: string;
+                setPref: {
+                    pref: string;
+                    branch: string;
+                };
                 description: string;
             };
             autoFillAdaptiveHistoryUseCountThreshold: {
                 type: string;
                 description: string;
             };
-            autoFillAdaptiveHistoryBackspaceBlockDurationMs: {
+            autoFillAdaptiveHistoryUrlMinPicks: {
                 type: string;
-                fallbackPref: string;
+                setPref: {
+                    pref: string;
+                    branch: string;
+                };
                 description: string;
             };
-            autoFillAdaptiveHistoryDismissalBlockDurationMs: {
+            autoFillAdaptiveHistoryUrlPicksAgeDays: {
                 type: string;
-                fallbackPref: string;
+                setPref: {
+                    pref: string;
+                    branch: string;
+                };
+                description: string;
+            };
+            autoFillBackspaceBlockDurationMs: {
+                type: string;
+                setPref: {
+                    pref: string;
+                    branch: string;
+                };
+                description: string;
+            };
+            autoFillBackspaceThreshold: {
+                type: string;
+                setPref: {
+                    pref: string;
+                    branch: string;
+                };
+                description: string;
+            };
+            autoFillDismissalBlockDurationMs: {
+                type: string;
+                setPref: {
+                    pref: string;
+                    branch: string;
+                };
                 description: string;
             };
             deduplicationEnabled: {
@@ -314,12 +349,19 @@ export const FeatureManifest: {
                 fallbackPref: string;
                 description: string;
             };
-            novaFeatureGate: {
+            newtabFeatureGate: {
                 type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
+                fallbackPref: string;
+                description: string;
+            };
+            newtabVariantA: {
+                type: string;
+                fallbackPref: string;
+                description: string;
+            };
+            newtabVariantB: {
+                type: string;
+                fallbackPref: string;
                 description: string;
             };
             exposureResults: {
@@ -344,51 +386,6 @@ export const FeatureManifest: {
                 description: string;
             };
             quickSuggestAmpTopPickUseNovaIconSize: {
-                type: string;
-                fallbackPref: string;
-                description: string;
-            };
-            quickSuggestContextualOptInEnabled: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            quickSuggestContextualOptInFirstReshowAfterPeriodDays: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            quickSuggestContextualOptInSecondReshowAfterPeriodDays: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            quickSuggestContextualOptInThirdReshowAfterPeriodDays: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            quickSuggestContextualOptInImpressionLimit: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            quickSuggestContextualOptInImpressionDaysLimit: {
                 type: string;
                 setPref: {
                     branch: string;
@@ -496,15 +493,12 @@ export const FeatureManifest: {
                 };
                 description: string;
             };
-            semanticHistoryEnable: {
+            resultExplanationsFeatureGate: {
                 type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
+                fallbackPref: string;
                 description: string;
             };
-            semanticHistoryCompletionThreshold: {
+            semanticHistoryEnable: {
                 type: string;
                 setPref: {
                     branch: string;
@@ -520,6 +514,30 @@ export const FeatureManifest: {
                 };
                 description: string;
             };
+            semanticHistoryMaxChunkTimeMs: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            semanticHistoryMaxChunkTimeMsFailsafe: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            semanticHistoryMinEntriesBeforeThrottle: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
             semanticHistoryDistanceThreshold: {
                 type: string;
                 setPref: {
@@ -528,7 +546,39 @@ export const FeatureManifest: {
                 };
                 description: string;
             };
+            semanticHistorySmartwindowDistanceThreshold: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
             semanticHistorySupportedRegions: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            semanticHistoryEmbeddingType: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            semanticHistoryMultilingualEmbeddingRegions: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            semanticHistoryInSeparateGroup: {
                 type: string;
                 setPref: {
                     branch: string;
@@ -563,6 +613,11 @@ export const FeatureManifest: {
                     branch: string;
                     pref: string;
                 };
+                description: string;
+            };
+            trackerCountFeatureGate: {
+                type: string;
+                fallbackPref: string;
                 description: string;
             };
             unitConversionEnabled: {
@@ -857,6 +912,22 @@ export const FeatureManifest: {
             };
         };
     };
+    pushNotificationHelper: {
+        description: string;
+        owner: string;
+        applications: string[];
+        hasExposure: boolean;
+        variables: {
+            available: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
     firefoxBridge: {
         description: string;
         owner: string;
@@ -878,6 +949,29 @@ export const FeatureManifest: {
         hasExposure: boolean;
         variables: {
             enabled: {
+                type: string;
+                description: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
+    diskCache: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            diskCacheEnabled: {
+                type: string;
+                description: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            diskCacheEncryptionEnabled: {
                 type: string;
                 description: string;
                 setPref: {
@@ -1186,14 +1280,6 @@ export const FeatureManifest: {
         hasExposure: boolean;
         variables: {
             privatePingEnabled: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            redactNewtabPing: {
                 type: string;
                 setPref: {
                     branch: string;
@@ -1573,10 +1659,11 @@ export const FeatureManifest: {
             };
         };
     };
-    newtabTrainhopAddon: {
+    newtabTrainhopAddonDeployment: {
         description: string;
         owner: string;
         hasExposure: boolean;
+        allowCoenrollment: boolean;
         exposureDescription: string;
         variables: {
             xpi_download_path: {
@@ -1586,10 +1673,6 @@ export const FeatureManifest: {
             addon_version: {
                 type: string;
                 description: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
             };
         };
     };
@@ -1728,6 +1811,10 @@ export const FeatureManifest: {
                 description: string;
             };
             timerEnabled: {
+                type: string;
+                description: string;
+            };
+            clocksEnabled: {
                 type: string;
                 description: string;
             };
@@ -1893,14 +1980,6 @@ export const FeatureManifest: {
                 };
                 description: string;
             };
-            discoveryStreamConfig: {
-                description: string;
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
             spocsEndpoint: {
                 description: string;
                 type: string;
@@ -1910,14 +1989,6 @@ export const FeatureManifest: {
                 };
             };
             spocsEndpointAllowlist: {
-                description: string;
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-            spocsClearEndpoint: {
                 description: string;
                 type: string;
                 setPref: {
@@ -1946,11 +2017,6 @@ export const FeatureManifest: {
                 description: string;
             };
             regionStoriesBlock: {
-                description: string;
-                type: string;
-                fallbackPref: string;
-            };
-            localeListConfig: {
                 description: string;
                 type: string;
                 fallbackPref: string;
@@ -2014,6 +2080,30 @@ export const FeatureManifest: {
             };
         };
     };
+    sessionRestoreNewTab: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        exposureDescription: string;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            showSetting: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
     screenshots: {
         description: string;
         owner: string;
@@ -2040,7 +2130,6 @@ export const FeatureManifest: {
         description: string;
         owner: string;
         hasExposure: boolean;
-        exposureDescription: string;
         variables: {
             status: {
                 type: string;
@@ -2058,6 +2147,128 @@ export const FeatureManifest: {
         hasExposure: boolean;
         variables: {
             creditcardsSupported: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
+    "creditcards-cvv-capture": {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            cvvSupported: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
+    "autofill-ml": {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            twoHeadEnabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            engineTimeoutMS: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            features: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            modelVersion: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
+    "autofill-ml-ignore-field-types": {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            ignoreFieldTypes: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    "autofill-suppress-unrecognized-autocomplete": {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    "autofill-addresses-rust-storage": {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
+    "autofill-credit-cards-rust-storage": {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
                 description: string;
                 type: string;
                 setPref: {
@@ -2115,6 +2326,23 @@ export const FeatureManifest: {
                 fallbackPref: string;
                 description: string;
             };
+            focusSetDefaultBrowserButton: {
+                description: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                type: string;
+            };
+            displayKitImageBehindSetDefaultBrowserButton: {
+                description: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                type: string;
+                enum: string[];
+            };
         };
     };
     upgradeDialog: {
@@ -2150,6 +2378,13 @@ export const FeatureManifest: {
             uri: string;
             path: string;
         };
+        variables: {};
+    };
+    includeForWebPush: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        allowCoenrollment: boolean;
         variables: {};
     };
     infobar: {
@@ -2315,7 +2550,27 @@ export const FeatureManifest: {
                     pref: string;
                 };
             };
+            enableSignatureVerification: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
         };
+    };
+    "fxms-message": {
+        description: string;
+        owner: string;
+        allowCoenrollment: boolean;
+        hasExposure: boolean;
+        exposureDescription: string;
+        schema: {
+            uri: string;
+            path: string;
+        };
+        variables: {};
     };
     "fxms-message-1": {
         description: string;
@@ -2643,6 +2898,22 @@ export const FeatureManifest: {
         };
         variables: {};
     };
+    privateWindowRedesign: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        exposureDescription: string;
+        variables: {
+            pbwRedesignGate: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
     backgroundTaskMessage: {
         description: string;
         owner: string;
@@ -2751,6 +3022,14 @@ export const FeatureManifest: {
                 description: string;
             };
             gleanMaxPingsPerMinute: {
+                type: string;
+                description: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            enableFOGTransport: {
                 type: string;
                 description: string;
                 setPref: {
@@ -3005,6 +3284,30 @@ export const FeatureManifest: {
                     pref: string;
                 };
             };
+            http3SlowStartAlgorithm: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            http3HyStartAlternativeCssBaseline: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            http3SpuriousRecovery: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
             enableOffMainThreadStreamDecompression: {
                 description: string;
                 type: string;
@@ -3022,6 +3325,14 @@ export const FeatureManifest: {
                 };
             };
             dnsGracePeriod: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            dnsNegativeCacheExpiration: {
                 description: string;
                 type: string;
                 setPref: {
@@ -3138,6 +3449,30 @@ export const FeatureManifest: {
                     pref: string;
                 };
             };
+            happyEyeballsEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            happyEyeballsResolutionDelay: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            happyEyeballsConnectionAttemptDelay: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
         };
     };
     networkingSendOnDataFinished: {
@@ -3224,6 +3559,14 @@ export const FeatureManifest: {
                 };
             };
             lnaFeatureEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            blockInsecureContexts: {
                 description: string;
                 type: string;
                 setPref: {
@@ -3731,6 +4074,21 @@ export const FeatureManifest: {
             };
         };
     };
+    streamingUpload: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enableFetchStreamingUpload: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
     pingsender: {
         description: string;
         owner: string;
@@ -3909,21 +4267,6 @@ export const FeatureManifest: {
             };
         };
     };
-    thirdPartyTrackerCookieBlocking: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            enabled: {
-                description: string;
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-        };
-    };
     googleSafeBrowsingV5: {
         description: string;
         owner: string;
@@ -3977,6 +4320,22 @@ export const FeatureManifest: {
                 };
             };
             simulationHitProbability: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            simulationNegativeCacheEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            simulationNegativeCacheTTLSec: {
                 description: string;
                 type: string;
                 setPref: {
@@ -4091,45 +4450,6 @@ export const FeatureManifest: {
             };
         };
     };
-    queryStripping: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            enabledNormalBrowsing: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            enabledPrivateBrowsing: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            allowList: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            stripList: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-        };
-    };
     fingerprintingProtection: {
         description: string;
         owner: string;
@@ -4208,6 +4528,45 @@ export const FeatureManifest: {
             };
         };
     };
+    mediaCapabilities: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            webrtcEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            webrtcAllowlist: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            legacyEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            legacyAllowlist: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
     migrationWizard: {
         description: string;
         owner: string;
@@ -4256,21 +4615,6 @@ export const FeatureManifest: {
         };
     };
     mixedContentUpgrading: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            enabled: {
-                description: string;
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-        };
-    };
-    unexpectedScriptLoadNotificationBar: {
         description: string;
         owner: string;
         hasExposure: boolean;
@@ -4712,26 +5056,12 @@ export const FeatureManifest: {
             };
         };
     };
-    raceCacheWithNetwork: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            enabled: {
-                description: string;
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-        };
-    };
     opaqueResponseBlocking: {
         description: string;
         owner: string;
         hasExposure: boolean;
         exposureDescription: string;
+        isEarlyStartup: boolean;
         variables: {
             enabled: {
                 description: string;
@@ -4862,77 +5192,6 @@ export const FeatureManifest: {
             };
         };
     };
-    cookieBannerHandling: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            modeNormalBrowsing: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            modePrivateBrowsing: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            enableGlobalRules: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            enableGlobalRulesSubFrames: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            enableDetectOnly: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            enableFirefoxDesktopUI: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            enablePromo: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            enableDesktopFeatureCallout: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-        };
-    };
     backgroundThreads: {
         description: string;
         owner: string;
@@ -4953,61 +5212,6 @@ export const FeatureManifest: {
                     branch: string;
                     pref: string;
                 };
-            };
-        };
-    };
-    reportBrokenSite: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            enabled: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            sendMoreInfo: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            reasonDropdown: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-        };
-    };
-    feltPrivacy: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        exposureDescription: string;
-        variables: {
-            feltPrivacy: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            resetPBMAction: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
             };
         };
     };
@@ -5116,6 +5320,10 @@ export const FeatureManifest: {
                 description: string;
                 fallbackPref: string;
             };
+            dialog: {
+                type: string;
+                description: string;
+            };
         };
     };
     nimbusIsReady: {
@@ -5180,6 +5388,21 @@ export const FeatureManifest: {
                 };
             };
             backgroundTimerMs: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
+    netErrorSearchCTA: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
                 description: string;
                 type: string;
                 setPref: {
@@ -5291,14 +5514,6 @@ export const FeatureManifest: {
                 description: string;
             };
             h3EnableMlkem: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
-            sendP256: {
                 type: string;
                 setPref: {
                     branch: string;
@@ -5505,14 +5720,6 @@ export const FeatureManifest: {
         owner: string;
         hasExposure: boolean;
         variables: {
-            defaultLauncherVisible: {
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-                description: string;
-            };
             minVersion: {
                 type: string;
                 description: string;
@@ -5541,21 +5748,6 @@ export const FeatureManifest: {
             path: string;
         };
         variables: {};
-    };
-    contentProcessSandbox: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            Level: {
-                description: string;
-                type: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-        };
     };
     certificateTransparency: {
         description: string;
@@ -5673,6 +5865,21 @@ export const FeatureManifest: {
             };
         };
     };
+    tabContextMenu: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            altStructureEnabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
     externalLinkHandling: {
         description: string;
         owner: string;
@@ -5698,17 +5905,6 @@ export const FeatureManifest: {
                     branch: string;
                     pref: string;
                 };
-                description: string;
-            };
-        };
-    };
-    selectableProfiles: {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            enabled: {
-                type: string;
                 description: string;
             };
         };
@@ -5815,6 +6011,92 @@ export const FeatureManifest: {
             };
         };
     };
+    trackingProtectionExperimentation: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            deferAnnotationEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
+    contentClassifier: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            protectionEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            protectionEngines: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            protectionEnginesPbmode: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            annotationEnabled: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            annotationEngines: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            annotationEnginesPbmode: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            mirrorMode: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+            skipURLClassifier: {
+                description: string;
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+            };
+        };
+    };
     "auto-pip": {
         description: string;
         owner: string;
@@ -5861,21 +6143,6 @@ export const FeatureManifest: {
         };
     };
     "jpeg-xl": {
-        description: string;
-        owner: string;
-        hasExposure: boolean;
-        variables: {
-            enabled: {
-                type: string;
-                description: string;
-                setPref: {
-                    branch: string;
-                    pref: string;
-                };
-            };
-        };
-    };
-    "css-masonry": {
         description: string;
         owner: string;
         hasExposure: boolean;
@@ -5955,7 +6222,60 @@ export const FeatureManifest: {
             };
         };
     };
+    fireButton: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        exposureDescription: string;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            flow: {
+                type: string;
+                enum: string[];
+                fallbackPref: string;
+                description: string;
+            };
+        };
+    };
     ipProtection: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            bandwidthMax: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            upgradeNotAvailable: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    webApps: {
         description: string;
         owner: string;
         hasExposure: boolean;
@@ -5970,7 +6290,7 @@ export const FeatureManifest: {
             };
         };
     };
-    webApps: {
+    defaultWindowsLaunchOnLogin: {
         description: string;
         owner: string;
         hasExposure: boolean;
@@ -6001,12 +6321,12 @@ export const FeatureManifest: {
             };
         };
     };
-    xpcom: {
+    "logins-rust-storage": {
         description: string;
         owner: string;
         hasExposure: boolean;
         variables: {
-            idle_period_cross_process_scheduling: {
+            enabled: {
                 description: string;
                 type: string;
                 setPref: {
@@ -6014,6 +6334,13 @@ export const FeatureManifest: {
                     pref: string;
                 };
             };
+        };
+    };
+    xpcom: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
             low_commit_space_threshold_mb: {
                 description: string;
                 type: string;
@@ -6274,6 +6601,327 @@ export const FeatureManifest: {
         hasExposure: boolean;
         variables: {
             enabledSchemes: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    macAppMenuSetAsDefault: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            shown: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    smartWindow: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                description: string;
+            };
+            isDefault: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            hiddenOnboardingScreenIds: {
+                type: string;
+                fallbackPref: string;
+                description: string;
+            };
+            resumeActivity: {
+                type: string;
+                fallbackPref: string;
+                description: string;
+            };
+            aiTabEnabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    smartWindowAgentWatch: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            supportedRegions: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            monitorAnnouncement: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    autoTabGrouping: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            minCandidateTabs: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            maxCandidateTabs: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            minTabsPerGroup: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            maxGroups: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            minCohesion: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            timeoutMs: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            preloadModels: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            supportedLocales: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            thresholdInt: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            nonEnglishThresholdInt: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    contentSharing: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+            serverUrl: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    urlbarShareButton: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    referrals: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    webNotificationsPermissionUi: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        exposureDescription: string;
+        variables: {
+            headline: {
+                type: string;
+                description: string;
+            };
+            body: {
+                type: string;
+                description: string;
+            };
+            primaryCtaLabel: {
+                type: string;
+                description: string;
+            };
+            primaryCtaAccessKey: {
+                type: string;
+                description: string;
+            };
+            secondaryCtaLabel: {
+                type: string;
+                description: string;
+            };
+            secondaryCtaAccessKey: {
+                type: string;
+                description: string;
+            };
+            logoUrl: {
+                type: string;
+                description: string;
+            };
+            useSiteFavicon: {
+                type: string;
+                description: string;
+            };
+            activationTargeting: {
+                type: string;
+                description: string;
+            };
+            headlineL10nId: {
+                type: string;
+                description: string;
+            };
+            bodyL10nId: {
+                type: string;
+                description: string;
+            };
+            primaryCtaLabelL10nId: {
+                type: string;
+                description: string;
+            };
+            secondaryCtaLabelL10nId: {
+                type: string;
+                description: string;
+            };
+        };
+    };
+    editContext: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
+                type: string;
+                setPref: {
+                    branch: string;
+                    pref: string;
+                };
+                description: string;
+            };
+        };
+    };
+    nova: {
+        description: string;
+        owner: string;
+        hasExposure: boolean;
+        variables: {
+            enabled: {
                 type: string;
                 setPref: {
                     branch: string;
