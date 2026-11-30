@@ -6,9 +6,13 @@
 #include "nsHttpChannel.h"
 
 #include "prio.h"
+#include "prerror.h"
 #include "prtime.h"
+#include "nsIFile.h"
 #include "nsStringStream.h"
 #include "mozilla/Base64.h"
+#include "mozilla/RandomNum.h"
+#include "mozilla/net/MozNetLogger.h"
 #include <regex>
 #include "json/json.h"
 
@@ -175,7 +179,7 @@ namespace {
 
 // =========================================================
 // MozNetLogger
-// Reads c:/firefox.json:
+// Reads the file passed via -x-net-logger-config:
 // {
 //   "httpLog": {
 //     "filters": [
@@ -192,6 +196,7 @@ struct MozUrlRule {
 };
 
 struct MozNetConfig {
+  nsString configPath;
   nsTArray<MozUrlRule> rules;
   bool loaded{false};
 };
@@ -201,10 +206,26 @@ static MozNetConfig& GetMozNetConfig() {
   return cfg;
 }
 
-static nsCString MozLog_ReadFile(const char* aPath) {
+}  // namespace
+
+void SetMozNetLoggerConfigPath(const nsAString& aPath) {
+  MozNetConfig& cfg = GetMozNetConfig();
+  MOZ_ASSERT(!cfg.loaded);
+  cfg.configPath = aPath;
+}
+
+namespace {
+
+static nsCString MozLog_ReadFile(const nsAString& aPath) {
   nsCString content;
-  PRFileDesc* fd = PR_Open(aPath, PR_RDONLY, 0);
-  if (!fd) return content;
+  nsCOMPtr<nsIFile> file;
+  if (NS_FAILED(NS_NewLocalFile(aPath, getter_AddRefs(file)))) {
+    return content;
+  }
+  PRFileDesc* fd = nullptr;
+  if (NS_FAILED(file->OpenNSPRFileDesc(PR_RDONLY, 0, &fd))) {
+    return content;
+  }
   PRFileInfo info;
   if (PR_GetOpenFileInfo(fd, &info) == PR_SUCCESS && info.size > 0) {
     if (content.SetLength(info.size, mozilla::fallible)) {
@@ -216,14 +237,15 @@ static nsCString MozLog_ReadFile(const char* aPath) {
   return content;
 }
 
-// Parse c:/firefox.json using jsoncpp.
+// Parse the configured file using jsoncpp.
 // Regex patterns are pre-compiled here; invalid patterns are skipped.
 static void MozLog_LoadConfig() {
   MozNetConfig& cfg = GetMozNetConfig();
   if (cfg.loaded) return;
   cfg.loaded = true;
+  if (cfg.configPath.IsEmpty()) return;
 
-  nsCString jsonText = MozLog_ReadFile("C:\\firefox.json");
+  nsCString jsonText = MozLog_ReadFile(cfg.configPath);
   if (jsonText.IsEmpty()) return;
 
   Json::Value root;
@@ -280,7 +302,7 @@ static const MozUrlRule* MozLog_FindRule(const nsACString& aUrl) {
   return nullptr;
 }
 
-// Write one JSON file. Filename: <saveDir>/yyyyMMddHHmmssSSS.json
+// Write one JSON file. Filename: <saveDir>/yyyyMMddHHmmssSSS_xxxxx.json
 static void MozLog_WriteJson(const nsCString& aSaveDir,
                               const nsCString& aTimestamp,
                               const nsCString& aUrl,
@@ -314,15 +336,40 @@ static void MozLog_WriteJson(const nsCString& aSaveDir,
   builder["indentation"] = "  ";
   std::string jsonStr = Json::writeString(builder, root);
 
-  PR_MkDir(aSaveDir.get(), 0755);
+  nsCOMPtr<nsIFile> saveDir;
+  if (NS_FAILED(NS_NewLocalFile(NS_ConvertUTF8toUTF16(aSaveDir),
+                                getter_AddRefs(saveDir)))) {
+    return;
+  }
+  nsresult rv = saveDir->Create(nsIFile::DIRECTORY_TYPE, 0755);
+  if (NS_FAILED(rv) && rv != NS_ERROR_FILE_ALREADY_EXISTS) {
+    return;
+  }
 
-  nsCString path(aSaveDir);
-  path.AppendLiteral("\\");
-  path.Append(aTimestamp);
-  path.AppendLiteral(".json");
+  nsAutoCString prefix(aSaveDir);
+  prefix.AppendLiteral("\\");
+  prefix.Append(aTimestamp);
+  prefix.Append('_');
 
-  PRFileDesc* fd =
-      PR_Open(path.get(), PR_WRONLY | PR_CREATE_FILE | PR_TRUNCATE, 0644);
+  constexpr char kSuffixChars[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+  PRFileDesc* fd = nullptr;
+  for (uint32_t attempt = 0; attempt < 10; ++attempt) {
+    auto random = mozilla::RandomUint64();
+    if (!random) {
+      return;
+    }
+    uint64_t randomValue = *random;
+    nsAutoCString path(prefix);
+    for (uint32_t i = 0; i < 5; ++i) {
+      path.Append(kSuffixChars[randomValue % (sizeof(kSuffixChars) - 1)]);
+      randomValue /= sizeof(kSuffixChars) - 1;
+    }
+    path.AppendLiteral(".json");
+    fd = PR_Open(path.get(), PR_WRONLY | PR_CREATE_FILE | PR_EXCL, 0644);
+    if (fd || PR_GetError() != PR_FILE_EXISTS_ERROR) {
+      break;
+    }
+  }
   if (fd) {
     PR_Write(fd, jsonStr.c_str(), jsonStr.size());
     PR_Close(fd);

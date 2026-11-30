@@ -8,10 +8,23 @@ MozNetLogger 是植入 `nsHttpChannel` 的本地 HTTP 抓取器。它按 URL 正
 
 ## 配置文件位置
 
-固定路径（硬编码）：`C:\firefox.json`
+通过启动参数 `-x-net-logger-config <配置文件路径>` 指定，不再读取固定路径。
 
+```powershell
+.\firefox.exe -new-instance -profile "H:\profile-tmp\task-001" -x-net-logger-config "C:\netlog\task-001\firefox.json"
+```
+
+与 `-profile` 一样，参数名和路径分别传入。支持 `--x-net-logger-config` 双横线写法。
+路径可以是绝对路径，也可以是相对于启动工作目录的路径；命令行中含空格的路径需加引号。
+
+可直接从命令行启动，无需 Python 或 Selenium。上例中的 profile 目录需提前创建；
+`-new-instance` 用于启动独立实例，避免把启动请求发送给已经运行的 Firefox。
+
+- 未传此参数时关闭抓取功能，即使存在 `C:\firefox.json` 也不会读取。
+- 只传参数名而未传路径，或传入空路径时，Firefox 会提示参数错误并退出。
 - 文件不存在、内容为空或 JSON 解析失败时，抓取功能静默关闭，不影响正常浏览。
 - 配置在进程内只加载一次，**修改配置后需重启 Firefox** 才能生效。
+- 参数仅在新进程启动时生效；不同任务应启动独立 Firefox 进程并使用各自的 profile 和配置文件。
 
 ## 配置结构
 
@@ -31,7 +44,7 @@ MozNetLogger 是植入 `nsHttpChannel` 的本地 HTTP 抓取器。它按 URL 正
 | --- | --- | --- |
 | `httpLog.filters` | 数组 | 一组过滤规则，按顺序匹配，命中**第一条**即生效 |
 | `urlPattern` | 字符串 | ECMAScript 正则，对完整 URL 做 `regex_search`（子串匹配），忽略大小写 |
-| `saveDir` | 字符串 | 命中请求的 JSON 文件保存目录，不存在会自动创建 |
+| `saveDir` | 字符串 | 命中请求的 JSON 文件保存目录，不存在时会连同父目录一起创建 |
 
 规则说明：
 
@@ -43,7 +56,8 @@ MozNetLogger 是植入 `nsHttpChannel` 的本地 HTTP 抓取器。它按 URL 正
 
 每个命中的请求在结束时写一个文件：
 
-- 文件名：`<saveDir>\yyyyMMddHHmmssSSS.json`（本地时间，毫秒级时间戳）
+- 文件名：`<saveDir>\yyyyMMddHHmmssSSS_xxxxx.json`（本地时间，毫秒级时间戳；`xxxxx` 为 5 位随机字符，取自小写字母 `a-z` 和数字 `0-9`）
+- 示例：`20260717141138123_a1b2c.json`。若文件名已存在，会重新生成后缀重试，最多尝试 10 次，不覆盖已有文件。
 - 内容：
 
 ```json

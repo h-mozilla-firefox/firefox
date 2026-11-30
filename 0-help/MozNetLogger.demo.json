@@ -2,16 +2,16 @@
   "httpLog": {
     "filters": [
       {
-        "urlPattern": "^https://api\\.example\\.com/",
-        "saveDir": "C:\\netlog\\example-api"
+        "urlPattern": "^https?://[^/?#]+/[^?#]*\\.(html?|xhtml|shtml)([?#]|$)",
+        "saveDir": "C:\\netlog\\html"
       },
       {
-        "urlPattern": "/v1/(users|orders)\\b",
-        "saveDir": "C:\\netlog\\v1-endpoints"
+        "urlPattern": "^https?://[^/?#]+/[^?#]*\\.(js|mjs|cjs)([?#]|$)",
+        "saveDir": "C:\\netlog\\js"
       },
       {
-        "urlPattern": "\\.(json|xml)(\\?|$)",
-        "saveDir": "C:\\netlog\\data-files"
+        "urlPattern": "^https?://[^/?#]+/[^?#]*\\.(apng|avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp)([?#]|$)",
+        "saveDir": "C:\\netlog\\images"
       }
     ]
   }
