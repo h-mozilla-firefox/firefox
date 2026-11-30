@@ -39,6 +39,7 @@
 #include "mozilla/glean/ToolkitMozappsUpdateSharedMetrics.h"
 #include "mozilla/glean/ToolkitXreMetrics.h"
 #include "mozilla/glean/GleanPings.h"
+#include "mozilla/net/MozNetLogger.h"
 #include "mozilla/widget/TextRecognition.h"
 #include "mozJSModuleLoader.h"
 
@@ -2138,6 +2139,8 @@ static void DumpHelp() {
       "  --full-version     Print %s version, build and platform build ids.\n"
       "  -P <profile>       Start with <profile>.\n"
       "  --profile <path>   Start with profile at <path>.\n"
+      "  --x-net-logger-config <path>\n"
+      "                     Load MozNetLogger configuration from <path>.\n"
       "  --migration        Start with migration wizard.\n"
       "  --ProfileManager   Start with ProfileManager.\n"
       "  --origin-to-force-quic-on <origin>\n"
@@ -4478,6 +4481,23 @@ int XREMain::XRE_mainInit(bool* aExitFlag,
   }
 
   gRestartArgv[gRestartArgc] = nullptr;
+
+  const char* netLoggerConfig = nullptr;
+  ar = CheckArg("x-net-logger-config", &netLoggerConfig);
+  if (ar == ARG_BAD || (ar == ARG_FOUND && !*netLoggerConfig)) {
+    fprintf(stderr, "Error: -x-net-logger-config requires a file path.\n");
+    return 1;
+  }
+  if (ar == ARG_FOUND) {
+    nsCOMPtr<nsIFile> configFile;
+    nsAutoString configPath;
+    rv = XRE_GetFileFromPath(netLoggerConfig, getter_AddRefs(configFile));
+    if (NS_FAILED(rv) || NS_FAILED(configFile->GetPath(configPath))) {
+      fprintf(stderr, "Error: unrecognized MozNetLogger configuration path.\n");
+      return 1;
+    }
+    mozilla::net::SetMozNetLoggerConfigPath(configPath);
+  }
 
   Maybe<bool> safeModeRequested = IsSafeModeRequested(gArgc, gArgv);
   if (!safeModeRequested) {

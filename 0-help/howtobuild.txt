@@ -28,3 +28,7 @@ Will you be submitting commits to Mozilla? (Yn): n
 
 3,mach.cmd build
 
+4，清理缓存
+如果代码更换了路径，需要清理缓存
+mach.cmd clobber
+

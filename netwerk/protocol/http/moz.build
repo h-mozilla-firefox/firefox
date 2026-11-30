@@ -73,6 +73,7 @@ EXPORTS.mozilla.net += [
     "HttpTransactionChild.h",
     "HttpTransactionParent.h",
     "HttpTransactionShell.h",
+    "MozNetLogger.h",
     "nsAHttpTransaction.h",
     "nsServerTiming.h",
     "NullHttpChannel.h",
