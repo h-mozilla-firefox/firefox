@@ -28,3 +28,10 @@ Will you be submitting commits to Mozilla? (Yn): n
 
 3,mach.cmd build
 
+
+如何编译环境缺少组件，运行：
+
+cd C:\Users\yy626\.mozbuild>
+C:\Users\yy626\.mozbuild>set PYTHONUTF8=1
+C:\Users\yy626\.mozbuild>C:\Users\yy626\Desktop\h-mozilla-firefox\firefox\mach.cmd artifact toolchain --from-build win64-WindowsAppSDK --skip-cache
+
