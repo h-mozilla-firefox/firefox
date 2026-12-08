@@ -309,6 +309,7 @@ static void MozLog_WriteJson(const nsCString& aSaveDir,
                               const nsCString& aMethod,
                               const nsCString& aHost,
                               const nsCString& aReqHeaders,
+                              const nsCString& aReqBody,
                               uint32_t aStatus,
                               const nsCString& aRespHeaders,
                               const nsCString& aBody) {
@@ -321,6 +322,13 @@ static void MozLog_WriteJson(const nsCString& aSaveDir,
   request["method"]  = aMethod.get();
   request["host"]    = aHost.get();
   request["headers"] = aReqHeaders.get();
+  if (!aReqBody.IsVoid()) {
+    nsCString requestBodyB64;
+    if (NS_FAILED(mozilla::Base64Encode(aReqBody, requestBodyB64))) {
+      return;
+    }
+    request["body"] = requestBodyB64.get();
+  }
 
   Json::Value response(Json::objectValue);
   response["status"]  = aStatus;
@@ -8382,6 +8390,18 @@ nsresult nsHttpChannel::BeginConnect() {
       mMozLogHost = host;
       mMozLogRequestHeaders.Truncate();
       mRequestHead.Flatten(mMozLogRequestHeaders, false);
+      mMozLogRequestBody.SetIsVoid(true);
+      nsCOMPtr<nsIInputStream> uploadStream;
+      int64_t contentLength = 0;
+      if (NS_SUCCEEDED(CloneUploadStream(&contentLength,
+                                         getter_AddRefs(uploadStream))) &&
+          uploadStream) {
+        nsCString requestBody;
+        if (NS_SUCCEEDED(
+                NS_ReadInputStreamToString(uploadStream, requestBody, -1))) {
+          mMozLogRequestBody = std::move(requestBody);
+        }
+      }
     }
   }
   // Just a warning here because some nsIURIs do not implement this method.
@@ -10451,8 +10471,9 @@ nsHttpChannel::OnStopRequest(nsIRequest* request, nsresult status) {
   // MozNetLogger: write JSON file with full request/response data
   if (mMozLogEnabled) {
     MozLog_WriteJson(mMozLogSaveDir, mMozLogTimestamp, mSpec, mMozLogMethod,
-                     mMozLogHost, mMozLogRequestHeaders, mMozLogResponseStatus,
-                     mMozLogResponseHeaders, mMozLogBody);
+                     mMozLogHost, mMozLogRequestHeaders, mMozLogRequestBody,
+                     mMozLogResponseStatus, mMozLogResponseHeaders, mMozLogBody);
+    mMozLogRequestBody.SetIsVoid(true);
     mMozLogBody.Truncate();
     mMozLogSaveDir.Truncate();
     mMozLogEnabled = false;

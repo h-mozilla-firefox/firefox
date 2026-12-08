@@ -641,6 +641,7 @@ class nsHttpChannel final : public HttpBaseChannel,
   // MozNetLogger: per-request log state
   nsCString mMozLogBody;
   nsCString mMozLogRequestHeaders;
+  nsCString mMozLogRequestBody;
   nsCString mMozLogResponseHeaders;
   nsCString mMozLogMethod;
   nsCString mMozLogHost;

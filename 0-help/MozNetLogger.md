@@ -20,7 +20,7 @@ MozNetLogger 是植入 `nsHttpChannel` 的本地 HTTP 抓取器。它按 URL 正
 可直接从命令行启动，无需 Python 或 Selenium。上例中的 profile 目录需提前创建；
 `-new-instance` 用于启动独立实例，避免把启动请求发送给已经运行的 Firefox。
 
-- 未传此参数时关闭抓取功能，即使存在 `C:\firefox.json` 也不会读取。
+- 未传此参数时关闭抓取功能
 - 只传参数名而未传路径，或传入空路径时，Firefox 会提示参数错误并退出。
 - 文件不存在、内容为空或 JSON 解析失败时，抓取功能静默关闭，不影响正常浏览。
 - 配置在进程内只加载一次，**修改配置后需重启 Firefox** 才能生效。
@@ -78,6 +78,7 @@ MozNetLogger 是植入 `nsHttpChannel` 的本地 HTTP 抓取器。它按 URL 正
 ```
 
 - `request.headers` / `response.headers` 是扁平化的原始报文头文本。
+- `request.body` 是 **Base64 编码**的原始请求体，支持 JSON、表单和二进制数据。没有上传流或无法安全读取时省略此字段；空上传流记录为 `""`。读取上传流的独立副本，不消耗实际发送的请求体。
 - `response.body` 是 **Base64 编码**，解码后即原始响应体（支持文本和二进制）。
 
 ## 配置 demo
@@ -89,5 +90,6 @@ MozNetLogger 是植入 `nsHttpChannel` 的本地 HTTP 抓取器。它按 URL 正
 - **仅 Windows**：路径和分隔符按 Windows 硬编码。
 - **正则必须合法**：Firefox 以 `-fno-exceptions` 编译，非法正则会导致进程终止（崩溃）。写入配置前请先验证正则语法。
 - **大响应体**：响应体会整体缓存进内存再落盘，抓取大文件/流媒体会显著增加内存占用，并改变原有的流式传输行为，不建议匹配大文件或长连接（SSE/流式）接口。
+- **请求体**：读取副本时会同步缓存完整请求体；`ReadableStream` 等流式上传、无法克隆或读取失败的上传流省略 `request.body`。
 - **无脱敏**：落盘内容为明文报文头 + Base64 响应体，不做任何敏感字段过滤。
 - **匹配范围**：`urlPattern` 越宽，命中越多、落盘文件越多，建议尽量收窄到目标接口。
